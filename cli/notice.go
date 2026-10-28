@@ -330,18 +330,21 @@ func acceptedDomainInputs(candidate valueCandidateObservation, kind ValueDomainU
 
 func lifecycleNoticeSuppressions(model *effectiveModel, policy policyAnalysis, notice Notice) []NoticeSuppressionLocator {
 	var result []NoticeSuppressionLocator
+	indexes := make(map[CommandID]int)
 	for _, record := range model.NoticeSuppressions() {
+		index := indexes[record.command]
+		indexes[record.command] = index + 1
 		key := noticeSuppressionKey{
-			Command:  record.command,
-			Position: record.position,
+			Command: record.command,
+			Index:   index,
 		}
 		runtime, ok := policy.Suppressions[key]
 		if !ok || !runtime.Matched || !lifecycleNoticeMatches(notice, record.match) {
 			continue
 		}
 		result = append(result, NoticeSuppressionLocator{
-			Command:          record.command,
-			DeclarationIndex: int(record.position),
+			Command: record.command,
+			Index:   index,
 		})
 	}
 	return result

@@ -693,8 +693,8 @@ func (expectation noticeExpectation) evaluateInspection(inspection cli.Inspectio
 				return disprovedResult(resolved.label, expectation.expected(), nonempty(entry.detail, evaluationText("notice-suppression locator is not resolvable")))
 			}
 			expected[index] = cli.NoticeSuppressionLocator{
-				Command:          entry.value.Command,
-				DeclarationIndex: entry.value.DeclarationIndex,
+				Command: entry.value.Command,
+				Index:   state.index,
 			}
 		}
 		if slices.Equal(notice.SuppressedBy, expected) {

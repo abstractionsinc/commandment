@@ -1642,9 +1642,31 @@ func TestProviderAdvisoryNoticeUsesProviderLocalizationAcrossInspectionAndRun(t 
 	}
 
 	first := assertInspection("target locale", "fr", "message fournisseur", "raison fournisseur", "indice fournisseur")
+	var remoteInspection cli.CommandInspection
+	foundRemote := false
+	for _, command := range first.Commands {
+		if len(command.Path) != 0 && command.Path[len(command.Path)-1] == "remote" {
+			remoteInspection = command
+			foundRemote = true
+			break
+		}
+	}
+	if !foundRemote || len(remoteInspection.NoticeSuppressions) != 2 {
+		t.Fatalf("remote suppression observations = %#v, want two", remoteInspection.NoticeSuppressions)
+	}
+	if remoteInspection.NoticeSuppressions[0].DeclarationIndex != remoteInspection.NoticeSuppressions[1].DeclarationIndex {
+		t.Fatalf(
+			"provider suppression declaration indexes = %d/%d, want shared provider position",
+			remoteInspection.NoticeSuppressions[0].DeclarationIndex,
+			remoteInspection.NoticeSuppressions[1].DeclarationIndex,
+		)
+	}
+	if got := first.Notices[1].SuppressedBy; len(got) != 2 || got[0].Index != 0 || got[1].Index != 1 || got[0].Command != got[1].Command {
+		t.Fatalf("suppression locators = %#v, want exact command-local indexes 0 and 1", got)
+	}
 	first.Notices[0].Message = "mutated result"
 	first.Notices[0].CommandPath[0] = "mutated path"
-	first.Notices[1].SuppressedBy[0].DeclarationIndex = 99
+	first.Notices[1].SuppressedBy[0].Index = 99
 	_ = assertInspection(
 		"detached target locale",
 		"fr",

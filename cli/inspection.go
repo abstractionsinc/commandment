@@ -397,11 +397,11 @@ type AdvisoryReference struct {
 	Dependencies []ValueID
 }
 
-// NoticeSuppressionLocator identifies the declaration location of a notice-suppression rule that
-// affected an inspected notice.
+// NoticeSuppressionLocator identifies one notice-suppression declaration in the operation-effective
+// command-local suppression order that affected an inspected notice.
 type NoticeSuppressionLocator struct {
-	Command          CommandID
-	DeclarationIndex int
+	Command CommandID
+	Index   int
 }
 
 // Inspection is a detached semantic observation of one analyzed invocation. It may materialize

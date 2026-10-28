@@ -29,8 +29,8 @@ func TestNoticeInspectionExpectations(t *testing.T) {
 				Command:      command,
 				Suppression:  cli.NoticeSuppressionSuppressed,
 				SuppressedBy: []cli.NoticeSuppressionLocator{{
-					Command:          command,
-					DeclarationIndex: 2,
+					Command: command,
+					Index:   0,
 				}},
 			},
 			{

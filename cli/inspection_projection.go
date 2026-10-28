@@ -1033,7 +1033,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 		if !ok {
 			continue
 		}
-		index := ruleInspectionIndex(command.Rules, int(record.meta.position))
+		index := ruleInspectionIndex(command.Rules, record.meta.id)
 		if index < 0 {
 			continue
 		}
@@ -1111,7 +1111,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 		if !ok {
 			continue
 		}
-		index := advisoryInspectionIndex(command.Advisories, int(record.meta.position))
+		index := advisoryInspectionIndex(command.Advisories, AdvisoryCode(record.definition.Code()))
 		if index < 0 {
 			continue
 		}
@@ -1135,27 +1135,20 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 		result.Commands[commandID] = command
 	}
 
-	for _, record := range model.NoticeSuppressions() {
-		key := noticeSuppressionKey{
-			Command:  record.command,
-			Position: record.position,
+	for commandID, command := range result.Commands {
+		for index := range command.NoticeSuppressions {
+			key := noticeSuppressionKey{
+				Command: commandID,
+				Index:   index,
+			}
+			evaluation, ok := analysis.Suppressions[key]
+			if !ok {
+				continue
+			}
+			suppression := command.NoticeSuppressions[index]
+			suppression.ConditionOutcome = policyEvaluationOutcome(evaluation.Condition)
+			command.NoticeSuppressions[index] = suppression
 		}
-		evaluation, ok := analysis.Suppressions[key]
-		if !ok {
-			continue
-		}
-		commandID := record.command
-		command, ok := result.Commands[commandID]
-		if !ok {
-			continue
-		}
-		index := suppressionInspectionIndex(command.NoticeSuppressions, int(record.position))
-		if index < 0 {
-			continue
-		}
-		suppression := command.NoticeSuppressions[index]
-		suppression.ConditionOutcome = policyEvaluationOutcome(evaluation.Condition)
-		command.NoticeSuppressions[index] = suppression
 		result.Commands[commandID] = command
 	}
 
@@ -1176,10 +1169,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 			public.Suppression = NoticeSuppressionSuppressed
 			public.SuppressedBy = make([]NoticeSuppressionLocator, len(notice.SuppressedBy))
 			for j, item := range notice.SuppressedBy {
-				public.SuppressedBy[j] = NoticeSuppressionLocator{
-					Command:          item.Command,
-					DeclarationIndex: int(item.Position),
-				}
+				public.SuppressedBy[j] = NoticeSuppressionLocator(item)
 			}
 		}
 		result.Notices[i] = public
@@ -1187,27 +1177,18 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 	return diagnostics, errors.Join(causes...)
 }
 
-func ruleInspectionIndex(values []RuleInspection, declarationIndex int) int {
+func ruleInspectionIndex(values []RuleInspection, id RuleID) int {
 	for i := range values {
-		if values[i].DeclarationIndex == declarationIndex {
+		if values[i].ID == id {
 			return i
 		}
 	}
 	return -1
 }
 
-func advisoryInspectionIndex(values []AdvisoryInspection, declarationIndex int) int {
+func advisoryInspectionIndex(values []AdvisoryInspection, code AdvisoryCode) int {
 	for i := range values {
-		if values[i].DeclarationIndex == declarationIndex {
-			return i
-		}
-	}
-	return -1
-}
-
-func suppressionInspectionIndex(values []NoticeSuppressionInspection, declarationIndex int) int {
-	for i := range values {
-		if values[i].DeclarationIndex == declarationIndex {
+		if values[i].Code == code {
 			return i
 		}
 	}

@@ -326,8 +326,8 @@ func TestNoticeSuppressedByPreservesIncompleteObservation(t *testing.T) {
 		Notices: []cli.NoticeInspection{{
 			Code: cli.NoticeAdvisory,
 			SuppressedBy: []cli.NoticeSuppressionLocator{{
-				Command:          command,
-				DeclarationIndex: 0,
+				Command: command,
+				Index:   0,
 			}},
 		}},
 	}

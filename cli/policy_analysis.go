@@ -105,8 +105,8 @@ type advisoryEvaluation struct {
 }
 
 type noticeSuppressionKey struct {
-	Command  CommandID
-	Position declarationPosition
+	Command CommandID
+	Index   int
 }
 
 type noticeSuppressionEvaluation struct {
@@ -260,16 +260,19 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 	}
 
 	suppressions := operation.analysis.effectiveModel.NoticeSuppressionsForCommandsOrdered(selection.Path)
+	suppressionIndexes := make(map[CommandID]int)
 	for _, record := range suppressions {
 		if ctx.Err() != nil {
 			return result
 		}
+		index := suppressionIndexes[record.command]
+		suppressionIndexes[record.command] = index + 1
 		if !analysisGrammarProfileApplies(selectedProfiles, record.command, record.profile) {
 			continue
 		}
 		key := noticeSuppressionKey{
-			Command:  record.command,
-			Position: record.position,
+			Command: record.command,
+			Index:   index,
 		}
 		outcome := evaluateCondition(record.condition, values)
 		entry := noticeSuppressionEvaluation{
