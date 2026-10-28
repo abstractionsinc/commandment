@@ -15,6 +15,7 @@ func TestRawAccessorsDetachNestedMutableObservationState(t *testing.T) {
 
 	commandID := cli.CommandID(1)
 	grammarProfileID := cli.GrammarProfileID(2)
+	commandEntryID := cli.CommandEntryID(3)
 	diagnosticCode := cli.DiagnosticCode("snapshot")
 
 	inspectionResult := InspectionResult{
@@ -88,6 +89,39 @@ func TestRawAccessorsDetachNestedMutableObservationState(t *testing.T) {
 						Dialect: &cli.CommandDialect{
 							EndOfOptions: []string{"--"},
 						},
+						Conditions: []cli.ConditionSchema{
+							{
+								Expression: cli.ConditionExpression{
+									Operands: []cli.ValueOperand{
+										{
+											Literal: &cli.ValueLiteral{
+												Text: "operand",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				CommandEntries: map[cli.CommandEntryID]cli.CommandEntrySchema{
+					commandEntryID: {
+						ID: commandEntryID,
+						Defaults: []cli.CommandShortcutDefaultSchema{
+							{
+								Destination: cli.ValueID(4),
+								Value: cli.ValueDefault{
+									HasRepresentation: true,
+									Sequence: &cli.ValueSequenceLiteral{
+										Elements: []cli.ValueLiteral{
+											{
+												Text: "element",
+											},
+										},
+									},
+								},
+							},
+						},
 					},
 				},
 			},
@@ -97,11 +131,20 @@ func TestRawAccessorsDetachNestedMutableObservationState(t *testing.T) {
 	schemaCommand := schema.Commands[commandID]
 	schemaCommand.Path[0] = "mutated"
 	schemaCommand.Dialect.EndOfOptions[0] = "mutated"
+	schemaCommand.Conditions[0].Expression.Operands[0].Literal.Text = "mutated"
 	schema.Commands[commandID] = schemaCommand
+	schemaEntry := schema.CommandEntries[commandEntryID]
+	schemaEntry.Defaults[0].Value.Sequence.Elements[0].Text = "mutated"
+	schema.CommandEntries[commandEntryID] = schemaEntry
 	delete(schema.Commands, commandID)
 	retainedSchema := schemaResult.Schema()
-	if retainedSchema.Commands[commandID].Path[0] != "root" || retainedSchema.Commands[commandID].Dialect.EndOfOptions[0] != "--" {
-		t.Fatalf("retained Schema = %#v", retainedSchema.Commands[commandID])
+	retainedCommand := retainedSchema.Commands[commandID]
+	retainedEntry := retainedSchema.CommandEntries[commandEntryID]
+	if retainedCommand.Path[0] != "root" ||
+		retainedCommand.Dialect.EndOfOptions[0] != "--" ||
+		retainedCommand.Conditions[0].Expression.Operands[0].Literal.Text != "operand" ||
+		retainedEntry.Defaults[0].Value.Sequence.Elements[0].Text != "element" {
+		t.Fatalf("retained Schema command/default = %#v / %#v", retainedCommand, retainedEntry.Defaults[0])
 	}
 	schemaResult.Require(t, CommandByID(commandID).Exists())
 

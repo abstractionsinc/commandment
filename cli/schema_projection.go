@@ -129,12 +129,12 @@ func projectCompletion(v completionDeclaration, present bool) (CompletionDeclara
 	return r, nil
 }
 
-func projectStaticDefaultRecord(record destinationRecord, value any, sensitive bool) (ValueStaticDefault, error) {
+func projectValueDefaultRecord(record destinationRecord, value any, sensitive bool) (ValueDefault, error) {
 	definition, ok := record.Definition()
 	if !ok {
-		return ValueStaticDefault{}, errInvalidModelTopology
+		return ValueDefault{}, errInvalidModelTopology
 	}
-	result := ValueStaticDefault{
+	result := ValueDefault{
 		Sensitive: sensitive,
 	}
 	switch definition.Kind() {
@@ -142,7 +142,7 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		semanticType, hasType := definition.ValueType()
 		language, hasLanguage := definition.Language()
 		if !hasType || !hasLanguage {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -154,7 +154,7 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		if !sensitive {
 			text, err := language.Format(value)
 			if err != nil {
-				return ValueStaticDefault{}, errInvalidModelTopology
+				return ValueDefault{}, errInvalidModelTopology
 			}
 			literal.Text = text
 		}
@@ -163,11 +163,11 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 	case destinationKindSequence:
 		elementType, ok := definition.ElementType()
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		language, ok := definition.Language()
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -180,12 +180,12 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		}
 		elements, ok := definition.UnpackSequence(value)
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		for _, element := range elements {
 			text, err := language.Format(element)
 			if err != nil {
-				return ValueStaticDefault{}, errInvalidModelTopology
+				return ValueDefault{}, errInvalidModelTopology
 			}
 			sequence.Elements = append(sequence.Elements, ValueLiteral{
 				Type: elementType,
@@ -196,15 +196,15 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 	case destinationKindKeyed:
 		keyType, ok := definition.KeyType()
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		entryValueType, ok := definition.KeyedValueType()
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		language, ok := definition.KeyedLanguage()
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -218,7 +218,7 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		}
 		entries, ok := definition.UnpackKeyed(value)
 		if !ok {
-			return ValueStaticDefault{}, errInvalidModelTopology
+			return ValueDefault{}, errInvalidModelTopology
 		}
 		type formattedEntry struct {
 			keyText   string
@@ -230,15 +230,15 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		for _, entry := range entries {
 			keyText, err := language.Key().Format(entry.Key)
 			if err != nil {
-				return ValueStaticDefault{}, errInvalidModelTopology
+				return ValueDefault{}, errInvalidModelTopology
 			}
 			if prior, exists := seen[keyText]; exists && prior != entry.Key {
-				return ValueStaticDefault{}, errInvalidModelTopology
+				return ValueDefault{}, errInvalidModelTopology
 			}
 			seen[keyText] = entry.Key
 			valueText, err := language.Value().Format(entry.Value)
 			if err != nil {
-				return ValueStaticDefault{}, errInvalidModelTopology
+				return ValueDefault{}, errInvalidModelTopology
 			}
 			entry2 := formattedEntry{
 				keyText:   keyText,
@@ -269,10 +269,29 @@ func projectStaticDefaultRecord(record destinationRecord, value any, sensitive b
 		destinationKindOptionalDerived,
 		destinationKindFactRequired,
 		destinationKindFactResolved:
-		return ValueStaticDefault{}, errInvalidModelTopology
+		return ValueDefault{}, errInvalidModelTopology
 	default:
-		return ValueStaticDefault{}, errInvalidModelTopology
+		return ValueDefault{}, errInvalidModelTopology
 	}
+}
+
+func cloneValueDefault(value ValueDefault) ValueDefault {
+	result := value
+	if value.Scalar != nil {
+		literal := *value.Scalar
+		result.Scalar = &literal
+	}
+	if value.Sequence != nil {
+		sequence := *value.Sequence
+		sequence.Elements = append([]ValueLiteral(nil), value.Sequence.Elements...)
+		result.Sequence = &sequence
+	}
+	if value.Keyed != nil {
+		keyed := *value.Keyed
+		keyed.Entries = append([]ValueKeyedEntry(nil), value.Keyed.Entries...)
+		result.Keyed = &keyed
+	}
+	return result
 }
 
 func projectValueDestinationKind(kind destinationKind) (ValueDestinationKind, bool) {

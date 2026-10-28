@@ -995,19 +995,19 @@ func TestDeclarationAuthoringBindsDestinationsAndConditionTargets(t *testing.T) 
 		availabilityFlag.Target(flag), availabilityFlag.Effect(cli.ConditionEffectAvailability),
 		availabilityFlag.Expression().Kind(cli.ConditionExpressionEqual),
 		availabilityFlag.Expression().Destination(gate),
-		availabilityFlag.Expression().OperandAt(0).Text("yes"),
+		availabilityFlag.Expression().OperandAt(0).Literal().Text("yes"),
 		visibilityFlag.Target(flag), visibilityFlag.Effect(cli.ConditionEffectVisibility),
 		visibilityFlag.Expression().Kind(cli.ConditionExpressionNotEqual),
 		visibilityFlag.Expression().Destination(gate),
-		visibilityFlag.Expression().OperandAt(0).Text("no"),
+		visibilityFlag.Expression().OperandAt(0).Literal().Text("no"),
 		availabilityArgument.Target(argument), availabilityArgument.Effect(cli.ConditionEffectAvailability),
 		availabilityArgument.Expression().Kind(cli.ConditionExpressionEqual),
 		availabilityArgument.Expression().Destination(gate),
-		availabilityArgument.Expression().OperandAt(0).Text("yes"),
+		availabilityArgument.Expression().OperandAt(0).Literal().Text("yes"),
 		visibilityArgument.Target(argument), visibilityArgument.Effect(cli.ConditionEffectVisibility),
 		visibilityArgument.Expression().Kind(cli.ConditionExpressionNotEqual),
 		visibilityArgument.Expression().Destination(gate),
-		visibilityArgument.Expression().OperandAt(0).Text("no"),
+		visibilityArgument.Expression().OperandAt(0).Literal().Text("no"),
 	)
 }
 

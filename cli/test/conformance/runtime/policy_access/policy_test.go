@@ -505,7 +505,7 @@ func TestConditionalCommandDefaultLowersAndProjectsCondition(t *testing.T) {
 		def.Condition().Kind(cli.ConditionExpressionEqual),
 		def.Condition().Destination(selector),
 		def.Condition().OperandCount(1),
-		def.Condition().OperandAt(0).Text("on"),
+		def.Condition().OperandAt(0).Literal().Text("on"),
 	)
 }
 
@@ -669,13 +669,13 @@ func TestConditionValuesAreInertImmutableExpressions(t *testing.T) {
 		expr.ChildAt(0).Kind(cli.ConditionExpressionEqual),
 		expr.ChildAt(0).Destination(value),
 		expr.ChildAt(0).OperandCount(1),
-		expr.ChildAt(0).OperandAt(0).Text("7"),
+		expr.ChildAt(0).OperandAt(0).Literal().Text("7"),
 		expr.ChildAt(1).Kind(cli.ConditionExpressionIn),
 		expr.ChildAt(1).Destination(value),
 		expr.ChildAt(1).OperandCount(3),
-		expr.ChildAt(1).OperandAt(0).Text("1"),
-		expr.ChildAt(1).OperandAt(1).Text("2"),
-		expr.ChildAt(1).OperandAt(2).Text("3"),
+		expr.ChildAt(1).OperandAt(0).Literal().Text("1"),
+		expr.ChildAt(1).OperandAt(1).Literal().Text("2"),
+		expr.ChildAt(1).OperandAt(2).Literal().Text("3"),
 	)
 }
 

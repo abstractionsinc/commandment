@@ -2360,6 +2360,122 @@ func TestProjectGrammarActionSelection(t *testing.T) {
 	)
 }
 
+func TestInspectionPreservesOpaqueConditionOperandWithoutLiteral(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Fact string
+	}
+	var fact cli.Destination[config, string]
+	ran := false
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			fact = root.Facts.Require(&root.Config.Fact)
+			child := cli.Command[struct{}]{
+				Name: "child",
+				Declare: func(child *cli.CommandBuilder[struct{}]) {
+					child.AvailableWhen(root.When.Equal(fact, "on"))
+				},
+				Run: func(context.Context, *struct{}) error {
+					ran = true
+					return nil
+				},
+			}
+			root.Subcommands.Command(child)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	facts := []cli.FactProvider{
+		cli.FactsFor[config](func(_ context.Context, supply *cli.FactSupply[config]) error {
+			supply.Set(fact, "on")
+			return nil
+		}),
+	}
+	operand := clitest.Command("child").ConditionAt(0).Expression().OperandAt(0)
+	request := cli.InspectionRequest{
+		Args:  []string{"child"},
+		Facts: facts,
+	}
+	clitest.Inspect(t.Context(), app, request).Require(t,
+		clitest.InspectionReady(),
+		operand.NoLiteral(),
+	)
+	runRequest := cli.RunRequest{
+		Args:  request.Args,
+		Facts: facts,
+	}
+	if err := app.Run(t.Context(), runRequest); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !ran {
+		t.Fatal("Run() did not execute child with satisfied unrepresentable condition operand")
+	}
+}
+
+func TestInspectionPreservesTypedShortcutDefaultRepresentation(t *testing.T) {
+	t.Parallel()
+	type opaque struct {
+		N int
+	}
+	type childConfig struct {
+		Items  []string
+		Labels map[string]int
+		Opaque opaque
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			command := cli.Command[childConfig]{
+				Name: "child",
+				Declare: func(child *cli.CommandBuilder[childConfig]) {
+					items := child.Values.Sequence(&child.Config.Items, cli.Value.String())
+					labels := child.Values.Keyed(
+						&child.Config.Labels,
+						cli.Value.Keyed(cli.Value.String(), cli.Value.Int()),
+					)
+					opaqueValue := child.Values.Destination(&child.Config.Opaque, cli.Value.Assign[opaque]())
+					shortcut := child.Shortcut(cli.CommandShortcut{
+						Name: "quick",
+					})
+					shortcut.Default(items, []string{"two", "one"})
+					shortcut.Default(labels, map[string]int{"z": 2, "a": 1})
+					shortcut.Default(opaqueValue, opaque{
+						N: 1,
+					}, cli.Source.Sensitive())
+				},
+			}
+			root.Subcommands.Command(command)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	child := clitest.Command("child")
+	quick := root.Shortcut("quick")
+	sequence := quick.ShortcutDefaultAt(0).Value().Sequence()
+	keyed := quick.ShortcutDefaultAt(1).Value().Keyed()
+	opaqueValue := quick.ShortcutDefaultAt(2).Value()
+	request := cli.InspectionRequest{
+		Args: []string{"quick"},
+	}
+	clitest.Inspect(t.Context(), app, request).Require(t,
+		clitest.InspectionReady(),
+		quick.ShortcutDefaultCount(3),
+		quick.ShortcutDefaultAt(0).Destination(child.ValueAt(0)),
+		sequence.ElementCount(2),
+		sequence.ElementAt(0).Text("two"),
+		sequence.ElementAt(1).Text("one"),
+		quick.ShortcutDefaultAt(1).Destination(child.ValueAt(1)),
+		keyed.EntryCount(2),
+		keyed.EntryAt(0).Key().Text("a"),
+		keyed.EntryAt(0).Value().Text("1"),
+		keyed.EntryAt(1).Key().Text("z"),
+		keyed.EntryAt(1).Value().Text("2"),
+		quick.ShortcutDefaultAt(2).Destination(child.ValueAt(2)),
+		opaqueValue.Sensitive(),
+		opaqueValue.NoRepresentation(),
+	)
+}
+
 func inspectionOnlyInspectionCandidate(t *testing.T, inspection cli.Inspection) cli.ValueCandidateInspection {
 	t.Helper()
 	if len(inspection.ValueCandidates) != 1 {

@@ -23,10 +23,35 @@ type ActionEntryLocator struct {
 }
 
 // CommandShortcutDefaultLocator identifies one public shortcut default on a command entry by
-// its ordered index. It preserves the exposed destination/value relationships and sensitivity
-// state; the zero value is invalid.
+// its ordered index. It preserves the exposed typed-value or lexical-value relationships; the
+// zero value is invalid.
 type CommandShortcutDefaultLocator struct {
 	entry CommandEntryLocator
+	index int
+}
+
+// CommandShortcutValueLocator identifies the typed semantic value branch of one shortcut default.
+// Presence is established by the shortcut default's nonzero destination; its zero value is invalid.
+type CommandShortcutValueLocator struct {
+	defaultLocator CommandShortcutDefaultLocator
+}
+
+// CommandShortcutValueSequenceLocator identifies the ordered sequence representation of one typed
+// shortcut value. Its zero value is invalid.
+type CommandShortcutValueSequenceLocator struct {
+	value CommandShortcutValueLocator
+}
+
+// CommandShortcutValueKeyedLocator identifies the keyed representation of one typed shortcut
+// value. Its zero value is invalid.
+type CommandShortcutValueKeyedLocator struct {
+	value CommandShortcutValueLocator
+}
+
+// CommandShortcutValueKeyedEntryLocator identifies one ordered keyed entry within a typed shortcut
+// value. Its zero value is invalid.
+type CommandShortcutValueKeyedEntryLocator struct {
+	keyed CommandShortcutValueKeyedLocator
 	index int
 }
 
@@ -492,6 +517,177 @@ func (locator CommandShortcutDefaultLocator) Destination(expected ValueLocator) 
 	return expectation
 }
 
+// Value returns a locator for the typed semantic value branch of the shortcut default.
+// Lexical spelling defaults do not expose this branch.
+func (locator CommandShortcutDefaultLocator) Value() CommandShortcutValueLocator {
+	shortcutValueLocator := CommandShortcutValueLocator{
+		defaultLocator: locator,
+	}
+	return shortcutValueLocator
+}
+
+// Sensitive returns an expectation that checks the typed shortcut value is marked sensitive.
+func (locator CommandShortcutValueLocator) Sensitive() DeclarationExpectation {
+	expectation := shortcutValueExpectation{
+		locator:  locator,
+		property: shortcutValueExpectationSensitive,
+		expected: true,
+	}
+	return expectation
+}
+
+// Redacted returns an expectation that checks the typed shortcut value has a redacted canonical
+// representation.
+func (locator CommandShortcutValueLocator) Redacted() DeclarationExpectation {
+	expectation := shortcutValueExpectation{
+		locator:  locator,
+		property: shortcutValueExpectationRedacted,
+		expected: true,
+	}
+	return expectation
+}
+
+// NoRepresentation returns an expectation that checks the typed shortcut value is present but has
+// no canonical detached representation.
+func (locator CommandShortcutValueLocator) NoRepresentation() DeclarationExpectation {
+	expectation := shortcutValueExpectation{
+		locator:  locator,
+		property: shortcutValueExpectationHasRepresentation,
+		expected: false,
+	}
+	return expectation
+}
+
+// Scalar returns a locator for the typed shortcut value's scalar literal representation.
+func (locator CommandShortcutValueLocator) Scalar() DeclarationValueLiteralLocator {
+	state := &declarationValueLiteralLocatorState{
+		mode:         declarationValueLiteralLocatorShortcutDefaultTypedScalar,
+		entry:        locator.defaultLocator.entry.state,
+		defaultIndex: locator.defaultLocator.index,
+	}
+	declarationValueLiteralLocator := DeclarationValueLiteralLocator{
+		state: state,
+	}
+	return declarationValueLiteralLocator
+}
+
+// Sequence returns a locator for the typed shortcut value's ordered sequence representation.
+func (locator CommandShortcutValueLocator) Sequence() CommandShortcutValueSequenceLocator {
+	sequenceLocator := CommandShortcutValueSequenceLocator{
+		value: locator,
+	}
+	return sequenceLocator
+}
+
+// Keyed returns a locator for the typed shortcut value's ordered keyed representation.
+func (locator CommandShortcutValueLocator) Keyed() CommandShortcutValueKeyedLocator {
+	keyedLocator := CommandShortcutValueKeyedLocator{
+		value: locator,
+	}
+	return keyedLocator
+}
+
+// ElementType returns an expectation that checks the sequence element type.
+func (locator CommandShortcutValueSequenceLocator) ElementType(expected cli.ValueType) DeclarationExpectation {
+	expectation := shortcutValueSequenceExpectation{
+		locator:     locator,
+		property:    shortcutValueSequenceExpectationElementType,
+		elementType: expected,
+	}
+	return expectation
+}
+
+// ElementCount returns an expectation that checks the sequence element count.
+func (locator CommandShortcutValueSequenceLocator) ElementCount(expected int) DeclarationExpectation {
+	expectation := shortcutValueSequenceExpectation{
+		locator:  locator,
+		property: shortcutValueSequenceExpectationElementCount,
+		count:    expected,
+	}
+	return expectation
+}
+
+// ElementAt returns a literal locator for one sequence element by public order.
+func (locator CommandShortcutValueSequenceLocator) ElementAt(index int) DeclarationValueLiteralLocator {
+	state := &declarationValueLiteralLocatorState{
+		mode:         declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement,
+		entry:        locator.value.defaultLocator.entry.state,
+		defaultIndex: locator.value.defaultLocator.index,
+		index:        index,
+	}
+	literalLocator := DeclarationValueLiteralLocator{
+		state: state,
+	}
+	return literalLocator
+}
+
+// KeyType returns an expectation that checks the keyed representation's key type.
+func (locator CommandShortcutValueKeyedLocator) KeyType(expected cli.ValueType) DeclarationExpectation {
+	expectation := shortcutValueKeyedExpectation{
+		locator:   locator,
+		property:  shortcutValueKeyedExpectationKeyType,
+		valueType: expected,
+	}
+	return expectation
+}
+
+// ValueType returns an expectation that checks the keyed representation's value type.
+func (locator CommandShortcutValueKeyedLocator) ValueType(expected cli.ValueType) DeclarationExpectation {
+	expectation := shortcutValueKeyedExpectation{
+		locator:   locator,
+		property:  shortcutValueKeyedExpectationValueType,
+		valueType: expected,
+	}
+	return expectation
+}
+
+// EntryCount returns an expectation that checks the keyed entry count.
+func (locator CommandShortcutValueKeyedLocator) EntryCount(expected int) DeclarationExpectation {
+	expectation := shortcutValueKeyedExpectation{
+		locator:  locator,
+		property: shortcutValueKeyedExpectationEntryCount,
+		count:    expected,
+	}
+	return expectation
+}
+
+// EntryAt returns a locator for one keyed entry by public order.
+func (locator CommandShortcutValueKeyedLocator) EntryAt(index int) CommandShortcutValueKeyedEntryLocator {
+	entryLocator := CommandShortcutValueKeyedEntryLocator{
+		keyed: locator,
+		index: index,
+	}
+	return entryLocator
+}
+
+// Key returns a literal locator for the entry key.
+func (locator CommandShortcutValueKeyedEntryLocator) Key() DeclarationValueLiteralLocator {
+	state := &declarationValueLiteralLocatorState{
+		mode:         declarationValueLiteralLocatorShortcutDefaultTypedKey,
+		entry:        locator.keyed.value.defaultLocator.entry.state,
+		defaultIndex: locator.keyed.value.defaultLocator.index,
+		index:        locator.index,
+	}
+	literalLocator := DeclarationValueLiteralLocator{
+		state: state,
+	}
+	return literalLocator
+}
+
+// Value returns a literal locator for the entry value.
+func (locator CommandShortcutValueKeyedEntryLocator) Value() DeclarationValueLiteralLocator {
+	state := &declarationValueLiteralLocatorState{
+		mode:         declarationValueLiteralLocatorShortcutDefaultTypedValue,
+		entry:        locator.keyed.value.defaultLocator.entry.state,
+		defaultIndex: locator.keyed.value.defaultLocator.index,
+		index:        locator.index,
+	}
+	literalLocator := DeclarationValueLiteralLocator{
+		state: state,
+	}
+	return literalLocator
+}
+
 // Spelling returns a reusable declaration expectation that checks the public spelling exposed
 // by the located public subject.
 func (locator CommandShortcutDefaultLocator) Spelling(expected string) DeclarationExpectation {
@@ -503,19 +699,8 @@ func (locator CommandShortcutDefaultLocator) Spelling(expected string) Declarati
 	return expectation
 }
 
-// Sensitive returns a reusable declaration expectation that checks the located public subject
-// is marked sensitive. Expectation failures preserve Commandment redaction boundaries.
-func (locator CommandShortcutDefaultLocator) Sensitive() DeclarationExpectation {
-	expectation := shortcutDefaultExpectation{
-		locator:   locator,
-		property:  shortcutDefaultExpectationSensitive,
-		sensitive: true,
-	}
-	return expectation
-}
-
-// ValueCount returns a reusable declaration expectation that checks the value count exposed by
-// the located public subject.
+// ValueCount returns a reusable declaration expectation that checks the lexical value count exposed
+// by the located spelling-default branch.
 func (locator CommandShortcutDefaultLocator) ValueCount(expected int) DeclarationExpectation {
 	expectation := shortcutDefaultExpectation{
 		locator:  locator,
@@ -525,8 +710,8 @@ func (locator CommandShortcutDefaultLocator) ValueCount(expected int) Declaratio
 	return expectation
 }
 
-// ValueAt returns a locator for the value at the supplied public ordered index of the located
-// public subject. It does not search for or silently choose a first match.
+// ValueAt returns a locator for the lexical value at the supplied public ordered index of the
+// located spelling-default branch. It does not search for or silently choose a first match.
 func (locator CommandShortcutDefaultLocator) ValueAt(index int) DeclarationValueLiteralLocator {
 	state := &declarationValueLiteralLocatorState{
 		mode:         declarationValueLiteralLocatorShortcutDefaultValue,
@@ -773,7 +958,6 @@ type shortcutDefaultExpectationProperty uint8
 const (
 	shortcutDefaultExpectationInvalid shortcutDefaultExpectationProperty = iota
 	shortcutDefaultExpectationSpelling
-	shortcutDefaultExpectationSensitive
 	shortcutDefaultExpectationValueCount
 	shortcutDefaultExpectationDestination
 )
@@ -782,9 +966,54 @@ type shortcutDefaultExpectation struct {
 	locator     CommandShortcutDefaultLocator
 	property    shortcutDefaultExpectationProperty
 	spelling    string
-	sensitive   bool
 	count       int
 	destination *valueLocatorState
+}
+
+type shortcutValueExpectationProperty uint8
+
+const (
+	shortcutValueExpectationInvalid shortcutValueExpectationProperty = iota
+	shortcutValueExpectationSensitive
+	shortcutValueExpectationRedacted
+	shortcutValueExpectationHasRepresentation
+)
+
+type shortcutValueExpectation struct {
+	locator  CommandShortcutValueLocator
+	property shortcutValueExpectationProperty
+	expected bool
+}
+
+type shortcutValueSequenceExpectationProperty uint8
+
+const (
+	shortcutValueSequenceExpectationInvalid shortcutValueSequenceExpectationProperty = iota
+	shortcutValueSequenceExpectationElementType
+	shortcutValueSequenceExpectationElementCount
+)
+
+type shortcutValueSequenceExpectation struct {
+	locator     CommandShortcutValueSequenceLocator
+	property    shortcutValueSequenceExpectationProperty
+	elementType cli.ValueType
+	count       int
+}
+
+type shortcutValueKeyedExpectationProperty uint8
+
+const (
+	shortcutValueKeyedExpectationInvalid shortcutValueKeyedExpectationProperty = iota
+	shortcutValueKeyedExpectationKeyType
+	shortcutValueKeyedExpectationValueType
+	shortcutValueKeyedExpectationEntryCount
+)
+
+type shortcutValueKeyedExpectation struct {
+	locator   CommandShortcutValueKeyedLocator
+	property  shortcutValueKeyedExpectationProperty
+	valueType cli.ValueType
+	count     int
 }
 
 func commandEntryLocatorStates(values []CommandEntryLocator) []*commandEntryLocatorState {
@@ -2719,6 +2948,191 @@ func (expectation commandEntryShortcutDefaultCountExpectation) evaluateInspectio
 	return equalFieldResult(evaluationText("command entry"), evaluationText("shortcut-default-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(value.Defaults))), len(value.Defaults) == expectation.expected)
 }
 
+func resolveShortcutValueSchema(locator CommandShortcutValueLocator, schema *cli.Schema) (cli.ValueDefault, locatorResolutionStatus, evaluationField) {
+	value, status, detail := resolveShortcutDefaultSchema(locator.defaultLocator, schema)
+	if status != locatorResolutionFound {
+		return cli.ValueDefault{}, status, detail
+	}
+	if value.Destination == 0 {
+		return cli.ValueDefault{}, locatorResolutionAbsent, evaluationText("typed shortcut value is absent")
+	}
+	return value.Value, locatorResolutionFound, evaluationText("")
+}
+
+func resolveShortcutValueReference(locator CommandShortcutValueLocator, reference cli.Reference) (cli.ValueDefault, locatorResolutionStatus, evaluationField) {
+	value, status, detail := resolveShortcutDefaultReference(locator.defaultLocator, reference)
+	if status != locatorResolutionFound {
+		return cli.ValueDefault{}, status, detail
+	}
+	if value.Destination == 0 {
+		return cli.ValueDefault{}, locatorResolutionAbsent, evaluationText("typed shortcut value is absent")
+	}
+	return value.Value, locatorResolutionFound, evaluationText("")
+}
+
+func resolveShortcutValueInspection(locator CommandShortcutValueLocator, inspection cli.Inspection) (cli.ValueDefault, locatorResolutionStatus, evaluationField) {
+	value, status, detail := resolveShortcutDefaultInspection(locator.defaultLocator, inspection)
+	if status != locatorResolutionFound {
+		return cli.ValueDefault{}, status, detail
+	}
+	if value.Destination == 0 {
+		return cli.ValueDefault{}, locatorResolutionAbsent, evaluationText("typed shortcut value is absent")
+	}
+	return value.Value, locatorResolutionFound, evaluationText("")
+}
+
+func evaluateShortcutValueExpectation(expectation shortcutValueExpectation, value cli.ValueDefault, status locatorResolutionStatus, detail evaluationField, truncated bool) evaluationResult {
+	if status != locatorResolutionFound {
+		return missingResult(evaluationText("shortcut typed value"), evaluationText("property"), detail, truncated)
+	}
+	var name evaluationField
+	var actual bool
+	switch expectation.property {
+	case shortcutValueExpectationSensitive:
+		name, actual = semanticRequirementSensitive, value.Sensitive
+	case shortcutValueExpectationRedacted:
+		name, actual = evaluationText("redacted"), value.Redacted
+	case shortcutValueExpectationHasRepresentation:
+		name, actual = evaluationText("has-representation"), value.HasRepresentation
+	default:
+		panic("clitest: invalid shortcut-value expectation")
+	}
+	return equalFieldResult(evaluationText("shortcut typed value"), name, evaluationBool(expectation.expected), evaluationBool(actual), actual == expectation.expected)
+}
+
+func (shortcutValueExpectation) schemaExpectation() {}
+
+func (shortcutValueExpectation) referenceExpectation() {}
+
+func (shortcutValueExpectation) inspectionExpectation() {}
+
+func (expectation shortcutValueExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
+	value, status, detail := resolveShortcutValueSchema(expectation.locator, schema)
+	return evaluateShortcutValueExpectation(expectation, value, status, detail, false)
+}
+
+func (expectation shortcutValueExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueReference(expectation.locator, reference)
+	return evaluateShortcutValueExpectation(expectation, value, status, detail, false)
+}
+
+func (expectation shortcutValueExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueInspection(expectation.locator, inspection)
+	return evaluateShortcutValueExpectation(expectation, value, status, detail, inspection.Truncated)
+}
+
+func resolveShortcutSequence(schemaValue cli.ValueDefault, status locatorResolutionStatus, detail evaluationField) (cli.ValueSequenceLiteral, locatorResolutionStatus, evaluationField) {
+	if status != locatorResolutionFound {
+		return cli.ValueSequenceLiteral{}, status, detail
+	}
+	if schemaValue.Sequence == nil {
+		return cli.ValueSequenceLiteral{}, locatorResolutionAbsent, evaluationText("shortcut sequence is absent")
+	}
+	return *schemaValue.Sequence, locatorResolutionFound, evaluationText("")
+}
+
+func resolveShortcutKeyed(schemaValue cli.ValueDefault, status locatorResolutionStatus, detail evaluationField) (cli.ValueKeyedLiteral, locatorResolutionStatus, evaluationField) {
+	if status != locatorResolutionFound {
+		return cli.ValueKeyedLiteral{}, status, detail
+	}
+	if schemaValue.Keyed == nil {
+		return cli.ValueKeyedLiteral{}, locatorResolutionAbsent, evaluationText("shortcut keyed value is absent")
+	}
+	return *schemaValue.Keyed, locatorResolutionFound, evaluationText("")
+}
+
+func evaluateShortcutSequenceExpectation(expectation shortcutValueSequenceExpectation, value cli.ValueSequenceLiteral, status locatorResolutionStatus, detail evaluationField, truncated bool) evaluationResult {
+	if status != locatorResolutionFound {
+		return missingResult(evaluationText("shortcut sequence"), evaluationText("property"), detail, truncated)
+	}
+	switch expectation.property {
+	case shortcutValueSequenceExpectationElementType:
+		expected := valueTypeField{
+			value: expectation.elementType,
+		}
+		actual := valueTypeField{
+			value: value.ElementType,
+		}
+		return equalFieldResult(evaluationText("shortcut sequence"), evaluationText("element-type"), expected, actual, value.ElementType == expectation.elementType)
+	case shortcutValueSequenceExpectationElementCount:
+		return equalFieldResult(evaluationText("shortcut sequence"), evaluationText("element-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Elements))), len(value.Elements) == expectation.count)
+	default:
+		panic("clitest: invalid shortcut-sequence expectation")
+	}
+}
+
+func (shortcutValueSequenceExpectation) schemaExpectation()     {}
+func (shortcutValueSequenceExpectation) referenceExpectation()  {}
+func (shortcutValueSequenceExpectation) inspectionExpectation() {}
+
+func (expectation shortcutValueSequenceExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
+	value, status, detail := resolveShortcutValueSchema(expectation.locator.value, schema)
+	sequence, sequenceStatus, sequenceDetail := resolveShortcutSequence(value, status, detail)
+	return evaluateShortcutSequenceExpectation(expectation, sequence, sequenceStatus, sequenceDetail, false)
+}
+
+func (expectation shortcutValueSequenceExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueReference(expectation.locator.value, reference)
+	sequence, sequenceStatus, sequenceDetail := resolveShortcutSequence(value, status, detail)
+	return evaluateShortcutSequenceExpectation(expectation, sequence, sequenceStatus, sequenceDetail, false)
+}
+
+func (expectation shortcutValueSequenceExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueInspection(expectation.locator.value, inspection)
+	sequence, sequenceStatus, sequenceDetail := resolveShortcutSequence(value, status, detail)
+	return evaluateShortcutSequenceExpectation(expectation, sequence, sequenceStatus, sequenceDetail, inspection.Truncated)
+}
+
+func evaluateShortcutKeyedExpectation(expectation shortcutValueKeyedExpectation, value cli.ValueKeyedLiteral, status locatorResolutionStatus, detail evaluationField, truncated bool) evaluationResult {
+	if status != locatorResolutionFound {
+		return missingResult(evaluationText("shortcut keyed value"), evaluationText("property"), detail, truncated)
+	}
+	switch expectation.property {
+	case shortcutValueKeyedExpectationKeyType:
+		expected := valueTypeField{
+			value: expectation.valueType,
+		}
+		actual := valueTypeField{
+			value: value.KeyType,
+		}
+		return equalFieldResult(evaluationText("shortcut keyed value"), evaluationText("key-type"), expected, actual, value.KeyType == expectation.valueType)
+	case shortcutValueKeyedExpectationValueType:
+		expected := valueTypeField{
+			value: expectation.valueType,
+		}
+		actual := valueTypeField{
+			value: value.ValueType,
+		}
+		return equalFieldResult(evaluationText("shortcut keyed value"), evaluationText("value-type"), expected, actual, value.ValueType == expectation.valueType)
+	case shortcutValueKeyedExpectationEntryCount:
+		return equalFieldResult(evaluationText("shortcut keyed value"), evaluationText("entry-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Entries))), len(value.Entries) == expectation.count)
+	default:
+		panic("clitest: invalid shortcut-keyed expectation")
+	}
+}
+
+func (shortcutValueKeyedExpectation) schemaExpectation()     {}
+func (shortcutValueKeyedExpectation) referenceExpectation()  {}
+func (shortcutValueKeyedExpectation) inspectionExpectation() {}
+
+func (expectation shortcutValueKeyedExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
+	value, status, detail := resolveShortcutValueSchema(expectation.locator.value, schema)
+	keyed, keyedStatus, keyedDetail := resolveShortcutKeyed(value, status, detail)
+	return evaluateShortcutKeyedExpectation(expectation, keyed, keyedStatus, keyedDetail, false)
+}
+
+func (expectation shortcutValueKeyedExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueReference(expectation.locator.value, reference)
+	keyed, keyedStatus, keyedDetail := resolveShortcutKeyed(value, status, detail)
+	return evaluateShortcutKeyedExpectation(expectation, keyed, keyedStatus, keyedDetail, false)
+}
+
+func (expectation shortcutValueKeyedExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
+	value, status, detail := resolveShortcutValueInspection(expectation.locator.value, inspection)
+	keyed, keyedStatus, keyedDetail := resolveShortcutKeyed(value, status, detail)
+	return evaluateShortcutKeyedExpectation(expectation, keyed, keyedStatus, keyedDetail, inspection.Truncated)
+}
+
 func (shortcutDefaultExpectation) schemaExpectation() {}
 
 func (shortcutDefaultExpectation) referenceExpectation() {}
@@ -2756,8 +3170,6 @@ func (expectation shortcutDefaultExpectation) evaluateInspection(inspection cli.
 	switch expectation.property {
 	case shortcutDefaultExpectationSpelling:
 		return equalFieldResult(subject, evaluationText("spelling"), evaluationText(expectation.spelling), evaluationText(value.Spelling), value.Spelling == expectation.spelling)
-	case shortcutDefaultExpectationSensitive:
-		return equalFieldResult(subject, semanticRequirementSensitive, evaluationBool(expectation.sensitive), evaluationBool(value.Redacted), value.Redacted == expectation.sensitive)
 	case shortcutDefaultExpectationValueCount:
 		return equalFieldResult(subject, evaluationText("value-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Values))), len(value.Values) == expectation.count)
 	default:
@@ -2773,8 +3185,6 @@ func (expectation shortcutDefaultExpectation) evaluateSchemaValue(value cli.Comm
 	switch expectation.property {
 	case shortcutDefaultExpectationSpelling:
 		return equalFieldResult(subject, evaluationText("spelling"), evaluationText(expectation.spelling), evaluationText(value.Spelling), value.Spelling == expectation.spelling)
-	case shortcutDefaultExpectationSensitive:
-		return equalFieldResult(subject, semanticRequirementSensitive, evaluationBool(expectation.sensitive), evaluationBool(value.Sensitive), value.Sensitive == expectation.sensitive)
 	case shortcutDefaultExpectationValueCount:
 		return equalFieldResult(subject, evaluationText("value-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Values))), len(value.Values) == expectation.count)
 	default:
@@ -2799,8 +3209,6 @@ func (expectation shortcutDefaultExpectation) propertyName() evaluationField {
 	switch expectation.property {
 	case shortcutDefaultExpectationSpelling:
 		return evaluationText("spelling")
-	case shortcutDefaultExpectationSensitive:
-		return semanticRequirementSensitive
 	case shortcutDefaultExpectationValueCount:
 		return evaluationText("value-count")
 	case shortcutDefaultExpectationDestination:

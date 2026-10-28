@@ -489,18 +489,21 @@ func snapshotCommandSelectionStep(value cli.CommandSelectionStep) cli.CommandSel
 
 func snapshotCommandShortcutDefaultInspection(value cli.CommandShortcutDefaultInspection) cli.CommandShortcutDefaultInspection {
 	result := value
+	result.Value = snapshotValueDefault(value.Value)
 	result.Values = slices.Clone(value.Values)
 	return result
 }
 
 func snapshotCommandShortcutDefaultReference(value cli.CommandShortcutDefaultReference) cli.CommandShortcutDefaultReference {
 	result := value
+	result.Value = snapshotValueDefault(value.Value)
 	result.Values = slices.Clone(value.Values)
 	return result
 }
 
 func snapshotCommandShortcutDefaultSchema(value cli.CommandShortcutDefaultSchema) cli.CommandShortcutDefaultSchema {
 	result := value
+	result.Value = snapshotValueDefault(value.Value)
 	result.Values = slices.Clone(value.Values)
 	return result
 }
@@ -586,6 +589,9 @@ func snapshotCompletionTarget(value cli.CompletionTarget) cli.CompletionTarget {
 func snapshotConditionExpression(value cli.ConditionExpression) cli.ConditionExpression {
 	result := value
 	result.Operands = slices.Clone(value.Operands)
+	for index0 := range result.Operands {
+		result.Operands[index0] = snapshotValueOperand(result.Operands[index0])
+	}
 	result.ProducerKinds = slices.Clone(value.ProducerKinds)
 	result.Children = slices.Clone(value.Children)
 	for index0 := range result.Children {
@@ -1150,7 +1156,7 @@ func snapshotRuleFailure(value cli.RuleFailure) cli.RuleFailure {
 	result.Subjects = slices.Clone(value.Subjects)
 	result.Operands = slices.Clone(value.Operands)
 	for index0 := range result.Operands {
-		result.Operands[index0] = snapshotRuleOperand(result.Operands[index0])
+		result.Operands[index0] = snapshotValueOperand(result.Operands[index0])
 	}
 	return result
 }
@@ -1161,7 +1167,7 @@ func snapshotRuleInspection(value cli.RuleInspection) cli.RuleInspection {
 	result.Dependencies = slices.Clone(value.Dependencies)
 	result.Operands = slices.Clone(value.Operands)
 	for index0 := range result.Operands {
-		result.Operands[index0] = snapshotRuleOperand(result.Operands[index0])
+		result.Operands[index0] = snapshotValueOperand(result.Operands[index0])
 	}
 	if value.Activation != nil {
 		item1 := snapshotConditionExpression(*value.Activation)
@@ -1171,7 +1177,7 @@ func snapshotRuleInspection(value cli.RuleInspection) cli.RuleInspection {
 	return result
 }
 
-func snapshotRuleOperand(value cli.RuleOperand) cli.RuleOperand {
+func snapshotValueOperand(value cli.ValueOperand) cli.ValueOperand {
 	result := value
 	if value.Literal != nil {
 		result.Literal = new(*value.Literal)
@@ -1185,7 +1191,7 @@ func snapshotRuleSchema(value cli.RuleSchema) cli.RuleSchema {
 	result.Dependencies = slices.Clone(value.Dependencies)
 	result.Operands = slices.Clone(value.Operands)
 	for index0 := range result.Operands {
-		result.Operands[index0] = snapshotRuleOperand(result.Operands[index0])
+		result.Operands[index0] = snapshotValueOperand(result.Operands[index0])
 	}
 	if value.Activation != nil {
 		item1 := snapshotConditionExpression(*value.Activation)
@@ -1511,7 +1517,7 @@ func snapshotValueRepresentation(value cli.ValueRepresentation) cli.ValueReprese
 func snapshotValueSchema(value cli.ValueSchema) cli.ValueSchema {
 	result := value
 	result.EnvironmentInputs = slices.Clone(value.EnvironmentInputs)
-	result.StaticDefault = snapshotValueStaticDefault(value.StaticDefault)
+	result.StaticDefault = snapshotValueDefault(value.StaticDefault)
 	result.Dependencies = slices.Clone(value.Dependencies)
 	return result
 }
@@ -1522,7 +1528,7 @@ func snapshotValueSequenceLiteral(value cli.ValueSequenceLiteral) cli.ValueSeque
 	return result
 }
 
-func snapshotValueStaticDefault(value cli.ValueStaticDefault) cli.ValueStaticDefault {
+func snapshotValueDefault(value cli.ValueDefault) cli.ValueDefault {
 	result := value
 	if value.Scalar != nil {
 		result.Scalar = new(*value.Scalar)

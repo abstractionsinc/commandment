@@ -252,7 +252,7 @@ type RuleFailure struct {
 	ViolationKind ViolationKind
 
 	Subjects []ValueID
-	Operands []RuleOperand
+	Operands []ValueOperand
 
 	Pattern string
 	Count   CountRange

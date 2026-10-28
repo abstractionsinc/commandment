@@ -91,13 +91,15 @@ type Reference struct {
 	SignalEndpoints map[SignalEndpointID]SignalEndpoint
 }
 
-// CommandShortcutDefaultReference describes one generated shortcut default in a Reference,
-// including its destination, spelling, values, and sensitivity.
+// CommandShortcutDefaultReference describes one generated shortcut default in a Reference. A
+// nonzero Destination selects the typed semantic Value branch; a nonempty Spelling selects the
+// lexical Values branch.
 type CommandShortcutDefaultReference struct {
 	Destination ValueID
-	Spelling    string
-	Values      []ValueLiteral
-	Sensitive   bool
+	Value       ValueDefault
+
+	Spelling string
+	Values   []ValueLiteral
 }
 
 // CommandEntryReference is the detached static presentation of a command entry, preserving its

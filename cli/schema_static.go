@@ -998,24 +998,26 @@ func projectShortcutDefaults(shortcut shortcutDefinition, destination func(Value
 		if !value.Valid() {
 			return nil, errInvalidModelTopology
 		}
-		sensitive := value.Source().Sensitive()
-		projected := CommandShortcutDefaultSchema{
-			Sensitive: sensitive,
-		}
+		var projected CommandShortcutDefaultSchema
 		switch value.Kind() {
 		case shortcutDefaultKindDestination:
 			record, ok := destination(value.Destination())
 			if !ok {
 				return nil, errInvalidModelTopology
 			}
-			values, err := projectShortcutDefaultRecord(record, value.Value(), sensitive)
+			projectedValue, err := projectValueDefaultRecord(
+				record,
+				value.Value(),
+				record.sensitive || value.Source().Sensitive(),
+			)
 			if err != nil {
 				return nil, err
 			}
 			projected.Destination = value.Destination()
-			projected.Values = values
+			projected.Value = projectedValue
 		case shortcutDefaultKindFlag:
 			projected.Spelling = value.Spelling()
+			sensitive := value.Source().Sensitive()
 			for _, text := range value.Values() {
 				literal := ValueLiteral{
 					Type: ValueType{
@@ -1036,18 +1038,6 @@ func projectShortcutDefaults(shortcut shortcutDefinition, destination func(Value
 		result = append(result, projected)
 	}
 	return result, nil
-}
-
-func projectShortcutDefaultRecord(record destinationRecord, value any, sensitive bool) ([]ValueLiteral, error) {
-	definition, ok := record.Definition()
-	if !ok || definition.Kind() != destinationKindScalar {
-		return nil, errInvalidModelTopology
-	}
-	literal, err := projectValueLiteralRecord(record, value, sensitive)
-	if err != nil {
-		return nil, err
-	}
-	return []ValueLiteral{literal}, nil
 }
 
 func projectValueLiteralRecord(record destinationRecord, value any, sensitive bool) (ValueLiteral, error) {
@@ -1448,7 +1438,7 @@ func projectDestinationSchemaRecord(record destinationRecord, environmentInputs 
 			if !present {
 				return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
 			}
-			projected, err := projectStaticDefaultRecord(record, staticValue, record.sensitive || producer.source.Sensitive())
+			projected, err := projectValueDefaultRecord(record, staticValue, record.sensitive || producer.source.Sensitive())
 			if err != nil {
 				return ValueSchema{}, FactSchema{}, false, err
 			}
@@ -1615,22 +1605,22 @@ func (p *staticArtifactSource) destinationSensitive(id ValueID) (bool, error) {
 }
 
 func (p *staticArtifactSource) projectConditionExpression(value condition) (ConditionExpression, error) {
-	return projectConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any, sensitive bool) (ValueLiteral, error) {
+	return projectConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any) (ValueOperand, error) {
 		record, ok := p.destination(destination)
 		if !ok {
-			return ValueLiteral{}, errInvalidModelTopology
+			return ValueOperand{}, errInvalidModelTopology
 		}
-		return projectValueLiteralRecord(record, operand, sensitive)
+		return projectValueOperandRecord(record, operand)
 	}, p.projectConditionExpression)
 }
 
 func (p *staticArtifactSource) projectPolicyConditionExpression(value policyCondition) (ConditionExpression, error) {
-	return projectPolicyConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any, sensitive bool) (ValueLiteral, error) {
+	return projectPolicyConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any) (ValueOperand, error) {
 		record, ok := p.destination(destination)
 		if !ok {
-			return ValueLiteral{}, errInvalidModelTopology
+			return ValueOperand{}, errInvalidModelTopology
 		}
-		return projectValueLiteralRecord(record, operand, sensitive)
+		return projectValueOperandRecord(record, operand)
 	}, p.projectPolicyConditionExpression)
 }
 
@@ -1792,7 +1782,7 @@ func (p *staticArtifactSource) projectRule(record ruleRecord) (RuleSchema, error
 		result.Sensitive = sensitive
 		for _, operand := range definition.Operands() {
 			destination, _ := p.destination(subjects[0])
-			projected, err := projectRuleOperandRecord(destination, operand)
+			projected, err := projectValueOperandRecord(destination, operand)
 			if err != nil {
 				return RuleSchema{}, err
 			}

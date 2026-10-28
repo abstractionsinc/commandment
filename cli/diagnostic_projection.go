@@ -249,7 +249,7 @@ func diagnosticRuleFailure(input *analysisDiagnosticRuleFailure) *RuleFailure {
 		RuleCode:      RuleCode(input.Code),
 		ViolationKind: diagnosticViolationKind(input.ViolationKind),
 		Subjects:      make([]ValueID, len(input.Subjects)),
-		Operands:      make([]RuleOperand, len(input.Operands)),
+		Operands:      make([]ValueOperand, len(input.Operands)),
 		Pattern:       input.Pattern,
 	}
 	for i, subject := range input.Subjects {

@@ -276,7 +276,7 @@ func TestCompiledApplicationPublishesDetachedStaticSchemaWithoutLoss(t *testing.
 	first.CommandOrder[0] = 0
 	first.Localization.Bundles[0].Translations["tool short"] = "mutated"
 	for id, value := range first.Values {
-		value.StaticDefault = cli.ValueStaticDefault{}
+		value.StaticDefault = cli.ValueDefault{}
 		first.Values[id] = value
 	}
 	clitest.Schema(app).Require(t, staticExpectations...)
@@ -2174,12 +2174,148 @@ func TestProjectSchemaCommandsAndEntries(t *testing.T) {
 		quick.Kind(cli.CommandEntryShortcut),
 		quick.ShortcutDefaultCount(1),
 		defaultValue.Destination(root.ValueAt(0)),
-		defaultValue.Sensitive(),
-		defaultValue.ValueCount(1),
-		defaultValue.ValueAt(0).Sensitive(),
-		defaultValue.ValueAt(0).Redacted(),
-		defaultValue.ValueAt(0).Text(""),
+		defaultValue.Value().Sensitive(),
+		defaultValue.Value().Redacted(),
+		defaultValue.Value().Scalar().Sensitive(),
+		defaultValue.Value().Scalar().Redacted(),
+		defaultValue.Value().Scalar().Text(""),
 	)
+}
+
+func TestProjectValueOperandLocatorConservesRuleAndConditionOperands(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Opaque schemaNOpaque
+		Text   string
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			opaque := root.Values.Destination(&root.Config.Opaque, cli.Value.Assign[schemaNOpaque]()).Sensitive()
+			text := root.Values.Value(&root.Config.Text, cli.Value.String())
+			root.Rule.Equal(opaque, schemaNOpaque{
+				N: 2,
+			})
+			root.Rule.Equal(text, "rule")
+			opaqueChild := cli.Command[struct{}]{
+				Name: "opaque",
+				Declare: func(child *cli.CommandBuilder[struct{}]) {
+					child.AvailableWhen(root.When.Equal(opaque, schemaNOpaque{
+						N: 1,
+					}))
+				},
+			}
+			literalChild := cli.Command[struct{}]{
+				Name: "literal",
+				Declare: func(child *cli.CommandBuilder[struct{}]) {
+					child.AvailableWhen(root.When.Equal(text, "condition"))
+				},
+			}
+			root.Subcommands.Command(opaqueChild)
+			root.Subcommands.Command(literalChild)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ruleOperand := clitest.RootCommand().RuleAt(0).OperandAt(0)
+	conditionOperand := clitest.Command("opaque").ConditionAt(0).Expression().OperandAt(0)
+	expectations := []clitest.DeclarationExpectation{
+		ruleOperand.Sensitive(),
+		ruleOperand.NoLiteral(),
+		clitest.RootCommand().RuleAt(1).OperandAt(0).Literal().Text("rule"),
+		conditionOperand.Sensitive(),
+		conditionOperand.NoLiteral(),
+		clitest.Command("literal").ConditionAt(0).Expression().OperandAt(0).Literal().Text("condition"),
+	}
+	schemaExpectations := make([]clitest.SchemaExpectation, len(expectations))
+	referenceExpectations := make([]clitest.ReferenceExpectation, len(expectations))
+	for index, expectation := range expectations {
+		schemaExpectations[index] = expectation
+		referenceExpectations[index] = expectation
+	}
+	clitest.Schema(app).Require(t, schemaExpectations...)
+	referenceOptions := cli.ReferenceOptions{}
+	clitest.Reference(app, referenceOptions).Require(t, referenceExpectations...)
+}
+
+func TestProjectTypedShortcutDefaultRepresentation(t *testing.T) {
+	t.Parallel()
+	type childConfig struct {
+		Scalar string
+		Items  []string
+		Labels map[string]int
+		Opaque schemaNOpaque
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			command := cli.Command[childConfig]{
+				Name: "child",
+				Declare: func(child *cli.CommandBuilder[childConfig]) {
+					scalar := child.Values.String(&child.Config.Scalar)
+					items := child.Values.Sequence(&child.Config.Items, cli.Value.String())
+					labels := child.Values.Keyed(
+						&child.Config.Labels,
+						cli.Value.Keyed(cli.Value.String(), cli.Value.Int()),
+					)
+					opaque := child.Values.Destination(&child.Config.Opaque, cli.Value.Assign[schemaNOpaque]())
+					shortcut := child.Shortcut(cli.CommandShortcut{
+						Name: "quick",
+					})
+					shortcut.Default(scalar, "scalar")
+					shortcut.Default(items, []string{"two", "one"})
+					shortcut.Default(labels, map[string]int{"z": 2, "a": 1})
+					shortcut.Default(opaque, schemaNOpaque{
+						N: 1,
+					}, cli.Source.Sensitive())
+				},
+			}
+			root.Subcommands.Command(command)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	child := clitest.Command("child")
+	quick := root.Shortcut("quick")
+	scalar := quick.ShortcutDefaultAt(0).Value()
+	sequence := quick.ShortcutDefaultAt(1).Value().Sequence()
+	keyed := quick.ShortcutDefaultAt(2).Value().Keyed()
+	opaque := quick.ShortcutDefaultAt(3).Value()
+	expectations := []clitest.DeclarationExpectation{
+		quick.ShortcutDefaultCount(4),
+		quick.ShortcutDefaultAt(0).Destination(child.ValueAt(0)),
+		scalar.Scalar().Text("scalar"),
+		quick.ShortcutDefaultAt(1).Destination(child.ValueAt(1)),
+		sequence.ElementType(cli.ValueType{
+			Kind: cli.ValueKindString,
+		}),
+		sequence.ElementCount(2),
+		sequence.ElementAt(0).Text("two"),
+		sequence.ElementAt(1).Text("one"),
+		quick.ShortcutDefaultAt(2).Destination(child.ValueAt(2)),
+		keyed.KeyType(cli.ValueType{
+			Kind: cli.ValueKindString,
+		}),
+		keyed.ValueType(cli.ValueType{
+			Kind: cli.ValueKindInt,
+		}),
+		keyed.EntryCount(2),
+		keyed.EntryAt(0).Key().Text("a"),
+		keyed.EntryAt(0).Value().Text("1"),
+		keyed.EntryAt(1).Key().Text("z"),
+		keyed.EntryAt(1).Value().Text("2"),
+		quick.ShortcutDefaultAt(3).Destination(child.ValueAt(3)),
+		opaque.Sensitive(),
+		opaque.NoRepresentation(),
+	}
+	schemaExpectations := make([]clitest.SchemaExpectation, len(expectations))
+	referenceExpectations := make([]clitest.ReferenceExpectation, len(expectations))
+	for index, expectation := range expectations {
+		schemaExpectations[index] = expectation
+		referenceExpectations[index] = expectation
+	}
+	clitest.Schema(app).Require(t, schemaExpectations...)
+	referenceOptions := cli.ReferenceOptions{}
+	clitest.Reference(app, referenceOptions).Require(t, referenceExpectations...)
 }
 
 func TestProjectStaticReachability(t *testing.T) {
@@ -2509,7 +2645,7 @@ func TestProjectPolicyConditionExpression(t *testing.T) {
 		}
 		expectations = append(expectations, child.OperandCount(len(operands[i])))
 		for j, text := range operands[i] {
-			expectations = append(expectations, child.OperandAt(j).Text(text))
+			expectations = append(expectations, child.OperandAt(j).Literal().Text(text))
 		}
 	}
 	clitest.Schema(app).Require(t, expectations...)

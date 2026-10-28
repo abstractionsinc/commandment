@@ -8,14 +8,6 @@ import (
 	"github.com/abstractionsinc/commandment/cli"
 )
 
-// RuleOperandLocator identifies one public Rule operand by its authoritative operand index. It
-// follows the Rule's exposed operand relationship, does not create independent semantic
-// identity, and is invalid when zero-valued.
-type RuleOperandLocator struct {
-	rule  RuleLocator
-	index int
-}
-
 // RuleLocator identifies one Rule for clitest semantic expectation. Its zero value is
 // invalid.
 type RuleLocator struct {
@@ -89,12 +81,16 @@ func (locator RuleLocator) OperandCount(expected int) DeclarationExpectation {
 
 // OperandAt returns a locator for the operand at the supplied public ordered index of the
 // located Rule. It does not search for or silently choose a first match.
-func (locator RuleLocator) OperandAt(index int) RuleOperandLocator {
-	ruleOperandLocator := RuleOperandLocator{
-		rule:  locator,
+func (locator RuleLocator) OperandAt(index int) ValueOperandLocator {
+	state := &valueOperandLocatorState{
+		mode:  valueOperandLocatorRule,
+		rule:  locator.state,
 		index: index,
 	}
-	return ruleOperandLocator
+	valueOperandLocator := ValueOperandLocator{
+		state: state,
+	}
+	return valueOperandLocator
 }
 
 // Exists returns an expectation that checks the located Rule exists in the relevant public
@@ -195,40 +191,6 @@ func (locator RuleLocator) Sensitive() DeclarationExpectation {
 	return value
 }
 
-// Sensitive returns a reusable declaration expectation that checks the located Rule operand is
-// marked sensitive. Expectation failures preserve Commandment redaction boundaries.
-func (locator RuleOperandLocator) Sensitive() DeclarationExpectation {
-	expectation := ruleOperandSensitiveExpectation{
-		rule:  locator.rule.state,
-		index: locator.index,
-	}
-	return expectation
-}
-
-// Literal returns a locator that follows the public literal relationship from the located Rule
-// operand. The returned locator carries locator coordinates, not observed state.
-func (locator RuleOperandLocator) Literal() DeclarationValueLiteralLocator {
-	return ruleOperandLiteral(locator)
-}
-
-// NoLiteral returns a reusable declaration expectation that checks the located Rule operand
-// explicitly has no literal.
-func (locator RuleOperandLocator) NoLiteral() DeclarationExpectation {
-	expectation := ruleOperandNoLiteralExpectation{
-		locator: ruleOperandLiteral(locator).state,
-	}
-	return expectation
-}
-
-type ruleOperandSensitiveExpectation struct {
-	rule  *ruleLocatorState
-	index int
-}
-
-type ruleOperandNoLiteralExpectation struct {
-	locator *declarationValueLiteralLocatorState
-}
-
 type commandRulesExpectation struct {
 	command *commandLocatorState
 	items   []*ruleLocatorState
@@ -301,48 +263,6 @@ type ruleOutcomeExpectationValue struct {
 type ruleActivationOutcomeExpectationValue struct {
 	locator  *ruleLocatorState
 	expected cli.EvaluationOutcome
-}
-
-func ruleOperandLiteral(locator RuleOperandLocator) DeclarationValueLiteralLocator {
-	state := &declarationValueLiteralLocatorState{
-		mode:  declarationValueLiteralLocatorRuleOperand,
-		rule:  locator.rule.state,
-		index: locator.index,
-	}
-	declarationValueLiteralLocator := DeclarationValueLiteralLocator{
-		state: state,
-	}
-	return declarationValueLiteralLocator
-}
-
-func resolveRuleOperandLiteral(state *declarationValueLiteralLocatorState, status locatorResolutionStatus, detail evaluationField, operands []cli.RuleOperand) locatorResolution[cli.ValueLiteral] {
-	var resolution locatorResolution[cli.ValueLiteral]
-	label := declarationValueLiteralLabel(state)
-	if status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  status,
-			subject: label,
-			detail:  detail,
-		}
-		return resolution
-	}
-	if state.index < 0 {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRuleOperand, observationInvalidLocator),
-		}
-		return resolution
-	}
-	if state.index >= len(operands) {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectRuleOperand, observationAbsent),
-		}
-		return resolution
-	}
-	return resolveOptionalLiteral(label, operands[state.index].Literal, semanticSubjectRuleOperandLiteral)
 }
 
 func ruleLocatorLabel(state *ruleLocatorState) evaluationField {
@@ -724,86 +644,6 @@ func ruleActivationOutcomeExpectation(locator RuleLocator, outcome cli.Evaluatio
 		expected: outcome,
 	}
 	return value
-}
-
-func (ruleOperandSensitiveExpectation) schemaExpectation() {}
-
-func (ruleOperandSensitiveExpectation) referenceExpectation() {}
-
-func (ruleOperandSensitiveExpectation) inspectionExpectation() {}
-
-func (expectation ruleOperandSensitiveExpectation) evaluateSchemaResolution(rule locatorResolution[cli.RuleSchema]) evaluationResult {
-	if rule.status != locatorResolutionFound {
-		return expectedRelationFailure(rule.status, semanticSubjectRuleOperand, semanticRequirementSensitive, rule.detail)
-	}
-	if expectation.index < 0 {
-		return disprovedResult(semanticSubjectRuleOperand, semanticRequirementSensitive, observed(semanticSubjectRuleOperand, observationInvalidLocator))
-	}
-	if expectation.index >= len(rule.value.Operands) {
-		return disprovedResult(semanticSubjectRuleOperand, semanticRequirementSensitive, observed(semanticSubjectRuleOperand, observationAbsent))
-	}
-	return equalFieldResult(semanticSubjectRuleOperand, semanticRequirementSensitive, evaluationBool(true), evaluationBool(rule.value.Operands[expectation.index].Sensitive), rule.value.Operands[expectation.index].Sensitive)
-}
-
-func (expectation ruleOperandSensitiveExpectation) evaluateInspectionResolution(rule locatorResolution[cli.RuleInspection]) evaluationResult {
-	if rule.status != locatorResolutionFound {
-		return expectedRelationFailure(rule.status, semanticSubjectRuleOperand, semanticRequirementSensitive, rule.detail)
-	}
-	if expectation.index < 0 {
-		return disprovedResult(semanticSubjectRuleOperand, semanticRequirementSensitive, observed(semanticSubjectRuleOperand, observationInvalidLocator))
-	}
-	if expectation.index >= len(rule.value.Operands) {
-		return disprovedResult(semanticSubjectRuleOperand, semanticRequirementSensitive, observed(semanticSubjectRuleOperand, observationAbsent))
-	}
-	return equalFieldResult(semanticSubjectRuleOperand, semanticRequirementSensitive, evaluationBool(true), evaluationBool(rule.value.Operands[expectation.index].Sensitive), rule.value.Operands[expectation.index].Sensitive)
-}
-
-func (expectation ruleOperandSensitiveExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return expectation.evaluateSchemaResolution(resolveSchemaRuleLocator(expectation.rule, schema))
-}
-
-func (expectation ruleOperandSensitiveExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return expectation.evaluateSchemaResolution(resolveReferenceRuleLocator(expectation.rule, reference))
-}
-
-func (expectation ruleOperandSensitiveExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return expectation.evaluateInspectionResolution(resolveInspectionRuleLocator(expectation.rule, inspection))
-}
-
-func (ruleOperandNoLiteralExpectation) schemaExpectation() {}
-
-func (ruleOperandNoLiteralExpectation) referenceExpectation() {}
-
-func (ruleOperandNoLiteralExpectation) inspectionExpectation() {}
-
-func (expectation ruleOperandNoLiteralExpectation) evaluate(resolution locatorResolution[cli.ValueLiteral], truncated bool) evaluationResult {
-	subject := evaluationText("rule operand")
-	expected := evaluationText("literal absent")
-	switch resolution.status {
-	case locatorResolutionAbsent:
-		if truncated {
-			return notProvableResult(subject, expected, observed(semanticSubjectInspection, observationTruncated))
-		}
-		return provedResult()
-	case locatorResolutionFound:
-		return disprovedResult(subject, expected, evaluationText("literal present"))
-	case locatorResolutionNotProvable:
-		return notProvableResult(subject, expected, resolution.detail)
-	default:
-		return disprovedResult(subject, expected, observed(semanticSubjectLocator, observationInvalidLocator))
-	}
-}
-
-func (expectation ruleOperandNoLiteralExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return expectation.evaluate(resolveSchemaDeclarationValueLiteralLocator(expectation.locator, schema), false)
-}
-
-func (expectation ruleOperandNoLiteralExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return expectation.evaluate(resolveReferenceDeclarationValueLiteralLocator(expectation.locator, reference), false)
-}
-
-func (expectation ruleOperandNoLiteralExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return expectation.evaluate(resolveInspectionDeclarationValueLiteralLocator(expectation.locator, inspection), inspection.Truncated)
 }
 
 func (commandRulesExpectation) schemaExpectation() {}

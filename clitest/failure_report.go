@@ -636,8 +636,10 @@ func semanticSubjectText(subject semanticSubject) string {
 		return "signal policy"
 	case semanticSubjectConditionChild:
 		return "condition child"
-	case semanticSubjectConditionOperand:
-		return "condition operand"
+	case semanticSubjectValueOperand:
+		return "value operand"
+	case semanticSubjectValueOperandLiteral:
+		return "value operand literal"
 	case semanticSubjectFixedValue:
 		return "fixed value"
 	case semanticSubjectKeyedEntry:

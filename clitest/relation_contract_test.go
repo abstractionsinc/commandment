@@ -1184,13 +1184,17 @@ func TestDeclarationLiteralTextFailureRedactsSensitivePayload(t *testing.T) {
 				ID: root,
 				Conditions: []cli.ConditionSchema{{
 					Expression: cli.ConditionExpression{
-						Operands: []cli.ValueLiteral{literal},
+						Operands: []cli.ValueOperand{
+							{
+								Literal: &literal,
+							},
+						},
 					},
 				}},
 			},
 		},
 	}
-	locator := RootCommand().ConditionAt(0).Expression().OperandAt(0)
+	locator := RootCommand().ConditionAt(0).Expression().OperandAt(0).Literal()
 	expectation, ok := locator.Text("different").(interface {
 		evaluateSchema(schema *cli.Schema) evaluationResult
 	})
@@ -1428,12 +1432,16 @@ func TestStaticDefaultAndConditionLocatorsPreserveOrderAndType(t *testing.T) {
 						Children: []cli.ConditionExpression{{
 							Kind:        cli.ConditionExpressionEqual,
 							Destination: valueID,
-							Operands: []cli.ValueLiteral{{
-								Type: cli.ValueType{
-									Kind: cli.ValueKindString,
+							Operands: []cli.ValueOperand{
+								{
+									Literal: &cli.ValueLiteral{
+										Type: cli.ValueType{
+											Kind: cli.ValueKindString,
+										},
+										Text: "prod",
+									},
 								},
-								Text: "prod",
-							}},
+							},
 						}},
 					},
 				}},
@@ -1449,7 +1457,7 @@ func TestStaticDefaultAndConditionLocatorsPreserveOrderAndType(t *testing.T) {
 					Kind: cli.ValueKindString,
 				},
 				HasStaticDefault: true,
-				StaticDefault: cli.ValueStaticDefault{
+				StaticDefault: cli.ValueDefault{
 					HasRepresentation: true,
 					Keyed: &cli.ValueKeyedLiteral{
 						KeyType: cli.ValueType{
@@ -1505,7 +1513,7 @@ func TestStaticDefaultAndConditionLocatorsPreserveOrderAndType(t *testing.T) {
 		RootCommand().ConditionAt(0).Expression().ChildCount(1),
 		RootCommand().ConditionAt(0).Expression().ChildAt(0).Kind(cli.ConditionExpressionEqual),
 		RootCommand().ConditionAt(0).Expression().ChildAt(0).Destination(ValueByID(valueID)),
-		RootCommand().ConditionAt(0).Expression().ChildAt(0).OperandAt(0).Text("prod"),
+		RootCommand().ConditionAt(0).Expression().ChildAt(0).OperandAt(0).Literal().Text("prod"),
 	}
 	for _, expectation := range staticExpectations {
 		evaluator, ok := expectation.(interface {

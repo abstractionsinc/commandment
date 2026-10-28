@@ -101,17 +101,19 @@ type declarationValueLiteralLocatorMode uint8
 
 const (
 	declarationValueLiteralLocatorInvalid declarationValueLiteralLocatorMode = iota
-	declarationValueLiteralLocatorConditionOperand
+	declarationValueLiteralLocatorValueOperand
 	declarationValueLiteralLocatorFlagFixedValue
-	declarationValueLiteralLocatorRuleOperand
 	declarationValueLiteralLocatorShortcutDefaultValue
+	declarationValueLiteralLocatorShortcutDefaultTypedScalar
+	declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement
+	declarationValueLiteralLocatorShortcutDefaultTypedKey
+	declarationValueLiteralLocatorShortcutDefaultTypedValue
 )
 
 type declarationValueLiteralLocatorState struct {
 	mode         declarationValueLiteralLocatorMode
-	condition    *conditionExpressionLocatorState
+	operand      *valueOperandLocatorState
 	flagSpelling *flagSpellingLocatorState
-	rule         *ruleLocatorState
 	entry        *commandEntryLocatorState
 	defaultIndex int
 	index        int
@@ -586,16 +588,79 @@ func declarationValueLiteralLabel(state *declarationValueLiteralLocatorState) ev
 		return evaluationText("declaration literal")
 	}
 	switch state.mode {
-	case declarationValueLiteralLocatorConditionOperand:
-		return qualifySubject(conditionExpressionLabel(state.condition), subjectAt(semanticSubjectConditionOperand, state.index))
+	case declarationValueLiteralLocatorValueOperand:
+		return qualifySubject(valueOperandLocatorLabel(state.operand), semanticSubjectValueOperandLiteral)
 	case declarationValueLiteralLocatorFlagFixedValue:
 		return qualifySubject(flagSpellingLocatorLabel(state.flagSpelling), semanticSubjectFixedValue)
-	case declarationValueLiteralLocatorRuleOperand:
-		return qualifySubject(ruleLocatorLabel(state.rule), subjectAt(semanticSubjectRuleOperandLiteral, state.index))
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		return qualifySubject(commandEntryLocatorLabel(state.entry), subjectAt(semanticSubjectShortcutDefaultValue, state.index))
+	case declarationValueLiteralLocatorShortcutDefaultTypedScalar:
+		return qualifySubject(commandEntryLocatorLabel(state.entry), evaluationText("shortcut typed scalar"))
+	case declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement:
+		return qualifySubject(commandEntryLocatorLabel(state.entry), subjectAt(evaluationText("shortcut sequence element"), state.index))
+	case declarationValueLiteralLocatorShortcutDefaultTypedKey:
+		return qualifySubject(commandEntryLocatorLabel(state.entry), subjectAt(evaluationText("shortcut keyed key"), state.index))
+	case declarationValueLiteralLocatorShortcutDefaultTypedValue:
+		return qualifySubject(commandEntryLocatorLabel(state.entry), subjectAt(evaluationText("shortcut keyed value"), state.index))
 	default:
 		return evaluationText("declaration literal")
+	}
+}
+
+func shortcutTypedLiteral(state *declarationValueLiteralLocatorState, value cli.ValueDefault, status locatorResolutionStatus, detail evaluationField) locatorResolution[cli.ValueLiteral] {
+	label := declarationValueLiteralLabel(state)
+	if status != locatorResolutionFound {
+		resolution := locatorResolution[cli.ValueLiteral]{
+			status:  status,
+			subject: label,
+			detail:  detail,
+		}
+		return resolution
+	}
+	switch state.mode {
+	case declarationValueLiteralLocatorShortcutDefaultTypedScalar:
+		return resolveOptionalLiteral(label, value.Scalar, semanticSubjectShortcutDefaultValue)
+	case declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement:
+		if value.Sequence == nil || state.index < 0 || state.index >= len(value.Sequence.Elements) {
+			resolution := locatorResolution[cli.ValueLiteral]{
+				status:  locatorResolutionAbsent,
+				subject: label,
+				detail:  observed(semanticSubjectShortcutDefaultValue, observationAbsent),
+			}
+			return resolution
+		}
+		resolution := locatorResolution[cli.ValueLiteral]{
+			status:  locatorResolutionFound,
+			value:   value.Sequence.Elements[state.index],
+			subject: label,
+		}
+		return resolution
+	case declarationValueLiteralLocatorShortcutDefaultTypedKey, declarationValueLiteralLocatorShortcutDefaultTypedValue:
+		if value.Keyed == nil || state.index < 0 || state.index >= len(value.Keyed.Entries) {
+			resolution := locatorResolution[cli.ValueLiteral]{
+				status:  locatorResolutionAbsent,
+				subject: label,
+				detail:  observed(semanticSubjectShortcutDefaultValue, observationAbsent),
+			}
+			return resolution
+		}
+		literal := value.Keyed.Entries[state.index].Key
+		if state.mode == declarationValueLiteralLocatorShortcutDefaultTypedValue {
+			literal = value.Keyed.Entries[state.index].Value
+		}
+		resolution := locatorResolution[cli.ValueLiteral]{
+			status:  locatorResolutionFound,
+			value:   literal,
+			subject: label,
+		}
+		return resolution
+	default:
+		resolution := locatorResolution[cli.ValueLiteral]{
+			status:  locatorResolutionInvalid,
+			subject: label,
+			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
+		}
+		return resolution
 	}
 }
 
@@ -612,9 +677,9 @@ func resolveSchemaDeclarationValueLiteralLocator(state *declarationValueLiteralL
 		return resolution
 	}
 	switch state.mode {
-	case declarationValueLiteralLocatorConditionOperand:
-		parent := resolveSchemaConditionExpressionLocator(state.condition, schema)
-		return resolveConditionOperandLiteral(state, parent)
+	case declarationValueLiteralLocatorValueOperand:
+		operand := resolveSchemaValueOperandLocator(state.operand, schema)
+		return resolveValueOperandLiteral(state, operand)
 	case declarationValueLiteralLocatorFlagFixedValue:
 		resolved := resolveSchemaFlagSpellingLocator(state.flagSpelling, schema)
 		if resolved.status != locatorResolutionFound {
@@ -626,9 +691,6 @@ func resolveSchemaDeclarationValueLiteralLocator(state *declarationValueLiteralL
 			return resolution
 		}
 		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
-	case declarationValueLiteralLocatorRuleOperand:
-		resolved := resolveSchemaRuleLocator(state.rule, schema)
-		return resolveRuleOperandLiteral(state, resolved.status, resolved.detail, resolved.value.Operands)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -638,6 +700,20 @@ func resolveSchemaDeclarationValueLiteralLocator(state *declarationValueLiteralL
 		}
 		value, status, detail := resolveShortcutDefaultSchema(locator, schema)
 		return resolveShortcutDefaultLiteral(state, label, status, detail, value.Values)
+	case declarationValueLiteralLocatorShortcutDefaultTypedScalar,
+		declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement,
+		declarationValueLiteralLocatorShortcutDefaultTypedKey,
+		declarationValueLiteralLocatorShortcutDefaultTypedValue:
+		locator := CommandShortcutValueLocator{
+			defaultLocator: CommandShortcutDefaultLocator{
+				entry: CommandEntryLocator{
+					state: state.entry,
+				},
+				index: state.defaultIndex,
+			},
+		}
+		value, status, detail := resolveShortcutValueSchema(locator, schema)
+		return shortcutTypedLiteral(state, value, status, detail)
 	default:
 		resolution = locatorResolution[cli.ValueLiteral]{
 			status:  locatorResolutionInvalid,
@@ -661,9 +737,9 @@ func resolveReferenceDeclarationValueLiteralLocator(state *declarationValueLiter
 		return resolution
 	}
 	switch state.mode {
-	case declarationValueLiteralLocatorConditionOperand:
-		parent := resolveReferenceConditionExpressionLocator(state.condition, reference)
-		return resolveConditionOperandLiteral(state, parent)
+	case declarationValueLiteralLocatorValueOperand:
+		operand := resolveReferenceValueOperandLocator(state.operand, reference)
+		return resolveValueOperandLiteral(state, operand)
 	case declarationValueLiteralLocatorFlagFixedValue:
 		resolved := resolveReferenceFlagSpellingLocator(state.flagSpelling, reference)
 		if resolved.status != locatorResolutionFound {
@@ -675,9 +751,6 @@ func resolveReferenceDeclarationValueLiteralLocator(state *declarationValueLiter
 			return resolution
 		}
 		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
-	case declarationValueLiteralLocatorRuleOperand:
-		resolved := resolveReferenceRuleLocator(state.rule, reference)
-		return resolveRuleOperandLiteral(state, resolved.status, resolved.detail, resolved.value.Operands)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -687,6 +760,20 @@ func resolveReferenceDeclarationValueLiteralLocator(state *declarationValueLiter
 		}
 		value, status, detail := resolveShortcutDefaultReference(locator, reference)
 		return resolveShortcutDefaultLiteral(state, label, status, detail, value.Values)
+	case declarationValueLiteralLocatorShortcutDefaultTypedScalar,
+		declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement,
+		declarationValueLiteralLocatorShortcutDefaultTypedKey,
+		declarationValueLiteralLocatorShortcutDefaultTypedValue:
+		locator := CommandShortcutValueLocator{
+			defaultLocator: CommandShortcutDefaultLocator{
+				entry: CommandEntryLocator{
+					state: state.entry,
+				},
+				index: state.defaultIndex,
+			},
+		}
+		value, status, detail := resolveShortcutValueReference(locator, reference)
+		return shortcutTypedLiteral(state, value, status, detail)
 	default:
 		resolution = locatorResolution[cli.ValueLiteral]{
 			status:  locatorResolutionInvalid,
@@ -710,9 +797,9 @@ func resolveInspectionDeclarationValueLiteralLocator(state *declarationValueLite
 		return resolution
 	}
 	switch state.mode {
-	case declarationValueLiteralLocatorConditionOperand:
-		parent := resolveInspectionConditionExpressionLocator(state.condition, inspection)
-		return resolveConditionOperandLiteral(state, parent)
+	case declarationValueLiteralLocatorValueOperand:
+		operand := resolveInspectionValueOperandLocator(state.operand, inspection)
+		return resolveValueOperandLiteral(state, operand)
 	case declarationValueLiteralLocatorFlagFixedValue:
 		resolved := resolveInspectionFlagSpellingLocator(state.flagSpelling, inspection)
 		if resolved.status != locatorResolutionFound {
@@ -724,9 +811,6 @@ func resolveInspectionDeclarationValueLiteralLocator(state *declarationValueLite
 			return resolution
 		}
 		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
-	case declarationValueLiteralLocatorRuleOperand:
-		resolved := resolveInspectionRuleLocator(state.rule, inspection)
-		return resolveRuleOperandLiteral(state, resolved.status, resolved.detail, resolved.value.Operands)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -736,6 +820,20 @@ func resolveInspectionDeclarationValueLiteralLocator(state *declarationValueLite
 		}
 		value, status, detail := resolveShortcutDefaultInspection(locator, inspection)
 		return resolveShortcutDefaultLiteral(state, label, status, detail, value.Values)
+	case declarationValueLiteralLocatorShortcutDefaultTypedScalar,
+		declarationValueLiteralLocatorShortcutDefaultTypedSequenceElement,
+		declarationValueLiteralLocatorShortcutDefaultTypedKey,
+		declarationValueLiteralLocatorShortcutDefaultTypedValue:
+		locator := CommandShortcutValueLocator{
+			defaultLocator: CommandShortcutDefaultLocator{
+				entry: CommandEntryLocator{
+					state: state.entry,
+				},
+				index: state.defaultIndex,
+			},
+		}
+		value, status, detail := resolveShortcutValueInspection(locator, inspection)
+		return shortcutTypedLiteral(state, value, status, detail)
 	default:
 		resolution = locatorResolution[cli.ValueLiteral]{
 			status:  locatorResolutionInvalid,

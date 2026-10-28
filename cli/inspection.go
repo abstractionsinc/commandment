@@ -521,13 +521,13 @@ type CommandInspection struct {
 }
 
 // CommandShortcutDefaultInspection records one effective shortcut default in an analyzed
-// invocation, including destination, generated values, sensitivity, and causal input origins.
+// invocation, including its typed or lexical value branch, activity, and causal input origins.
 type CommandShortcutDefaultInspection struct {
 	Destination ValueID
-	Spelling    string
+	Value       ValueDefault
 
+	Spelling string
 	Values   []ValueLiteral
-	Redacted bool
 	Active   bool
 
 	Key      string
@@ -1005,7 +1005,7 @@ type RuleInspection struct {
 
 	Subjects     []ValueID
 	Dependencies []ValueID
-	Operands     []RuleOperand
+	Operands     []ValueOperand
 	Pattern      string
 	Count        CountRange
 

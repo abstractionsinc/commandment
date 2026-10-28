@@ -13,12 +13,12 @@ func effectiveDestinationSensitive(model *effectiveModel, destination ValueID) (
 	return record.sensitive, nil
 }
 
-func projectEffectiveRuleOperand(model *effectiveModel, destination ValueID, operand any) (RuleOperand, error) {
+func projectEffectiveValueOperand(model *effectiveModel, destination ValueID, operand any) (ValueOperand, error) {
 	record, ok := model.Destination(destination)
 	if !ok {
-		return RuleOperand{}, errInvalidModelTopology
+		return ValueOperand{}, errInvalidModelTopology
 	}
-	return projectRuleOperandRecord(record, operand)
+	return projectValueOperandRecord(record, operand)
 }
 
 func projectEffectiveRuleFailure(model *effectiveModel, id RuleID, definition ruleDefinition) (RuleFailure, error) {
@@ -44,7 +44,7 @@ func projectEffectiveRuleFailure(model *effectiveModel, id RuleID, definition ru
 			return RuleFailure{}, errInvalidModelTopology
 		}
 		for _, operand := range definition.Operands() {
-			projected, err := projectEffectiveRuleOperand(model, subjects[0], operand)
+			projected, err := projectEffectiveValueOperand(model, subjects[0], operand)
 			if err != nil {
 				return RuleFailure{}, err
 			}
@@ -70,7 +70,7 @@ func projectConditionEffect(effect ConditionEffect) (ConditionEffect, bool) {
 	}
 }
 
-func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bool, error), projectLiteral func(ValueID, any, bool) (ValueLiteral, error), projectChild func(condition) (ConditionExpression, error)) (ConditionExpression, error) {
+func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bool, error), projectOperand func(ValueID, any) (ValueOperand, error), projectChild func(condition) (ConditionExpression, error)) (ConditionExpression, error) {
 	if !value.Valid() {
 		return ConditionExpression{}, errInvalidModelTopology
 	}
@@ -118,11 +118,11 @@ func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bo
 		}
 		result.Sensitive = sensitiveValue
 		for _, operand := range value.Operands() {
-			literal, err := projectLiteral(value.Destination(), operand, sensitiveValue)
+			projected, err := projectOperand(value.Destination(), operand)
 			if err != nil {
 				return ConditionExpression{}, err
 			}
-			result.Operands = append(result.Operands, literal)
+			result.Operands = append(result.Operands, projected)
 		}
 	}
 	for _, child := range value.Children() {
@@ -136,7 +136,7 @@ func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bo
 	return result, nil
 }
 
-func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(ValueID) (bool, error), projectLiteral func(ValueID, any, bool) (ValueLiteral, error), projectChild func(policyCondition) (ConditionExpression, error)) (ConditionExpression, error) {
+func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(ValueID) (bool, error), projectOperand func(ValueID, any) (ValueOperand, error), projectChild func(policyCondition) (ConditionExpression, error)) (ConditionExpression, error) {
 	if !value.Valid() {
 		return ConditionExpression{}, errInvalidModelTopology
 	}
@@ -192,11 +192,11 @@ func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(
 		}
 		result.Sensitive = sensitiveValue
 		for _, operand := range value.Operands() {
-			literal, err := projectLiteral(value.Destination(), operand, sensitiveValue)
+			projected, err := projectOperand(value.Destination(), operand)
 			if err != nil {
 				return ConditionExpression{}, err
 			}
-			result.Operands = append(result.Operands, literal)
+			result.Operands = append(result.Operands, projected)
 		}
 	}
 	for _, child := range value.Children() {
@@ -210,13 +210,13 @@ func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(
 	return result, nil
 }
 
-func projectRuleOperandRecord(record destinationRecord, operand any) (RuleOperand, error) {
+func projectValueOperandRecord(record destinationRecord, operand any) (ValueOperand, error) {
 	definition, ok := record.Definition()
 	if !ok {
-		return RuleOperand{}, errInvalidModelTopology
+		return ValueOperand{}, errInvalidModelTopology
 	}
 	sensitive := record.sensitive
-	result := RuleOperand{
+	result := ValueOperand{
 		Sensitive: sensitive,
 	}
 
@@ -232,16 +232,16 @@ func projectRuleOperandRecord(record destinationRecord, operand any) (RuleOperan
 		}
 		value, ok := operand.(int)
 		if !ok {
-			return RuleOperand{}, errInvalidModelTopology
+			return ValueOperand{}, errInvalidModelTopology
 		}
 		literal.Text = strconv.Itoa(value)
 		result.Literal = &literal
 		return result, nil
 	}
 
-	language, valueType, representable, err := ruleOperandLanguage(definition)
+	language, valueType, representable, err := valueOperandLanguage(definition)
 	if err != nil {
-		return RuleOperand{}, err
+		return ValueOperand{}, err
 	}
 	if !representable {
 		return result, nil
@@ -257,14 +257,14 @@ func projectRuleOperandRecord(record destinationRecord, operand any) (RuleOperan
 	}
 	text, err := language.Format(operand)
 	if err != nil {
-		return RuleOperand{}, errInvalidModelTopology
+		return ValueOperand{}, errInvalidModelTopology
 	}
 	literal.Text = text
 	result.Literal = &literal
 	return result, nil
 }
 
-func ruleOperandLanguage(definition destinationDefinition) (valueLanguage, ValueType, bool, error) {
+func valueOperandLanguage(definition destinationDefinition) (valueLanguage, ValueType, bool, error) {
 	switch definition.Kind() {
 	case destinationKindScalar:
 		language, languageOK := definition.Language()

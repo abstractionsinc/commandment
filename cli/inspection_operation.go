@@ -504,11 +504,11 @@ func markProviderDeclarationOrigins(result *Inspection, providerCommands map[Com
 	}
 }
 
-func cloneRuleOperands(input []RuleOperand) []RuleOperand {
+func cloneValueOperands(input []ValueOperand) []ValueOperand {
 	if input == nil {
 		return nil
 	}
-	result := make([]RuleOperand, len(input))
+	result := make([]ValueOperand, len(input))
 	for i, operand := range input {
 		result[i].Sensitive = operand.Sensitive
 		if operand.Literal != nil {

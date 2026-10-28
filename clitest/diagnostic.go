@@ -1089,12 +1089,12 @@ type diagnosticLocatorState struct {
 	subject     DiagnosticSubject
 }
 
-func resolveDiagnosticRuleOperand(d cli.Diagnostic, index int) (cli.RuleOperand, bool, evaluationField) {
+func resolveDiagnosticRuleOperand(d cli.Diagnostic, index int) (cli.ValueOperand, bool, evaluationField) {
 	if d.Rule == nil {
-		return cli.RuleOperand{}, false, observed(semanticSubjectDiagnostic, observationNoRuleFailure)
+		return cli.ValueOperand{}, false, observed(semanticSubjectDiagnostic, observationNoRuleFailure)
 	}
 	if index < 0 || index >= len(d.Rule.Operands) {
-		return cli.RuleOperand{}, false, observed(semanticSubjectRuleOperand, observationAbsent)
+		return cli.ValueOperand{}, false, observed(semanticSubjectRuleOperand, observationAbsent)
 	}
 	return d.Rule.Operands[index], true, evaluationText("")
 }

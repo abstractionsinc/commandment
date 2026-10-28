@@ -158,7 +158,7 @@ func TestShortcutReplacedByPublishesReplacementRelation(t *testing.T) {
 		quick.ReplacedBy(quicker),
 		quick.ShortcutDefaultCount(1),
 		quick.ShortcutDefaultAt(0).Destination(root.Flag("--name").Value()),
-		quick.ShortcutDefaultAt(0).ValueAt(0).Text("legacy"),
+		quick.ShortcutDefaultAt(0).Value().Scalar().Text("legacy"),
 	)
 }
 
@@ -994,7 +994,7 @@ func TestStagingProjectsEverySemanticCarrier(t *testing.T) {
 		condition.Expression().Kind(cli.ConditionExpressionEqual),
 		condition.Expression().Destination(gate),
 		condition.Expression().OperandCount(1),
-		condition.Expression().OperandAt(0).Text("open"),
+		condition.Expression().OperandAt(0).Literal().Text("open"),
 		root.EnvironmentInputsExactly(environment),
 		environment.ReleaseLifecycle(cli.ReleaseLifecycle{
 			IntroducedIn: "1",
@@ -1012,8 +1012,7 @@ func TestStagingProjectsEverySemanticCarrier(t *testing.T) {
 		provider.DependenciesExactly(gate),
 		first.ShortcutDefaultCount(1),
 		first.ShortcutDefaultAt(0).Destination(selected),
-		first.ShortcutDefaultAt(0).ValueCount(1),
-		first.ShortcutDefaultAt(0).ValueAt(0).Text("shortcut"),
+		first.ShortcutDefaultAt(0).Value().Scalar().Text("shortcut"),
 		first.ReplacedBy(second),
 		derived.Kind(cli.ValueDestinationDerived),
 		derived.DependenciesExactly(gate),

@@ -112,7 +112,7 @@ func inspectionFromReference(reference referenceProjection) Inspection {
 				Outcome:           EvaluationOutcomeUnknown,
 				Subjects:          append([]ValueID(nil), rule.Subjects...),
 				Dependencies:      append([]ValueID(nil), rule.Dependencies...),
-				Operands:          cloneRuleOperands(rule.Operands),
+				Operands:          cloneValueOperands(rule.Operands),
 				Pattern:           rule.Pattern,
 				Count:             rule.Count,
 				Activation:        cloneConditionExpression(rule.Activation),
@@ -194,9 +194,9 @@ func inspectionFromReference(reference referenceProjection) Inspection {
 		for i, item := range value.Defaults {
 			defaults[i] = CommandShortcutDefaultInspection{
 				Destination: item.Destination,
+				Value:       cloneValueDefault(item.Value),
 				Spelling:    item.Spelling,
 				Values:      append([]ValueLiteral(nil), item.Values...),
-				Redacted:    item.Sensitive,
 				Active:      value.Available,
 			}
 		}
@@ -986,7 +986,7 @@ func cloneReplacement(input *DeclarationReplacement) *DeclarationReplacement {
 
 func cloneConditionExpressionValue(input ConditionExpression) ConditionExpression {
 	result := input
-	result.Operands = append([]ValueLiteral(nil), input.Operands...)
+	result.Operands = cloneValueOperands(input.Operands)
 	result.ProducerKinds = append([]ValueProducerKind(nil), input.ProducerKinds...)
 	result.Children = make([]ConditionExpression, len(input.Children))
 	for i, child := range input.Children {

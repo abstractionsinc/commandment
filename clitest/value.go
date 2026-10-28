@@ -2017,31 +2017,31 @@ func resolveInspectionValueID(state *valueLocatorState, inspection cli.Inspectio
 	}
 }
 
-func resolveStaticDefaultSchema(locator ValueStaticDefaultLocator, schema *cli.Schema) (cli.ValueStaticDefault, locatorResolutionStatus, evaluationField) {
+func resolveStaticDefaultSchema(locator ValueStaticDefaultLocator, schema *cli.Schema) (cli.ValueDefault, locatorResolutionStatus, evaluationField) {
 	resolved := resolveSchemaValueLocator(locator.value.state, schema)
 	if resolved.status != locatorResolutionFound {
-		return cli.ValueStaticDefault{}, resolved.status, resolved.detail
+		return cli.ValueDefault{}, resolved.status, resolved.detail
 	}
 	v := resolved.value
 	if !v.HasStaticDefault {
-		return cli.ValueStaticDefault{}, locatorResolutionAbsent, evaluationText("static default is absent")
+		return cli.ValueDefault{}, locatorResolutionAbsent, evaluationText("static default is absent")
 	}
 	return v.StaticDefault, locatorResolutionFound, evaluationText("")
 }
 
-func resolveStaticDefaultReference(locator ValueStaticDefaultLocator, reference cli.Reference) (cli.ValueStaticDefault, locatorResolutionStatus, evaluationField) {
+func resolveStaticDefaultReference(locator ValueStaticDefaultLocator, reference cli.Reference) (cli.ValueDefault, locatorResolutionStatus, evaluationField) {
 	resolved := resolveReferenceValueLocator(locator.value.state, reference)
 	if resolved.status != locatorResolutionFound {
-		return cli.ValueStaticDefault{}, resolved.status, resolved.detail
+		return cli.ValueDefault{}, resolved.status, resolved.detail
 	}
 	v := resolved.value
 	if !v.HasStaticDefault {
-		return cli.ValueStaticDefault{}, locatorResolutionAbsent, evaluationText("static default is absent")
+		return cli.ValueDefault{}, locatorResolutionAbsent, evaluationText("static default is absent")
 	}
 	return v.StaticDefault, locatorResolutionFound, evaluationText("")
 }
 
-func evaluateStaticDefaultExpectation(expectation staticDefaultExpectationValue, value cli.ValueStaticDefault, status locatorResolutionStatus, detail evaluationField) evaluationResult {
+func evaluateStaticDefaultExpectation(expectation staticDefaultExpectationValue, value cli.ValueDefault, status locatorResolutionStatus, detail evaluationField) evaluationResult {
 	if expectation.property == staticDefaultExpectationExists {
 		if expectation.expected && status == locatorResolutionFound {
 			return provedResult()
@@ -2123,7 +2123,7 @@ func evaluateKeyedExpectation(expectation keyedExpectationValue, value cli.Value
 	}
 }
 
-func staticLiteral(locator StaticValueLiteralLocator, value cli.ValueStaticDefault, status locatorResolutionStatus, detail evaluationField) (cli.ValueLiteral, locatorResolutionStatus, evaluationField) {
+func staticLiteral(locator StaticValueLiteralLocator, value cli.ValueDefault, status locatorResolutionStatus, detail evaluationField) (cli.ValueLiteral, locatorResolutionStatus, evaluationField) {
 	if status != locatorResolutionFound {
 		return cli.ValueLiteral{}, status, detail
 	}

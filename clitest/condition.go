@@ -131,16 +131,16 @@ func (locator ConditionExpressionLocator) ChildAt(index int) ConditionExpression
 
 // OperandAt returns a locator for the operand at the supplied public ordered index of the
 // located condition expression. It does not search for or silently choose a first match.
-func (locator ConditionExpressionLocator) OperandAt(index int) DeclarationValueLiteralLocator {
-	state := &declarationValueLiteralLocatorState{
-		mode:      declarationValueLiteralLocatorConditionOperand,
-		condition: locator.state,
-		index:     index,
+func (locator ConditionExpressionLocator) OperandAt(index int) ValueOperandLocator {
+	state := &valueOperandLocatorState{
+		mode:       valueOperandLocatorCondition,
+		expression: locator.state,
+		index:      index,
 	}
-	declarationValueLiteralLocator := DeclarationValueLiteralLocator{
+	valueOperandLocator := ValueOperandLocator{
 		state: state,
 	}
-	return declarationValueLiteralLocator
+	return valueOperandLocator
 }
 
 // Exists returns a declaration expectation that checks the condition-expression relationship is
@@ -680,7 +680,6 @@ func resolveInspectionConditionExpressionLocator(state *conditionExpressionLocat
 	return resolution
 }
 
-//nolint:dupl // Condition-expression children keep their own typed bounds and absence proof.
 func resolveConditionExpressionChild(state *conditionExpressionLocatorState, parent locatorResolution[cli.ConditionExpression]) locatorResolution[cli.ConditionExpression] {
 	var resolution locatorResolution[cli.ConditionExpression]
 	label := conditionExpressionLabel(state)
@@ -711,42 +710,6 @@ func resolveConditionExpressionChild(state *conditionExpressionLocatorState, par
 	resolution = locatorResolution[cli.ConditionExpression]{
 		status:  locatorResolutionFound,
 		value:   parent.value.Children[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-//nolint:dupl // Condition operand literals keep their own typed bounds and absence proof.
-func resolveConditionOperandLiteral(state *declarationValueLiteralLocatorState, parent locatorResolution[cli.ConditionExpression]) locatorResolution[cli.ValueLiteral] {
-	var resolution locatorResolution[cli.ValueLiteral]
-	label := declarationValueLiteralLabel(state)
-	if parent.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  parent.status,
-			subject: label,
-			detail:  parent.detail,
-		}
-		return resolution
-	}
-	if state.index < 0 {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectConditionOperand, observationInvalidLocator),
-		}
-		return resolution
-	}
-	if state.index >= len(parent.value.Operands) {
-		resolution = locatorResolution[cli.ValueLiteral]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectConditionOperand, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ValueLiteral]{
-		status:  locatorResolutionFound,
-		value:   parent.value.Operands[state.index],
 		subject: label,
 	}
 	return resolution

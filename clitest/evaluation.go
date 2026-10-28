@@ -67,7 +67,8 @@ const (
 	semanticSubjectNoticeSuppression
 	semanticSubjectSignalPolicy
 	semanticSubjectConditionChild
-	semanticSubjectConditionOperand
+	semanticSubjectValueOperand
+	semanticSubjectValueOperandLiteral
 	semanticSubjectFixedValue
 	semanticSubjectKeyedEntry
 	semanticSubjectRuleOperand

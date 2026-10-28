@@ -1487,9 +1487,9 @@ func referenceShortcutDefaults(source []CommandShortcutDefaultSchema) []CommandS
 	for i, item := range source {
 		out[i] = CommandShortcutDefaultReference{
 			Destination: item.Destination,
+			Value:       cloneValueDefault(item.Value),
 			Spelling:    item.Spelling,
 			Values:      append([]ValueLiteral(nil), item.Values...),
-			Sensitive:   item.Sensitive,
 		}
 	}
 	return out

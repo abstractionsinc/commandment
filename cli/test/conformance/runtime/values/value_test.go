@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
@@ -1910,4 +1911,461 @@ func TestShortcutFixedInputAndFallbackDefaultKeepDistinctProvenance(t *testing.T
 	if ran.Mode != "fixed" || ran.Name != "explicit" {
 		t.Fatalf("Run config = %#v, want fixed mode and explicit name", ran)
 	}
+}
+
+func TestRunPreservesTypedShortcutDefaultValuesWithoutDetachedRepresentation(t *testing.T) {
+	t.Parallel()
+	type opaque struct {
+		N int
+	}
+	type childConfig struct {
+		Items  []string
+		Labels map[string]int
+		Opaque opaque
+	}
+	var ran childConfig
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			command := cli.Command[childConfig]{
+				Name: "child",
+				Declare: func(child *cli.CommandBuilder[childConfig]) {
+					items := child.Values.Sequence(&child.Config.Items, cli.Value.String())
+					labels := child.Values.Keyed(
+						&child.Config.Labels,
+						cli.Value.Keyed(cli.Value.String(), cli.Value.Int()),
+					)
+					opaqueValue := child.Values.Destination(&child.Config.Opaque, cli.Value.Assign[opaque]())
+					shortcut := child.Shortcut(cli.CommandShortcut{
+						Name: "quick",
+					})
+					shortcut.Default(items, []string{"two", "one"})
+					shortcut.Default(labels, map[string]int{"z": 2, "a": 1})
+					shortcut.Default(opaqueValue, opaque{
+						N: 1,
+					})
+				},
+				Run: func(_ context.Context, config *childConfig) error {
+					ran = *config
+					return nil
+				},
+			}
+			root.Subcommands.Command(command)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.RunRequest{
+		Args: []string{"quick"},
+	}
+
+	if err := app.Run(t.Context(), request); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(ran.Items) != 2 || ran.Items[0] != "two" || ran.Items[1] != "one" {
+		t.Fatalf("Run() items = %#v, want [two one]", ran.Items)
+	}
+	if len(ran.Labels) != 2 || ran.Labels["a"] != 1 || ran.Labels["z"] != 2 {
+		t.Fatalf("Run() labels = %#v, want map[a:1 z:2]", ran.Labels)
+	}
+	if ran.Opaque.N != 1 {
+		t.Fatalf("Run() opaque = %#v, want N=1", ran.Opaque)
+	}
+}
+
+func TestFlagAssignedEmptyRemainsPresentInput(t *testing.T) {
+	t.Parallel()
+	type config = struct{ Value string }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.String(&root.Config.Value).Long("value").ValueForms(cli.FlagValueFormAssigned)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	value := clitest.RootCommand().Flag("--value").Value()
+	candidate := value.CandidateAt(0)
+	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		Args: []string{"--value="},
+	})
+	inspection, err := proof.Inspection()
+	if err != nil {
+		t.Fatalf("Inspect() error = %v", err)
+	}
+	if len(inspection.Tokens) != 1 {
+		t.Fatalf("tokens = %d, want 1", len(inspection.Tokens))
+	}
+	origin := clitest.InputOriginByID(inspection.Tokens[0].Origin)
+	proof.Require(t,
+		clitest.InspectionReady(),
+		clitest.TokenAt(0).FlagValueForm(cli.FlagValueFormAssigned),
+		value.Resolved(),
+		value.Text(""),
+		candidate.InputText(""),
+		candidate.Text(""),
+		candidate.OriginsExactly(origin),
+		origin.Present(),
+	)
+}
+
+func TestFlagDelimitedByMaterializesSequenceAndKeyedContributions(t *testing.T) {
+	t.Parallel()
+	t.Run("sequence", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Items []string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+				root.Flags.Sequence(items).DelimitedBy(",").Long("item").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("--item").Value().CandidateAt(0)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--item=a,,b"},
+		}).Require(t,
+			clitest.InspectionReady(),
+			candidate.ElementCount(3),
+			candidate.ElementAt(0).Text("a"),
+			candidate.ElementAt(1).Text(""),
+			candidate.ElementAt(2).Text("b"),
+		)
+	})
+	t.Run("keyed", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Labels map[string]string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				labels := root.Values.Keyed(&root.Config.Labels, cli.Value.Keyed(cli.Value.String(), cli.Value.String()))
+				root.Flags.Keyed(labels).DelimitedBy(",").Long("label").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		value := clitest.RootCommand().Flag("--label").Value()
+		first := value.CandidateAt(0)
+		second := value.CandidateAt(1)
+		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--label=a=1,b=2"},
+		})
+		inspection, err := proof.Inspection()
+		if err != nil {
+			t.Fatalf("Inspect() error = %v", err)
+		}
+		if len(inspection.Tokens) != 1 {
+			t.Fatalf("tokens = %d, want 1", len(inspection.Tokens))
+		}
+		origin := clitest.InputOriginByID(inspection.Tokens[0].Origin)
+		proof.Require(t,
+			clitest.InspectionReady(),
+			value.CandidatesExactly(first, second),
+			first.EntryCount(1),
+			first.EntryAt(0).Key().Text("a"),
+			first.EntryAt(0).Key().OriginsExactly(origin),
+			first.EntryAt(0).Value().Text("1"),
+			first.EntryAt(0).Value().OriginsExactly(origin),
+			second.EntryCount(1),
+			second.EntryAt(0).Key().Text("b"),
+			second.EntryAt(0).Key().OriginsExactly(origin),
+			second.EntryAt(0).Value().Text("2"),
+			second.EntryAt(0).Value().OriginsExactly(origin),
+		)
+	})
+	t.Run("exact-empty", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Items []string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+				root.Flags.Sequence(items).DelimitedBy(",").Long("item").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("--item").Value().CandidateAt(0)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--item="},
+		}).Require(t,
+			clitest.InspectionReady(),
+			candidate.ElementCount(1),
+			candidate.ElementAt(0).InputText(""),
+			candidate.ElementAt(0).Text(""),
+		)
+	})
+}
+
+func TestAttachedFlagValueStartsMultiChildOccurrence(t *testing.T) {
+	t.Parallel()
+	t.Run("assigned-sequence", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Items []string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+				root.Flags.Sequence(items).ValuesPerOccurrence(cli.Count.Exactly(2)).Long("item").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("--item").Value().CandidateAt(0)
+		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--item=a", "b"},
+		})
+		inspection, err := proof.Inspection()
+		if err != nil {
+			t.Fatalf("Inspect() error = %v", err)
+		}
+		if len(inspection.Tokens) != 2 {
+			t.Fatalf("tokens = %d, want 2", len(inspection.Tokens))
+		}
+		firstOrigin := clitest.InputOriginByID(inspection.Tokens[0].Origin)
+		secondOrigin := clitest.InputOriginByID(inspection.Tokens[1].Origin)
+		proof.Require(t,
+			clitest.InspectionReady(),
+			candidate.ElementCount(2),
+			candidate.ElementAt(0).InputText("a"),
+			candidate.ElementAt(0).OriginsExactly(firstOrigin),
+			candidate.ElementAt(1).InputText("b"),
+			candidate.ElementAt(1).OriginsExactly(secondOrigin),
+		)
+	})
+	t.Run("joined-sequence", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Items []string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+				root.Flags.Sequence(items).ValuesPerOccurrence(cli.Count.Exactly(2)).Short('I').ValueForms(cli.FlagValueFormJoined)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("-I").Value().CandidateAt(0)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"-Ia", "b"},
+		}).Require(t,
+			clitest.InspectionReady(),
+			candidate.ElementCount(2),
+			candidate.ElementAt(0).Text("a"),
+			candidate.ElementAt(1).Text("b"),
+		)
+	})
+	t.Run("assigned-keyed", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Labels map[string]string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				labels := root.Values.Keyed(&root.Config.Labels, cli.Value.Keyed(cli.Value.String(), cli.Value.String()))
+				root.Flags.Keyed(labels).ValuesPerOccurrence(cli.Count.Exactly(2)).Long("label").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		value := clitest.RootCommand().Flag("--label").Value()
+		first := value.CandidateAt(0)
+		second := value.CandidateAt(1)
+		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--label=a=1", "b=2"},
+		})
+		inspection, err := proof.Inspection()
+		if err != nil {
+			t.Fatalf("Inspect() error = %v", err)
+		}
+		if len(inspection.Tokens) != 2 {
+			t.Fatalf("tokens = %d, want 2", len(inspection.Tokens))
+		}
+		firstOrigin := clitest.InputOriginByID(inspection.Tokens[0].Origin)
+		secondOrigin := clitest.InputOriginByID(inspection.Tokens[1].Origin)
+		proof.Require(t,
+			clitest.InspectionReady(),
+			value.CandidatesExactly(first, second),
+			first.EntryCount(1),
+			first.EntryAt(0).Key().Text("a"),
+			first.EntryAt(0).Key().OriginsExactly(firstOrigin),
+			first.EntryAt(0).Value().Text("1"),
+			first.EntryAt(0).Value().OriginsExactly(firstOrigin),
+			second.EntryCount(1),
+			second.EntryAt(0).Key().Text("b"),
+			second.EntryAt(0).Key().OriginsExactly(secondOrigin),
+			second.EntryAt(0).Value().Text("2"),
+			second.EntryAt(0).Value().OriginsExactly(secondOrigin),
+		)
+	})
+	t.Run("assigned-token-language", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Pair string }
+		language := cli.TokenLanguage[string]{
+			Name:   "pair",
+			Count:  cli.Count.Exactly(2),
+			Parse:  func(_ context.Context, tokens []string) (string, error) { return strings.Join(tokens, ":"), nil },
+			Format: func(value string) []string { return strings.Split(value, ":") },
+		}
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				pair := root.Values.String(&root.Config.Pair)
+				root.Flags.Tokens(pair, language).Long("pair").ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("--pair").Value().CandidateAt(0)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--pair=a", "b"},
+		}).Require(t,
+			clitest.InspectionReady(),
+			candidate.Tokens("a", "b"),
+		)
+	})
+	t.Run("terminator-and-hyphen-policy", func(t *testing.T) {
+		t.Parallel()
+		type config = struct{ Items []string }
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+				root.Flags.Sequence(items).
+					ValuesPerOccurrence(cli.Count.Between(1, 3)).
+					TerminatedBy(";").
+					HyphenValues(cli.HyphenValueAllow).
+					Long("item").
+					ValueForms(cli.FlagValueFormAssigned)
+			},
+		}
+		app := clitest.Compile(t, definition)
+		candidate := clitest.RootCommand().Flag("--item").Value().CandidateAt(0)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--item=a", "-b", ";"},
+		}).Require(t,
+			clitest.InspectionReady(),
+			candidate.ElementCount(2),
+			candidate.ElementAt(0).Text("a"),
+			candidate.ElementAt(1).Text("-b"),
+			clitest.TokenAt(2).Text(";"),
+			clitest.TokenAt(2).OwnedBy(clitest.RootCommand().Flag("--item").Spelling("--item")),
+		)
+	})
+}
+
+func TestDelimitedMultiChildSplitsEachOwnedRawChildIndependently(t *testing.T) {
+	t.Parallel()
+	type config = struct{ Items []string }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+			root.Flags.Sequence(items).
+				ValuesPerOccurrence(cli.Count.Exactly(2)).
+				DelimitedBy(",").
+				Long("item").
+				ValueForms(cli.FlagValueFormAssigned)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	candidate := clitest.RootCommand().Flag("--item").Value().CandidateAt(0)
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		Args: []string{"--item=a,b", "c,d"},
+	}).Require(t,
+		clitest.InspectionReady(),
+		candidate.ElementCount(4),
+		candidate.ElementAt(0).Text("a"),
+		candidate.ElementAt(1).Text("b"),
+		candidate.ElementAt(2).Text("c"),
+		candidate.ElementAt(3).Text("d"),
+	)
+}
+
+func TestClusterJoinedFlagValueStartsMultiChildOccurrence(t *testing.T) {
+	t.Parallel()
+	type config = struct {
+		Verbose bool
+		Items   []string
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.ShortFlagClustering(cli.ShortFlagClusteringEnabled)
+			root.Flags.Bool(&root.Config.Verbose).Short('v')
+			items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
+			root.Flags.Sequence(items).
+				ValuesPerOccurrence(cli.Count.Exactly(2)).
+				Short('I').
+				ValueForms(cli.FlagValueFormJoined)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	candidate := clitest.RootCommand().Flag("-I").Value().CandidateAt(0)
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		Args: []string{"-vIa", "b"},
+	}).Require(t,
+		clitest.InspectionReady(),
+		candidate.ElementCount(2),
+		candidate.ElementAt(0).Text("a"),
+		candidate.ElementAt(1).Text("b"),
+	)
 }

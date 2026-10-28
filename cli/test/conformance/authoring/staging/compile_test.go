@@ -719,12 +719,11 @@ func TestDefinitionAuthoringLowersStaticCommandShortcut(t *testing.T) {
 		}),
 		quick.ShortcutDefaultCount(2),
 		quick.ShortcutDefaultAt(0).Destination(root.ValueAt(0)),
-		quick.ShortcutDefaultAt(0).ValueCount(1),
-		quick.ShortcutDefaultAt(0).ValueAt(0).Text("us-east"),
+		quick.ShortcutDefaultAt(0).Value().Scalar().Text("us-east"),
 		quick.ShortcutDefaultAt(1).Destination(serve.ValueAt(0)),
-		quick.ShortcutDefaultAt(1).Sensitive(),
-		quick.ShortcutDefaultAt(1).ValueAt(0).Sensitive(),
-		quick.ShortcutDefaultAt(1).ValueAt(0).Redacted(),
+		quick.ShortcutDefaultAt(1).Value().Sensitive(),
+		quick.ShortcutDefaultAt(1).Value().Scalar().Sensitive(),
+		quick.ShortcutDefaultAt(1).Value().Scalar().Redacted(),
 		quick.ReplacedBy(quicker),
 	)
 }

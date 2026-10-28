@@ -432,14 +432,15 @@ type HelpSchema struct {
 	FlagGroups    []HelpFlagGroupSchema
 }
 
-// CommandShortcutDefaultSchema describes one value default injected by a command shortcut.
-// Destination is the semantic value target, Values preserve authored order, and Sensitive
-// marks the default as requiring Commandment redaction discipline.
+// CommandShortcutDefaultSchema describes one default injected by a command shortcut. A nonzero
+// Destination selects the typed semantic Value branch; a nonempty Spelling selects the lexical
+// Values branch. The branches are mutually exclusive.
 type CommandShortcutDefaultSchema struct {
 	Destination ValueID
-	Spelling    string
-	Values      []ValueLiteral
-	Sensitive   bool
+	Value       ValueDefault
+
+	Spelling string
+	Values   []ValueLiteral
 }
 
 // CommandEntrySchema describes one exact command-entry declaration: canonical entry, alias, or
@@ -781,7 +782,7 @@ type ValueSchema struct {
 	EnvironmentInputs []EnvironmentInputID
 
 	HasStaticDefault   bool
-	StaticDefault      ValueStaticDefault
+	StaticDefault      ValueDefault
 	HasComputedDefault bool
 	HasInitialValue    bool
 
@@ -942,11 +943,11 @@ type ValueLiteral struct {
 	Redacted  bool
 }
 
-// ValueStaticDefault is the detached structural representation of an explicit static default.
-// HasRepresentation distinguishes a representable default from an intentionally unavailable
-// representation; Scalar, Sequence, and Keyed are mutually shaped by destination type. Sensitive
-// and Redacted preserve safe-display state.
-type ValueStaticDefault struct {
+// ValueDefault is the detached structural representation of one present concrete typed default.
+// Presence is owned by the containing semantic record. HasRepresentation distinguishes a
+// representable default from an intentionally unavailable representation; Scalar, Sequence, and
+// Keyed are mutually shaped by destination type. Sensitive and Redacted preserve safe-display state.
+type ValueDefault struct {
 	Sensitive         bool
 	HasRepresentation bool
 	Redacted          bool
@@ -984,7 +985,7 @@ type ConditionExpression struct {
 	Kind          ConditionExpressionKind
 	Destination   ValueID
 	Pattern       string
-	Operands      []ValueLiteral
+	Operands      []ValueOperand
 	ProducerKinds []ValueProducerKind
 	Children      []ConditionExpression
 
@@ -1073,9 +1074,10 @@ const (
 	RuleAtLeastOne
 )
 
-// RuleOperand is one detached rule operand. Literal is present when the rule has a representable
-// operand; Sensitive requires safe presentation of that operand.
-type RuleOperand struct {
+// ValueOperand is one present detached semantic operand. Literal is present only when Commandment
+// owns a canonical detached literal representation; Sensitive remains meaningful independently of
+// literal representability.
+type ValueOperand struct {
 	Sensitive bool
 	Literal   *ValueLiteral
 }
@@ -1094,7 +1096,7 @@ type RuleSchema struct {
 
 	Subjects     []ValueID
 	Dependencies []ValueID
-	Operands     []RuleOperand
+	Operands     []ValueOperand
 	Pattern      string
 	Count        CountRange
 

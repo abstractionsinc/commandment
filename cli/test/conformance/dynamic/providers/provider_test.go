@@ -84,6 +84,8 @@ func TestProviderCommandDeclarationUsesParentScopeForHeterogeneousReplacement(t 
 		oldShortcut.ReplacedBy(newShortcut),
 		oldShortcut.ShortcutDefaultCount(1),
 		oldShortcut.ShortcutDefaultAt(0).Spelling("--name"),
+		oldShortcut.ShortcutDefaultAt(0).ValueCount(1),
+		oldShortcut.ShortcutDefaultAt(0).ValueAt(0).Text("legacy"),
 	)
 }
 
@@ -2692,10 +2694,120 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 			root.ProviderAt(0).Outcome(cli.CommandProviderOutcomeAccepted),
 			shortcut.ShortcutDefaultCount(1),
 			shortcut.ShortcutDefaultAt(0).Destination(root.ValueAt(0)),
-			shortcut.ShortcutDefaultAt(0).ValueCount(1),
-			shortcut.ShortcutDefaultAt(0).ValueAt(0).Text("shortcut-seed"),
+			shortcut.ShortcutDefaultAt(0).Value().Scalar().Text("shortcut-seed"),
 		)
 	})
+}
+
+func TestProviderConditionPreservesOpaqueOperandWithoutLiteral(t *testing.T) {
+	t.Parallel()
+	type opaque struct {
+		N int
+	}
+	type childConfig struct {
+		Opaque opaque
+		Mode   string
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				command := cli.Command[childConfig]{
+					Name: "remote",
+					Declare: func(child *cli.CommandBuilder[childConfig]) {
+						opaqueValue := child.Values.Destination(&child.Config.Opaque, cli.Value.Assign[opaque]()).Sensitive()
+						mode := child.Flags.String(&child.Config.Mode)
+						mode.Long("mode")
+						mode.AvailableWhen(child.When.Equal(opaqueValue, opaque{
+							N: 1,
+						}))
+					},
+				}
+				batch.Command(command)
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	remote := clitest.Command("remote")
+	request := cli.InspectionRequest{
+		Args: []string{"remote"},
+	}
+	clitest.Inspect(t.Context(), app, request).Require(t,
+		clitest.InspectionReady(),
+		root.ProviderAt(0).Outcome(cli.CommandProviderOutcomeAccepted),
+		remote.ConditionAt(0).Expression().OperandAt(0).Sensitive(),
+		remote.ConditionAt(0).Expression().OperandAt(0).NoLiteral(),
+	)
+}
+
+func TestProviderShortcutPreservesTypedDefaultRepresentation(t *testing.T) {
+	t.Parallel()
+	type opaque struct {
+		N int
+	}
+	type childConfig struct {
+		Items  []string
+		Labels map[string]int
+		Opaque opaque
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				command := cli.Command[childConfig]{
+					Name: "remote",
+					Declare: func(child *cli.CommandBuilder[childConfig]) {
+						items := child.Values.Sequence(&child.Config.Items, cli.Value.String())
+						labels := child.Values.Keyed(
+							&child.Config.Labels,
+							cli.Value.Keyed(cli.Value.String(), cli.Value.Int()),
+						)
+						opaqueValue := child.Values.Destination(&child.Config.Opaque, cli.Value.Assign[opaque]())
+						shortcut := child.Shortcut(cli.CommandShortcut{
+							Name: "quick",
+						})
+						shortcut.Default(items, []string{"two", "one"})
+						shortcut.Default(labels, map[string]int{"z": 2, "a": 1})
+						shortcut.Default(opaqueValue, opaque{
+							N: 1,
+						}, cli.Source.Sensitive())
+					},
+				}
+				batch.Command(command)
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	remote := clitest.Command("remote")
+	quick := root.Shortcut("quick")
+	sequence := quick.ShortcutDefaultAt(0).Value().Sequence()
+	keyed := quick.ShortcutDefaultAt(1).Value().Keyed()
+	opaqueValue := quick.ShortcutDefaultAt(2).Value()
+	request := cli.InspectionRequest{
+		Args: []string{"quick"},
+	}
+	clitest.Inspect(t.Context(), app, request).Require(t,
+		clitest.InspectionReady(),
+		root.ProviderAt(0).Outcome(cli.CommandProviderOutcomeAccepted),
+		quick.ShortcutDefaultCount(3),
+		quick.ShortcutDefaultAt(0).Destination(remote.ValueAt(0)),
+		sequence.ElementCount(2),
+		sequence.ElementAt(0).Text("two"),
+		sequence.ElementAt(1).Text("one"),
+		quick.ShortcutDefaultAt(1).Destination(remote.ValueAt(1)),
+		keyed.EntryCount(2),
+		keyed.EntryAt(0).Key().Text("a"),
+		keyed.EntryAt(0).Value().Text("1"),
+		keyed.EntryAt(1).Key().Text("z"),
+		keyed.EntryAt(1).Value().Text("2"),
+		quick.ShortcutDefaultAt(2).Destination(remote.ValueAt(2)),
+		opaqueValue.Sensitive(),
+		opaqueValue.NoRepresentation(),
+	)
 }
 
 type providerTokenPairValue struct {
