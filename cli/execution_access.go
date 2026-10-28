@@ -262,7 +262,7 @@ func stageFacilityAccess[C, T any](config *C, session *declarationSession, profi
 
 func stageAccess(session *declarationSession, profile grammarProfileCaseRef, access accessDraft, source *destinationHandle) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

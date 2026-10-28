@@ -2556,3 +2556,213 @@ const (
 	inspectionSignalAlienctlName           = "alienctl"
 	inspectionSignalRunFromProcessChildEnv = "COMMANDMENT_SIGNAL_RUN_FROM_PROCESS_CHILD"
 )
+
+func TestStructuralConditionDependencyFailurePreservesCause(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Gate string
+		Mode string
+	}
+	cause := errors.New("condition dependency failure")
+	gateLanguage := cli.ValueCodec[string]{
+		Name: "gate",
+		Parse: func(text string) (string, error) {
+			if text == "boom" {
+				return "", cause
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+
+	t.Run("availability", func(t *testing.T) {
+		t.Parallel()
+
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.Value(&root.Config.Gate, gateLanguage)
+				root.Flags.ValueFor(gate).Long("gate")
+				mode := root.Flags.String(&root.Config.Mode)
+				mode.Long("mode")
+				mode.AvailableWhen(root.When.Equal(gate, "on"))
+			},
+			Run: func(context.Context, *config) error { return nil },
+		}
+		app := clitest.Compile(t, definition)
+
+		args := []string{"--gate", "boom", "--mode", "value"}
+		runRequest := cli.RunRequest{
+			Args: args,
+		}
+		if err := app.Run(t.Context(), runRequest); !errors.Is(err, cause) {
+			t.Fatalf("Run() error = %v, want condition dependency cause", err)
+		}
+		inspectionRequest := cli.InspectionRequest{
+			Args: args,
+		}
+		if _, err := app.Inspect(t.Context(), inspectionRequest); !errors.Is(err, cause) {
+			t.Fatalf("Inspect() error = %v, want condition dependency cause", err)
+		}
+	})
+
+	t.Run("conditional default", func(t *testing.T) {
+		t.Parallel()
+
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.Value(&root.Config.Gate, gateLanguage)
+				root.Flags.ValueFor(gate).Long("gate")
+				child := cli.Command[struct{}]{
+					Name: "child",
+				}
+				root.Subcommands.Command(child).DefaultWhen(root.When.Equal(gate, "on"))
+			},
+			Run: func(context.Context, *config) error { return nil },
+		}
+		app := clitest.Compile(t, definition)
+
+		args := []string{"--gate", "boom"}
+		runRequest := cli.RunRequest{
+			Args: args,
+		}
+		if err := app.Run(t.Context(), runRequest); !errors.Is(err, cause) {
+			t.Fatalf("Run() error = %v, want condition dependency cause", err)
+		}
+		inspectionRequest := cli.InspectionRequest{
+			Args: args,
+		}
+		if _, err := app.Inspect(t.Context(), inspectionRequest); !errors.Is(err, cause) {
+			t.Fatalf("Inspect() error = %v, want condition dependency cause", err)
+		}
+	})
+}
+
+func TestInspectionAmbiguousCommandDefaultsPreserveIndependentConditionFailure(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Selector string
+		Gate     string
+	}
+	cause := errors.New("default condition computation failure")
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Values.Default(selector, "a")
+			gate := root.Values.Derive(
+				&root.Config.Gate,
+				cli.Value.ComputedBy(func(context.Context, *config, cli.Dependencies) (string, error) {
+					return "", cause
+				}).From(selector),
+			)
+			first := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(first).DefaultWhen(root.When.Matches(selector, "a"))
+			second := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(second).DefaultWhen(root.When.Matches(selector, ".*"))
+			third := cli.Command[struct{}]{
+				Name: "third",
+			}
+			root.Subcommands.Command(third).DefaultWhen(root.When.Resolved(gate))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{}
+
+	proof := clitest.Inspect(t.Context(), app, request)
+	_, err := proof.Inspection()
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Inspect() error = %v, want condition computation cause", err)
+	}
+	proof.Require(t, clitest.FailsWith(
+		clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+		clitest.Diagnostic(cli.DiagnosticAmbiguousCommandDefault).Present(),
+		clitest.Diagnostic(cli.DiagnosticValueComputationFailure).Present(),
+	))
+}
+
+func TestInspectionCorrelatesProviderPolicyBySemanticIdentity(t *testing.T) {
+	t.Parallel()
+	type childConfig struct{ Gate string }
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				command := cli.Command[childConfig]{
+					Name: "remote",
+					Declare: func(remote *cli.CommandBuilder[childConfig]) {
+						gate := remote.Values.String(&remote.Config.Gate)
+						remote.Values.Default(gate, "ready")
+						remote.Rule.Require(gate)
+						remote.Rule.When(remote.When.Equal(gate, "never")).Require(gate)
+						remote.Advisory.Always(cli.Advisory{
+							Code:     "matched",
+							Severity: cli.NoticeSeverityInformation,
+							Message:  "matched",
+						})
+						remote.Advisory.When(remote.When.Equal(gate, "never"), cli.Advisory{
+							Code:     "not-matched",
+							Severity: cli.NoticeSeverityInformation,
+							Message:  "not matched",
+						})
+					},
+					Run: func(context.Context, *childConfig) error { return nil },
+				}
+				batch.Command(command)
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{
+		Args: []string{"remote"},
+	}
+	inspection, err := app.Inspect(t.Context(), request)
+	if err != nil {
+		t.Fatalf("Inspect() error = %v", err)
+	}
+	var remote cli.CommandInspection
+	found := false
+	for _, command := range inspection.Commands {
+		if len(command.Path) != 0 && command.Path[len(command.Path)-1] == "remote" {
+			remote = command
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("remote command inspection not found")
+	}
+	if len(remote.Rules) != 2 {
+		t.Fatalf("rules = %#v, want two", remote.Rules)
+	}
+	if remote.Rules[0].DeclarationIndex != remote.Rules[1].DeclarationIndex {
+		t.Fatalf("provider rule declaration indexes = %d/%d, want shared provider position", remote.Rules[0].DeclarationIndex, remote.Rules[1].DeclarationIndex)
+	}
+	if remote.Rules[0].ID == remote.Rules[1].ID || remote.Rules[0].ID == 0 || remote.Rules[1].ID == 0 {
+		t.Fatalf("rule IDs = %v/%v, want distinct nonzero semantic identity", remote.Rules[0].ID, remote.Rules[1].ID)
+	}
+	if remote.Rules[0].Outcome != cli.EvaluationOutcomeSatisfied || remote.Rules[1].Outcome != cli.EvaluationOutcomeSkipped {
+		t.Fatalf("rule outcomes = %v/%v, want satisfied/skipped", remote.Rules[0].Outcome, remote.Rules[1].Outcome)
+	}
+	if len(remote.Advisories) != 2 {
+		t.Fatalf("advisories = %#v, want two", remote.Advisories)
+	}
+	if remote.Advisories[0].DeclarationIndex != remote.Advisories[1].DeclarationIndex {
+		t.Fatalf("provider advisory declaration indexes = %d/%d, want shared provider position", remote.Advisories[0].DeclarationIndex, remote.Advisories[1].DeclarationIndex)
+	}
+	if remote.Advisories[0].Code != "matched" || remote.Advisories[1].Code != "not-matched" {
+		t.Fatalf("advisory codes = %q/%q, want matched/not-matched", remote.Advisories[0].Code, remote.Advisories[1].Code)
+	}
+	if remote.Advisories[0].Outcome != cli.AdvisoryOutcomeMatched || remote.Advisories[1].Outcome != cli.AdvisoryOutcomeNotMatched {
+		t.Fatalf("advisory outcomes = %v/%v, want matched/not-matched", remote.Advisories[0].Outcome, remote.Advisories[1].Outcome)
+	}
+}

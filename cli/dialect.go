@@ -269,7 +269,7 @@ const (
 
 func stageDialectDirective(session *declarationSession, profile grammarProfileCaseRef, directive dialectDirectiveDraft) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

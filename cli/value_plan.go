@@ -351,7 +351,7 @@ func flagValueCandidatePlan(ctx context.Context, operation *invocation, state *a
 		plan.sensitive = plan.sensitive || sensitive
 		return typedFixedPlan(plan, definition, value)
 	}
-	if occurrence.Attached == "" && len(occurrence.ValueIndices) == 0 {
+	if occurrence.OccurrenceForm == flagOccurrenceFormImplicit {
 		if value, ok, sensitive := spelling.ImplicitValue(); ok {
 			plan.sensitive = plan.sensitive || sensitive
 			return typedFixedPlan(plan, definition, value)
@@ -393,9 +393,15 @@ func flagValueCandidatePlan(ctx context.Context, operation *invocation, state *a
 		if !ok {
 			return valueCandidatePlan{}, false
 		}
-		copied := append([]string(nil), texts...)
-		plan.elementInputs = flagComponentInputs(state, occurrence, copied)
-		plan.sequence = func() ([]any, error) { return parseSequence(language, copied) }
+		inputs := flagComponentInputs(state, occurrence, texts)
+		delimiter, _ := flag.Delimiter()
+		inputs = splitComponentInputs(inputs, delimiter)
+		values := make([]string, len(inputs))
+		for index, input := range inputs {
+			values[index] = input.text
+		}
+		plan.elementInputs = inputs
+		plan.sequence = func() ([]any, error) { return parseSequence(language, values) }
 		return plan, true
 	case destinationKindKeyed:
 		language, ok := definition.KeyedLanguage()
@@ -403,6 +409,8 @@ func flagValueCandidatePlan(ctx context.Context, operation *invocation, state *a
 			return valueCandidatePlan{}, false
 		}
 		inputs := flagComponentInputs(state, occurrence, texts)
+		delimiter, _ := flag.Delimiter()
+		inputs = splitComponentInputs(inputs, delimiter)
 		entries, ok := keyedEntryPlans(language, inputs)
 		if !ok {
 			return valueCandidatePlan{}, false
@@ -610,10 +618,15 @@ func indicesOrigins(state *analysisState, indices []int) []InputOriginID {
 }
 
 func occurrenceValueTexts(args []string, occurrence flagOccurrence) []string {
-	if occurrence.Attached != "" {
-		return []string{occurrence.Attached}
+	attached, hasAttached := occurrence.attachedValue()
+	capacity := len(occurrence.ValueIndices)
+	if hasAttached {
+		capacity++
 	}
-	result := make([]string, 0, len(occurrence.ValueIndices))
+	result := make([]string, 0, capacity)
+	if hasAttached {
+		result = append(result, attached)
+	}
 	for _, index := range occurrence.ValueIndices {
 		if index >= 0 && index < len(args) {
 			result = append(result, args[index])
@@ -661,24 +674,63 @@ func flagCandidateInputSource(state *analysisState, occurrence flagOccurrence) I
 }
 
 func flagComponentInputs(state *analysisState, occurrence flagOccurrence, texts []string) []valueCandidateComponentInput {
-	if occurrence.Attached != "" {
-		origins := flagValueComponentOrigins(state, occurrence)
-		return []valueCandidateComponentInput{{
-			text:    occurrence.Attached,
+	result := make([]valueCandidateComponentInput, len(texts))
+	textIndex := 0
+	if _, ok := occurrence.attachedValue(); ok && len(texts) != 0 {
+		result[0] = valueCandidateComponentInput{
+			text:    texts[0],
 			present: true,
-			origins: origins,
-		}}
+		}
+		if origin, found := state.argumentOrigin(occurrence.TokenIndex); found {
+			result[0].origins = []InputOriginID{origin.ID()}
+		}
+		textIndex = 1
 	}
-	return componentInputs(texts, occurrence.ValueIndices, state)
+	for valueIndex, argumentIndex := range occurrence.ValueIndices {
+		componentIndex := textIndex + valueIndex
+		if componentIndex >= len(texts) {
+			break
+		}
+		result[componentIndex] = valueCandidateComponentInput{
+			text:    texts[componentIndex],
+			present: true,
+		}
+		if origin, found := state.argumentOrigin(argumentIndex); found {
+			result[componentIndex].origins = []InputOriginID{origin.ID()}
+		}
+	}
+	return result
 }
 
 func flagValueComponentOrigins(state *analysisState, occurrence flagOccurrence) []InputOriginID {
-	if occurrence.Attached != "" {
-		if origin, ok := state.argumentOrigin(occurrence.TokenIndex); ok {
-			return []InputOriginID{origin.ID()}
+	_, hasAttached := occurrence.attachedValue()
+	capacity := len(occurrence.ValueIndices)
+	if hasAttached {
+		capacity++
+	}
+	result := make([]InputOriginID, 0, capacity)
+	if hasAttached {
+		if origin, found := state.argumentOrigin(occurrence.TokenIndex); found {
+			result = append(result, origin.ID())
 		}
 	}
-	return indicesOrigins(state, occurrence.ValueIndices)
+	result = append(result, indicesOrigins(state, occurrence.ValueIndices)...)
+	return result
+}
+
+func splitComponentInputs(inputs []valueCandidateComponentInput, delimiter string) []valueCandidateComponentInput {
+	if delimiter == "" {
+		return inputs
+	}
+	var result []valueCandidateComponentInput
+	for _, input := range inputs {
+		for _, text := range splitContribution(input.text, delimiter) {
+			component := input
+			component.text = text
+			result = append(result, component)
+		}
+	}
+	return result
 }
 
 func keyedEntryPlans(language keyedValueLanguage, inputs []valueCandidateComponentInput) ([]keyedEntryPlan, bool) {

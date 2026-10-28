@@ -66,7 +66,7 @@ func (err *completionContextError) Error() string {
 
 func (err *completionContextError) Unwrap() error { return err.cause }
 
-func (operation *completionOperation) completeIncompleteResponseFile(ctx context.Context, prefix grammarPrefixResult, result Completion, visibility ReferenceVisibility) (Completion, bool, error) {
+func (operation *completionOperation) completeIncompleteResponseFile(ctx context.Context, prefix grammarPrefixResult, result Completion, visibility ReferenceVisibility, locale Locale) (Completion, bool, error) {
 	snapshot := operation
 	path, ok := incompleteResponseFileCompletionPath(snapshot.invocation.Args()[snapshot.input.analysisCursorArgument])
 	if !ok || snapshot.input.cursor.Byte <= 0 {
@@ -87,7 +87,7 @@ func (operation *completionOperation) completeIncompleteResponseFile(ctx context
 		return result, false, nil
 	}
 	referenceOptionsValue := ReferenceOptions{
-		Locale:     snapshot.invocation.input.locale,
+		Locale:     locale,
 		Visibility: visibility,
 		Order:      ReferenceOrderDeclaration,
 	}
@@ -100,55 +100,161 @@ func (operation *completionOperation) completeIncompleteResponseFile(ctx context
 	return completed, true, err
 }
 
-func (operation *completionOperation) completePendingFlagCompletion(ctx context.Context, prefix grammarPrefixResult, result Completion, shortcutAppendCount int, visibility ReferenceVisibility) (Completion, error) {
+// reconcileCompletionFailures owns Completion's single invocation-supply failure branch and joins it with independent phase failures. A sticky invocation supply failure takes precedence over the same failure returned directly by final supply settlement.
+func reconcileCompletionFailures(invocation *invocation, directSupplyFailure error, failures ...error) error {
+	present := make([]error, 0, len(failures)+1)
+	if currentSupplyFailure := completionSupplyFailure(invocation); currentSupplyFailure != nil {
+		present = append(present, currentSupplyFailure)
+	} else if directSupplyFailure != nil {
+		present = append(present, directSupplyFailure)
+	}
+	for _, failure := range failures {
+		if failure != nil {
+			present = append(present, failure)
+		}
+	}
+	return joinOrdered(present...)
+}
+
+func completionProviderBlockedDependencyFailure(ctx context.Context, invocation *invocation, model *effectiveModel, grammar grammarResult, namespaces map[CommandID]providerNamespaceOutcome) error {
+	blocked := providerBlockedDependencies(namespaces)
+	if len(blocked) == 0 {
+		return nil
+	}
+	values := analyzeValues(ctx, invocation, grammar)
+	return completionBlockedDependencyFailure(invocation, model, values, blocked)
+}
+
+func completionSupplyFailure(invocation *invocation) error {
+	code, err := invocation.supplyFailure()
+	if err == nil {
+		return nil
+	}
+	return operationDiagnosticFailure(
+		invocation,
+		code,
+		"completion invocation value supply failed",
+		err,
+	)
+}
+
+func completionGrammarFailure(invocation *invocation, grammar grammarResult) error {
+	if len(grammar.Issues) == 0 {
+		return nil
+	}
+	diagnostics, projectionTruncated := grammarDiagnostics(invocation, grammar, nil)
+	truncated := grammar.Truncated || projectionTruncated
+	return grammarDiagnosticFailure(invocation, grammar, diagnostics, truncated)
+}
+
+func completionMaterializationFailures(ctx context.Context, invocation *invocation, grammar grammarResult) []error {
+	model := invocation.analysis.effectiveModel
+	namespaces := invocation.providerNamespaces()
+	providerDiagnostics, providerCause := providerMaterializationDiagnostics(namespaces)
+	var failures []error
+	if len(providerDiagnostics) != 0 {
+		providerErr := providerDiagnosticFailure(invocation, namespaces, providerCause)
+		failures = append(failures, providerErr)
+	}
+	if blockedErr := completionProviderBlockedDependencyFailure(ctx, invocation, model, grammar, namespaces); blockedErr != nil {
+		failures = append(failures, blockedErr)
+	}
+	return failures
+}
+
+func (operation *completionOperation) completePendingFlagCompletion(ctx context.Context, prefix grammarPrefixResult, result Completion, shortcutAppendCount int, visibility ReferenceVisibility, locale Locale) (Completion, error) {
 	snapshot := operation
 	invocation := operation.invocation
+	effectiveModel := snapshot.invocation.analysis.effectiveModel
 	pendingPrefix := prefix
+	var establishedFailures []error
+	if shortcutAppendCount == 0 {
+		establishedFailures = append(
+			establishedFailures,
+			completionMaterializationFailures(ctx, invocation, pendingPrefix.Grammar)...,
+		)
+	}
+	//nolint:nestif // Pending shortcut settlement stays inline so viability, projection, and failure conservation remain in operation order.
 	if shortcutAppendCount != 0 {
 		var viable bool
 		pendingPrefix, viable = analyzeShortcutPendingFlagCompletion(ctx, snapshot, prefix, invocation)
-		if !viable {
-			return result, nil
-		}
 		providerNamespaces := invocation.providerNamespaces()
 		providerDiagnostics, _ := providerMaterializationDiagnostics(providerNamespaces)
+		establishedFailures = append(
+			establishedFailures,
+			completionMaterializationFailures(ctx, invocation, pendingPrefix.Grammar)...,
+		)
 		result.Selection = projectGrammarSelection(pendingPrefix.Grammar.Selection)
 		result.Diagnostics = append([]Diagnostic(nil), providerDiagnostics...)
-		if len(providerDiagnostics) != 0 || len(pendingPrefix.Grammar.IncompleteNamespaces) != 0 {
+		if len(providerDiagnostics) != 0 ||
+			len(pendingPrefix.Grammar.IncompleteNamespaces) != 0 ||
+			len(establishedFailures) != 0 {
 			result.Partial = true
 		}
+		if !viable {
+			if grammarErr := completionGrammarFailure(invocation, pendingPrefix.Grammar); grammarErr != nil {
+				establishedFailures = append(establishedFailures, grammarErr)
+			}
+			if _, supplyErr := invocation.supplyFailure(); supplyErr != nil || len(establishedFailures) != 0 {
+				result.Partial = true
+			}
+			return result, reconcileCompletionFailures(invocation, nil, establishedFailures...)
+		}
 	}
-	effectiveModel := snapshot.invocation.analysis.effectiveModel
 	referenceOptionsValue := ReferenceOptions{
-		Locale:     snapshot.invocation.input.locale,
+		Locale:     locale,
 		Visibility: visibility,
 		Order:      ReferenceOrderDeclaration,
 	}
 	reference, err := projectOperationReference(snapshot.invocation, referenceOptionsValue)
 	if err != nil {
-		return result, completionRequestFailure(snapshot.invocation, err)
+		requestErr := completionRequestFailure(snapshot.invocation, err)
+		establishedFailures = append(establishedFailures, requestErr)
+		return result, reconcileCompletionFailures(invocation, nil, establishedFailures...)
 	}
 	result.Locale = reference.Locale
 	if structuralPresentationNeedsValues(effectiveModel, pendingPrefix.Grammar) {
 		if code, supplyErr := invocation.finalizeSupplies(ctx, pendingPrefix.Grammar.Selection); supplyErr != nil {
 			result.Partial = true
-			return result, operationDiagnosticFailure(
-				snapshot.invocation, code, "completion invocation value supply failed", supplyErr,
+			failure := operationDiagnosticFailure(
+				snapshot.invocation,
+				code,
+				"completion invocation value supply failed",
+				supplyErr,
 			)
+			return result, reconcileCompletionFailures(invocation, failure, establishedFailures...)
 		}
 	}
-	if !applyStructuralConditionsReference(ctx, &reference, effectiveModel, pendingPrefix.Grammar, invocation) {
-		if code, supplyErr := invocation.supplyFailure(); supplyErr != nil {
+	conditionsComplete, conditionErr := applyStructuralConditionsReference(
+		ctx,
+		&reference,
+		effectiveModel,
+		pendingPrefix.Grammar,
+		invocation,
+	)
+	if !conditionsComplete {
+		if _, supplyErr := invocation.supplyFailure(); supplyErr != nil {
 			result.Partial = true
-			return result, operationDiagnosticFailure(
-				snapshot.invocation, code, "completion invocation value supply failed", supplyErr,
-			)
+			return result, reconcileCompletionFailures(invocation, nil, establishedFailures...)
 		}
 		result.Partial = true
-		return result, nil
+		if conditionErr != nil {
+			establishedFailures = append(establishedFailures, conditionErr)
+		}
+		return result, reconcileCompletionFailures(invocation, nil, establishedFailures...)
 	}
 	snapshot.invocation.EnableShortcutDefaults()
-	return operation.completePendingFlagValue(ctx, effectiveModel, reference, pendingPrefix, result)
+	if grammarErr := completionGrammarFailure(invocation, pendingPrefix.Grammar); grammarErr != nil {
+		establishedFailures = append(establishedFailures, grammarErr)
+	}
+	if _, supplyErr := invocation.supplyFailure(); supplyErr != nil || len(establishedFailures) != 0 {
+		result.Partial = true
+	}
+	completed, completionErr := operation.completePendingFlagValue(ctx, effectiveModel, reference, pendingPrefix, result)
+	if completionErr != nil {
+		establishedFailures = append(establishedFailures, completionErr)
+	}
+	return completed, reconcileCompletionFailures(invocation, nil, establishedFailures...)
 }
 
 func completeApplicationWithSignals(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request CompletionRequest) (Completion, error) {
@@ -167,6 +273,7 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		}
 	}()
 	snapshot := operation
+	valueLanguages := (*invocation).materializeGrammarValueLanguageAt
 	visibility := ReferenceVisibilityPublic
 	if snapshot.input.visibility == CompletionVisibilityAllInvocable {
 		visibility = ReferenceVisibilityAll
@@ -180,100 +287,104 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		if failedArgument, ok := responseExpansionFailureArgument(err); ok {
 			failure := responseFileDiagnosticFailure(snapshot.invocation, err)
 			prefix, captured := responseExpansionFailurePrefix(err)
-			return completionPartialResultBeforeResponseFileFailure(
-				ctx,
-				snapshot,
-				visibility,
-				invocation.namespaceFor(ctx),
-				invocation.conditionFor(ctx),
-				invocation.defaultCommandFor(ctx),
-				failedArgument,
-				prefix,
-				captured,
-			), failure
+			demands := standardGrammarDemands
+			return completionPartialResultBeforeResponseFileFailure(ctx, snapshot, visibility, demands, failedArgument, prefix, captured), failure
 		}
 		return Completion{}, err
 	}
 	if code, err := invocation.supplyFailure(); err != nil {
 		return Completion{}, operationDiagnosticFailure(snapshot.invocation, code, "invocation value supply failed", err)
 	}
-	prefix := analyzeGrammarPrefix(
-		ctx,
-		snapshot.invocation,
-		snapshot.input.analysisCursorArgument,
-		invocation.namespaceFor(ctx),
-		invocation.conditionFor(ctx),
-		invocation.defaultCommandFor(ctx),
-	)
+	demands := standardGrammarDemands
+	prefix := analyzeGrammarPrefix(ctx, snapshot.invocation, snapshot.input.analysisCursorArgument, demands)
 	if code, err := invocation.supplyFailure(); err != nil {
 		return Completion{}, operationDiagnosticFailure(snapshot.invocation, code, "invocation value supply failed", err)
 	}
 	effectiveModel := snapshot.invocation.analysis.effectiveModel
-	locale, err := completionResultLocale(effectiveModel, snapshot.invocation.input.locale)
-	if err != nil {
-		return Completion{}, completionRequestFailure(snapshot.invocation, err)
-	}
-	snapshot.invocation.FinalizeFrameworkPresentationLocale(string(locale))
-	var reference Reference
-	projectCurrentReference := func() error {
-		var projectErr error
-		referenceOptionsValue := ReferenceOptions{
-			Locale:     snapshot.invocation.input.locale,
-			Visibility: visibility,
-			Order:      ReferenceOrderDeclaration,
-		}
-		reference, projectErr = projectOperationReference(snapshot.invocation, referenceOptionsValue)
-		return projectErr
-	}
-	providerNamespaces := invocation.providerNamespaces()
-	providerDiagnostics, _ := providerMaterializationDiagnostics(providerNamespaces)
-	var providerCause error
 	result := Completion{
-		Locale:    locale,
 		Selection: projectGrammarSelection(prefix.Grammar.Selection),
 		Replace: CompletionSpan{
 			Argument: snapshot.input.cursor.Argument,
 			Start:    0,
 			End:      len(snapshot.invocation.Args()[snapshot.input.analysisCursorArgument]),
 		},
-		Sources:     projectOperationSources(snapshot.invocation),
-		Origins:     projectOperationOrigins(snapshot.invocation),
-		Diagnostics: append([]Diagnostic(nil), providerDiagnostics...),
+		Sources: projectOperationSources(snapshot.invocation),
+		Origins: projectOperationOrigins(snapshot.invocation),
 	}
-	if len(providerDiagnostics) != 0 || len(prefix.Grammar.IncompleteNamespaces) != 0 {
+	initialMaterializationFailures := completionMaterializationFailures(ctx, invocation, prefix.Grammar)
+	providerNamespaces := invocation.providerNamespaces()
+	providerDiagnostics, _ := providerMaterializationDiagnostics(providerNamespaces)
+	result.Diagnostics = append([]Diagnostic(nil), providerDiagnostics...)
+	if len(providerDiagnostics) != 0 || len(prefix.Grammar.IncompleteNamespaces) != 0 || len(initialMaterializationFailures) != 0 {
 		result.Partial = true
 	}
+	selector, err := settleInvocationLocaleSelector(ctx, invocation, prefix.Grammar)
+	if err != nil {
+		result.Partial = true
+		failures := appendError(nil, err)
+		failures = appendErrors(failures, initialMaterializationFailures)
+		return result, reconcileCompletionFailures(invocation, nil, failures...)
+	}
+	locale, err := completionResultLocale(effectiveModel, snapshot.invocation.input.locale, selector)
+	if err != nil {
+		result.Partial = true
+		requestErr := completionRequestFailure(snapshot.invocation, err)
+		failures := appendError(nil, requestErr)
+		failures = appendErrors(failures, initialMaterializationFailures)
+		return result, reconcileCompletionFailures(invocation, nil, failures...)
+	}
+	result.Locale = locale
+	snapshot.invocation.FinalizeFrameworkPresentationLocale(string(locale))
+	var reference Reference
+	projectCurrentReference := func() error {
+		var projectErr error
+		referenceOptionsValue := ReferenceOptions{
+			Locale:     locale,
+			Visibility: visibility,
+			Order:      ReferenceOrderDeclaration,
+		}
+		reference, projectErr = projectOperationReference(snapshot.invocation, referenceOptionsValue)
+		return projectErr
+	}
+	var providerCause error
 	if err := ctx.Err(); err != nil {
 		result.Partial = true
 		failure := &completionContextError{
 			operation: "begin completion",
 			cause:     err,
 		}
-		return result, failure
+		failures := appendError(nil, failure)
+		failures = appendErrors(failures, initialMaterializationFailures)
+		return result, reconcileCompletionFailures(invocation, nil, failures...)
 	}
 	if len(prefix.Grammar.Issues) != 0 {
 		diagnostics, projectionTruncated := grammarDiagnostics(snapshot.invocation, prefix.Grammar, nil)
 		result.Diagnostics = append(result.Diagnostics, diagnostics...)
 		result.DiagnosticsTruncated = prefix.Grammar.Truncated || projectionTruncated
 		result.Partial = true
-		return result, grammarDiagnosticFailure(
+		grammarErr := grammarDiagnosticFailure(
 			snapshot.invocation,
 			prefix.Grammar,
 			diagnostics,
 			result.DiagnosticsTruncated,
 		)
+		failures := appendError(nil, grammarErr)
+		failures = appendErrors(failures, initialMaterializationFailures)
+		return result, reconcileCompletionFailures(invocation, nil, failures...)
 	}
 	if prefix.TerminalAction() {
-		return result, nil
+		return result, reconcileCompletionFailures(invocation, nil, initialMaterializationFailures...)
 	}
 	if responseResult, handled, responseErr := completionOp.completeIncompleteResponseFile(
-		ctx, prefix, result, visibility,
+		ctx, prefix, result, visibility, locale,
 	); handled {
-		return responseResult, responseErr
+		failures := appendError(nil, responseErr)
+		failures = appendErrors(failures, initialMaterializationFailures)
+		return responseResult, reconcileCompletionFailures(invocation, nil, failures...)
 	}
 	if prefix.CommandPathOpen() &&
 		completionCursorCanNameCommand(snapshot.invocation.Args()[snapshot.input.analysisCursorArgument]) {
-		invocation.namespace(ctx, grammarNamespaceDemand{
+		invocation.materializeGrammarNamespace(ctx, grammarNamespaceDemand{
 			Command: prefix.Current,
 			Grammar: prefix.Grammar,
 		})
@@ -285,7 +396,7 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		}
 	}
 	if prefix.PendingFlagValue != nil {
-		return completionOp.completePendingFlagCompletion(ctx, prefix, result, shortcutAppendCount, visibility)
+		return completionOp.completePendingFlagCompletion(ctx, prefix, result, shortcutAppendCount, visibility, locale)
 	}
 
 	// Preserve the pre-cursor explicit syntax window while independently
@@ -300,9 +411,7 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		prefix,
 		snapshot.input.analysisCursorArgument,
 		snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
-		invocation.namespaceFor(ctx),
-		invocation.conditionFor(ctx),
-		invocation.defaultCommandFor(ctx),
+		demands,
 	)
 	if !defaultAnalysis.Settled {
 		result.Partial = true
@@ -312,36 +421,34 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 			syntaxPrefixes = append(syntaxPrefixes, completionPrefix)
 		}
 	}
+	var lateFailures []error
+	if grammarErr := completionGrammarFailure(snapshot.invocation, defaultAnalysis.Prefix.Grammar); grammarErr != nil {
+		lateFailures = append(lateFailures, grammarErr)
+	}
+	if _, supplyErr := invocation.supplyFailure(); supplyErr != nil || len(lateFailures) != 0 {
+		result.Partial = true
+	}
 
+	argumentPrefix := completionPrefix
 	var shortcutTail *grammarPrefixResult
 	shortcutTailApplied := false
 	//nolint:nestif // Shortcut-tail settlement stays inline so cursor ownership and partiality remain in orchestration order.
 	if shortcutAppendCount != 0 && defaultAnalysis.Settled {
-		tailPrefix := analyzeGrammarCompletionTail(
-			ctx,
-			snapshot.invocation,
-			snapshot.input.analysisCursorArgument,
-			invocation.namespaceFor(ctx),
-			invocation.conditionFor(ctx),
-			invocation.defaultCommandFor(ctx),
-		)
-		if code, supplyErr := invocation.supplyFailure(); supplyErr != nil {
+		tailPrefix := analyzeGrammarCompletionTail(ctx, snapshot.invocation, snapshot.input.analysisCursorArgument, demands)
+		if _, supplyErr := invocation.supplyFailure(); supplyErr != nil {
 			result.Partial = true
-			return result, operationDiagnosticFailure(
-				snapshot.invocation,
-				code,
-				"completion invocation value supply failed",
-				supplyErr,
-			)
+			return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 		}
 
 		if len(tailPrefix.Grammar.Issues) != 0 || tailPrefix.HelpPath() || tailPrefix.TerminalAction() {
 			if !completionCursorMaySelectCommand(prefix, snapshot.invocation.Args()[snapshot.input.analysisCursorArgument]) {
-				// A fixed suffix can be invalid only because the intentionally skipped
-				// cursor is itself the earlier command-selection position. In that case
-				// candidate-local canonical analysis below decides which insertions make
-				// the unchanged suffix legal; the unresolved cursor is not partiality.
+				// The cursor cannot change command selection, so an invalid complete
+				// shortcut suffix is definitive input failure rather than speculative
+				// completion state.
 				result.Partial = true
+				if tailErr := completionGrammarFailure(snapshot.invocation, tailPrefix.Grammar); tailErr != nil {
+					lateFailures = append(lateFailures, tailErr)
+				}
 			}
 		} else {
 			shortcutTail = &tailPrefix
@@ -372,9 +479,19 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 	if shortcutTail != nil {
 		effectiveGrammar = shortcutTail.Grammar
 	}
+	providerBlockedErr := completionProviderBlockedDependencyFailure(
+		ctx, invocation, effectiveModel, effectiveGrammar, providerNamespaces,
+	)
+	if len(providerDiagnostics) != 0 {
+		providerErr := providerDiagnosticFailure(snapshot.invocation, providerNamespaces, providerCause)
+		lateFailures = append(lateFailures, providerErr)
+	}
+	if providerBlockedErr != nil {
+		lateFailures = append(lateFailures, providerBlockedErr)
+	}
 	result.Selection = projectGrammarSelection(effectiveGrammar.Selection)
 	result.Diagnostics = append([]Diagnostic(nil), providerDiagnostics...)
-	if len(providerDiagnostics) != 0 || len(effectiveGrammar.IncompleteNamespaces) != 0 {
+	if len(providerDiagnostics) != 0 || len(effectiveGrammar.IncompleteNamespaces) != 0 || providerBlockedErr != nil {
 		result.Partial = true
 	}
 
@@ -394,35 +511,47 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		if !defaultAnalysis.StructuralOwner {
 			switch {
 			case shortcutTailApplied:
-				argumentAnalysis = analyzeArgumentCompletionAt(
+				argumentAnalysis = analyzeArgumentCompletionWithFixedTail(
+					ctx,
 					snapshot.invocation,
-					fastPrefix,
+					argumentPrefix,
+					*shortcutTail,
 					snapshot.input.analysisCursorArgument,
 					snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
-					invocation.conditionFor(ctx),
+					demands.condition,
+					valueLanguages,
 				)
 			case shortcutTail == nil || shortcutTail.Current == fastPrefix.Current:
-				argumentAnalysis = analyzeArgumentCompletion(
-					snapshot.invocation,
-					fastPrefix,
-					snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
-					invocation.conditionFor(ctx),
-				)
+				if snapshot.input.analysisCursorArgument+1 < len(snapshot.invocation.Args()) {
+					argumentAnalysis = analyzeArgumentCompletionWithTrailingInput(
+						ctx,
+						snapshot.invocation,
+						fastPrefix,
+						snapshot.input.analysisCursorArgument,
+						snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
+						demands,
+						valueLanguages,
+					)
+				} else {
+					argumentAnalysis = analyzeArgumentCompletion(
+						ctx,
+						snapshot.invocation,
+						fastPrefix,
+						snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
+						demands.condition,
+						valueLanguages,
+					)
+				}
 			}
 			fastPrefix.Grammar = argumentAnalysis.Grammar
 		}
-		if argumentAnalysis.Settled && !argumentAnalysis.Ambiguous && len(argumentAnalysis.Targets) == 0 {
-			if code, supplyErr := invocation.supplyFailure(); supplyErr != nil {
+		if argumentAnalysis.Settled && !argumentAnalysis.Ambiguous && len(argumentAnalysis.Targets) == 0 && argumentAnalysis.Failure.Kind == grammarIssueNone {
+			if _, supplyErr := invocation.supplyFailure(); supplyErr != nil {
 				result.Partial = true
-				return result, operationDiagnosticFailure(
-					snapshot.invocation,
-					code,
-					"completion invocation value supply failed",
-					supplyErr,
-				)
+				return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 			}
 			snapshot.invocation.EnableShortcutDefaults()
-			projector, projectErr := prepareCompletionStaticProjector(snapshot.invocation, visibility, snapshot.invocation.input.locale)
+			projector, projectErr := prepareCompletionStaticProjector(snapshot.invocation, visibility, locale)
 			if projectErr == nil {
 				var staticErr error
 				result, staticErr = completionOp.appendStaticCompletionSyntax(
@@ -437,63 +566,84 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 					result.Partial = true
 				}
 				finalizeCompletionItems(&result, snapshot.input)
-				var completionErr error
-				if len(providerDiagnostics) != 0 {
-					completionErr = providerDiagnosticFailure(snapshot.invocation, providerNamespaces, providerCause)
+				if staticErr != nil {
+					lateFailures = append(lateFailures, staticErr)
 				}
-				return result, errors.Join(completionErr, staticErr)
+				return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 			}
 		}
 	}
 
 	if err := projectCurrentReference(); err != nil {
-		return result, completionRequestFailure(snapshot.invocation, err)
+		requestErr := completionRequestFailure(snapshot.invocation, err)
+		lateFailures = append(lateFailures, requestErr)
+		return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 	}
 	result.Locale = reference.Locale
 	if structuralPresentationNeedsValues(effectiveModel, effectiveGrammar) {
 		if code, supplyErr := invocation.finalizeSupplies(ctx, effectiveGrammar.Selection); supplyErr != nil {
 			result.Partial = true
-			return result, operationDiagnosticFailure(
+			failure := operationDiagnosticFailure(
 				snapshot.invocation,
 				code,
 				"completion invocation value supply failed",
 				supplyErr,
 			)
+			return result, reconcileCompletionFailures(invocation, failure, lateFailures...)
 		}
 	}
-	if !applyStructuralConditionsReference(ctx, &reference, effectiveModel, effectiveGrammar, invocation) {
-		if code, supplyErr := invocation.supplyFailure(); supplyErr != nil {
+	conditionsComplete, conditionErr := applyStructuralConditionsReference(
+		ctx, &reference, effectiveModel, effectiveGrammar, invocation,
+	)
+	if !conditionsComplete {
+		if _, supplyErr := invocation.supplyFailure(); supplyErr != nil {
 			result.Partial = true
-			return result, operationDiagnosticFailure(
-				snapshot.invocation,
-				code,
-				"completion invocation value supply failed",
-				supplyErr,
-			)
+			return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 		}
 		result.Partial = true
+		if conditionErr != nil {
+			lateFailures = append(lateFailures, conditionErr)
+			return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
+		}
 	}
 
 	argumentAnalysis := argumentCompletionAnalysis{
 		Grammar: effectiveGrammar,
 		Settled: true,
 	}
-	if defaultAnalysis.Settled && !defaultAnalysis.StructuralOwner {
+	if defaultAnalysis.Settled && !defaultAnalysis.StructuralOwner { //nolint:nestif // Completion keeps shortcut-tail, earlier-cursor replay, and ordinary cursor branches under one ownership gate.
 		if shortcutTailApplied {
-			argumentAnalysis = analyzeArgumentCompletionAt(
+			argumentAnalysis = analyzeArgumentCompletionWithFixedTail(
+				ctx,
 				snapshot.invocation,
-				completionPrefix,
+				argumentPrefix,
+				*shortcutTail,
 				snapshot.input.analysisCursorArgument,
 				snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
-				invocation.conditionFor(ctx),
+				demands.condition,
+				valueLanguages,
 			)
 		} else if shortcutTail == nil || shortcutTail.Current == completionPrefix.Current {
-			argumentAnalysis = analyzeArgumentCompletion(
-				snapshot.invocation,
-				completionPrefix,
-				snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
-				invocation.conditionFor(ctx),
-			)
+			if snapshot.input.analysisCursorArgument+1 < len(snapshot.invocation.Args()) {
+				argumentAnalysis = analyzeArgumentCompletionWithTrailingInput(
+					ctx,
+					snapshot.invocation,
+					completionPrefix,
+					snapshot.input.analysisCursorArgument,
+					snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
+					demands,
+					valueLanguages,
+				)
+			} else {
+				argumentAnalysis = analyzeArgumentCompletion(
+					ctx,
+					snapshot.invocation,
+					completionPrefix,
+					snapshot.invocation.Args()[snapshot.input.analysisCursorArgument],
+					demands.condition,
+					valueLanguages,
+				)
+			}
 		}
 		completionPrefix.Grammar = argumentAnalysis.Grammar
 		if !argumentAnalysis.Settled {
@@ -501,6 +651,23 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 		}
 	}
 	snapshot.invocation.EnableShortcutDefaults()
+
+	var argumentFailureErr error
+	if argumentAnalysis.Failure.Kind != grammarIssueNone {
+		failureGrammar := grammarDemandSnapshot(argumentAnalysis.Grammar)
+		failureGrammar.Issues = []grammarIssue{argumentAnalysis.Failure}
+		diagnostics, projectionTruncated := grammarDiagnostics(snapshot.invocation, failureGrammar, nil)
+		result.Diagnostics = append(result.Diagnostics, diagnostics...)
+		failureTruncated := failureGrammar.Truncated || projectionTruncated
+		result.DiagnosticsTruncated = result.DiagnosticsTruncated || failureTruncated
+		result.Partial = true
+		argumentFailureErr = grammarDiagnosticFailure(
+			snapshot.invocation,
+			failureGrammar,
+			diagnostics,
+			failureTruncated,
+		)
+	}
 
 	transferExclusive := len(argumentAnalysis.Targets) == 1 &&
 		(argumentAnalysis.Targets[0].Kind == ArgumentTermRemainder || argumentAnalysis.Targets[0].Kind == ArgumentTermPassThrough)
@@ -535,23 +702,21 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 	}
 
 	finalizeCompletionItems(&result, snapshot.input)
-	var completionErr error
-	if len(providerDiagnostics) != 0 {
-		completionErr = providerDiagnosticFailure(snapshot.invocation, providerNamespaces, providerCause)
+	if staticErr != nil {
+		lateFailures = append(lateFailures, staticErr)
 	}
-	return result, errors.Join(completionErr, staticErr, argumentErr)
+	if argumentFailureErr != nil {
+		lateFailures = append(lateFailures, argumentFailureErr)
+	}
+	if argumentErr != nil {
+		lateFailures = append(lateFailures, argumentErr)
+	}
+	return result, reconcileCompletionFailures(invocation, nil, lateFailures...)
 }
 
-func completionPartialResultBeforeResponseFileFailure(ctx context.Context, snapshot *completionOperation, visibility ReferenceVisibility, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, failedArgument int, prefix grammarPrefixResult, captured bool) Completion {
+func completionPartialResultBeforeResponseFileFailure(ctx context.Context, snapshot *completionOperation, visibility ReferenceVisibility, demands grammarDemands, failedArgument int, prefix grammarPrefixResult, captured bool) Completion {
 	if !captured {
-		prefix = analyzeGrammarPrefix(
-			ctx,
-			snapshot.invocation,
-			failedArgument,
-			materialize,
-			condition,
-			defaults,
-		)
+		prefix = analyzeGrammarPrefix(ctx, snapshot.invocation, failedArgument, demands)
 	}
 	replace := CompletionSpan{
 		Argument: snapshot.input.cursor.Argument,
@@ -726,7 +891,7 @@ func (operation *completionOperation) completePendingFlagValue(ctx context.Conte
 		}
 	}
 
-	effectiveModel, domainReference, domainOutcomes, domainErr := snapshot.settleCompletionTargetDomains(ctx, prefix.Grammar, pending.Destination)
+	effectiveModel, domainReference, domainOutcomes, domainErr := snapshot.settleCompletionTargetDomains(ctx, prefix.Grammar, pending.Destination, reference.Locale)
 	if domainErr != nil {
 		diagnostics, _ := dynamicDomainMaterializationDiagnostics(domainOutcomes)
 		result.Diagnostics = append(result.Diagnostics, diagnostics...)
@@ -862,17 +1027,15 @@ func completionPendingValueNeedsInvocationSupplies(model *effectiveModel, destin
 }
 
 func pendingFlagValueTokens(args []string, pending *flagOccurrence) []string {
-	if pending == nil || len(pending.ValueIndices) == 0 {
+	if pending == nil {
 		return nil
 	}
-	result := make([]string, 0, len(pending.ValueIndices))
 	for _, index := range pending.ValueIndices {
 		if index < 0 || index >= len(args) {
 			panic("cli: pending flag value index out of range")
 		}
-		result = append(result, args[index])
 	}
-	return result
+	return occurrenceValueTexts(args, *pending)
 }
 
 func completionNativeSupported(capabilities CompletionNativeCapabilities, kind CompletionNativeKind) bool {
@@ -1103,12 +1266,11 @@ func (operation *completionOperation) appendStaticCompletionSyntax(ctx context.C
 		}
 		appendCandidates(prefix, CompletionTargetFlag, flagOrder, projector.flagItem)
 	}
-	return result, errors.Join(candidateErrors...)
+	return result, joinOrdered(candidateErrors...)
 }
 
 func (operation *completionOperation) completionSyntaxCandidatePreservesFixedTail(ctx context.Context, candidate string, fixedTailCount int, candidateSensitiveResponseFiles bool, responseFileLoads *completionResponseFileLoadCache) (bool, error) {
 	snapshot := operation
-	invocation := operation.invocation
 	if candidate == "" || snapshot.input.analysisCursorArgument < 0 ||
 		snapshot.input.analysisCursorArgument >= len(snapshot.invocation.Args()) {
 		return false, nil
@@ -1127,18 +1289,16 @@ func (operation *completionOperation) completionSyntaxCandidatePreservesFixedTai
 			return false, err
 		}
 	}
-	var condition grammarConditionDemandFunc
-	var defaults grammarDefaultDemandFunc
-	if invocation != nil {
-		condition = invocation.conditionFor(ctx)
-		defaults = invocation.defaultCommandFor(ctx)
+	var demands grammarDemands
+	if operation.invocation != nil {
+		demands = standardGrammarDemands
 	}
 	model := snapshot.invocation.analysis.effectiveModel
 	var materializedNamespaces map[CommandID]providerNamespaceOutcome
-	if invocation != nil {
-		materializedNamespaces = invocation.providerNamespaces()
+	if operation.invocation != nil {
+		materializedNamespaces = operation.invocation.providerNamespaces()
 	}
-	namespace := func(demand grammarNamespaceDemand) grammarNamespaceMaterialization {
+	namespace := func(_ *invocation, _ context.Context, _ *analysisState, demand grammarNamespaceDemand) grammarNamespaceMaterialization {
 		providers := effectiveProviderRecords(
 			providerRecordsForOwner(model, demand.Command),
 			demand.Command,
@@ -1156,15 +1316,8 @@ func (operation *completionOperation) completionSyntaxCandidatePreservesFixedTai
 		}
 		return materialization
 	}
-	analysis := analyzeGrammarArguments(
-		ctx,
-		snapshot.invocation,
-		args,
-		namespace,
-		condition,
-		defaults,
-		nil,
-	)
+	demands.namespace = namespace
+	analysis := analyzeGrammarArguments(ctx, snapshot.invocation, args, demands, nil)
 	if len(analysis.Issues) == 0 {
 		return true, nil
 	}
@@ -1173,7 +1326,8 @@ func (operation *completionOperation) completionSyntaxCandidatePreservesFixedTai
 		// present complete token after it disproves this candidate. A requirement
 		// reported at the end boundary can still be satisfied by later residual
 		// input inserted before the immutable fixed suffix.
-		if issue.TokenIndex < snapshot.input.analysisCursorArgument || issue.TokenIndex >= len(args) {
+		tokenIndex, present := issue.TokenIndex.value()
+		if !present || tokenIndex < snapshot.input.analysisCursorArgument || tokenIndex >= len(args) {
 			continue
 		}
 		return false, nil
@@ -1183,33 +1337,23 @@ func (operation *completionOperation) completionSyntaxCandidatePreservesFixedTai
 
 func (operation *completionOperation) expandCompletionShortcutCandidateTail(ctx context.Context, args []string, fixedTailCount int, responseFileLoads *completionResponseFileLoadCache) ([]string, error) {
 	snapshot := operation
-	invocation := operation.invocation
 	if fixedTailCount <= 0 || fixedTailCount > len(args) || operation.invocation.analysis.responses == nil || responseFileLoads == nil {
 		return args, nil
 	}
 	tailStart := len(args) - fixedTailCount
-	var condition grammarConditionDemandFunc
-	var defaults grammarDefaultDemandFunc
-	if invocation != nil {
-		condition = invocation.conditionFor(ctx)
-		defaults = invocation.defaultCommandFor(ctx)
+	var demands grammarDemands
+	if operation.invocation != nil {
+		demands = standardGrammarDemands
+		demands.namespace = nil
 	}
-	grammarCursor := prepareGrammarArgumentsPrefixCursor(
-		ctx,
-		snapshot.invocation,
-		args[:tailStart],
-		-1,
-		nil,
-		condition,
-		defaults,
-	)
+	grammarCursor := prepareGrammarArgumentsPrefixCursor(ctx, snapshot.invocation, args[:tailStart], grammarTokenIndex{}, demands)
 	for index := tailStart; index < len(args); {
 		if !grammarCursor.Ready() {
 			return args, nil
 		}
 		dialect, ok := grammarCursor.Dialect()
 		if !ok || !dialect.ResponseFiles() {
-			grammarCursor.Append(ctx, args[index])
+			grammarCursor.Append(args[index])
 			index++
 			continue
 		}
@@ -1218,11 +1362,11 @@ func (operation *completionOperation) expandCompletionShortcutCandidateTail(ctx 
 			if literal != args[index] {
 				args[index] = literal
 			}
-			grammarCursor.Append(ctx, literal)
+			grammarCursor.Append(literal)
 			index++
 			continue
 		}
-		recognition := grammarResponseStreamRecognition(ctx, grammarCursor)
+		recognition := grammarResponseStreamRecognition(grammarCursor)
 		expansion, err := operation.invocation.analysis.responses.StageWithStreamRecognition(
 			ctx,
 			responseFileLoads.load(snapshot.invocation.input.responseFiles),

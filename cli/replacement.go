@@ -300,7 +300,7 @@ func replaceDeclaration(source, target authoringReplacementCarrier) {
 
 func stageDeclarationReplacement(session *declarationSession, replacement replacementDraft) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

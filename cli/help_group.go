@@ -18,7 +18,7 @@ type helpGroupDeclaration struct {
 
 func (declaration helpGroupDeclaration) OrderByName() helpGroupDeclaration {
 	if declaration.session == nil || !declaration.group.valid() {
-		return declaration
+		panicBuilderMisuse()
 	}
 	declaration.session.use(func(draft *declarationDraft, _ commandRef) {
 		record, ok := draft.helpGroups.resolve(draft, declaration.group)
@@ -32,7 +32,7 @@ func (declaration helpGroupDeclaration) OrderByName() helpGroupDeclaration {
 
 func stageHelpGroup(session *declarationSession, profile grammarProfileCaseRef, current helpGroupRef, family helpGroupFamily, title string, callbackPresent bool) (helpGroupRef, bool) {
 	if session == nil {
-		return helpGroupRef{}, false
+		panicBuilderMisuse()
 	}
 
 	var ref helpGroupRef
@@ -58,7 +58,7 @@ func stageHelpGroup(session *declarationSession, profile grammarProfileCaseRef, 
 
 func declareSubcommandHelpGroup[C any](subcommands *Subcommands[C], title string, declare func(*Subcommands[C])) helpGroupDeclaration {
 	if subcommands == nil || subcommands.session == nil {
-		return helpGroupDeclaration{}
+		panicBuilderMisuse()
 	}
 	group, valid := stageHelpGroup(subcommands.session, subcommands.profile, subcommands.helpGroup, helpGroupFamilyCommand, title, declare != nil)
 	if valid && declare != nil {
@@ -75,7 +75,7 @@ func declareSubcommandHelpGroup[C any](subcommands *Subcommands[C], title string
 
 func declareFlagHelpGroup[C any](flags *Flags[C], title string, declare func(*Flags[C])) helpGroupDeclaration {
 	if flags == nil || flags.session == nil {
-		return helpGroupDeclaration{}
+		panicBuilderMisuse()
 	}
 	group, valid := stageHelpGroup(flags.session, flags.profile, flags.helpGroup, helpGroupFamilyFlag, title, declare != nil)
 	if valid && declare != nil {

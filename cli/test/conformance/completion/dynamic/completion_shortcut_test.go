@@ -1247,6 +1247,135 @@ func TestCompleteShortcutPendingFlagValueUsesFixedTailFinalCommandSelection(t *t
 	}
 }
 
+func TestCompleteShortcutPendingFlagValuePreservesInvalidFixedTail(t *testing.T) {
+	t.Parallel()
+	type rootConfig struct{}
+	type childConfig struct {
+		Path string
+	}
+	calls := 0
+	definition := cli.Definition[rootConfig]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[rootConfig]) {
+			command := cli.Command[childConfig]{
+				Name: "serve",
+				Declare: func(child *cli.CommandBuilder[childConfig]) {
+					complete := func(context.Context, *childConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+						calls++
+						contribution := cli.CompletionContribution{
+							Candidates: []cli.CompletionCandidate{
+								{
+									Value: "file",
+								},
+							},
+						}
+						return contribution, nil
+					}
+					child.Flags.String(&child.Config.Path).
+						CompleteBy(complete).
+						Long("path")
+					shortcut := cli.CommandShortcut{
+						Name:       "quick",
+						Args:       []string{"--path"},
+						AppendArgs: []string{"--bogus"},
+					}
+					child.Shortcut(shortcut)
+				},
+			}
+			root.Subcommands.Command(command)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"quick", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err == nil {
+		t.Fatal("Complete() error = nil, want invalid immutable shortcut tail failure")
+	}
+	diagnostics := cli.Diagnostics(err).Diagnostics
+	if len(diagnostics) == 0 || diagnostics[0].Code != cli.DiagnosticUnknownFlag {
+		t.Fatalf("Complete() diagnostics = %#v, want unknown flag", diagnostics)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+	if calls != 0 {
+		t.Fatalf("completion callback calls = %d, want 0", calls)
+	}
+}
+
+func TestCompleteShortcutPreservesIndependentLateFactAndTailFailures(t *testing.T) {
+	t.Parallel()
+	type rootConfig struct {
+		Fact string
+	}
+	type childConfig struct {
+		Path string
+	}
+	cause := errors.New("late fact supply failure")
+	var fact cli.Destination[rootConfig, string]
+	definition := cli.Definition[rootConfig]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[rootConfig]) {
+			fact = root.Facts.Require(&root.Config.Fact)
+			root.VisibleWhen(root.When.Resolved(fact))
+			command := cli.Command[childConfig]{
+				Name: "serve",
+				Declare: func(child *cli.CommandBuilder[childConfig]) {
+					child.Flags.String(&child.Config.Path).Long("path")
+					shortcut := cli.CommandShortcut{
+						Name:       "quick",
+						Args:       []string{"--path"},
+						AppendArgs: []string{"--bogus"},
+					}
+					child.Shortcut(shortcut)
+				},
+			}
+			root.Subcommands.Command(command)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	facts := []cli.FactProvider{
+		cli.FactsFor[rootConfig](func(context.Context, *cli.FactSupply[rootConfig]) error {
+			return cause
+		}),
+	}
+	request := cli.CompletionRequest{
+		Args: []string{"quick", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+		Facts: facts,
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want fact supply cause", err)
+	}
+	diagnostics := cli.Diagnostics(err).Diagnostics
+	factFailure := false
+	unknownFlag := false
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Code == cli.DiagnosticFactSupplyFailure {
+			factFailure = true
+		}
+		if diagnostic.Code == cli.DiagnosticUnknownFlag {
+			unknownFlag = true
+		}
+	}
+	if !factFailure || !unknownFlag {
+		t.Fatalf("Complete() diagnostics = %#v, want fact-supply-failure and unknown-flag", diagnostics)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+}
+
 func TestLoad(t *testing.T) {
 	t.Parallel()
 

@@ -18,7 +18,7 @@ type shortClusterMember struct {
 type shortClusterMatch struct {
 	recognized     bool
 	members        []shortClusterMember
-	issueAt        int
+	invalid        bool
 	ambiguous      []FlagSpellingID
 	candidateFlags []FlagID
 }
@@ -46,7 +46,7 @@ func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string) 
 			match := shortClusterMatch{
 				recognized: len(members) != 0,
 				members:    members,
-				issueAt:    cursor,
+				invalid:    true,
 			}
 
 			return match
@@ -77,7 +77,7 @@ func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string) 
 			match := shortClusterMatch{
 				recognized: true,
 				members:    members,
-				issueAt:    cursor,
+				invalid:    true,
 			}
 
 			return match
@@ -92,7 +92,7 @@ func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string) 
 			match := shortClusterMatch{
 				recognized:     true,
 				members:        members,
-				issueAt:        cursor,
+				invalid:        true,
 				ambiguous:      ids,
 				candidateFlags: flags,
 			}
@@ -113,7 +113,6 @@ func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string) 
 			match := shortClusterMatch{
 				recognized: true,
 				members:    members,
-				issueAt:    -1,
 			}
 
 			return match
@@ -124,216 +123,151 @@ func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string) 
 	result := shortClusterMatch{
 		recognized: len(members) > 1,
 		members:    members,
-		issueAt:    -1,
 	}
 
 	return result
 }
 
-func acceptShortCluster(operation *invocation, analysis *analysisState, args []string, result *grammarResult, command CommandID, model grammarView, path []CommandID, dialect dialect, index int, cluster shortClusterMatch, occurrences *map[FlagID]int, argumentsStarted bool) (int, bool) {
+type shortClusterPlannedMember struct {
+	member     shortClusterMember
+	occurrence flagOccurrence
+}
+
+type shortClusterPlan struct {
+	members []shortClusterPlannedMember
+	next    int
+	pending bool
+	issue   grammarIssue
+}
+
+func planShortClusterMemberOccurrence(args []string, index int, command CommandID, model grammarView, path []CommandID, dialect dialect, member shortClusterMember) (flagOccurrence, int, grammarIssueKind, grammarTokenIndex) {
+	occurrence := flagOccurrence{
+		Flag:        member.flag.id,
+		Spelling:    member.spelling.id,
+		Command:     command,
+		Destination: member.flag.destination,
+		TokenIndex:  index,
+		Match:       nameMatchKindExact,
+	}
+	if member.spelling.mode == FlagValueModeNone {
+		return occurrence, index + 1, grammarIssueNone, grammarTokenIndex{}
+	}
+	if member.suffix != "" {
+		match := flagMatch{
+			flag:     member.flag,
+			spelling: member.spelling,
+			form:     flagValueFormJoined,
+			attached: member.suffix,
+			match:    nameMatchKindExact,
+		}
+		return planFlagOccurrence(args, index, command, model, path, dialect, match)
+	}
+	if member.spelling.mode == FlagValueModeOptional {
+		occurrence.OccurrenceForm = flagOccurrenceFormImplicit
+		return occurrence, index + 1, grammarIssueNone, grammarTokenIndex{}
+	}
+	if member.spelling.Allows(flagValueFormSeparate) {
+		match := flagMatch{
+			flag:     member.flag,
+			spelling: member.spelling,
+			form:     flagValueFormSeparate,
+			match:    nameMatchKindExact,
+		}
+		return planFlagOccurrence(args, index, command, model, path, dialect, match)
+	}
+	return occurrence, index + 1, grammarIssueMissingFlagValue, grammarTokenAt(index)
+}
+
+func planShortCluster(analysis *analysisState, args []string, command CommandID, model grammarView, path []CommandID, dialect dialect, index int, cluster shortClusterMatch, occurrences map[FlagID]int, allowIncomplete bool) (shortClusterPlan, bool) {
+	plan := shortClusterPlan{
+		next: index + 1,
+	}
 	if len(cluster.ambiguous) != 0 {
-		grammarIssueValue := grammarIssue{
+		plan.issue = grammarIssue{
 			Kind:       grammarIssueAmbiguousFlag,
-			TokenIndex: index,
+			TokenIndex: grammarTokenAt(index),
 			Command:    command,
 			Flags:      cluster.ambiguous,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
-		return index, false
+		return plan, false
 	}
-	if cluster.issueAt >= 0 {
-		grammarIssueValue8 := grammarIssue{
+	if cluster.invalid {
+		plan.issue = grammarIssue{
 			Kind:       grammarIssueUnknownFlag,
-			TokenIndex: index,
+			TokenIndex: grammarTokenAt(index),
 			Command:    command,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue8)
-		return index, false
+		return plan, false
 	}
 	if len(cluster.members) == 0 {
-		return index, false
+		return plan, false
 	}
-	physicalOrigin, _ := analysis.argumentOrigin(index)
-	observations := make([]tokenObservation, 0, len(cluster.members))
-	next := index + 1
-	for memberIndex, member := range cluster.members {
-		if kind := flagSpellingLifecycleIssue(
-			analysis,
-			member.flag.id,
-			member.spelling.id,
-		); kind != grammarIssueNone {
-			grammarIssueValue2 := grammarIssue{
+
+	plannedCounts := make(map[FlagID]int)
+	plan.members = make([]shortClusterPlannedMember, 0, len(cluster.members))
+	for _, member := range cluster.members {
+		if kind := flagSpellingLifecycleIssue(analysis, member.flag.id, member.spelling.id); kind != grammarIssueNone {
+			plan.issue = grammarIssue{
 				Kind:       kind,
-				TokenIndex: index,
+				TokenIndex: grammarTokenAt(index),
 				Command:    command,
 				Flags:      []FlagSpellingID{member.spelling.id},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
-			return index, false
+			return plan, false
 		}
 		if !member.flag.Enabled() {
-			grammarIssueValue3 := grammarIssue{
+			plan.issue = grammarIssue{
 				Kind:       grammarIssueUnavailableFlag,
-				TokenIndex: index,
+				TokenIndex: grammarTokenAt(index),
 				Command:    command,
 				Flags:      []FlagSpellingID{member.spelling.id},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue3)
-			return index, false
+			return plan, false
 		}
-		count := (*occurrences)[member.flag.id]
+
+		count := occurrences[member.flag.id] + plannedCounts[member.flag.id]
 		maximum, bounded := member.flag.occurrences.Maximum()
 		if bounded && count >= maximum {
-			grammarIssueValue4 := grammarIssue{
+			plan.issue = grammarIssue{
 				Kind:       grammarIssueTooManyFlagOccurrences,
-				TokenIndex: index,
+				TokenIndex: grammarTokenAt(index),
 				Command:    command,
 				Flags:      []FlagSpellingID{member.spelling.id},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue4)
-			return index, false
+			return plan, false
 		}
-		occurrence := flagOccurrence{
-			Occurrence:      count,
-			Flag:            member.flag.id,
-			Spelling:        member.spelling.id,
-			Command:         command,
-			Destination:     member.flag.destination,
-			TokenIndex:      index,
-			TerminatorIndex: -1,
-			Match:           nameMatchKindExact,
+
+		occurrence, next, issue, issueIndex := planShortClusterMemberOccurrence(args, index, command, model, path, dialect, member)
+		occurrence.Occurrence = count
+		planned := shortClusterPlannedMember{
+			member:     member,
+			occurrence: occurrence,
 		}
-		mode := member.spelling.mode
-		if mode != FlagValueModeNone {
-			switch {
-			case member.suffix != "":
-				occurrence.Form = flagValueFormJoined
-				if !member.spelling.Allows(flagValueFormJoined) ||
-					!countAllows(member.flag.valuesPerOccurrence, 1) {
-					grammarIssueValue5 := grammarIssue{
-						Kind:       grammarIssueMissingFlagValue,
-						TokenIndex: index,
-						Command:    command,
-						Flags:      []FlagSpellingID{member.spelling.id},
-					}
-					appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue5)
-					return index, false
-				}
-				occurrence.Attached = member.suffix
-			case member.spelling.Allows(flagValueFormSeparate):
-				occurrence.Form = flagValueFormSeparate
-				match2 := flagMatch{
-					flag:     member.flag,
-					spelling: member.spelling,
-					form:     flagValueFormSeparate,
-					match:    nameMatchKindExact,
-				}
-				planned, plannedNext, issue, issueIndex := planFlagOccurrence(
-					args,
-					index,
-					command,
-					model,
-					path,
-					dialect,
-					match2,
-					argumentsStarted,
-				)
-				if issue != grammarIssueNone {
-					grammarIssueValue6 := grammarIssue{
-						Kind:       issue,
-						TokenIndex: issueIndex,
-						Command:    command,
-						Flags:      []FlagSpellingID{member.spelling.id},
-					}
-					appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue6)
-					return index, false
-				}
-				occurrence.ValueIndices = append([]int(nil), planned.ValueIndices...)
-				occurrence.TerminatorIndex = planned.TerminatorIndex
-				next = plannedNext
-			default:
-				grammarIssueValue7 := grammarIssue{
-					Kind:       grammarIssueMissingFlagValue,
-					TokenIndex: index,
-					Command:    command,
-					Flags:      []FlagSpellingID{member.spelling.id},
-				}
-				appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue7)
-				return index, false
+		if issue != grammarIssueNone {
+			canAwaitInput := member.spelling.Allows(flagValueFormSeparate)
+			if member.suffix != "" {
+				canAwaitInput = member.spelling.Allows(flagValueFormJoined)
 			}
-		}
-		ownership := tokenOwnership{
-			Role:         tokenRoleFlag,
-			Command:      command,
-			Flag:         member.flag.id,
-			FlagSpelling: member.spelling.id,
-			Destination:  member.flag.destination,
-			Match:        nameMatchKindExact,
-			Form:         occurrence.Form,
-			Occurrence:   count,
-		}
-		spanRefValue := spanRef{
-			Source: operation.ArgumentSource(),
-			Entry:  index,
-			Start:  member.start,
-			End:    member.end,
-		}
-		origin := operation.AddDerivedOrigin(spanRefValue, []originRef{physicalOrigin}, operation.originSensitive(physicalOrigin.ID()))
-		ownership.Origin = origin.ID()
-		observation := tokenObservation{
-			Text:          member.spelling.text,
-			Origin:        origin.ID(),
-			PhysicalIndex: index,
-			Start:         member.start,
-			End:           member.end,
-			Ownership:     ownership,
-		}
-		observations = append(observations, observation)
-		if *occurrences == nil {
-			*occurrences = make(map[FlagID]int)
-		}
-		(*occurrences)[member.flag.id] = count + 1
-		result.Occurrences = append(result.Occurrences, occurrence)
-		if memberIndex == 0 {
-			physical := ownership
-			physical.Origin = result.Ownership[index].Origin
-			result.Ownership[index] = physical
-		}
-	}
-	if result.tokenOverrides == nil {
-		result.tokenOverrides = make(map[int][]tokenObservation)
-	}
-	result.tokenOverrides[index] = observations
-	last := cluster.members[len(cluster.members)-1]
-	if last.spelling.mode != FlagValueModeNone && last.suffix == "" {
-		occurrence := result.Occurrences[len(result.Occurrences)-1]
-		for element, valueIndex := range occurrence.ValueIndices {
-			ownership2 := tokenOwnership{
-				Role:         tokenRoleFlagValue,
-				Command:      command,
-				Flag:         last.flag.id,
-				FlagSpelling: last.spelling.id,
-				Destination:  last.flag.destination,
-				Form:         occurrence.Form,
-				Occurrence:   occurrence.Occurrence,
-				Element:      element,
+			if allowIncomplete && canAwaitInput && issue == grammarIssueMissingFlagValue && next == len(args) {
+				plan.pending = true
+				plan.members = append(plan.members, planned)
+				plan.next = next
+				return plan, true
 			}
-			claimToken(result, valueIndex, ownership2)
-		}
-		if occurrence.TerminatorIndex >= 0 {
-			ownership3 := tokenOwnership{
-				Role:         tokenRoleFlagTerminator,
-				Command:      command,
-				Flag:         last.flag.id,
-				FlagSpelling: last.spelling.id,
-				Destination:  last.flag.destination,
-				Form:         occurrence.Form,
-				Occurrence:   occurrence.Occurrence,
+			plan.issue = grammarIssue{
+				Kind:       issue,
+				TokenIndex: issueIndex,
+				Command:    command,
+				Flags:      []FlagSpellingID{member.spelling.id},
 			}
-			claimToken(result, occurrence.TerminatorIndex, ownership3)
+			return plan, false
 		}
+
+		plan.members = append(plan.members, planned)
+		plannedCounts[member.flag.id]++
+		plan.next = next
 	}
-	return next, true
+	return plan, true
 }
 
 type childMatch struct {
@@ -638,7 +572,7 @@ func matchFlag(model grammarView, path []CommandID, dialect dialect, token strin
 
 func matchSelectedPathFlag(model grammarView, path []CommandID, dialect dialect, token string) flagMatch {
 	flagSets := make([][]flagGrammar, len(path))
-	flagCount := 0
+	var flagCount int
 	for index, command := range path {
 		flagSets[index] = model.Flags(command)
 		flagCount += len(flagSets[index])
@@ -675,14 +609,14 @@ func matchFlags(flags []flagGrammar, dialect dialect, token string) flagMatch {
 					normalizedBase, _ = normalizeName(mode, token[:len(text)])
 				}
 				if normalizedBase == normalizedSpelling {
-					candidateValue := candidate{
+					assignedCandidate := candidate{
 						flag:     flag,
 						spelling: spelling,
 						match:    nameMatchKindExact,
 						form:     flagValueFormAssigned,
 						attached: token[len(text)+1:],
 					}
-					exactAttached = append(exactAttached, candidateValue)
+					exactAttached = append(exactAttached, assignedCandidate)
 				}
 			}
 			if spelling.Allows(flagValueFormJoined) && len(token) > len(text) {
@@ -693,37 +627,37 @@ func matchFlags(flags []flagGrammar, dialect dialect, token string) flagMatch {
 					normalizedBase, _ = normalizeName(mode, token[:len(text)])
 				}
 				if normalizedBase == normalizedSpelling {
-					candidateValue2 := candidate{
+					joinedCandidate := candidate{
 						flag:     flag,
 						spelling: spelling,
 						match:    nameMatchKindExact,
 						form:     flagValueFormJoined,
 						attached: token[len(text):],
 					}
-					exactAttached = append(exactAttached, candidateValue2)
+					exactAttached = append(exactAttached, joinedCandidate)
 				}
 			}
 			if normalizedToken == normalizedSpelling {
-				if spelling.mode == FlagValueModeNone ||
+				if spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional ||
 					spelling.Allows(flagValueFormSeparate) {
-					candidateValue3 := candidate{
+					exactCandidate := candidate{
 						flag:     flag,
 						spelling: spelling,
 						match:    nameMatchKindExact,
 						form:     flagValueFormSeparate,
 					}
-					exactPlain = append(exactPlain, candidateValue3)
+					exactPlain = append(exactPlain, exactCandidate)
 				}
 			} else if spelling.kind == FlagSpellingLong && dialect.FlagMatching() == NameMatchingUniquePrefix && strings.HasPrefix(normalizedSpelling, normalizedToken) {
-				if spelling.mode == FlagValueModeNone ||
+				if spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional ||
 					spelling.Allows(flagValueFormSeparate) {
-					candidateValue4 := candidate{
+					prefixCandidate := candidate{
 						flag:     flag,
 						spelling: spelling,
 						match:    nameMatchKindUniquePrefix,
 						form:     flagValueFormSeparate,
 					}
-					prefixPlain = append(prefixPlain, candidateValue4)
+					prefixPlain = append(prefixPlain, prefixCandidate)
 				}
 			}
 		}
@@ -860,7 +794,7 @@ func indexFlagMatches(flags []flagGrammar, dialect dialect) flagMatchIndex {
 		shortExact: make(map[string][]int),
 	}
 	mode := dialect.FlagNormalization()
-	attachedOrder := 0
+	var attachedOrder int
 	for _, flag := range flags {
 		for _, spelling := range flag.Spellings() {
 			name, valid := normalizeName(mode, spelling.text)
@@ -874,7 +808,7 @@ func indexFlagMatches(flags []flagGrammar, dialect dialect) flagMatchIndex {
 				name:     name,
 			}
 			index.candidates = append(index.candidates, flagLexicalCandidateValue)
-			if spelling.mode == FlagValueModeNone || spelling.Allows(flagValueFormSeparate) {
+			if spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional || spelling.Allows(flagValueFormSeparate) {
 				index.exactPlain[name] = append(index.exactPlain[name], candidateIndex)
 			}
 			if spelling.kind == FlagSpellingShort {
@@ -1013,7 +947,7 @@ func matchFlagsIndexed(model grammarView, index flagMatchIndex, dialect dialect,
 		for candidateIndex, candidate := range index.candidates {
 			if candidate.spelling.kind == FlagSpellingLong &&
 				strings.HasPrefix(candidate.name, normalizedToken) &&
-				(candidate.spelling.mode == FlagValueModeNone || candidate.spelling.Allows(flagValueFormSeparate)) {
+				(candidate.spelling.mode == FlagValueModeNone || candidate.spelling.mode == FlagValueModeOptional || candidate.spelling.Allows(flagValueFormSeparate)) {
 				indices = append(indices, candidateIndex)
 			}
 		}
@@ -1108,7 +1042,7 @@ func matchShortClusterIndexed(model grammarView, index flagMatchIndex, dialect d
 			match := shortClusterMatch{
 				recognized: len(members) != 0,
 				members:    members,
-				issueAt:    cursor,
+				invalid:    true,
 			}
 
 			return match
@@ -1121,7 +1055,7 @@ func matchShortClusterIndexed(model grammarView, index flagMatchIndex, dialect d
 			match := shortClusterMatch{
 				recognized: true,
 				members:    members,
-				issueAt:    cursor,
+				invalid:    true,
 			}
 
 			return match
@@ -1130,7 +1064,7 @@ func matchShortClusterIndexed(model grammarView, index flagMatchIndex, dialect d
 			result := shortClusterMatch{
 				recognized: true,
 				members:    members,
-				issueAt:    cursor,
+				invalid:    true,
 			}
 			for _, candidateIndex := range indices {
 				candidate := index.candidates[candidateIndex]
@@ -1157,7 +1091,6 @@ func matchShortClusterIndexed(model grammarView, index flagMatchIndex, dialect d
 			match := shortClusterMatch{
 				recognized: true,
 				members:    members,
-				issueAt:    -1,
 			}
 
 			return match
@@ -1168,7 +1101,6 @@ func matchShortClusterIndexed(model grammarView, index flagMatchIndex, dialect d
 	match := shortClusterMatch{
 		recognized: len(members) > 1,
 		members:    members,
-		issueAt:    -1,
 	}
 
 	return match
@@ -1444,62 +1376,74 @@ func activeFlags(model grammarView, path []CommandID) []flagGrammar {
 	return result
 }
 
-func planFlagOccurrence(args []string, index int, command CommandID, model grammarView, path []CommandID, dialect dialect, match flagMatch, argumentsStarted bool) (flagOccurrence, int, grammarIssueKind, int) {
+func planFlagOccurrence(args []string, index int, command CommandID, model grammarView, path []CommandID, dialect dialect, match flagMatch) (flagOccurrence, int, grammarIssueKind, grammarTokenIndex) {
 	occurrence := flagOccurrence{
-		Flag:            match.flag.id,
-		Spelling:        match.spelling.id,
-		Command:         command,
-		Destination:     match.flag.destination,
-		TokenIndex:      index,
-		TerminatorIndex: -1,
-		Attached:        match.attached,
-		Match:           match.match,
-		Form:            match.form,
+		Flag:        match.flag.id,
+		Spelling:    match.spelling.id,
+		Command:     command,
+		Destination: match.flag.destination,
+		TokenIndex:  index,
+		Attached:    match.attached,
+		Match:       match.match,
+		Form:        match.form,
 	}
 	mode := match.spelling.mode
 	if mode == FlagValueModeNone {
-		return occurrence, index + 1, grammarIssueNone, -1
+		return occurrence, index + 1, grammarIssueNone, grammarTokenIndex{}
 	}
-	if match.form == flagValueFormAssigned || match.form == flagValueFormJoined {
-		if !countAllows(match.flag.valuesPerOccurrence, 1) {
-			return occurrence, index + 1, grammarIssueMissingFlagValue, index
+
+	initialValues := 0
+	switch match.form {
+	case flagValueFormAssigned:
+		occurrence.OccurrenceForm = flagOccurrenceFormAssigned
+		if !match.spelling.Allows(flagValueFormAssigned) {
+			return occurrence, index + 1, grammarIssueMissingFlagValue, grammarTokenAt(index)
 		}
-		return occurrence, index + 1, grammarIssueNone, -1
+		initialValues = 1
+	case flagValueFormJoined:
+		occurrence.OccurrenceForm = flagOccurrenceFormJoined
+		if !match.spelling.Allows(flagValueFormJoined) {
+			return occurrence, index + 1, grammarIssueMissingFlagValue, grammarTokenAt(index)
+		}
+		initialValues = 1
+	case flagValueFormSeparate:
+		occurrence.OccurrenceForm = flagOccurrenceFormSeparate
+	case flagValueFormInvalid:
 	}
+	if initialValues == 0 && mode == FlagValueModeOptional {
+		occurrence.Form = flagValueFormInvalid
+		occurrence.OccurrenceForm = flagOccurrenceFormImplicit
+		return occurrence, index + 1, grammarIssueNone, grammarTokenIndex{}
+	}
+
 	count := match.flag.valuesPerOccurrence
 	minimum := count.Minimum()
 	maximum, bounded := count.Maximum()
-	if !bounded {
-		maximum = len(args) - index - 1
+	if bounded && maximum < initialValues {
+		return occurrence, index + 1, grammarIssueMissingFlagValue, grammarTokenAt(index)
 	}
-	if maximum > len(args)-index-1 {
-		maximum = len(args) - index - 1
-	}
-	if mode == FlagValueModeOptional && minimum == 0 {
-		if index+1 >= len(args) {
-			return occurrence, index + 1, grammarIssueNone, -1
-		}
-		if len(model.ArgumentForms(command)) != 0 || argumentsStarted {
-			return occurrence, index + 1, grammarIssueAmbiguousOwnership, index
-		}
+
+	available := len(args) - index - 1
+	remainingMaximum := available
+	if bounded && maximum-initialValues < remainingMaximum {
+		remainingMaximum = maximum - initialValues
 	}
 	terminator, hasTerminator := match.flag.Terminator()
-	consumed := 0
-	for consumed < maximum {
+	var consumed int
+	for consumed < remainingMaximum {
 		next := index + 1 + consumed
 		if next >= len(args) {
 			break
 		}
 		token := args[next]
+		total := initialValues + consumed
 		if hasTerminator && token == terminator {
-			if consumed < minimum {
-				occurrence = occurrenceWithValues(occurrence, index, consumed)
-				occurrence.TerminatorIndex = next
-				return occurrence, next + 1, grammarIssuePrematureFlagTerminator, next
-			}
 			occurrence = occurrenceWithValues(occurrence, index, consumed)
-			occurrence.TerminatorIndex = next
-			return occurrence, next + 1, grammarIssueNone, -1
+			occurrence.TerminatorIndex = grammarTokenAt(next)
+			if total < minimum {
+				return occurrence, next + 1, grammarIssuePrematureFlagTerminator, grammarTokenAt(next)
+			}
+			return occurrence, next + 1, grammarIssueNone, grammarTokenIndex{}
 		}
 		if lexicalBoundary(model, path, dialect, token) {
 			break
@@ -1509,14 +1453,17 @@ func planFlagOccurrence(args []string, index int, command CommandID, model gramm
 		}
 		consumed++
 	}
-	if consumed < minimum {
+	total := initialValues + consumed
+	if total < minimum {
 		occurrence = occurrenceWithValues(occurrence, index, consumed)
-		return occurrence, index + 1 + consumed, grammarIssueMissingFlagValue, index
+		return occurrence, index + 1 + consumed, grammarIssueMissingFlagValue, grammarTokenAt(index)
 	}
-	if !bounded && !hasTerminator && len(model.ArgumentForms(command)) != 0 && consumed > minimum {
-		return occurrence, index + 1, grammarIssueAmbiguousOwnership, index
+	requiredSeparate := max(0, minimum-initialValues)
+	if !bounded && !hasTerminator && len(model.ArgumentForms(command)) != 0 && consumed > requiredSeparate {
+		return occurrence, index + 1, grammarIssueAmbiguousOwnership, grammarTokenAt(index)
 	}
-	return occurrenceWithValues(occurrence, index, consumed), index + 1 + consumed, grammarIssueNone, -1
+	occurrence = occurrenceWithValues(occurrence, index, consumed)
+	return occurrence, index + 1 + consumed, grammarIssueNone, grammarTokenIndex{}
 }
 
 func recoverableFlagOccurrenceIssue(issue grammarIssueKind, next int, args []string, model grammarView, path []CommandID, dialect dialect) bool {
@@ -1538,42 +1485,6 @@ func recoverableFlagOccurrenceIssue(issue grammarIssueKind, next int, args []str
 	}
 }
 
-func claimRejectedFlagOccurrence(result *grammarResult, index int, command CommandID, match flagMatch, occurrence flagOccurrence, count int) {
-	ownership := tokenOwnership{
-		Role:         tokenRoleFlag,
-		Command:      command,
-		Flag:         match.flag.id,
-		FlagSpelling: match.spelling.id,
-		Destination:  match.flag.destination,
-		Match:        match.match,
-		Occurrence:   count,
-	}
-	claimToken(result, index, ownership)
-	for element, valueIndex := range occurrence.ValueIndices {
-		ownership2 := tokenOwnership{
-			Role:         tokenRoleFlagValue,
-			Command:      command,
-			Flag:         match.flag.id,
-			FlagSpelling: match.spelling.id,
-			Destination:  match.flag.destination,
-			Occurrence:   count,
-			Element:      element,
-		}
-		claimToken(result, valueIndex, ownership2)
-	}
-	if occurrence.TerminatorIndex >= 0 {
-		ownership3 := tokenOwnership{
-			Role:         tokenRoleFlagTerminator,
-			Command:      command,
-			Flag:         match.flag.id,
-			FlagSpelling: match.spelling.id,
-			Destination:  match.flag.destination,
-			Occurrence:   count,
-		}
-		claimToken(result, occurrence.TerminatorIndex, ownership3)
-	}
-}
-
 func occurrenceWithValues(occurrence flagOccurrence, flagIndex, consumed int) flagOccurrence {
 	for offset := range consumed {
 		occurrence.ValueIndices = append(occurrence.ValueIndices, flagIndex+1+offset)
@@ -1586,41 +1497,6 @@ func lexicalBoundary(model grammarView, path []CommandID, dialect dialect, token
 		return true
 	}
 	return matchFlag(model, path, dialect, token).found
-}
-
-func positionalCanOwnToken(forms []argumentFormGrammar, token string, flagRecognitionClosed bool) bool {
-	for _, form := range forms {
-		if !form.enabled {
-			continue
-		}
-		for _, term := range form.Terms() {
-			if !term.Enabled() {
-				continue
-			}
-			maximum, bounded := term.count.Maximum()
-			if bounded && maximum == 0 {
-				continue
-			}
-
-			canOwn := false
-			switch term.kind {
-			case ArgumentTermLiteral:
-				canOwn = term.literal == token
-			case ArgumentTermRemainder, ArgumentTermPassThrough:
-				canOwn = true
-			case ArgumentTermValue, ArgumentTermTokens:
-				canOwn = flagRecognitionClosed || !isHyphenLeadingToken(token) || hyphenValueAllowed(term.hyphenValues, token)
-			case ArgumentTermUnknown, ArgumentTermSequence:
-			}
-			if canOwn {
-				return true
-			}
-			if term.count.Minimum() > 0 {
-				break
-			}
-		}
-	}
-	return false
 }
 
 func isHyphenLeadingToken(token string) bool {
@@ -1657,14 +1533,4 @@ func hyphenValueAllowed(mode HyphenValueMode, token string) bool {
 	default:
 		return false
 	}
-}
-
-func countAllows(count semanticCountRange, value int) bool {
-	if value < count.Minimum() {
-		return false
-	}
-	if maximum, bounded := count.Maximum(); bounded && value > maximum {
-		return false
-	}
-	return true
 }

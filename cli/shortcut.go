@@ -108,14 +108,7 @@ func settleNextCommittedShortcut(ctx context.Context, operation *invocation, exp
 		return false, trailingAppend, errInvalidShortcutArgumentSplice
 	}
 	for boundary := 1; boundary <= residualEnd; boundary++ {
-		prefix := analyzeGrammarPrefix(
-			ctx,
-			operation,
-			boundary,
-			operation.namespaceFor(ctx),
-			operation.conditionFor(ctx),
-			operation.defaultCommandFor(ctx),
-		)
+		prefix := analyzeGrammarPrefix(ctx, operation, boundary, standardGrammarDemands)
 		if _, supplyErr := operation.supplyFailure(); supplyErr != nil {
 			// The caller owns the already-recorded supply failure; shortcut settlement
 			// only stops before adding further semantic transitions.
@@ -153,7 +146,7 @@ func settleNextCommittedShortcut(ctx context.Context, operation *invocation, exp
 			operation.analysis,
 			prependStart,
 			prependStop,
-			-1,
+			grammarTokenIndex{},
 		)
 		if err != nil {
 			return false, trailingAppend, err
@@ -167,7 +160,7 @@ func settleNextCommittedShortcut(ctx context.Context, operation *invocation, exp
 			operation.analysis,
 			appendStart,
 			appendStop,
-			-1,
+			grammarTokenIndex{},
 		)
 		if err != nil {
 			return false, trailingAppend, err
@@ -189,15 +182,7 @@ func shortcutResidualSelectsHelp(ctx context.Context, operation *invocation, pre
 		operation.analysis.supplyErr = priorErr
 	}()
 	args := operation.Args()
-	resolved := analyzeGrammarArgumentsPrefixSkipping(
-		ctx,
-		operation,
-		args[:stop],
-		-1,
-		operation.namespaceFor(ctx),
-		operation.conditionFor(ctx),
-		operation.defaultCommandFor(ctx),
-	)
+	resolved := analyzeGrammarArgumentsPrefix(ctx, operation, args[:stop], grammarTokenIndex{}, standardGrammarDemands)
 	return resolved.Grammar.Selection.ActionKind == intrinsicActionHelp
 }
 
@@ -439,7 +424,7 @@ func (binding CommandShortcutBinding) ReplacedBy(target CommandShortcutBinding) 
 
 func declareCommandShortcut[C any](command *CommandBuilder[C], shortcut CommandShortcut) CommandShortcutDeclaration[C] {
 	if command == nil || command.session == nil {
-		return CommandShortcutDeclaration[C]{}
+		panicBuilderMisuse()
 	}
 	staged := shortcutDraft{
 		name:        shortcut.Name,
@@ -460,7 +445,10 @@ func declareCommandShortcut[C any](command *CommandBuilder[C], shortcut CommandS
 }
 
 func commandShortcutDefault[C, O, T any](shortcut CommandShortcutDeclaration[C], destination destinationLike[O, T], value T, options []SourceOption) CommandShortcutDeclaration[C] {
-	if shortcut.state == nil || !shortcut.shortcut.valid() || destination == nil {
+	if shortcut.state == nil || !shortcut.shortcut.valid() {
+		panicBuilderMisuse()
+	}
+	if destination == nil {
 		return shortcut
 	}
 	stageCommandShortcutDefault(shortcut.state, shortcut.shortcut, destination.destinationHandle(), value, options)
@@ -468,7 +456,10 @@ func commandShortcutDefault[C, O, T any](shortcut CommandShortcutDeclaration[C],
 }
 
 func commandShortcutReplacement[C any](shortcut, target CommandShortcutDeclaration[C]) {
-	if shortcut.state == nil || !shortcut.shortcut.valid() || !target.shortcut.valid() {
+	if shortcut.state == nil || !shortcut.shortcut.valid() {
+		panicBuilderMisuse()
+	}
+	if !target.shortcut.valid() {
 		return
 	}
 	stageCommandShortcutReplacement(shortcut.state, shortcut.shortcut, target.shortcut)
@@ -476,7 +467,7 @@ func commandShortcutReplacement[C any](shortcut, target CommandShortcutDeclarati
 
 func stageCommandShortcut(session *declarationSession, profile grammarProfileCaseRef, shortcut shortcutDraft) shortcutDraftRef {
 	if session == nil {
-		return shortcutDraftRef{}
+		panicBuilderMisuse()
 	}
 
 	var ref shortcutDraftRef
@@ -500,7 +491,10 @@ func stageCommandShortcut(session *declarationSession, profile grammarProfileCas
 }
 
 func stageCommandShortcutDefault(session *declarationSession, shortcut shortcutDraftRef, destination *destinationHandle, value any, options []SourceOption) {
-	if session == nil || !shortcut.valid() || destination == nil {
+	if session == nil || !shortcut.valid() {
+		panicBuilderMisuse()
+	}
+	if destination == nil {
 		return
 	}
 
@@ -527,7 +521,10 @@ func stageCommandShortcutDefault(session *declarationSession, shortcut shortcutD
 }
 
 func stageCommandShortcutReplacement(session *declarationSession, shortcut, replacement shortcutDraftRef) {
-	if session == nil || !shortcut.valid() || !replacement.valid() {
+	if session == nil || !shortcut.valid() {
+		panicBuilderMisuse()
+	}
+	if !replacement.valid() {
 		return
 	}
 

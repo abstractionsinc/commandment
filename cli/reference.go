@@ -427,9 +427,9 @@ func structuralPresentationNeedsValues(model *effectiveModel, grammar grammarRes
 // grammar ownership. Availability reuses the grammar's single-assignment
 // observation when present; a declaration first demanded only for presentation
 // is evaluated at that presentation frontier.
-func applyStructuralConditionsReference(ctx context.Context, reference *Reference, model *effectiveModel, grammar grammarResult, invocation *invocation) bool {
+func applyStructuralConditionsReference(ctx context.Context, reference *Reference, model *effectiveModel, grammar grammarResult, invocation *invocation) (bool, error) {
 	if reference == nil || invocation == nil {
-		return false
+		return false, nil
 	}
 	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
 	for _, command := range grammar.Selection.Path {
@@ -442,6 +442,7 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 		}
 	}
 	complete := true
+	var failures []error
 	for _, record := range model.ConditionPolicies() {
 		if !structuralConditionActive(model, selected, record.target) {
 			continue
@@ -450,19 +451,19 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 		if !structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
 			continue
 		}
-		var outcome conditionOutcome
+		var materialization grammarConditionMaterialization
 		switch record.effect {
 		case ConditionEffectAvailability:
 			if observed, ok := availability[record.target]; ok {
-				outcome = observed
+				materialization.Outcome = observed
 			} else {
-				outcome = invocation.condition(ctx, grammarConditionDemand{
+				materialization = invocation.evaluateGrammarCondition(ctx, grammarConditionDemand{
 					Policy:  record,
 					Grammar: grammar,
 				})
 			}
 		case ConditionEffectVisibility:
-			outcome = invocation.condition(ctx, grammarConditionDemand{
+			materialization = invocation.evaluateGrammarCondition(ctx, grammarConditionDemand{
 				Policy:  record,
 				Grammar: grammar,
 			})
@@ -470,15 +471,23 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 			complete = false
 			continue
 		}
-		switch outcome {
+		if materialization.Err != nil {
+			failures = append(failures, materialization.Err)
+		}
+		switch materialization.Outcome {
 		case conditionOutcomeSatisfied:
 		case conditionOutcomeUnsatisfied:
 			applyStructuralReferenceTargetState(reference, record.target, record.effect)
 		default:
+			// Completion must not advertise a declaration whose structural
+			// participation could not be established. Preserve the blocked/failed
+			// distinction through partiality and the causal error rather than
+			// projecting the target as if it were available.
+			applyStructuralReferenceTargetState(reference, record.target, record.effect)
 			complete = false
 		}
 	}
-	return complete
+	return complete, joinOrdered(failures...)
 }
 
 func applyStructuralReferenceTargetState(reference *Reference, target conditionTarget, effect ConditionEffect) {

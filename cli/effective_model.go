@@ -93,7 +93,7 @@ type effectiveModel struct {
 	providersByOwner          map[CommandID][]providerRecord
 	domainsByDestination      map[ValueID][]int
 	childrenByCommand         map[CommandID][]CommandID
-	destinationsByCommand     map[CommandID][]destinationRecord
+	destinationsByCommand     map[CommandID][]ValueID
 	flagsByCommand            map[CommandID][]flagRecord
 	flagSpellingsByFlag       map[FlagID][]flagSpellingRecord
 	formsByCommand            map[CommandID][]argumentFormRecord
@@ -434,7 +434,11 @@ func (model *effectiveModel) destinationsForCommandsOrdered(commands []CommandID
 			}
 			result = append(result, record)
 		}
-		result = append(result, model.destinationsByCommand[command]...)
+		for _, id := range model.destinationsByCommand[command] {
+			if record, ok := model.destinationLocked(id); ok {
+				result = append(result, record)
+			}
+		}
 	}
 	model.mu.RUnlock()
 
@@ -1223,9 +1227,9 @@ func (model *effectiveModel) indexDeclarationDeltaScopesLocked(delta declaration
 	}
 	for _, record := range delta.Destinations() {
 		if model.destinationsByCommand == nil {
-			model.destinationsByCommand = make(map[CommandID][]destinationRecord)
+			model.destinationsByCommand = make(map[CommandID][]ValueID)
 		}
-		model.destinationsByCommand[record.command] = append(model.destinationsByCommand[record.command], record)
+		model.destinationsByCommand[record.command] = append(model.destinationsByCommand[record.command], record.meta.id)
 	}
 	for _, record := range delta.Flags() {
 		if model.flagsByCommand == nil {
@@ -1384,7 +1388,12 @@ func (model *effectiveModel) destinationsForCommandLocked(id CommandID) []destin
 			result[i] = effective
 		}
 	}
-	return append(result, model.destinationsByCommand[id]...)
+	for _, destination := range model.destinationsByCommand[id] {
+		if record, ok := model.destinationLocked(destination); ok {
+			result = append(result, record)
+		}
+	}
+	return result
 }
 
 func (model *effectiveModel) flagsForCommandLocked(id CommandID) []flagRecord {

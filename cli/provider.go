@@ -47,7 +47,7 @@ func (batch *CommandBatch[C]) Shortcut(target CommandTarget, shortcut CommandSho
 
 func declareCommandProvider[C any](subcommands *Subcommands[C], provider CommandProvider[C], dependencies []Dependency) {
 	if subcommands == nil || subcommands.session == nil {
-		return
+		panicBuilderMisuse()
 	}
 	provide, providerOK := compileCommandProvider(provider)
 	descriptors, dependenciesOK := dependencyDescriptors(dependencies)
@@ -70,7 +70,7 @@ func compileCommandProvider[C any](provider CommandProvider[C]) (commandProvider
 
 func stageCommandProvider(session *declarationSession, profile grammarProfileCaseRef, helpGroup helpGroupRef, pending []destinationDependency, provide commandProviderFunc, valid bool) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

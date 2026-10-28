@@ -193,7 +193,7 @@ func (operation *invocation) settleHelpNamespace(ctx context.Context, grammar gr
 		}
 	}
 
-	namespace := operation.namespace(ctx, grammarNamespaceDemand{
+	namespace := operation.materializeGrammarNamespace(ctx, grammarNamespaceDemand{
 		Command: request.target,
 		Grammar: grammar,
 	})

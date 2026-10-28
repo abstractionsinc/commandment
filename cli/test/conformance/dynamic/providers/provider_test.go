@@ -233,6 +233,89 @@ func TestProviderFailurePartialInspectionIsDetachedAndOperationLocal(t *testing.
 	check("second", second, secondErr, 2)
 }
 
+func TestCompletionProviderFailuresPreserveIndependentCauses(t *testing.T) {
+	t.Parallel()
+
+	firstCause := errors.New("first provider failure")
+	secondCause := errors.New("second provider failure")
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[struct{}]) error {
+				return firstCause
+			})
+			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[struct{}]) error {
+				return secondCause
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+	}
+
+	proof := clitest.Complete(t.Context(), app, request)
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, firstCause) || !errors.Is(err, secondCause) {
+		t.Fatalf("Complete() error = %v, want both provider causes", err)
+	}
+	proof.Require(t,
+		clitest.FailsWith(
+			clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+			clitest.DiagnosticAt(0).Code(cli.DiagnosticCommandProviderFailure),
+			clitest.DiagnosticAt(1).Code(cli.DiagnosticCommandProviderFailure),
+		),
+		clitest.CompletionPartial(),
+	)
+}
+
+func TestCompletionPreservesProviderCauseWithIndependentGrammarFailure(t *testing.T) {
+	t.Parallel()
+
+	providerCause := errors.New("provider failure")
+	providerCalls := 0
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			child := cli.Command[struct{}]{
+				Name: "child",
+			}
+			root.Subcommands.Command(child)
+			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[struct{}]) error {
+				providerCalls++
+				return providerCause
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"child", "--unknown", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 2,
+		},
+	}
+
+	proof := clitest.Complete(t.Context(), app, request)
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, providerCause) {
+		t.Fatalf("Complete() error = %v, want provider cause", err)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("provider calls = %d, want 1", providerCalls)
+	}
+	proof.Require(t,
+		clitest.FailsWith(
+			clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+			clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present(),
+			clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present(),
+		),
+		clitest.CompletionPartial(),
+	)
+}
+
 func TestInvalidProviderDeclarationValidationIsOperationLocal(t *testing.T) {
 	t.Parallel()
 	type rootConfig = concurrencyLocaleRootConfig
@@ -589,6 +672,112 @@ const providerAuthoringCommandmentName = "commandment"
 type providerAuthoringRegistryConfig struct{ Registry string }
 
 type providerAuthoringValueConfig struct{ Value string }
+
+func TestCompletionPreservesLateFactSupplyFailureDuringProviderDemand(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Fact string
+	}
+	cause := errors.New("late fact supply failure")
+	providerCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			fact := root.Facts.Require(&root.Config.Fact)
+			provideCommands := func(context.Context, *cli.CommandBatch[config]) error {
+				providerCalls++
+				return nil
+			}
+			root.Subcommands.CommandsFrom(provideCommands, fact)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	facts := []cli.FactProvider{
+		cli.FactsFor[config](func(context.Context, *cli.FactSupply[config]) error {
+			return cause
+		}),
+	}
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+		Facts: facts,
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want fact supply cause", err)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+	if providerCalls != 0 {
+		t.Fatalf("provider calls = %d, want 0", providerCalls)
+	}
+}
+
+func TestCompletionPreservesLateProviderCauseOnPendingFlagValue(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Mode string
+	}
+	cause := errors.New("late provider failure")
+	providerCalls := 0
+	completionCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			completeMode := func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				completionCalls++
+				contribution := cli.CompletionContribution{
+					Candidates: []cli.CompletionCandidate{
+						{
+							Value: "fast",
+						},
+					},
+				}
+				return contribution, nil
+			}
+			root.Flags.String(&root.Config.Mode).
+				CompleteBy(completeMode).
+				Long("mode")
+			provideCommands := func(context.Context, *cli.CommandBatch[config]) error {
+				providerCalls++
+				return cause
+			}
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"--mode", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want provider cause", err)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+	if providerCalls != 1 || completionCalls != 1 {
+		t.Fatalf("calls = provider %d completion %d, want 1/1", providerCalls, completionCalls)
+	}
+	seen := false
+	for _, item := range result.Items {
+		if item.Value == "fast" {
+			seen = true
+			break
+		}
+	}
+	if !seen {
+		t.Fatalf("Completion.Items = %#v, want fast", result.Items)
+	}
+}
 
 func TestDynamicProviderClassifiesActiveBuilderLifecycleMisuse(t *testing.T) {
 	t.Parallel()
@@ -1774,6 +1963,7 @@ func TestOneOperationModelViewKeepsProviderGrammarDomainPolicyLocalizationAndAcc
 	var providerCalls atomic.Int32
 	var parserCalls atomic.Int32
 	var domainCalls atomic.Int32
+	var runConfig childConfig
 	definition := cli.Definition[rootConfig]{
 		Name: providerMaterializationToolName,
 		ShellCompletion: cli.ShellCompletion{
@@ -1828,7 +2018,10 @@ func TestOneOperationModelViewKeepsProviderGrammarDomainPolicyLocalizationAndAcc
 							Message:  "mode ready",
 						}).Subject(mode)
 					},
-					Run: func(context.Context, *childConfig) error { return nil },
+					Run: func(_ context.Context, config *childConfig) error {
+						runConfig = *config
+						return nil
+					},
 				})
 				batch.Localization(cli.Localization{
 					DefaultLocale: "en",
@@ -1898,6 +2091,16 @@ func TestOneOperationModelViewKeepsProviderGrammarDomainPolicyLocalizationAndAcc
 			parserCalls.Load(),
 			domainCalls.Load(),
 		)
+	}
+
+	runRequest := cli.RunRequest{
+		Args: []string{"remote", "--mode", "p", "left", "right"},
+	}
+	if err := app.Run(t.Context(), runRequest); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if runConfig.Profile != "profiled" || runConfig.Mode != "production" || runConfig.Pair.Left != "left" || runConfig.Pair.Right != "right" {
+		t.Fatalf("Run() config = %#v, want refined provider destination values", runConfig)
 	}
 }
 
@@ -2825,4 +3028,254 @@ func providerTokenPairCodec() cli.ValueCodec[providerTokenPairValue] {
 		Snapshot: cli.Value.Assign[providerTokenPairValue](),
 	}
 	return codec
+}
+
+func TestProviderProducedCompletionBlocksFailedOptionalDependency(t *testing.T) {
+	t.Parallel()
+	type rootConfig struct{}
+	type childConfig struct {
+		Source string
+		Target string
+	}
+	calls := 0
+	sourceLanguage := cli.ValueCodec[string]{
+		Name: "source",
+		Parse: func(text string) (string, error) {
+			if text == "bad" {
+				return "", cli.Rejection.Message(
+					"source",
+					"bad source",
+					cli.Rejection.At(0, 0, len(text)),
+				)
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	definition := cli.Definition[rootConfig]{
+		Name: providerMaterializationToolName,
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[rootConfig]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[rootConfig]) error {
+				childCommand := cli.Command[childConfig]{
+					Name: "child",
+					Declare: func(child *cli.CommandBuilder[childConfig]) {
+						source := child.Values.Value(&child.Config.Source, sourceLanguage)
+						child.Flags.ValueFor(source).Long("source")
+						child.Flags.String(&child.Config.Target).CompleteBy(func(context.Context, *childConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+							calls++
+							return cli.CompletionContribution{}, nil
+						}).From(source.OptionalDependency()).
+							Long("target")
+					},
+				}
+				batch.Command(childCommand)
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"child", "--source", "bad", "--target", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 4,
+		},
+	}
+	_, err := clitest.Complete(t.Context(), app, request).Completion()
+	if err == nil {
+		t.Fatal("Complete() unexpectedly succeeded with a provider-produced failed optional dependency")
+	}
+	if calls != 0 {
+		t.Fatalf("provider-produced completion callback calls = %d, want 0", calls)
+	}
+}
+
+func TestCompletionPreservesBlockedProviderDependencyFailure(t *testing.T) {
+	t.Parallel()
+	type config struct{ Source string }
+	cause := errors.New("provider dependency failure")
+	language := cli.ValueCodec[string]{
+		Name: "source",
+		Parse: func(text string) (string, error) {
+			if text == "bad" {
+				return "", cause
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+
+	tests := []struct {
+		name     string
+		optional bool
+	}{
+		{
+			name: "required",
+		},
+		{
+			name:     "optional",
+			optional: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			definition := cli.Definition[config]{
+				Name: "tool",
+				Help: cli.HelpConfig{
+					Disabled: true,
+				},
+				Declare: func(root *cli.CommandBuilder[config]) {
+					source := root.Values.Value(&root.Config.Source, language)
+					root.Flags.ValueFor(source).Long("source")
+					provide := func(_ context.Context, batch *cli.CommandBatch[config]) error {
+						calls++
+						command := cli.Command[struct{}]{
+							Name: "dynamic",
+						}
+						batch.Command(command)
+						return nil
+					}
+					if test.optional {
+						root.Subcommands.CommandsFrom(provide, source.OptionalDependency())
+					} else {
+						root.Subcommands.CommandsFrom(provide, source)
+					}
+				},
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.CompletionRequest{
+				Args: []string{"--source", "bad", "dy"},
+				Cursor: cli.CompletionCursor{
+					Argument: 2,
+					Byte:     2,
+				},
+			}
+			result, err := app.Complete(t.Context(), request)
+			if calls != 0 {
+				t.Fatalf("provider calls = %d, want 0", calls)
+			}
+			if err == nil || !errors.Is(err, cause) {
+				t.Fatalf("Complete() error = %v, want dependency cause", err)
+			}
+			if !result.Partial {
+				t.Fatal("Completion.Partial = false, want true")
+			}
+		})
+	}
+}
+
+func TestProviderProducedCompletionConservesAvailabilityConditionState(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Gate string }
+	cause := errors.New("provider availability dependency failure")
+	gateLanguage := cli.ValueCodec[string]{
+		Name: "gate",
+		Parse: func(text string) (string, error) {
+			if text == "boom" {
+				return "", cause
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+
+	t.Run("failed", func(t *testing.T) {
+		t.Parallel()
+		providerCalls := 0
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.Value(&root.Config.Gate, gateLanguage)
+				root.Flags.ValueFor(gate).Long("gate")
+				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+					providerCalls++
+					command := cli.Command[config]{
+						Name: "dynamic",
+						Declare: func(child *cli.CommandBuilder[config]) {
+							child.AvailableWhen(child.When.Equal(gate, "on"))
+						},
+					}
+					batch.Command(command)
+					return nil
+				})
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--gate", "boom", "dy"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if providerCalls != 1 {
+			t.Fatalf("provider calls = %d, want 1", providerCalls)
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("Complete() error = %v diagnostics=%#v, want availability dependency cause", err, cli.Diagnostics(err))
+		}
+		for _, item := range result.Items {
+			if item.Value == "dynamic" {
+				t.Fatalf("Completion exposed unavailable provider-produced command: %#v", result)
+			}
+		}
+	})
+
+	t.Run("unsatisfied", func(t *testing.T) {
+		t.Parallel()
+		providerCalls := 0
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.String(&root.Config.Gate)
+				root.Values.Default(gate, "off")
+				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+					providerCalls++
+					command := cli.Command[config]{
+						Name: "dynamic",
+						Declare: func(child *cli.CommandBuilder[config]) {
+							child.AvailableWhen(child.When.Equal(gate, "on"))
+						},
+					}
+					batch.Command(command)
+					return nil
+				})
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"dy"},
+			Cursor: cli.CompletionCursor{
+				Argument: 0,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if providerCalls != 1 {
+			t.Fatalf("provider calls = %d, want 1", providerCalls)
+		}
+		if err != nil {
+			t.Fatalf("Complete() error = %v diagnostics=%#v", err, cli.Diagnostics(err))
+		}
+		for _, item := range result.Items {
+			if item.Value == "dynamic" {
+				t.Fatalf("Completion exposed unavailable provider-produced command: %#v", result)
+			}
+		}
+	})
 }

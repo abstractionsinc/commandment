@@ -37,7 +37,7 @@ func (cases *GrammarProfileCases[C, T]) Default(declare func(*CommandBuilder[C])
 
 func stageGrammarProfileSwitch[C any, T comparable](profiles *GrammarProfiles[C], selector destinationLike[C, T], declare func(*GrammarProfileCases[C, T])) {
 	if profiles == nil || profiles.session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	selectorHandle := destinationHandleOf(selector)
@@ -56,7 +56,7 @@ func stageGrammarProfileSwitch[C any, T comparable](profiles *GrammarProfiles[C]
 
 func stageGrammarProfileCase[C any, T comparable](cases *GrammarProfileCases[C, T], value T, declare func(*CommandBuilder[C])) {
 	if cases == nil || cases.session == nil || !cases.switchRef.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session := cases.session
@@ -87,7 +87,7 @@ func stageGrammarProfileCase[C any, T comparable](cases *GrammarProfileCases[C, 
 
 func stageGrammarProfileDefaultCase[C any, T comparable](cases *GrammarProfileCases[C, T], declare func(*CommandBuilder[C])) {
 	if cases == nil || cases.session == nil || !cases.switchRef.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session := cases.session
@@ -118,7 +118,10 @@ func stageGrammarProfileDefaultCase[C any, T comparable](cases *GrammarProfileCa
 }
 
 func stageProfileSwitch(session *declarationSession, selector *destinationHandle, equal valueEquality, callbackPresent bool) (grammarProfileSwitchRef, bool) {
-	if session == nil || selector == nil {
+	if session == nil {
+		panicBuilderMisuse()
+	}
+	if selector == nil {
 		return grammarProfileSwitchRef{}, false
 	}
 

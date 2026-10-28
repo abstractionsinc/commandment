@@ -743,9 +743,9 @@ func grammarDiagnostics(operation *invocation, grammar grammarResult, tokens []T
 			base.Tier = ResolutionTierExplicit
 			base.Disposition = ValueCandidateDispositionRejected
 		}
-		if issue.TokenIndex >= 0 {
-			base.Origins, base.Span = grammarIssueInputContext(operation, issue.TokenIndex)
-			markGrammarIssueTokenRejection(tokens, grammar.Tokens, issue.TokenIndex, code)
+		if tokenIndex, present := issue.TokenIndex.value(); present {
+			base.Origins, base.Span = grammarIssueInputContext(operation, tokenIndex)
+			markGrammarIssueTokenRejection(tokens, grammar.Tokens, tokenIndex, code)
 		}
 		if issue.Kind == grammarIssueRejectedArgumentForm {
 			if rejections, ok := normalizedInputRejections(issue.Err); ok {
@@ -1136,14 +1136,13 @@ func grammarDiagnosticFailure(operation *invocation, grammar grammarResult, diag
 			projectedIndex++
 		}
 	}
-	var cause error
+	var causes []error
 	for _, issue := range grammar.Issues {
 		if issue.Err != nil {
-			cause = issue.Err
-			break
+			causes = append(causes, issue.Err)
 		}
 	}
-	return retainDiagnosticFailure(payload, cause)
+	return retainDiagnosticFailure(payload, joinOrdered(causes...))
 }
 
 func destinationDiagnosticSubject(model *effectiveModel, destination ValueID) string {

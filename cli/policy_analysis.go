@@ -338,7 +338,7 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 	if projector == nil {
 		return evaluation
 	}
-	if blockedByRequiredDependency(definition.Dependencies(), values) {
+	if hasUnreadyDependency(definition.Dependencies(), values) {
 		evaluation.Outcome = upstreamBlockedRule()
 		return evaluation
 	}
@@ -591,7 +591,7 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 			evaluation.Status = advisoryEvaluationUnsupported
 			return evaluation, nil
 		}
-		if blockedByRequiredDependency(definition.Dependencies(), values) {
+		if hasUnreadyDependency(definition.Dependencies(), values) {
 			evaluation.Status = advisoryEvaluationBlocked
 			return evaluation, nil
 		}
@@ -629,13 +629,11 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 	return evaluation, notice
 }
 
-func blockedByRequiredDependency(requirements []dependencyRequirement, values valueAnalysis) bool {
+func hasUnreadyDependency(requirements []dependencyRequirement, values valueAnalysis) bool {
 	for _, requirement := range requirements {
 		resolution, ok := values.Destinations[requirement.Destination()]
-		if !ok || resolution.State != destinationStateResolved {
-			if !requirement.Optional() {
-				return true
-			}
+		if !dependencyRequirementReady(requirement, resolution, ok) {
+			return true
 		}
 	}
 	return false

@@ -959,7 +959,7 @@ func valueDiagnosticFailure(operation *invocation, model *effectiveModel, analys
 			projectedIndex++
 		}
 	}
-	return retainDiagnosticFailure(payload, firstValueIssueCause(analysis))
+	return retainDiagnosticFailure(payload, valueIssueFailure(analysis))
 }
 
 func valueDiagnosticPresentationExpected(model *effectiveModel, destination ValueID) []string {
@@ -1047,14 +1047,15 @@ func privateInputRejectionDiagnostic(value *InputRejectionDiagnostic) *inputReje
 	return result
 }
 
-func firstValueIssueCause(analysis valueAnalysis) error {
+func valueIssueFailure(analysis valueAnalysis) error {
+	var failures []error
 	for _, issue := range analysis.Issues {
 		if issue.Kind != valueIssueUnsupported && issue.Kind != valueIssueProducerBlocked &&
 			issue.Err != nil {
-			return issue.Err
+			failures = append(failures, issue.Err)
 		}
 	}
-	return nil
+	return joinOrdered(failures...)
 }
 
 func privateCandidateDiagnosticDeclaration(declaration valueCandidateDeclaration) analysisDiagnosticDeclarationIdentity {

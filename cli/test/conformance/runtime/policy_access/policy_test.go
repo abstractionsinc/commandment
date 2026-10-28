@@ -990,9 +990,10 @@ func TestPolicyAnalysisFailuresPreservePolicy(t *testing.T) {
 				root.Rule.Validate(
 					"invalid",
 					func(context.Context, *struct{}, cli.Dependencies) ([]cli.Violation, error) {
-						return []cli.Violation{{
+						violation := cli.Violation{
 							Kind: cli.ViolationUnknown,
-						}}, nil
+						}
+						return []cli.Violation{violation}, nil
 					},
 				)
 			},
@@ -1050,11 +1051,13 @@ func TestPolicyFailureDetailsTruncatesViolations(t *testing.T) {
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Rule.Validate("many", func(context.Context, *struct{}, cli.Dependencies) ([]cli.Violation, error) {
-				return []cli.Violation{{
+				firstViolation := cli.Violation{
 					Kind: cli.ViolationInvalid,
-				}, {
+				}
+				secondViolation := cli.Violation{
 					Kind: cli.ViolationInvalid,
-				}}, nil
+				}
+				return []cli.Violation{firstViolation, secondViolation}, nil
 			})
 		},
 		Run: func(context.Context, *struct{}) error { return nil },

@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"context"
-	"errors"
 	"slices"
 )
 
@@ -113,7 +112,7 @@ func (operation *completionOperation) completeArgumentCursor(ctx context.Context
 				continue
 			}
 			result.Delegation = cloneCompletionDelegation(local.Delegation)
-			return result, errors.Join(failures...)
+			return result, joinOrdered(failures...)
 		}
 		var mergeErr error
 		result, mergeErr = mergeArgumentTargetResult(result, local, targetIndex, baseReplace)
@@ -129,7 +128,7 @@ func (operation *completionOperation) completeArgumentCursor(ctx context.Context
 			)
 		}
 	}
-	return result, errors.Join(failures...)
+	return result, joinOrdered(failures...)
 }
 
 type projectedArgumentCompletionTarget struct {
@@ -263,7 +262,7 @@ func (operation *completionOperation) completeSemanticArgumentTarget(ctx context
 	}
 
 	if target.Kind == ArgumentTermValue {
-		effectiveModel, domainReference, outcomes, err := snapshot.settleCompletionTargetDomains(ctx, prefix.Grammar, target.Destination)
+		effectiveModel, domainReference, outcomes, err := snapshot.settleCompletionTargetDomains(ctx, prefix.Grammar, target.Destination, reference.Locale)
 		if err != nil {
 			diagnostics, _ := dynamicDomainMaterializationDiagnostics(outcomes)
 			local.Diagnostics = append(local.Diagnostics, diagnostics...)
@@ -504,7 +503,7 @@ func cloneCompletionDelegation(delegation *CompletionDelegation) *CompletionDele
 	return &clone
 }
 
-func (operation *completionOperation) settleCompletionTargetDomains(ctx context.Context, grammar grammarResult, destination ValueID) (*effectiveModel, Reference, map[int]dynamicDomainOutcome, error) {
+func (operation *completionOperation) settleCompletionTargetDomains(ctx context.Context, grammar grammarResult, destination ValueID, locale Locale) (*effectiveModel, Reference, map[int]dynamicDomainOutcome, error) {
 	if operation == nil || operation.invocation == nil || operation.invocation.analysis == nil {
 		panic("cli: invalid completion target domain demand")
 	}
@@ -524,6 +523,14 @@ func (operation *completionOperation) settleCompletionTargetDomains(ctx context.
 				cause,
 			)
 		}
+		blocked := dynamicDomainBlockedDependencies(outcomes)
+		if len(blocked) != 0 {
+			model := operation.invocation.analysis.effectiveModel
+			values := analyzeValues(ctx, operation.invocation, grammar)
+			return model, Reference{}, outcomes, completionBlockedDependencyFailure(
+				operation.invocation, model, values, blocked,
+			)
+		}
 	}
 
 	model = operation.invocation.analysis.effectiveModel
@@ -532,7 +539,7 @@ func (operation *completionOperation) settleCompletionTargetDomains(ctx context.
 		visibility = ReferenceVisibilityAll
 	}
 	referenceOptionsValue := ReferenceOptions{
-		Locale:     operation.invocation.input.locale,
+		Locale:     locale,
 		Visibility: visibility,
 		Order:      ReferenceOrderDeclaration,
 	}

@@ -18,7 +18,7 @@ func (noticeCapability noticeCapability[C]) SuppressWhen(condition Condition, ma
 
 func stageNoticeSuppression(session *declarationSession, profile grammarProfileCaseRef, condition Condition, match NoticeMatch) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

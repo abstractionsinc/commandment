@@ -5,15 +5,52 @@ import (
 	"maps"
 )
 
-type grammarScanState struct {
-	current            CommandID
-	flagsEnabled       bool
-	route              grammarRoute
-	occurrences        map[FlagID]int
-	positional         []int
-	pendingFlagValue   *flagOccurrence
-	actionIncompatible int
-	ownershipCertain   bool
+type grammarTokenIndex struct {
+	index int
+	set   bool
+}
+
+func grammarTokenAt(index int) grammarTokenIndex {
+	if index < 0 {
+		panic("invocation: negative grammar token index")
+	}
+	return grammarTokenIndex{
+		index: index,
+		set:   true,
+	}
+}
+
+func (index grammarTokenIndex) present() bool { return index.set }
+
+func (index grammarTokenIndex) value() (int, bool) { return index.index, index.set }
+
+type grammarScanMode uint8
+
+const (
+	grammarScanComplete grammarScanMode = iota
+	grammarScanPrefix
+	grammarScanStreaming
+)
+
+type tokenScanFlow uint8
+
+const (
+	tokenScanFallThrough tokenScanFlow = iota
+	tokenScanContinue
+	tokenScanStop
+)
+
+type grammarDemands struct {
+	namespace grammarNamespaceDemandFunc
+	condition grammarConditionDemandFunc
+	defaults  grammarDefaultDemandFunc
+}
+
+// standardGrammarDemands is immutable package data; callers copy it before customization.
+var standardGrammarDemands = grammarDemands{ //nolint:gochecknoglobals // Intentional immutable package data.
+	namespace: (*invocation).materializeGrammarNamespaceAt,
+	condition: (*invocation).evaluateGrammarConditionAt,
+	defaults:  (*invocation).evaluateDefaultCommandAt,
 }
 
 // analyzeGrammar performs command/flag recognition, fixed positional
@@ -23,85 +60,34 @@ func analyzeGrammar(ctx context.Context, operation *invocation) grammarResult {
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
-	result, _ := analysisAnalyzeGrammarAt(
-		ctx,
-		operation,
-		operation.analysis,
-		operation.Args(),
-		true,
-		-1,
-		nil,
-		nil,
-		nil,
-		nil,
-	)
-	return result
+	return analyzeGrammarAt(ctx, operation, operation.Args(), grammarDemands{}, nil)
 }
 
 func analyzeCommittedGrammar(ctx context.Context, operation *invocation) (grammarResult, error) {
 	if operation == nil || operation.analysis == nil {
 		panic("invocation: nil committed grammar operation")
 	}
-	if _, err := settleResponseRange(ctx, operation, operation.analysis, 0, -1, -1); err != nil {
+	if _, err := settleResponseRange(ctx, operation, operation.analysis, 0, len(operation.analysis.args), grammarTokenIndex{}); err != nil {
 		return grammarResult{}, err
 	}
 	if err := settleCommittedShortcuts(ctx, operation); err != nil {
 		return grammarResult{}, err
 	}
-	result, _ := analysisAnalyzeGrammarAt(
-		ctx,
-		operation,
-		operation.analysis,
-		operation.Args(),
-		true,
-		-1,
-		operation.namespaceFor(ctx),
-		operation.conditionFor(ctx),
-		operation.defaultCommandFor(ctx),
-		operation.valueLanguage(ctx),
-	)
+	result := analyzeGrammarAt(ctx, operation, operation.Args(), standardGrammarDemands, (*invocation).materializeGrammarValueLanguageAt)
 	operation.EnableShortcutDefaults()
 	return result, nil
 }
 
-func analyzeGrammarArguments(ctx context.Context, operation *invocation, args []string, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, valueLanguages grammarValueLanguageDemandFunc) grammarResult {
+func analyzeGrammarArguments(ctx context.Context, operation *invocation, args []string, demands grammarDemands, valueLanguages grammarValueLanguageDemandFunc) grammarResult {
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
 	seed := operationDependencySeed(operation.analysis)
 	defer storeOperationDependencySeed(operation.analysis, seed)
-	result, _ := analysisAnalyzeGrammarAt(
-		ctx,
-		operation,
-		operation.analysis,
-		append([]string(nil), args...),
-		true,
-		-1,
-		namespace,
-		condition,
-		defaults,
-		valueLanguages,
-	)
-	return result
+	return analyzeGrammarAt(ctx, operation, append([]string(nil), args...), demands, valueLanguages)
 }
 
-func analyzeGrammarPrefix(ctx context.Context, operation *invocation, argument int, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) grammarPrefixResult {
-	return analyzeGrammarPrefixSkipping(
-		ctx,
-		operation,
-		argument,
-		-1,
-		namespace,
-		condition,
-		defaults,
-	)
-}
-
-// analyzeGrammarPrefixSkipping evaluates one lexical
-// prefix while leaving one argument in that prefix unowned. Completion uses
-// this only when later fixed input must be interpreted without converting the
-// cursor-owned incomplete token into complete grammar input.
-func analyzeGrammarPrefixSkipping(ctx context.Context, operation *invocation, argument, skipArgument int, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) grammarPrefixResult {
+func analyzeGrammarPrefix(ctx context.Context, operation *invocation, argument int, demands grammarDemands) grammarPrefixResult {
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
@@ -109,49 +95,31 @@ func analyzeGrammarPrefixSkipping(ctx context.Context, operation *invocation, ar
 	if argument < 0 || argument > len(args) {
 		panic("invocation: grammar prefix argument out of range")
 	}
-	if skipArgument >= argument {
-		skipArgument = -1
-	}
-	return analyzeGrammarPrefixArgumentsSkipping(
-		ctx,
-		operation,
-		args[:argument],
-		skipArgument,
-		namespace,
-		condition,
-		defaults,
-	)
+	return analyzeGrammarPrefixArguments(ctx, operation, args[:argument], grammarTokenIndex{}, demands)
 }
 
-// analyzeGrammarArgumentsPrefixSkipping is the
-// provisional-argument counterpart of analyzeGrammarPrefixSkipping.
-// The supplied slice is detached before analysis.
-func analyzeGrammarArgumentsPrefixSkipping(ctx context.Context, operation *invocation, args []string, skipArgument int, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) grammarPrefixResult {
+// analyzeGrammarArgumentsPrefix evaluates a detached provisional argument
+// prefix. Completion may supply skipArgument when one cursor-owned incomplete
+// token must remain structurally unowned while later fixed input is settled.
+func analyzeGrammarArgumentsPrefix(ctx context.Context, operation *invocation, args []string, skipArgument grammarTokenIndex, demands grammarDemands) grammarPrefixResult {
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
 	seed := operationDependencySeed(operation.analysis)
 	defer storeOperationDependencySeed(operation.analysis, seed)
-	if skipArgument >= len(args) {
-		skipArgument = -1
+	detached := append([]string(nil), args...)
+	if skipped, present := skipArgument.value(); present && skipped >= len(detached) {
+		skipArgument = grammarTokenIndex{}
 	}
-	return analyzeGrammarPrefixArgumentsSkipping(
-		ctx,
-		operation,
-		append([]string(nil), args...),
-		skipArgument,
-		namespace,
-		condition,
-		defaults,
-	)
+	return analyzeGrammarPrefixArguments(ctx, operation, detached, skipArgument, demands)
 }
 
-// analyzeGrammarCompletionTail consumes the complete
-// operation argument stream while leaving one incomplete cursor argument
-// unowned. It exists so Completion can settle fixed input that follows the
-// cursor through the ordinary recognizer without relocating that fixed input
-// ahead of residual user input. Final positional allocation remains deferred.
-func analyzeGrammarCompletionTail(ctx context.Context, operation *invocation, cursorArgument int, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) grammarPrefixResult {
+// analyzeGrammarCompletionTail consumes the complete operation argument stream
+// while leaving one incomplete cursor argument unowned. It exists so Completion
+// can settle fixed input that follows the cursor through the ordinary recognizer
+// without relocating that fixed input ahead of residual user input. Final
+// positional allocation remains deferred.
+func analyzeGrammarCompletionTail(ctx context.Context, operation *invocation, cursorArgument int, demands grammarDemands) grammarPrefixResult {
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
@@ -161,39 +129,13 @@ func analyzeGrammarCompletionTail(ctx context.Context, operation *invocation, cu
 	if cursorArgument < 0 || cursorArgument >= len(args) {
 		panic("invocation: completion cursor argument out of range")
 	}
-	return analyzeGrammarPrefixArgumentsSkipping(ctx, operation, args, cursorArgument, namespace, condition, defaults)
+	return analyzeGrammarPrefixArguments(ctx, operation, args, grammarTokenAt(cursorArgument), demands)
 }
 
-func analyzeGrammarPrefixArgumentsSkipping(ctx context.Context, operation *invocation, args []string, skipArgument int, namespace grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) grammarPrefixResult {
-	result, state := analysisAnalyzeGrammarAt(
-		ctx,
-		operation,
-		operation.analysis,
-		args,
-		false,
-		skipArgument,
-		namespace,
-		condition,
-		defaults,
-		nil,
-	)
-	var occurrences map[FlagID]int
-	if len(state.occurrences) != 0 {
-		occurrences = make(map[FlagID]int, len(state.occurrences))
-		maps.Copy(occurrences, state.occurrences)
-	}
-	value := grammarPrefixResult{
-		Grammar:            result,
-		Current:            state.current,
-		FlagsEnabled:       state.flagsEnabled,
-		FlagOccurrences:    occurrences,
-		PendingFlagValue:   cloneFlagOccurrence(state.pendingFlagValue),
-		PositionalIndices:  append([]int(nil), state.positional...),
-		route:              state.route,
-		actionIncompatible: state.actionIncompatible,
-	}
-
-	return value
+func analyzeGrammarPrefixArguments(ctx context.Context, operation *invocation, args []string, skipArgument grammarTokenIndex, demands grammarDemands) grammarPrefixResult {
+	scanner := prepareGrammarScanner(ctx, operation, operation.analysis, args, skipArgument, demands)
+	scanner.scan(grammarScanPrefix)
+	return grammarPrefixFromScanner(scanner)
 }
 
 func terminalMissingFlagValue(issues []grammarIssue) bool {
@@ -205,30 +147,39 @@ func terminalMissingFlagValue(issues []grammarIssue) bool {
 	return false
 }
 
+type grammarRescan struct {
+	token        grammarTokenIndex
+	conditionLen int
+}
+
 type grammarScanner struct {
+	ctx       context.Context //nolint:containedctx // grammarScanner owns one bounded grammar scan lifetime.
 	operation *invocation
 	analysis  *analysisState
+	args      []string
+	demands   grammarDemands
 	model     grammarView
 	result    grammarResult
 
-	current            CommandID
-	flagsEnabled       bool
-	route              grammarRoute
-	occurrences        map[FlagID]int
-	positional         []int
-	actionIncompatible int
-	ownershipCertain   bool
-	pendingFlagValue   *flagOccurrence
-	demandedNamespaces map[CommandID]struct{}
-	index              int
-	rescanIndex        int
-	rescanConditionLen int
+	current             CommandID
+	flagsEnabled        bool
+	genericEndOfOptions grammarTokenIndex
+	route               grammarRoute
+	occurrences         map[FlagID]int
+	argumentFrontier    argumentFrontier
+	actionIncompatible  grammarTokenIndex
+	ownershipCertain    bool
+	pendingFlagValue    *flagOccurrence
+	demandedNamespaces  map[CommandID]struct{}
+	index               int
+	rescan              grammarRescan
+	skipArgument        grammarTokenIndex
 
 	flagFrontier      selectedPathFlagFrontier
 	flagFrontierValid bool
 }
 
-func prepareGrammarScanner(operation *invocation, analysis *analysisState, args []string, condition grammarConditionDemandFunc) *grammarScanner {
+func prepareGrammarScanner(ctx context.Context, operation *invocation, analysis *analysisState, args []string, skipArgument grammarTokenIndex, demands grammarDemands) *grammarScanner {
 	if operation == nil || analysis == nil {
 		panic("invocation: nil operation")
 	}
@@ -237,8 +188,11 @@ func prepareGrammarScanner(operation *invocation, analysis *analysisState, args 
 		panic("invocation: application model has no grammar")
 	}
 	scanner := &grammarScanner{
+		ctx:       ctx,
 		operation: operation,
 		analysis:  analysis,
+		args:      args,
+		demands:   demands,
 		model:     model,
 		result: grammarResult{
 			Selection: commandSelection{
@@ -247,27 +201,27 @@ func prepareGrammarScanner(operation *invocation, analysis *analysisState, args 
 				Path:     []CommandID{model.Root()},
 			},
 		},
-		current:            model.Root(),
-		flagsEnabled:       true,
-		route:              grammarRouteSelecting,
-		actionIncompatible: -1,
-		ownershipCertain:   true,
-		rescanIndex:        -1,
+		current:          model.Root(),
+		flagsEnabled:     true,
+		route:            grammarRouteSelecting,
+		ownershipCertain: true,
+		skipArgument:     skipArgument,
 	}
-	scanner.ensureOwnership(args)
+	scanner.ensureOwnership()
 	if enabled, settled := structuralAvailabilityAt(
+		ctx,
 		operation,
 		analysis,
 		&scanner.result,
-		condition,
+		demands.condition,
 		commandConditionTarget(scanner.current),
-		-1,
+		grammarTokenIndex{},
 	); !settled {
 		scanner.ownershipCertain = false
 	} else if !enabled {
 		grammarIssueValue := grammarIssue{
-			Kind:            grammarIssueUnavailableCommand,
-			TokenIndex:      -1,
+			Kind: grammarIssueUnavailableCommand,
+
 			Command:         scanner.current,
 			ConditionTarget: commandConditionTarget(scanner.current),
 		}
@@ -277,13 +231,13 @@ func prepareGrammarScanner(operation *invocation, analysis *analysisState, args 
 	return scanner
 }
 
-func (scanner *grammarScanner) ensureOwnership(args []string) {
-	if len(scanner.result.Ownership) >= len(args) {
+func (scanner *grammarScanner) ensureOwnership() {
+	if len(scanner.result.Ownership) >= len(scanner.args) {
 		return
 	}
 	start := len(scanner.result.Ownership)
-	scanner.result.Ownership = append(scanner.result.Ownership, make([]tokenOwnership, len(args)-start)...)
-	for index := start; index < len(args); index++ {
+	scanner.result.Ownership = append(scanner.result.Ownership, make([]tokenOwnership, len(scanner.args)-start)...)
+	for index := start; index < len(scanner.args); index++ {
 		origin, _ := scanner.analysis.argumentOrigin(index)
 		scanner.result.Ownership[index].Origin = origin.ID()
 	}
@@ -311,12 +265,13 @@ func cloneGrammarScannerResult(result grammarResult) grammarResult {
 
 func (scanner *grammarScanner) clone() grammarScanner {
 	cloned := *scanner
+	cloned.args = append([]string(nil), scanner.args...)
 	cloned.result = cloneGrammarScannerResult(scanner.result)
 	if len(scanner.occurrences) != 0 {
 		cloned.occurrences = make(map[FlagID]int, len(scanner.occurrences))
 		maps.Copy(cloned.occurrences, scanner.occurrences)
 	}
-	cloned.positional = append([]int(nil), scanner.positional...)
+	cloned.argumentFrontier = scanner.argumentFrontier.clone()
 	cloned.pendingFlagValue = cloneFlagOccurrence(scanner.pendingFlagValue)
 	cloned.flagFrontier = scanner.flagFrontier.clone()
 	if len(scanner.demandedNamespaces) != 0 {
@@ -329,346 +284,356 @@ func (scanner *grammarScanner) clone() grammarScanner {
 }
 
 type commandNamespaceSettlement struct {
-	model             grammarView
 	view              grammarView
 	dialect           dialect
 	match             childMatch
 	namespaceComplete bool
-	changed           bool
 	settled           bool
 }
 
-func settleCurrentCommandNamespace(operation *invocation, analysis *analysisState, result *grammarResult, condition grammarConditionDemandFunc, model, view grammarView, current CommandID, dialect dialect, token string, tokenIndex int, materialize grammarNamespaceDemandFunc, demandedNamespaces *map[CommandID]struct{}, matchChildPolicy func(grammarView, CommandID, dialect, string) childMatch) commandNamespaceSettlement {
+func (scanner *grammarScanner) settleCurrentCommandNamespace(view grammarView, dialect dialect, token string, matchChildPolicy func(grammarView, CommandID, dialect, string) childMatch) commandNamespaceSettlement {
 	settlement := commandNamespaceSettlement{
-		model:             model,
 		view:              view,
 		dialect:           dialect,
 		namespaceComplete: true,
 		settled:           true,
 	}
-	settlement.view, settlement.settled = applyCommandAvailabilityAt(
-		operation, analysis, result, condition, settlement.view, current, settlement.dialect, token, tokenIndex,
-	)
+	settlement.view, settlement.settled = applyCommandAvailabilityAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, settlement.view, scanner.current, settlement.dialect, token, grammarTokenAt(scanner.index))
 	if !settlement.settled {
 		return settlement
 	}
-	settlement.match = matchChildPolicy(settlement.view, current, settlement.dialect, token)
-	if materialize == nil {
+	settlement.match = matchChildPolicy(settlement.view, scanner.current, settlement.dialect, token)
+	if scanner.demands.namespace == nil {
 		return settlement
 	}
-	providers := effectiveProviderRecords(
-		analysis.effectiveModel.ProvidersForParent(current),
-		current,
-		result.SelectedProfiles,
-	)
+	providers := effectiveProviderRecords(scanner.analysis.effectiveModel.ProvidersForParent(scanner.current), scanner.current, scanner.result.SelectedProfiles)
 	if len(providers) == 0 {
 		return settlement
 	}
-	if _, alreadyDemanded := (*demandedNamespaces)[current]; alreadyDemanded {
+	if _, alreadyDemanded := scanner.demandedNamespaces[scanner.current]; alreadyDemanded {
 		return settlement
 	}
-	if *demandedNamespaces == nil {
-		*demandedNamespaces = make(map[CommandID]struct{})
+	if scanner.demandedNamespaces == nil {
+		scanner.demandedNamespaces = make(map[CommandID]struct{})
 	}
-	(*demandedNamespaces)[current] = struct{}{}
-	state := materialize(grammarNamespaceDemand{
-		Command: current,
-		Grammar: grammarDemandSnapshot(*result),
+	scanner.demandedNamespaces[scanner.current] = struct{}{}
+	materialization := scanner.demands.namespace(scanner.operation, scanner.ctx, scanner.analysis, grammarNamespaceDemand{
+		Command: scanner.current,
+		Grammar: grammarDemandSnapshot(scanner.result),
 	})
-	settlement.namespaceComplete = state.Complete
-	if !state.Complete {
-		result.IncompleteNamespaces = appendUniqueCommandID(result.IncompleteNamespaces, current)
+	settlement.namespaceComplete = materialization.Complete
+	if !materialization.Complete {
+		scanner.result.IncompleteNamespaces = appendUniqueCommandID(scanner.result.IncompleteNamespaces, scanner.current)
 	}
-	if !state.Changed {
+	if !materialization.Changed {
 		return settlement
 	}
 
-	refreshed, ok := analysis.effectiveModel.EffectiveGrammar()
+	refreshed, ok := scanner.analysis.effectiveModel.EffectiveGrammar()
 	if !ok {
 		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueMissingDialect,
-			TokenIndex: tokenIndex,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
 		settlement.settled = false
 		return settlement
 	}
-	settlement.model = refreshed
-	settlement.changed = true
-	settlement.view = grammarOperationSource{
-		operation: operation,
-		analysis:  analysis,
-	}.effectiveScope(settlement.model, result.SelectedProfiles)
-	settlement.dialect, ok = settlement.view.Dialect(current)
+	scanner.model = refreshed
+	scanner.flagFrontierValid = false
+	source := grammarOperationSource{
+		operation: scanner.operation,
+		analysis:  scanner.analysis,
+	}
+	settlement.view = source.effectiveScope(refreshed, scanner.result.SelectedProfiles)
+	settlement.dialect, ok = settlement.view.Dialect(scanner.current)
 	if !ok {
-		grammarIssueValue2 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueMissingDialect,
-			TokenIndex: tokenIndex,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
 		settlement.settled = false
 		return settlement
 	}
-	settlement.view, settlement.settled = applyCommandAvailabilityAt(
-		operation, analysis, result, condition, settlement.view, current, settlement.dialect, token, tokenIndex,
-	)
+	settlement.view, settlement.settled = applyCommandAvailabilityAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, settlement.view, scanner.current, settlement.dialect, token, grammarTokenAt(scanner.index))
 	if !settlement.settled {
 		return settlement
 	}
-	settlement.match = matchChildPolicy(settlement.view, current, settlement.dialect, token)
+	settlement.match = matchChildPolicy(settlement.view, scanner.current, settlement.dialect, token)
 	return settlement
 }
 
-type flagTokenScanState struct {
-	route              grammarRoute
-	occurrences        map[FlagID]int
-	positional         []int
-	actionIncompatible int
-	pendingFlagValue   *flagOccurrence
-	index              int
-	rescanIndex        int
-	rescanConditionLen int
-	flagFrontierValid  bool
-}
-
-type flagTokenScanOutcome struct {
-	state              flagTokenScanState
-	continueScan       bool
-	stopScan           bool
-	ownershipUncertain bool
-}
-
-func scanFlagToken(ctx context.Context, operation *invocation, analysis *analysisState, args []string, result *grammarResult, current CommandID, view grammarView, flagFrontier selectedPathFlagFrontier, dialect dialect, complete, streaming bool, conditionLenBeforeToken int, state flagTokenScanState) flagTokenScanOutcome {
+func (scanner *grammarScanner) scanFlagToken(view grammarView, dialect dialect, mode grammarScanMode, conditionLenBeforeToken int) tokenScanFlow {
+	var cluster shortClusterMatch
 	if dialect.ShortClustering() == ShortFlagClusteringEnabled {
-		cluster := matchShortClusterFrontier(view, flagFrontier, dialect, args[state.index])
-		if cluster.recognized {
-			next, certain := acceptShortCluster(operation, analysis, args, result, current, view, result.Selection.Path, dialect, state.index, cluster, &state.occurrences, state.route == grammarRouteArguments)
-			if !certain {
-				result := flagTokenScanOutcome{
-					state:              state,
-					stopScan:           true,
-					ownershipUncertain: true,
-				}
-
-				return result
+		cluster = matchShortClusterFrontier(view, scanner.flagFrontier, dialect, scanner.args[scanner.index])
+	}
+	if cluster.recognized {
+		allowIncomplete := mode != grammarScanComplete
+		plan, certain := planShortCluster(scanner.analysis, scanner.args, scanner.current, view, scanner.result.Selection.Path, dialect, scanner.index, cluster, scanner.occurrences, allowIncomplete)
+		if !certain {
+			if plan.issue.Kind != grammarIssueNone {
+				appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, plan.issue)
 			}
-			state.index = next
-			outcome := flagTokenScanOutcome{
-				state:        state,
-				continueScan: true,
-			}
-			return outcome
+			scanner.ownershipCertain = false
+			return tokenScanStop
 		}
+		if mode == grammarScanStreaming && plan.pending {
+			scanner.rescan = grammarRescan{
+				token:        grammarTokenAt(scanner.index),
+				conditionLen: conditionLenBeforeToken,
+			}
+			return tokenScanStop
+		}
+		scanner.commitShortCluster(plan)
+		return tokenScanContinue
 	}
 
-	match := matchFlagSetsFrontier(view, flagFrontier, dialect, args[state.index])
+	match := matchFlagSetsFrontier(view, scanner.flagFrontier, dialect, scanner.args[scanner.index])
 	if match.ambiguous {
 		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueAmbiguousFlag,
-			TokenIndex: state.index,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Flags:      match.candidates,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
-		value := flagTokenScanOutcome{
-			state:              state,
-			stopScan:           true,
-			ownershipUncertain: true,
-		}
-
-		return value
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if !match.found {
-		outcome := flagTokenScanOutcome{
-			state: state,
-		}
-		return outcome
+		return tokenScanFallThrough
 	}
-	if kind := flagMatchLifecycleIssue(analysis, match); kind != grammarIssueNone {
-		grammarIssueValue2 := grammarIssue{
+	if kind := flagMatchLifecycleIssue(scanner.analysis, match); kind != grammarIssueNone {
+		grammarIssueValue := grammarIssue{
 			Kind:       kind,
-			TokenIndex: state.index,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Flags:      match.candidates,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
-		value := flagTokenScanOutcome{
-			state:              state,
-			stopScan:           true,
-			ownershipUncertain: true,
-		}
-
-		return value
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if !match.enabled {
-		grammarIssueValue3 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueUnavailableFlag,
-			TokenIndex: state.index,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Flags:      match.candidates,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue3)
-		value := flagTokenScanOutcome{
-			state:              state,
-			stopScan:           true,
-			ownershipUncertain: true,
-		}
-
-		return value
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if match.action.id.present() {
-		ownership2 := tokenOwnership{
+		ownership := tokenOwnership{
 			Role:        tokenRoleAction,
-			Command:     current,
+			Command:     scanner.current,
 			ActionEntry: match.action.id,
 			Match:       match.match,
 		}
-		claimToken(result, state.index, ownership2)
-		result.Selection.Action = match.action.id
-		result.Selection.ActionKind = match.action.action
-		if state.route == grammarRouteArguments && len(state.positional) != 0 && state.actionIncompatible < 0 {
-			state.actionIncompatible = state.positional[0]
+		claimToken(&scanner.result, scanner.index, ownership)
+		scanner.result.Selection.Action = match.action.id
+		scanner.result.Selection.ActionKind = match.action.action
+		firstPositional := firstIndex(scanner.argumentFrontier.indices)
+		if scanner.route == grammarRouteArguments && firstPositional.present() && !scanner.actionIncompatible.present() {
+			scanner.actionIncompatible = firstPositional
 		}
-		state.positional = nil
-		state.route = grammarRouteTerminalAction
-		state.index++
-		outcome := flagTokenScanOutcome{
-			state:        state,
-			continueScan: true,
-		}
-		return outcome
+		scanner.route = grammarRouteTerminalAction
+		scanner.index++
+		return tokenScanContinue
 	}
 
-	count := state.occurrences[match.flag.id]
+	count := scanner.occurrences[match.flag.id]
 	if maximum, bounded := match.flag.occurrences.Maximum(); bounded && count >= maximum {
-		grammarIssueValue4 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueTooManyFlagOccurrences,
-			TokenIndex: state.index,
-			Command:    current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Flags:      []FlagSpellingID{match.spelling.id},
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue4)
-		value := flagTokenScanOutcome{
-			state:              state,
-			stopScan:           true,
-			ownershipUncertain: true,
-		}
-
-		return value
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	occurrence, next, issue, issueIndex := planFlagOccurrence(args, state.index, current, view, result.Selection.Path, dialect, match, state.route == grammarRouteArguments)
-	if issue == grammarIssueMissingFlagValue && !complete && next == len(args) {
-		if streaming {
-			state.rescanIndex = state.index
-			state.rescanConditionLen = conditionLenBeforeToken
-			outcome := flagTokenScanOutcome{
-				state:    state,
-				stopScan: true,
+	occurrence, next, issue, issueIndex := planFlagOccurrence(scanner.args, scanner.index, scanner.current, view, scanner.result.Selection.Path, dialect, match)
+	if issue == grammarIssueMissingFlagValue && mode != grammarScanComplete && next == len(scanner.args) {
+		if mode == grammarScanStreaming {
+			scanner.rescan = grammarRescan{
+				token:        grammarTokenAt(scanner.index),
+				conditionLen: conditionLenBeforeToken,
 			}
-			return outcome
+			return tokenScanStop
 		}
 		occurrence.Occurrence = count
-		claimFlagOccurrence(result, current, match, occurrence, count)
-		state.pendingFlagValue = cloneFlagOccurrence(&occurrence)
-		state.index = next
-		outcome := flagTokenScanOutcome{
-			state:        state,
-			continueScan: true,
-		}
-		return outcome
+		scanner.claimFlagOccurrence(match, occurrence, count)
+		scanner.pendingFlagValue = cloneFlagOccurrence(&occurrence)
+		scanner.index = next
+		return tokenScanContinue
 	}
 	if issue != grammarIssueNone {
-		grammarIssueValue5 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       issue,
 			TokenIndex: issueIndex,
-			Command:    current,
+			Command:    scanner.current,
 			Flags:      []FlagSpellingID{match.spelling.id},
 		}
-		if !appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue5) {
-			result := flagTokenScanOutcome{
-				state:              state,
-				stopScan:           true,
-				ownershipUncertain: true,
-			}
-
-			return result
+		if !appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue) {
+			scanner.ownershipCertain = false
+			return tokenScanStop
 		}
-		if recoverableFlagOccurrenceIssue(issue, next, args, view, result.Selection.Path, dialect) {
-			claimRejectedFlagOccurrence(result, state.index, current, match, occurrence, count)
-			if grammarDiagnosticLimitReached(result, operation.input.limits.Diagnostics) {
-				result.Truncated = true
-				value := flagTokenScanOutcome{
-					state:              state,
-					stopScan:           true,
-					ownershipUncertain: true,
-				}
-
-				return value
+		if recoverableFlagOccurrenceIssue(issue, next, scanner.args, view, scanner.result.Selection.Path, dialect) {
+			scanner.claimRejectedFlagOccurrence(match, occurrence, count)
+			if grammarDiagnosticLimitReached(&scanner.result, scanner.operation.input.limits.Diagnostics) {
+				scanner.result.Truncated = true
+				scanner.ownershipCertain = false
+				return tokenScanStop
 			}
-			state.index = next
-			outcome := flagTokenScanOutcome{
-				state:        state,
-				continueScan: true,
-			}
-			return outcome
+			scanner.index = next
+			return tokenScanContinue
 		}
-		value := flagTokenScanOutcome{
-			state:              state,
-			stopScan:           true,
-			ownershipUncertain: true,
-		}
-
-		return value
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 
 	occurrence.Occurrence = count
-	claimFlagOccurrence(result, current, match, occurrence, count)
-	if occurrence.TerminatorIndex >= 0 {
+	scanner.claimFlagOccurrence(match, occurrence, count)
+	if occurrence.TerminatorIndex.present() {
 		ownership := tokenOwnership{
 			Role:         tokenRoleFlagTerminator,
-			Command:      current,
+			Command:      scanner.current,
 			Flag:         match.flag.id,
 			FlagSpelling: match.spelling.id,
 			Destination:  match.flag.destination,
 			Form:         match.form,
 			Occurrence:   count,
 		}
-		claimToken(result, occurrence.TerminatorIndex, ownership)
-	}
-	if state.occurrences == nil {
-		state.occurrences = make(map[FlagID]int)
-	}
-	state.occurrences[match.flag.id] = count + 1
-	result.Occurrences = append(result.Occurrences, occurrence)
-	state.index = next
-	if grammarProfileSelectorAt(analysis, current) == match.flag.destination && grammarProfilePendingAt(analysis, current, result.SelectedProfiles) {
-		if !resolveGrammarProfileAt(ctx, operation, analysis, result, view, args, current, occurrence.TokenIndex) {
-			result := flagTokenScanOutcome{
-				state:              state,
-				stopScan:           true,
-				ownershipUncertain: true,
-			}
-
-			return result
+		if terminatorIndex, present := occurrence.TerminatorIndex.value(); present {
+			claimToken(&scanner.result, terminatorIndex, ownership)
 		}
-		state.flagFrontierValid = false
 	}
-	outcome := flagTokenScanOutcome{
-		state:        state,
-		continueScan: true,
+	if scanner.occurrences == nil {
+		scanner.occurrences = make(map[FlagID]int)
 	}
-	return outcome
+	scanner.occurrences[match.flag.id] = count + 1
+	scanner.result.Occurrences = append(scanner.result.Occurrences, occurrence)
+	scanner.index = next
+	if grammarProfileSelectorAt(scanner.analysis, scanner.current) == match.flag.destination && grammarProfilePendingAt(scanner.analysis, scanner.current, scanner.result.SelectedProfiles) {
+		if !resolveGrammarProfileAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, view, scanner.args, scanner.current, grammarTokenAt(occurrence.TokenIndex)) {
+			scanner.ownershipCertain = false
+			return tokenScanStop
+		}
+		scanner.flagFrontierValid = false
+	}
+	return tokenScanContinue
 }
 
-func claimFlagOccurrence(result *grammarResult, current CommandID, match flagMatch, occurrence flagOccurrence, count int) {
+func (scanner *grammarScanner) commitShortCluster(plan shortClusterPlan) {
+	index := scanner.index
+	physicalOrigin, _ := scanner.analysis.argumentOrigin(index)
+	observations := make([]tokenObservation, 0, len(plan.members))
+	scanner.pendingFlagValue = nil
+	lastMemberIndex := len(plan.members) - 1
+	for memberIndex, planned := range plan.members {
+		member := planned.member
+		occurrence := planned.occurrence
+		memberPending := plan.pending && memberIndex == lastMemberIndex
+		if memberPending {
+			pendingOccurrence := occurrence
+			scanner.pendingFlagValue = cloneFlagOccurrence(&pendingOccurrence)
+		}
+
+		ownership := tokenOwnership{
+			Role:         tokenRoleFlag,
+			Command:      occurrence.Command,
+			Flag:         member.flag.id,
+			FlagSpelling: member.spelling.id,
+			Destination:  member.flag.destination,
+			Match:        nameMatchKindExact,
+			Form:         occurrence.Form,
+			Occurrence:   occurrence.Occurrence,
+		}
+		spanRefValue := spanRef{
+			Source: scanner.operation.ArgumentSource(),
+			Entry:  index,
+			Start:  member.start,
+			End:    member.end,
+		}
+		origin := scanner.operation.AddDerivedOrigin(spanRefValue, []originRef{physicalOrigin}, scanner.operation.originSensitive(physicalOrigin.ID()))
+		ownership.Origin = origin.ID()
+		observation := tokenObservation{
+			Text:          member.spelling.text,
+			Origin:        origin.ID(),
+			PhysicalIndex: index,
+			Start:         member.start,
+			End:           member.end,
+			Ownership:     ownership,
+		}
+		observations = append(observations, observation)
+		if !memberPending {
+			if scanner.occurrences == nil {
+				scanner.occurrences = make(map[FlagID]int)
+			}
+			scanner.occurrences[member.flag.id] = occurrence.Occurrence + 1
+			scanner.result.Occurrences = append(scanner.result.Occurrences, occurrence)
+		}
+		if memberIndex == 0 {
+			physical := ownership
+			physical.Origin = scanner.result.Ownership[index].Origin
+			scanner.result.Ownership[index] = physical
+		}
+	}
+
+	if scanner.result.tokenOverrides == nil {
+		scanner.result.tokenOverrides = make(map[int][]tokenObservation)
+	}
+	scanner.result.tokenOverrides[index] = observations
+	last := plan.members[len(plan.members)-1]
+	if last.member.spelling.mode != FlagValueModeNone {
+		occurrence := last.occurrence
+		elementOffset := occurrence.separateValueElementOffset()
+		for element, valueIndex := range occurrence.ValueIndices {
+			ownership := tokenOwnership{
+				Role:         tokenRoleFlagValue,
+				Command:      occurrence.Command,
+				Flag:         last.member.flag.id,
+				FlagSpelling: last.member.spelling.id,
+				Destination:  last.member.flag.destination,
+				Form:         occurrence.Form,
+				Occurrence:   occurrence.Occurrence,
+				Element:      elementOffset + element,
+			}
+			claimToken(&scanner.result, valueIndex, ownership)
+		}
+		if occurrence.TerminatorIndex.present() {
+			ownership := tokenOwnership{
+				Role:         tokenRoleFlagTerminator,
+				Command:      occurrence.Command,
+				Flag:         last.member.flag.id,
+				FlagSpelling: last.member.spelling.id,
+				Destination:  last.member.flag.destination,
+				Form:         occurrence.Form,
+				Occurrence:   occurrence.Occurrence,
+			}
+			if terminatorIndex, present := occurrence.TerminatorIndex.value(); present {
+				claimToken(&scanner.result, terminatorIndex, ownership)
+			}
+		}
+	}
+	scanner.index = plan.next
+}
+
+func (scanner *grammarScanner) claimFlagOccurrence(match flagMatch, occurrence flagOccurrence, count int) {
 	ownership := tokenOwnership{
 		Role:         tokenRoleFlag,
-		Command:      current,
+		Command:      scanner.current,
 		Flag:         match.flag.id,
 		FlagSpelling: match.spelling.id,
 		Destination:  match.flag.destination,
@@ -676,148 +641,143 @@ func claimFlagOccurrence(result *grammarResult, current CommandID, match flagMat
 		Form:         match.form,
 		Occurrence:   count,
 	}
-	claimToken(result, occurrence.TokenIndex, ownership)
+	claimToken(&scanner.result, occurrence.TokenIndex, ownership)
+	elementOffset := occurrence.separateValueElementOffset()
 	for element, valueIndex := range occurrence.ValueIndices {
-		ownership2 := tokenOwnership{
+		valueOwnership := tokenOwnership{
 			Role:         tokenRoleFlagValue,
-			Command:      current,
+			Command:      scanner.current,
 			Flag:         match.flag.id,
 			FlagSpelling: match.spelling.id,
 			Destination:  match.flag.destination,
 			Form:         match.form,
 			Occurrence:   count,
-			Element:      element,
+			Element:      elementOffset + element,
 		}
-		claimToken(result, valueIndex, ownership2)
+		claimToken(&scanner.result, valueIndex, valueOwnership)
 	}
 }
 
-type commandRouteScanState struct {
-	model             grammarView
-	current           CommandID
-	route             grammarRoute
-	index             int
-	flagsEnabled      bool
-	flagFrontier      selectedPathFlagFrontier
-	flagFrontierValid bool
-}
-
-type commandRouteScanOutcome struct {
-	state        commandRouteScanState
-	continueScan bool
-	stopScan     bool
-}
-
-func scanHelpPathToken(operation *invocation, analysis *analysisState, result *grammarResult, condition grammarConditionDemandFunc, view grammarView, dialect dialect, token string, materialize grammarNamespaceDemandFunc, demandedNamespaces *map[CommandID]struct{}, state commandRouteScanState) commandRouteScanOutcome {
-	settlement := settleCurrentCommandNamespace(
-		operation, analysis, result, condition, state.model, view, state.current, dialect, token, state.index,
-		materialize, demandedNamespaces, matchCommandChild,
-	)
-	state.model = settlement.model
-	if settlement.changed {
-		state.flagFrontierValid = false
+func (scanner *grammarScanner) claimRejectedFlagOccurrence(match flagMatch, occurrence flagOccurrence, count int) {
+	ownership := tokenOwnership{
+		Role:         tokenRoleFlag,
+		Command:      scanner.current,
+		Flag:         match.flag.id,
+		FlagSpelling: match.spelling.id,
+		Destination:  match.flag.destination,
+		Match:        match.match,
+		Occurrence:   count,
 	}
+	claimToken(&scanner.result, scanner.index, ownership)
+	elementOffset := occurrence.separateValueElementOffset()
+	for element, valueIndex := range occurrence.ValueIndices {
+		valueOwnership := tokenOwnership{
+			Role:         tokenRoleFlagValue,
+			Command:      scanner.current,
+			Flag:         match.flag.id,
+			FlagSpelling: match.spelling.id,
+			Destination:  match.flag.destination,
+			Occurrence:   count,
+			Element:      elementOffset + element,
+		}
+		claimToken(&scanner.result, valueIndex, valueOwnership)
+	}
+	if occurrence.TerminatorIndex.present() {
+		terminatorOwnership := tokenOwnership{
+			Role:         tokenRoleFlagTerminator,
+			Command:      scanner.current,
+			Flag:         match.flag.id,
+			FlagSpelling: match.spelling.id,
+			Destination:  match.flag.destination,
+			Occurrence:   count,
+		}
+		terminatorIndex, _ := occurrence.TerminatorIndex.value()
+		claimToken(&scanner.result, terminatorIndex, terminatorOwnership)
+	}
+}
+
+func (scanner *grammarScanner) scanHelpPathToken(view grammarView, dialect dialect, token string) tokenScanFlow {
+	settlement := scanner.settleCurrentCommandNamespace(view, dialect, token, matchCommandChild)
 	if !settlement.settled {
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	match := settlement.match
 	if match.ambiguous {
-		grammarIssueValue2 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueAmbiguousName,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if !match.found {
 		if !settlement.namespaceComplete {
-			outcome := commandRouteScanOutcome{
-				state:    state,
-				stopScan: true,
-			}
-			return outcome
+			scanner.ownershipCertain = false
+			return tokenScanStop
 		}
-		grammarIssueValue5 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueUnexpectedInput,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue5)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	if kind := commandMatchLifecycleIssue(analysis, match); kind != grammarIssueNone {
+	if kind := commandMatchLifecycleIssue(scanner.analysis, match); kind != grammarIssueNone {
 		grammarIssueValue := grammarIssue{
 			Kind:       kind,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if !match.enabled {
-		grammarIssueValue3 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueBlockedExplicitEntry,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue3)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	markDefaultsNotEvaluatedAt(analysis, result, state.current)
+	markDefaultsNotEvaluatedAt(scanner.analysis, &scanner.result, scanner.current)
 	ownership := tokenOwnership{
 		Role:         tokenRoleCommand,
-		Command:      state.current,
+		Command:      scanner.current,
 		CommandEntry: match.entry.id,
 		Match:        match.match,
 	}
-	claimToken(result, state.index, ownership)
-	previous := state.current
-	contribution, ok := commandEntrySelectionPath(analysis, settlement.view, state.current, match.entry)
+	claimToken(&scanner.result, scanner.index, ownership)
+	previous := scanner.current
+	contribution, ok := commandEntrySelectionPath(scanner.analysis, settlement.view, scanner.current, match.entry)
 	if !ok {
-		grammarIssueValue4 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueBlockedExplicitEntry,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue4)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	state.current = match.entry.target
-	result.Selection.Selected = state.current
-	result.Selection.Path = append(result.Selection.Path, contribution...)
-	if state.flagFrontierValid {
+	scanner.current = match.entry.target
+	scanner.result.Selection.Selected = scanner.current
+	scanner.result.Selection.Path = append(scanner.result.Selection.Path, contribution...)
+	if scanner.flagFrontierValid {
 		for _, command := range contribution {
-			state.flagFrontier.extend(settlement.view, command)
+			scanner.flagFrontier.extend(settlement.view, command)
 		}
 	}
 	stepCommands := make([]CommandID, 1, len(contribution)+1)
@@ -825,168 +785,125 @@ func scanHelpPathToken(operation *invocation, analysis *analysisState, result *g
 	stepCommands = append(stepCommands, contribution...)
 	selectionStepValue := selectionStep{
 		Entry:    match.entry.id,
-		Input:    result.Ownership[state.index].Origin,
+		Input:    scanner.result.Ownership[scanner.index].Origin,
 		Commands: stepCommands,
 	}
-	result.Selection.Steps = append(result.Selection.Steps, selectionStepValue)
-	state.index++
-	outcome := commandRouteScanOutcome{
-		state:        state,
-		continueScan: true,
-	}
-	return outcome
+	scanner.result.Selection.Steps = append(scanner.result.Selection.Steps, selectionStepValue)
+	scanner.index++
+	return tokenScanContinue
 }
 
-func scanSelectingToken(operation *invocation, analysis *analysisState, result *grammarResult, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, view grammarView, dialect dialect, token string, materialize grammarNamespaceDemandFunc, demandedNamespaces *map[CommandID]struct{}, state commandRouteScanState) commandRouteScanOutcome {
-	settlement := settleCurrentCommandNamespace(
-		operation, analysis, result, condition, state.model, view, state.current, dialect, token, state.index,
-		materialize, demandedNamespaces, matchChild,
-	)
-	state.model = settlement.model
-	if settlement.changed {
-		state.flagFrontierValid = false
-	}
+func (scanner *grammarScanner) scanSelectingToken(view grammarView, dialect dialect, token string) tokenScanFlow {
+	settlement := scanner.settleCurrentCommandNamespace(view, dialect, token, matchChild)
 	if !settlement.settled {
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	match := settlement.match
 	if match.ambiguous {
 		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueAmbiguousName,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if match.found {
-		return acceptSelectingMatch(operation, analysis, result, settlement.view, match, state)
+		return scanner.acceptSelectingMatch(settlement.view, match)
 	}
 	if !settlement.namespaceComplete {
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	next, selected := selectDefaultCommandAt(operation, analysis, result, defaults, condition, settlement.view, state.current, state.index)
+	next, selected := selectDefaultCommandAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.defaults, scanner.demands.condition, settlement.view, scanner.current, grammarTokenAt(scanner.index))
 	if !selected {
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	if next == state.current {
-		outcome := commandRouteScanOutcome{
-			state: state,
-		}
-		return outcome
+	if next == scanner.current {
+		return tokenScanFallThrough
 	}
-	state.current = next
-	if state.flagFrontierValid {
-		state.flagFrontier.extend(settlement.view, state.current)
+	scanner.current = next
+	if scanner.flagFrontierValid {
+		scanner.flagFrontier.extend(settlement.view, scanner.current)
 	}
-	outcome := commandRouteScanOutcome{
-		state:        state,
-		continueScan: true,
-	}
-	return outcome
+	return tokenScanContinue
 }
 
-func acceptSelectingMatch(operation *invocation, analysis *analysisState, result *grammarResult, view grammarView, match childMatch, state commandRouteScanState) commandRouteScanOutcome {
-	if kind := commandMatchLifecycleIssue(analysis, match); kind != grammarIssueNone {
+func (scanner *grammarScanner) acceptSelectingMatch(view grammarView, match childMatch) tokenScanFlow {
+	if kind := commandMatchLifecycleIssue(scanner.analysis, match); kind != grammarIssueNone {
 		grammarIssueValue := grammarIssue{
 			Kind:       kind,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if !match.enabled {
-		grammarIssueValue2 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueBlockedExplicitEntry,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 			Actions:    match.actions,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
 	if match.action.present() {
-		markDefaultsNotEvaluatedAt(analysis, result, state.current)
+		markDefaultsNotEvaluatedAt(scanner.analysis, &scanner.result, scanner.current)
 		ownership := tokenOwnership{
 			Role:        tokenRoleAction,
-			Command:     state.current,
+			Command:     scanner.current,
 			ActionEntry: match.action,
 			Match:       match.match,
 		}
-		claimToken(result, state.index, ownership)
-		result.Selection.Action = match.action
-		result.Selection.ActionKind = match.actionKind
-		state.index++
-		state.route = grammarRouteTerminalAction
+		claimToken(&scanner.result, scanner.index, ownership)
+		scanner.result.Selection.Action = match.action
+		scanner.result.Selection.ActionKind = match.actionKind
+		scanner.index++
+		scanner.route = grammarRouteTerminalAction
 		if match.actionKind == intrinsicActionHelp {
-			state.route = grammarRouteHelpPath
+			scanner.route = grammarRouteHelpPath
 		}
-		outcome := commandRouteScanOutcome{
-			state:        state,
-			continueScan: true,
-		}
-		return outcome
+		return tokenScanContinue
 	}
-	markDefaultsNotEvaluatedAt(analysis, result, state.current)
-	ownership2 := tokenOwnership{
+	markDefaultsNotEvaluatedAt(scanner.analysis, &scanner.result, scanner.current)
+	ownership := tokenOwnership{
 		Role:         tokenRoleCommand,
-		Command:      state.current,
+		Command:      scanner.current,
 		CommandEntry: match.entry.id,
 		Match:        match.match,
 	}
-	claimToken(result, state.index, ownership2)
-	previous := state.current
-	contribution, ok := commandEntrySelectionPath(analysis, view, state.current, match.entry)
+	claimToken(&scanner.result, scanner.index, ownership)
+	previous := scanner.current
+	contribution, ok := commandEntrySelectionPath(scanner.analysis, view, scanner.current, match.entry)
 	if !ok {
-		grammarIssueValue3 := grammarIssue{
+		grammarIssueValue := grammarIssue{
 			Kind:       grammarIssueBlockedExplicitEntry,
-			TokenIndex: state.index,
-			Command:    state.current,
+			TokenIndex: grammarTokenAt(scanner.index),
+			Command:    scanner.current,
 			Entries:    match.entries,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue3)
-		outcome := commandRouteScanOutcome{
-			state:    state,
-			stopScan: true,
-		}
-		return outcome
+		appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+		scanner.ownershipCertain = false
+		return tokenScanStop
 	}
-	state.current = match.entry.target
-	result.Selection.Selected = state.current
-	result.Selection.Path = append(result.Selection.Path, contribution...)
-	if state.flagFrontierValid {
+	scanner.current = match.entry.target
+	scanner.result.Selection.Selected = scanner.current
+	scanner.result.Selection.Path = append(scanner.result.Selection.Path, contribution...)
+	if scanner.flagFrontierValid {
 		for _, command := range contribution {
-			state.flagFrontier.extend(view, command)
+			scanner.flagFrontier.extend(view, command)
 		}
 	}
 	stepCommands := make([]CommandID, 1, len(contribution)+1)
@@ -994,303 +911,401 @@ func acceptSelectingMatch(operation *invocation, analysis *analysisState, result
 	stepCommands = append(stepCommands, contribution...)
 	selectionStepValue := selectionStep{
 		Entry:    match.entry.id,
-		Input:    result.Ownership[state.index].Origin,
+		Input:    scanner.result.Ownership[scanner.index].Origin,
 		Commands: stepCommands,
 	}
-	result.Selection.Steps = append(result.Selection.Steps, selectionStepValue)
-	state.index++
-	outcome := commandRouteScanOutcome{
-		state:        state,
-		continueScan: true,
-	}
-	return outcome
+	scanner.result.Selection.Steps = append(scanner.result.Selection.Steps, selectionStepValue)
+	scanner.index++
+	return tokenScanContinue
 }
 
-func (scanner *grammarScanner) scan(ctx context.Context, args []string, complete bool, skipArgument int, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, streaming bool) {
-	scanner.ensureOwnership(args)
-	operation := scanner.operation
-	model := scanner.model
-	result := scanner.result
-	current := scanner.current
-	flagsEnabled := scanner.flagsEnabled
-	route := scanner.route
-	occurrences := scanner.occurrences
-	positional := scanner.positional
-	ownershipCertain := scanner.ownershipCertain
-	pendingFlagValue := scanner.pendingFlagValue
-	demandedNamespaces := scanner.demandedNamespaces
-	actionIncompatible := scanner.actionIncompatible
-	rescanIndex := scanner.rescanIndex
-	rescanConditionLen := scanner.rescanConditionLen
-	index := scanner.index
-	flagFrontier := scanner.flagFrontier
-	flagFrontierValid := scanner.flagFrontierValid
+func (scanner *grammarScanner) scan(mode grammarScanMode) {
+	scanner.ensureOwnership()
 scanLoop:
-	for ownershipCertain && index < len(args) {
-		if index == rescanIndex {
-			if rescanConditionLen >= 0 && rescanConditionLen <= len(result.Conditions) {
-				result.Conditions = result.Conditions[:rescanConditionLen]
+	for scanner.ownershipCertain && scanner.index < len(scanner.args) {
+		if rescanIndex, pending := scanner.rescan.token.value(); pending && scanner.index == rescanIndex {
+			if scanner.rescan.conditionLen <= len(scanner.result.Conditions) {
+				scanner.result.Conditions = scanner.result.Conditions[:scanner.rescan.conditionLen]
 			}
-			rescanIndex = -1
+			scanner.rescan = grammarRescan{}
 		}
-		if index == skipArgument {
-			index++
+		if skipped, present := scanner.skipArgument.value(); present && scanner.index == skipped {
+			scanner.index++
 			continue
 		}
 		view := grammarOperationSource{
-			operation: operation,
+			operation: scanner.operation,
 			analysis:  scanner.analysis,
-		}.effectiveScope(model, result.SelectedProfiles)
-		dialect, ok := view.Dialect(current)
+		}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+		dialect, ok := view.Dialect(scanner.current)
 		if !ok {
-			grammarIssueValue3 := grammarIssue{
+			issue := grammarIssue{
 				Kind:       grammarIssueMissingDialect,
-				TokenIndex: index,
-				Command:    current,
+				TokenIndex: grammarTokenAt(scanner.index),
+				Command:    scanner.current,
 			}
-			appendGrammarIssue(&result, operation.input.limits.Diagnostics, grammarIssueValue3)
-			ownershipCertain = false
+			appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, issue)
+			scanner.ownershipCertain = false
 			break
 		}
-		token := args[index]
-		conditionLenBeforeToken := len(result.Conditions)
-		if !flagFrontierValid {
-			flagFrontier = buildSelectedPathFlagFrontier(view, result.Selection.Path)
-			flagFrontierValid = true
+		token := scanner.args[scanner.index]
+		conditionLenBeforeToken := len(scanner.result.Conditions)
+		if !scanner.flagFrontierValid {
+			scanner.flagFrontier = buildSelectedPathFlagFrontier(view, scanner.result.Selection.Path)
+			scanner.flagFrontierValid = true
 		}
 		var settled bool
-		view, settled = applyFlagAvailabilityWithFrontierAt(operation, scanner.analysis, &result, condition, view, flagFrontier, dialect, token, index)
+		view, settled = applyFlagAvailabilityWithFrontierAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, view, scanner.flagFrontier, dialect, token, grammarTokenAt(scanner.index))
 		if !settled {
-			ownershipCertain = false
+			scanner.ownershipCertain = false
 			break
 		}
-		if grammarProfilePendingAt(scanner.analysis, current, result.SelectedProfiles) && !profilePrefixCanConsumeAt(scanner.analysis, view, result.Selection.Path, dialect, token) {
-			if !resolveGrammarProfileAt(ctx, operation, scanner.analysis, &result, view, args, current, index) {
-				ownershipCertain = false
+		if grammarProfilePendingAt(scanner.analysis, scanner.current, scanner.result.SelectedProfiles) && !profilePrefixCanConsumeAt(scanner.analysis, view, scanner.result.Selection.Path, dialect, token) {
+			if !resolveGrammarProfileAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, view, scanner.args, scanner.current, grammarTokenAt(scanner.index)) {
+				scanner.ownershipCertain = false
 				break
 			}
-			flagFrontierValid = false
+			scanner.flagFrontierValid = false
 			continue
 		}
-		if route == grammarRouteTerminalAction {
-			if action, match, ok := terminalActionAt(scanner.analysis, view, flagFrontier, dialect, current, token); ok {
-				if result.Selection.ActionSelected() {
+		if scanner.route == grammarRouteTerminalAction {
+			if action, match, ok := scanner.terminalAction(view, dialect, token); ok {
+				if scanner.result.Selection.ActionSelected() {
 					appendActionConflictIssue(
-						&result,
-						operation.input.limits.Diagnostics,
-						current,
-						firstActionInput(result.Ownership, result.Selection.Action),
-						result.Selection.Action,
+						&scanner.result,
+						scanner.operation.input.limits.Diagnostics,
+						scanner.current,
+						firstActionInput(scanner.result.Ownership, scanner.result.Selection.Action),
+						scanner.result.Selection.Action,
 					)
-					result.Selection.Action = 0
-					result.Selection.ActionKind = intrinsicActionInvalid
-					result.Selection.ActionTrigger = actionTriggerNone
+					scanner.result.Selection.Action = 0
+					scanner.result.Selection.ActionKind = intrinsicActionInvalid
+					scanner.result.Selection.ActionTrigger = actionTriggerNone
 				}
 				ownership := tokenOwnership{
 					Role:        tokenRoleAction,
-					Command:     current,
+					Command:     scanner.current,
 					ActionEntry: action,
 					Match:       match,
 				}
-				claimToken(&result, index, ownership)
-				appendActionConflictIssue(&result, operation.input.limits.Diagnostics, current, index, action)
-			} else if actionIncompatible < 0 {
-				actionIncompatible = index
+				claimToken(&scanner.result, scanner.index, ownership)
+				appendActionConflictIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, scanner.current, grammarTokenAt(scanner.index), action)
+			} else if !scanner.actionIncompatible.present() {
+				scanner.actionIncompatible = grammarTokenAt(scanner.index)
 			}
-			index++
+			scanner.index++
 			continue
 		}
-		if route == grammarRouteHelpPath {
-			scanState := commandRouteScanState{
-				model:             model,
-				current:           current,
-				route:             route,
-				index:             index,
-				flagFrontier:      flagFrontier,
-				flagFrontierValid: flagFrontierValid,
-			}
-			outcome := scanHelpPathToken(operation, scanner.analysis, &result, condition, view, dialect, token, materialize, &demandedNamespaces, scanState)
-			model = outcome.state.model
-			current = outcome.state.current
-			index = outcome.state.index
-			flagFrontier = outcome.state.flagFrontier
-			flagFrontierValid = outcome.state.flagFrontierValid
-			if outcome.continueScan {
+		if scanner.route == grammarRouteHelpPath {
+			if scanner.scanHelpPathToken(view, dialect, token) == tokenScanContinue {
 				continue
 			}
-			ownershipCertain = false
 			break
 		}
-		if flagsEnabled && isEndOfOptions(dialect, token) {
-			claimToken(&result, index, tokenOwnership{
+		if scanner.route == grammarRouteArguments { //nolint:nestif // Argument-route scanning keeps flag-window, frontier adjudication, and terminal transfer in one scanner-owned decision path.
+			var frontierSettled bool
+			view, frontierSettled = scanner.ensureArgumentFrontier(view, grammarTokenAt(scanner.index))
+			if !frontierSettled {
+				scanner.ownershipCertain = false
+				break
+			}
+
+			globalWindow := globalFlagRecognitionWindow(scanner.flagsEnabled, scanner.route, dialect)
+			tokenKind := lexicalFrontierOrdinary
+			if globalWindow != flagRecognitionTransferred && isEndOfOptions(dialect, token) {
+				tokenKind = lexicalFrontierGenericEndOfOptions
+			} else {
+				var knownFlag bool
+				switch globalWindow {
+				case flagRecognitionEligible:
+					if dialect.ShortClustering() == ShortFlagClusteringEnabled {
+						knownFlag = matchShortClusterFrontier(view, scanner.flagFrontier, dialect, token).recognized
+					}
+					if !knownFlag {
+						knownFlag = matchFlagSetsFrontier(view, scanner.flagFrontier, dialect, token).found
+					}
+				case flagRecognitionPlacementClosed:
+					knownFlag = matchSelectedFlagsFrontier(view, scanner.flagFrontier, dialect, token).found
+				case flagRecognitionTransferred:
+				}
+				if knownFlag {
+					tokenKind = lexicalFrontierKnownFlag
+				} else if isUnknownHyphenFlagToken(token) {
+					tokenKind = lexicalFrontierUnknownHyphen
+				}
+			}
+
+			decision := scanner.argumentFrontier.lexicalDecision(scanner.args, scanner.index, scanner.genericEndOfOptions, globalWindow, tokenKind)
+			if mode == grammarScanComplete {
+				decision = resolveCompleteLexicalFrontierDecision(decision, scanner.args, scanner.index, scanner.genericEndOfOptions)
+			}
+			action, single := decision.only()
+			if !single && len(decision.actions) != 0 {
+				appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+					Kind:       grammarIssueAmbiguousOwnership,
+					TokenIndex: grammarTokenAt(scanner.index),
+					Command:    scanner.current,
+				})
+				scanner.ownershipCertain = false
+				break
+			}
+			if !single {
+				action = lexicalFrontierActionPositional
+			}
+
+			switch action {
+			case lexicalFrontierActionEndOfOptions:
+				if paths := decision.transitions[lexicalFrontierActionEndOfOptions]; len(paths) != 0 {
+					scanner.argumentFrontier.paths = paths
+				} else {
+					scanner.argumentFrontier.retain(func(path argumentStructuralPath) bool {
+						return !argumentPathTransferred(path)
+					})
+				}
+				claimToken(&scanner.result, scanner.index, tokenOwnership{
+					Role:    tokenRoleEndOfOptions,
+					Command: scanner.current,
+				})
+				scanner.flagsEnabled = false
+				scanner.genericEndOfOptions = grammarTokenAt(scanner.index)
+				scanner.index++
+				continue
+			case lexicalFrontierActionFlag:
+				if paths := decision.transitions[lexicalFrontierActionFlag]; len(paths) != 0 {
+					scanner.argumentFrontier.paths = paths
+				} else {
+					scanner.argumentFrontier.retain(func(path argumentStructuralPath) bool {
+						return !argumentPathTransferred(path)
+					})
+				}
+				flow := scanner.scanFlagToken(view, dialect, mode, conditionLenBeforeToken)
+				if scanner.route == grammarRouteTerminalAction {
+					scanner.argumentFrontier = argumentFrontier{}
+				}
+				if flow == tokenScanStop {
+					break scanLoop
+				}
+				if flow == tokenScanContinue {
+					continue
+				}
+			case lexicalFrontierActionMisplacedFlag:
+				known := matchSelectedFlagsFrontier(view, scanner.flagFrontier, dialect, token)
+				if known.ambiguous {
+					appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+						Kind:       grammarIssueAmbiguousFlag,
+						TokenIndex: grammarTokenAt(scanner.index),
+						Command:    scanner.current,
+						Flags:      known.candidates,
+					})
+				} else {
+					appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+						Kind:       grammarIssueMisplacedFlag,
+						TokenIndex: grammarTokenAt(scanner.index),
+						Command:    scanner.current,
+						Flags:      []FlagSpellingID{known.spelling.id},
+					})
+				}
+				scanner.ownershipCertain = false
+				break scanLoop
+			case lexicalFrontierActionUnknownFlag:
+				if !appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+					Kind:       grammarIssueUnknownFlag,
+					TokenIndex: grammarTokenAt(scanner.index),
+					Command:    scanner.current,
+				}) {
+					scanner.ownershipCertain = false
+					break scanLoop
+				}
+				if isUnknownAssignedFlagToken(token) {
+					if grammarDiagnosticLimitReached(&scanner.result, scanner.operation.input.limits.Diagnostics) && scanner.index+1 < len(scanner.args) {
+						scanner.result.Truncated = true
+						scanner.ownershipCertain = false
+						break scanLoop
+					}
+					scanner.index++
+					continue
+				}
+				scanner.ownershipCertain = false
+				break scanLoop
+			case lexicalFrontierActionPositional:
+				if transitions := decision.transitions[lexicalFrontierActionPositional]; len(transitions) != 0 {
+					scanner.argumentFrontier.paths = transitions
+				} else {
+					scanner.argumentFrontier.paths = nil
+				}
+				scanner.argumentFrontier.indices = append(scanner.argumentFrontier.indices, scanner.index)
+				scanner.index++
+				continue
+			case lexicalFrontierActionPassThrough:
+				scanner.argumentFrontier.paths = decision.transitions[lexicalFrontierActionPassThrough]
+				scanner.argumentFrontier.indices = append(scanner.argumentFrontier.indices, scanner.index)
+				for next := scanner.index + 1; next < len(scanner.args); next++ {
+					if !scanner.argumentFrontier.consume(scanner.args, next, scanner.genericEndOfOptions, func(_ argumentStructuralPath, term argumentTermGrammar) bool {
+						return term.kind == ArgumentTermPassThrough
+					}) {
+						break
+					}
+				}
+				scanner.flagsEnabled = false
+				scanner.index = len(scanner.args)
+				continue
+			case lexicalFrontierActionNone:
+			}
+		}
+
+		if scanner.flagsEnabled && isEndOfOptions(dialect, token) {
+			claimToken(&scanner.result, scanner.index, tokenOwnership{
 				Role:    tokenRoleEndOfOptions,
-				Command: current,
+				Command: scanner.current,
 			})
-			flagsEnabled = false
-			index++
+			scanner.flagsEnabled = false
+			scanner.genericEndOfOptions = grammarTokenAt(scanner.index)
+			scanner.index++
 			continue
 		}
 
-		flagAllowed := flagsEnabled && (route != grammarRouteArguments || dialect.FlagOrder() == FlagOrderInterspersed)
+		flagAllowed := scanner.flagsEnabled && (scanner.route != grammarRouteArguments || dialect.FlagOrder() == FlagOrderInterspersed)
 		if flagAllowed {
-			scanState2 := flagTokenScanState{
-				route:              route,
-				occurrences:        occurrences,
-				positional:         positional,
-				actionIncompatible: actionIncompatible,
-				pendingFlagValue:   pendingFlagValue,
-				index:              index,
-				rescanIndex:        rescanIndex,
-				rescanConditionLen: rescanConditionLen,
-				flagFrontierValid:  flagFrontierValid,
-			}
-			outcome := scanFlagToken(ctx, operation, scanner.analysis, args, &result, current, view, flagFrontier, dialect, complete, streaming, conditionLenBeforeToken, scanState2)
-			route = outcome.state.route
-			occurrences = outcome.state.occurrences
-			positional = outcome.state.positional
-			actionIncompatible = outcome.state.actionIncompatible
-			pendingFlagValue = outcome.state.pendingFlagValue
-			index = outcome.state.index
-			rescanIndex = outcome.state.rescanIndex
-			rescanConditionLen = outcome.state.rescanConditionLen
-			flagFrontierValid = outcome.state.flagFrontierValid
-			if outcome.stopScan {
-				if outcome.ownershipUncertain {
-					ownershipCertain = false
-				}
+			flow := scanner.scanFlagToken(view, dialect, mode, conditionLenBeforeToken)
+			if flow == tokenScanStop {
 				break scanLoop
 			}
-			if outcome.continueScan {
+			if flow == tokenScanContinue {
 				continue
 			}
 		}
 
-		if flagsEnabled {
-			known := matchSelectedFlagsFrontier(view, flagFrontier, dialect, token)
+		if scanner.flagsEnabled {
+			known := matchSelectedFlagsFrontier(view, scanner.flagFrontier, dialect, token)
 			if known.ambiguous {
 				grammarIssueValue := grammarIssue{
 					Kind:       grammarIssueAmbiguousFlag,
-					TokenIndex: index,
-					Command:    current,
+					TokenIndex: grammarTokenAt(scanner.index),
+					Command:    scanner.current,
 					Flags:      known.candidates,
 				}
-				appendGrammarIssue(&result, operation.input.limits.Diagnostics, grammarIssueValue)
-				ownershipCertain = false
+				appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssueValue)
+				scanner.ownershipCertain = false
 				break
 			}
 			if known.found {
-				grammarIssueValue2 := grammarIssue{
+				issue := grammarIssue{
 					Kind:       grammarIssueMisplacedFlag,
-					TokenIndex: index,
-					Command:    current,
+					TokenIndex: grammarTokenAt(scanner.index),
+					Command:    scanner.current,
 					Flags:      []FlagSpellingID{known.spelling.id},
 				}
-				appendGrammarIssue(&result, operation.input.limits.Diagnostics, grammarIssueValue2)
-				ownershipCertain = false
+				appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, issue)
+				scanner.ownershipCertain = false
 				break
 			}
 		}
 
-		if flagAllowed && isUnknownHyphenFlagToken(token) && !positionalCanOwnToken(view.ArgumentForms(current), token, false) {
-			grammarIssueValue4 := grammarIssue{
-				Kind:       grammarIssueUnknownFlag,
-				TokenIndex: index,
-				Command:    current,
-			}
-			if !appendGrammarIssue(&result, operation.input.limits.Diagnostics, grammarIssueValue4) {
-				ownershipCertain = false
+		if scanner.route == grammarRouteSelecting {
+			flow := scanner.scanSelectingToken(view, dialect, token)
+			if flow == tokenScanStop {
 				break
 			}
-			if isUnknownAssignedFlagToken(token) {
-				// Assigned unknown input is lexically confined to this one token.
-				// The rejected token remains represented by its structured issue;
-				// later token ownership is still deterministic.
-				if grammarDiagnosticLimitReached(&result, operation.input.limits.Diagnostics) && index+1 < len(args) {
-					result.Truncated = true
-					ownershipCertain = false
-					break
-				}
-				index++
+			if flow == tokenScanContinue {
 				continue
 			}
-			// A bare unknown flag may take following text, so the frontend
-			// cannot recover without guessing ownership.
-			ownershipCertain = false
+		}
+
+		scanner.route = grammarRouteArguments
+		argumentView := grammarOperationSource{
+			operation: scanner.operation,
+			analysis:  scanner.analysis,
+		}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+		_, settled = scanner.ensureArgumentFrontier(argumentView, grammarTokenAt(scanner.index))
+		if !settled {
+			scanner.ownershipCertain = false
 			break
 		}
-
-		if route == grammarRouteSelecting {
-			scanState3 := commandRouteScanState{
-				model:             model,
-				current:           current,
-				route:             route,
-				index:             index,
-				flagsEnabled:      flagsEnabled,
-				flagFrontier:      flagFrontier,
-				flagFrontierValid: flagFrontierValid,
+		tokenKind := lexicalFrontierOrdinary
+		if isUnknownHyphenFlagToken(token) {
+			tokenKind = lexicalFrontierUnknownHyphen
+		}
+		decision := scanner.argumentFrontier.lexicalDecision(scanner.args, scanner.index, scanner.genericEndOfOptions, globalFlagRecognitionWindow(scanner.flagsEnabled, grammarRouteSelecting, dialect), tokenKind)
+		if mode == grammarScanComplete {
+			decision = resolveCompleteLexicalFrontierDecision(decision, scanner.args, scanner.index, scanner.genericEndOfOptions)
+		}
+		action, single := decision.only()
+		if !single && len(decision.actions) != 0 {
+			appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+				Kind:       grammarIssueAmbiguousOwnership,
+				TokenIndex: grammarTokenAt(scanner.index),
+				Command:    scanner.current,
+			})
+			scanner.ownershipCertain = false
+			break
+		}
+		if !single {
+			action = lexicalFrontierActionPositional
+		}
+		switch action {
+		case lexicalFrontierActionUnknownFlag:
+			if !appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, grammarIssue{
+				Kind:       grammarIssueUnknownFlag,
+				TokenIndex: grammarTokenAt(scanner.index),
+				Command:    scanner.current,
+			}) {
+				scanner.ownershipCertain = false
+				break scanLoop
 			}
-			outcome := scanSelectingToken(operation, scanner.analysis, &result, condition, defaults, view, dialect, token, materialize, &demandedNamespaces, scanState3)
-			model = outcome.state.model
-			current = outcome.state.current
-			route = outcome.state.route
-			index = outcome.state.index
-			flagFrontier = outcome.state.flagFrontier
-			flagFrontierValid = outcome.state.flagFrontierValid
-			if outcome.stopScan {
-				ownershipCertain = false
-				break
-			}
-			if outcome.continueScan {
+			if isUnknownAssignedFlagToken(token) {
+				scanner.index++
 				continue
 			}
+			scanner.ownershipCertain = false
+			break scanLoop
+		case lexicalFrontierActionPassThrough:
+			scanner.argumentFrontier.paths = decision.transitions[lexicalFrontierActionPassThrough]
+			scanner.argumentFrontier.indices = append(scanner.argumentFrontier.indices, scanner.index)
+			for next := scanner.index + 1; next < len(scanner.args); next++ {
+				if !scanner.argumentFrontier.consume(scanner.args, next, scanner.genericEndOfOptions, func(_ argumentStructuralPath, term argumentTermGrammar) bool {
+					return term.kind == ArgumentTermPassThrough
+				}) {
+					break
+				}
+			}
+			scanner.flagsEnabled = false
+			scanner.index = len(scanner.args)
+			continue
+		default:
+			if transitions := decision.transitions[lexicalFrontierActionPositional]; len(transitions) != 0 {
+				scanner.argumentFrontier.paths = transitions
+			} else {
+				scanner.argumentFrontier.paths = nil
+			}
+			scanner.argumentFrontier.indices = append(scanner.argumentFrontier.indices, scanner.index)
+			scanner.index++
 		}
-
-		route = grammarRouteArguments
-		positional = append(positional, index)
-		index++
 	}
-
-	scanner.model = model
-	scanner.result = result
-	scanner.current = current
-	scanner.flagsEnabled = flagsEnabled
-	scanner.route = route
-	scanner.occurrences = occurrences
-	scanner.positional = positional
-	scanner.ownershipCertain = ownershipCertain
-	scanner.pendingFlagValue = pendingFlagValue
-	scanner.demandedNamespaces = demandedNamespaces
-	scanner.actionIncompatible = actionIncompatible
-	scanner.index = index
-	scanner.rescanIndex = rescanIndex
-	scanner.rescanConditionLen = rescanConditionLen
-	scanner.flagFrontier = flagFrontier
-	scanner.flagFrontierValid = flagFrontierValid
 }
 
-func terminalActionAt(analysis *analysisState, view grammarView, frontier selectedPathFlagFrontier, dialect dialect, current CommandID, token string) (ActionEntryID, nameMatchKind, bool) {
-	flag := matchActionFlagsFrontier(frontier, dialect, token)
-	if flag.found && !flag.ambiguous && flag.enabled && flagMatchLifecycleIssue(analysis, flag) == grammarIssueNone {
+func (scanner *grammarScanner) terminalAction(view grammarView, dialect dialect, token string) (ActionEntryID, nameMatchKind, bool) {
+	flag := matchActionFlagsFrontier(scanner.flagFrontier, dialect, token)
+	if flag.found && !flag.ambiguous && flag.enabled && flagMatchLifecycleIssue(scanner.analysis, flag) == grammarIssueNone {
 		return flag.action.id, flag.match, true
 	}
-	command := matchChild(view, current, dialect, token)
-	if command.found && !command.ambiguous && command.action.present() && command.enabled && commandMatchLifecycleIssue(analysis, command) == grammarIssueNone {
+	command := matchChild(view, scanner.current, dialect, token)
+	if command.found && !command.ambiguous && command.action.present() && command.enabled && commandMatchLifecycleIssue(scanner.analysis, command) == grammarIssueNone {
 		return command.action, command.match, true
 	}
 	return 0, nameMatchKindNone, false
 }
 
-func firstActionInput(tokens []tokenOwnership, action ActionEntryID) int {
+func firstActionInput(tokens []tokenOwnership, action ActionEntryID) grammarTokenIndex {
 	for index, token := range tokens {
 		if token.ActionEntry == action {
-			return index
+			return grammarTokenAt(index)
 		}
 	}
-	return -1
+	return grammarTokenIndex{}
 }
 
-func appendActionConflictIssue(result *grammarResult, limit int, command CommandID, input int, action ActionEntryID) {
-	if input < 0 || !action.present() {
+func appendActionConflictIssue(result *grammarResult, limit int, command CommandID, input grammarTokenIndex, action ActionEntryID) {
+	if !input.present() || !action.present() {
 		return
 	}
 	issue := grammarIssue{
@@ -1317,127 +1332,79 @@ func commandEntrySelectionPath(analysis *analysisState, grammar grammarView, par
 	return commands, true
 }
 
-func (scanner *grammarScanner) state() grammarScanState {
-	state := grammarScanState{
-		current:            scanner.current,
-		flagsEnabled:       scanner.flagsEnabled,
-		route:              scanner.route,
-		occurrences:        scanner.occurrences,
-		positional:         append([]int(nil), scanner.positional...),
-		pendingFlagValue:   cloneFlagOccurrence(scanner.pendingFlagValue),
-		actionIncompatible: scanner.actionIncompatible,
-		ownershipCertain:   scanner.ownershipCertain,
-	}
-
-	return state
-}
-
-func grammarPrefixFromScanner(scanner *grammarScanner, args []string) grammarPrefixResult {
-	result := finalizedGrammarResult(args, cloneGrammarScannerResult(scanner.result))
+func grammarPrefixFromScanner(scanner *grammarScanner) grammarPrefixResult {
+	result := finalizedGrammarResult(scanner.args, cloneGrammarScannerResult(scanner.result))
 	var occurrences map[FlagID]int
 	if len(scanner.occurrences) != 0 {
 		occurrences = make(map[FlagID]int, len(scanner.occurrences))
 		maps.Copy(occurrences, scanner.occurrences)
 	}
 	value := grammarPrefixResult{
-		Grammar:            result,
-		Current:            scanner.current,
-		FlagsEnabled:       scanner.flagsEnabled,
-		FlagOccurrences:    occurrences,
-		PendingFlagValue:   cloneFlagOccurrence(scanner.pendingFlagValue),
-		PositionalIndices:  append([]int(nil), scanner.positional...),
-		route:              scanner.route,
-		actionIncompatible: scanner.actionIncompatible,
+		Grammar:             result,
+		Current:             scanner.current,
+		FlagsEnabled:        scanner.flagsEnabled,
+		GenericEndOfOptions: scanner.genericEndOfOptions,
+		FlagOccurrences:     occurrences,
+		PendingFlagValue:    cloneFlagOccurrence(scanner.pendingFlagValue),
+		argumentFrontier:    scanner.argumentFrontier.clone(),
+		route:               scanner.route,
+		actionIncompatible:  scanner.actionIncompatible,
 	}
 
 	return value
 }
 
 // grammarPrefixCursor incrementally advances the same canonical grammar scanner
-// used by AnalyzeGrammar*. It is operation/call-local and exists only to avoid
+// used by AnalyzeGrammar*. It is operation-local and exists only to avoid
 // replaying already-settled prefixes at response-recognition boundaries.
 type grammarPrefixCursor struct {
-	scanner      *grammarScanner
-	args         []string
-	skipArgument int
-	materialize  grammarNamespaceDemandFunc
-	condition    grammarConditionDemandFunc
-	defaults     grammarDefaultDemandFunc
+	scanner *grammarScanner
 }
 
-func prepareOperationGrammarPrefixCursorAt(ctx context.Context, operation *invocation, analysis *analysisState, argument, skipArgument int, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) *grammarPrefixCursor {
+func prepareOperationGrammarPrefixCursorAt(ctx context.Context, operation *invocation, analysis *analysisState, argument int, skipArgument grammarTokenIndex) *grammarPrefixCursor {
 	if operation == nil || analysis == nil {
 		panic("invocation: nil operation")
 	}
 	if argument < 0 || argument > len(analysis.args) {
 		panic("invocation: grammar prefix argument out of range")
 	}
-	args := append([]string(nil), analysis.args[:argument]...)
-	detached := append([]string(nil), args...)
-	scanner := prepareGrammarScanner(operation, analysis, detached, condition)
+	detached := append([]string(nil), analysis.args[:argument]...)
+	scanner := prepareGrammarScanner(ctx, operation, analysis, detached, skipArgument, standardGrammarDemands)
 	cursor := &grammarPrefixCursor{
-		scanner:      scanner,
-		args:         detached,
-		skipArgument: skipArgument,
-		materialize:  materialize,
-		condition:    condition,
-		defaults:     defaults,
+		scanner: scanner,
 	}
-	scanner.scan(ctx, detached, false, skipArgument, materialize, condition, defaults, true)
+	scanner.scan(grammarScanStreaming)
 	return cursor
 }
 
-func prepareGrammarArgumentsPrefixCursor(ctx context.Context, operation *invocation, args []string, skipArgument int, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) *grammarPrefixCursor {
+func prepareGrammarArgumentsPrefixCursor(ctx context.Context, operation *invocation, args []string, skipArgument grammarTokenIndex, demands grammarDemands) *grammarPrefixCursor {
 	detached := append([]string(nil), args...)
-	scanner := prepareGrammarScanner(operation, operation.analysis, detached, condition)
+	scanner := prepareGrammarScanner(ctx, operation, operation.analysis, detached, skipArgument, demands)
 	cursor := &grammarPrefixCursor{
-		scanner:      scanner,
-		args:         detached,
-		skipArgument: skipArgument,
-		materialize:  materialize,
-		condition:    condition,
-		defaults:     defaults,
+		scanner: scanner,
 	}
-	scanner.scan(ctx, detached, false, skipArgument, materialize, condition, defaults, true)
+	scanner.scan(grammarScanStreaming)
 	return cursor
 }
 
-func (cursor *grammarPrefixCursor) Prefix(ctx context.Context) grammarPrefixResult {
+func (cursor *grammarPrefixCursor) Prefix() grammarPrefixResult {
 	if cursor == nil || cursor.scanner == nil {
 		panic("invocation: nil grammar prefix cursor")
 	}
-	if cursor.scanner.index == len(cursor.args) {
-		return grammarPrefixFromScanner(cursor.scanner, cursor.args)
+	if cursor.scanner.index == len(cursor.scanner.args) {
+		return grammarPrefixFromScanner(cursor.scanner)
 	}
 	preview := cursor.scanner.clone()
-	preview.scan(
-		ctx,
-		cursor.args,
-		false,
-		cursor.skipArgument,
-		cursor.materialize,
-		cursor.condition,
-		cursor.defaults,
-		false,
-	)
-	return grammarPrefixFromScanner(&preview, cursor.args)
+	preview.scan(grammarScanPrefix)
+	return grammarPrefixFromScanner(&preview)
 }
 
-func (cursor *grammarPrefixCursor) Append(ctx context.Context, text string) {
+func (cursor *grammarPrefixCursor) Append(text string) {
 	if cursor == nil || cursor.scanner == nil {
 		panic("invocation: nil grammar prefix cursor")
 	}
-	cursor.args = append(cursor.args, text)
-	cursor.scanner.scan(
-		ctx,
-		cursor.args,
-		false,
-		cursor.skipArgument,
-		cursor.materialize,
-		cursor.condition,
-		cursor.defaults,
-		true,
-	)
+	cursor.scanner.args = append(cursor.scanner.args, text)
+	cursor.scanner.scan(grammarScanStreaming)
 }
 
 // Ready reports whether the settled prefix has enough canonical grammar truth
@@ -1473,129 +1440,95 @@ func (cursor *grammarPrefixCursor) RefreshCommittedOrigins() {
 	cursor.scanner.refreshOrigins()
 }
 
-func analysisAnalyzeGrammarAt(ctx context.Context, operation *invocation, analysis *analysisState, args []string, complete bool, skipArgument int, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, valueLanguages grammarValueLanguageDemandFunc) (grammarResult, grammarScanState) {
-	scanner := prepareGrammarScanner(operation, analysis, args, condition)
-	scanner.scan(ctx, args, complete, skipArgument, materialize, condition, defaults, false)
+func analyzeGrammarAt(ctx context.Context, operation *invocation, args []string, demands grammarDemands, valueLanguages grammarValueLanguageDemandFunc) grammarResult {
+	analysis := operation.analysis
+	scanner := prepareGrammarScanner(ctx, operation, analysis, args, grammarTokenIndex{}, demands)
+	scanner.scan(grammarScanComplete)
 
-	result := scanner.result
-	model := scanner.model
-	current := scanner.current
-	route := scanner.route
-	ownershipCertain := scanner.ownershipCertain
-	demandedNamespaces := scanner.demandedNamespaces
-	positional := scanner.positional
-	occurrences := scanner.occurrences
-
-	if ownershipCertain && complete && grammarProfilePendingAt(scanner.analysis, current, result.SelectedProfiles) {
+	boundary := grammarTokenAt(len(args))
+	if scanner.ownershipCertain && grammarProfilePendingAt(scanner.analysis, scanner.current, scanner.result.SelectedProfiles) {
 		view := grammarOperationSource{
 			operation: operation,
 			analysis:  analysis,
-		}.effectiveScope(model, result.SelectedProfiles)
-		if !resolveGrammarProfileAt(ctx, operation, analysis, &result, view, args, current, len(args)) {
-			ownershipCertain = false
+		}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+		if !resolveGrammarProfileAt(ctx, operation, analysis, &scanner.result, view, args, scanner.current, boundary) {
+			scanner.ownershipCertain = false
 		}
 	}
-	if ownershipCertain && complete && !result.Selection.Action.present() && route == grammarRouteSelecting {
-		current, ownershipCertain = settleDefaultChainAtBoundaryAt(
-			ctx,
-			operation,
-			analysis, &result, &model, args, current, len(args), materialize, condition, defaults, &demandedNamespaces,
-		)
-		if ownershipCertain {
-			activateAutomaticHelpAtBoundaryAt(operation, analysis, &result, current, len(args) == 0)
+	if scanner.ownershipCertain && !scanner.result.Selection.Action.present() && scanner.route == grammarRouteSelecting {
+		if !scanner.settleDefaultChainAtBoundary(boundary) {
+			scanner.ownershipCertain = false
+		}
+		if scanner.ownershipCertain {
+			activateAutomaticHelpAtBoundaryAt(operation, analysis, &scanner.result, scanner.current, len(args) == 0)
 		}
 	}
 
-	scanner.result = result
-	scanner.model = model
-	scanner.current = current
-	scanner.ownershipCertain = ownershipCertain
-	scanner.demandedNamespaces = demandedNamespaces
-	state := scanner.state()
-	if !ownershipCertain || !complete {
-		return finalizedGrammarResult(args, result), state
+	if !scanner.ownershipCertain || terminalMissingFlagValue(scanner.result.Issues) {
+		return finalizedGrammarResult(args, scanner.result)
 	}
-	if terminalMissingFlagValue(result.Issues) {
-		return finalizedGrammarResult(args, result), state
-	}
-	if result.Selection.ActionSelected() || route == grammarRouteTerminalAction {
-		if route == grammarRouteTerminalAction && scanner.actionIncompatible >= 0 {
-			grammarIssueValue := grammarIssue{
+	if scanner.result.Selection.ActionSelected() || scanner.route == grammarRouteTerminalAction {
+		if scanner.route == grammarRouteTerminalAction && scanner.actionIncompatible.present() {
+			issue := grammarIssue{
 				Kind:       grammarIssueUnexpectedInput,
 				TokenIndex: scanner.actionIncompatible,
-				Command:    current,
+				Command:    scanner.current,
 			}
-			appendGrammarIssue(&result, operation.input.limits.Diagnostics, grammarIssueValue)
+			appendGrammarIssue(&scanner.result, operation.input.limits.Diagnostics, issue)
 		}
-		return finalizedGrammarResult(args, result), state
+		return finalizedGrammarResult(args, scanner.result)
 	}
+
 	view := grammarOperationSource{
 		operation: operation,
 		analysis:  analysis,
-	}.effectiveScope(model, result.SelectedProfiles)
-	view, settled := applyArgumentAvailabilityAt(
-		operation,
-		analysis,
-		&result,
-		condition,
-		view,
-		current,
-		firstIndex(positional),
-	)
+	}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+	var settled bool
+	view, settled = scanner.ensureArgumentFrontier(view, firstIndex(scanner.argumentFrontier.indices))
 	if !settled {
-		state.ownershipCertain = false
-		return finalizedGrammarResult(args, result), state
+		scanner.ownershipCertain = false
+		return finalizedGrammarResult(args, scanner.result)
 	}
-	allocation, formEvaluations, issue := allocateArgumentForm(
-		ctx,
-		operation,
-		analysis,
-		result,
-		valueLanguages,
-		view.ArgumentForms(current),
-		args,
-		positional,
-	)
-	result.ArgumentForms = formEvaluations
-	if issue.Kind == grammarIssueNoArgumentForm &&
-		!issue.ArgumentTerm.present() &&
-		issue.TokenIndex == firstIndex(positional) &&
-		issue.TokenIndex >= 0 && issue.TokenIndex < len(args) &&
-		commandHasSelectableChildren(analysis.effectiveModel, view, current) &&
-		!positionalCanOwnToken(view.ArgumentForms(current), args[issue.TokenIndex], !scanner.flagsEnabled) {
-		issue.Kind = grammarIssueUnknownCommand
+	allocation, formEvaluations, issue := scanner.allocateArgumentFrontier(valueLanguages, view.ArgumentForms(scanner.current))
+	scanner.result.ArgumentForms = formEvaluations
+	issueIndex, issuePresent := issue.TokenIndex.value()
+	if issue.Kind == grammarIssueNoArgumentForm && !issue.ArgumentTerm.present() && issue.TokenIndex == firstIndex(scanner.argumentFrontier.indices) && issuePresent && issueIndex < len(args) && commandHasSelectableChildren(analysis.effectiveModel, view, scanner.current) {
+		probe := newArgumentFrontier(view.ArgumentForms(scanner.current))
+		tokenKind := lexicalFrontierOrdinary
+		if isUnknownHyphenFlagToken(args[issueIndex]) {
+			tokenKind = lexicalFrontierUnknownHyphen
+		}
+		global := flagRecognitionEligible
+		if endOfOptions, present := scanner.genericEndOfOptions.value(); present && endOfOptions < issueIndex {
+			global = flagRecognitionTransferred
+		}
+		decision := probe.lexicalDecision(args, issueIndex, scanner.genericEndOfOptions, global, tokenKind)
+		decision = resolveCompleteLexicalFrontierDecision(decision, args, issueIndex, scanner.genericEndOfOptions)
+		_, positionalOwner := decision.actions[lexicalFrontierActionPositional]
+		_, passThroughOwner := decision.actions[lexicalFrontierActionPassThrough]
+		if !positionalOwner && !passThroughOwner {
+			issue.Kind = grammarIssueUnknownCommand
+		}
 	}
 	if issue.Kind == grammarIssueUnavailableArgument {
-		if lifecycleKind := unavailableArgumentLifecycleIssue(
-			analysis,
-			view.ArgumentForms(current),
-			issue.Forms,
-		); lifecycleKind != grammarIssueNone {
+		if lifecycleKind := unavailableArgumentLifecycleIssue(analysis, view.ArgumentForms(scanner.current), issue.Forms); lifecycleKind != grammarIssueNone {
 			issue.Kind = lifecycleKind
 		}
 	}
 	if issue.Kind != grammarIssueNone {
-		issue.Command = current
-		appendGrammarIssue(&result, operation.input.limits.Diagnostics, issue)
-		return finalizedGrammarResult(args, result), state
+		issue.Command = scanner.current
+		appendGrammarIssue(&scanner.result, operation.input.limits.Diagnostics, issue)
+		return finalizedGrammarResult(args, scanner.result)
 	}
-	result.Arguments = allocation
-	claimArgumentAllocation(&result, view, allocation)
-	view, settled = applyRequiredFlagAvailabilityAt(
-		operation,
-		analysis,
-		&result,
-		condition,
-		view,
-		result.Selection.Path,
-		len(args),
-	)
+	scanner.result.Arguments = allocation
+	claimArgumentAllocation(&scanner.result, view, allocation)
+	view, settled = scanner.applyRequiredFlagAvailability(view, boundary)
 	if !settled {
-		state.ownershipCertain = false
-		return finalizedGrammarResult(args, result), state
+		scanner.ownershipCertain = false
+		return finalizedGrammarResult(args, scanner.result)
 	}
-	appendMissingFlagOccurrences(&result, operation.input.limits.Diagnostics, view, result.Selection.Path, occurrences)
-	return finalizedGrammarResult(args, result), state
+	appendMissingFlagOccurrences(&scanner.result, operation.input.limits.Diagnostics, view, scanner.result.Selection.Path, scanner.occurrences)
+	return finalizedGrammarResult(args, scanner.result)
 }
 
 func commandHasSelectableChildren(model *effectiveModel, view grammarView, command CommandID) bool {
@@ -1699,6 +1632,16 @@ func (selection commandSelection) ActionSelected() bool {
 	return selection.ActionKind != intrinsicActionInvalid
 }
 
+type flagOccurrenceForm uint8
+
+const (
+	flagOccurrenceFormNone flagOccurrenceForm = iota
+	flagOccurrenceFormImplicit
+	flagOccurrenceFormSeparate
+	flagOccurrenceFormJoined
+	flagOccurrenceFormAssigned
+)
+
 type flagOccurrence struct {
 	Occurrence      int
 	Flag            FlagID
@@ -1707,10 +1650,29 @@ type flagOccurrence struct {
 	Destination     ValueID
 	TokenIndex      int
 	ValueIndices    []int
-	TerminatorIndex int
+	TerminatorIndex grammarTokenIndex
 	Attached        string
 	Match           nameMatchKind
 	Form            flagValueForm
+	OccurrenceForm  flagOccurrenceForm
+}
+
+func (occurrence flagOccurrence) attachedValue() (string, bool) {
+	switch occurrence.OccurrenceForm {
+	case flagOccurrenceFormJoined, flagOccurrenceFormAssigned:
+		return occurrence.Attached, true
+	case flagOccurrenceFormNone, flagOccurrenceFormImplicit, flagOccurrenceFormSeparate:
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func (occurrence flagOccurrence) separateValueElementOffset() int {
+	if _, ok := occurrence.attachedValue(); ok {
+		return 1
+	}
+	return 0
 }
 
 type argumentAllocation struct {
@@ -1781,7 +1743,7 @@ const (
 
 type grammarIssue struct {
 	Kind             grammarIssueKind
-	TokenIndex       int
+	TokenIndex       grammarTokenIndex
 	Command          CommandID
 	Entries          []CommandEntryID
 	Actions          []ActionEntryID
@@ -1813,11 +1775,11 @@ type grammarNamespaceDemand struct {
 	Grammar grammarResult
 }
 
-// grammarNamespaceDemandFunc is an operation-owned, at-most-once-capable
-// namespace demand hook. Grammar invokes it while command selection is open
-// whenever applicable providers must settle before authoritative recognition
-// of the immediate namespace.
-type grammarNamespaceDemandFunc func(grammarNamespaceDemand) grammarNamespaceMaterialization
+// grammarNamespaceDemandFunc materializes one dynamic namespace demand against
+// the current grammar execution owners. Grammar invokes it while command
+// selection is open whenever applicable providers must settle before
+// authoritative recognition of the immediate namespace.
+type grammarNamespaceDemandFunc func(*invocation, context.Context, *analysisState, grammarNamespaceDemand) grammarNamespaceMaterialization
 
 // grammarConditionDemand identifies one structural availability condition at
 // the exact grammar frontier before its target may influence recognition or
@@ -1828,11 +1790,18 @@ type grammarConditionDemand struct {
 	Grammar grammarResult
 }
 
-// grammarConditionDemandFunc evaluates one operation-local structural
-// availability condition. Satisfied means the declaration participates,
-// Unsatisfied means it is known but unavailable, and Blocked/Unsupported are
-// analysis failures rather than false conditions.
-type grammarConditionDemandFunc func(grammarConditionDemand) conditionOutcome
+// grammarConditionMaterialization carries one structural condition outcome and
+// any causal semantic failure that prevented ordinary evaluation.
+type grammarConditionMaterialization struct {
+	Outcome conditionOutcome
+	Err     error
+}
+
+// grammarConditionDemandFunc evaluates one structural availability condition
+// against the current grammar execution owners. Satisfied means the declaration
+// participates, Unsatisfied means it is known but unavailable, and
+// Blocked/Unsupported are analysis failures rather than false conditions.
+type grammarConditionDemandFunc func(*invocation, context.Context, *analysisState, grammarConditionDemand) grammarConditionMaterialization
 
 // grammarDefaultDemand identifies one effective command-default relationship at
 // the exact selection point before parent positional ownership. The demand function
@@ -1842,9 +1811,10 @@ type grammarDefaultDemand struct {
 	Grammar grammarResult
 }
 
-// grammarDefaultDemandFunc evaluates a conditional default relationship.
-// Unconditional defaults are handled directly by grammar and never call it.
-type grammarDefaultDemandFunc func(grammarDefaultDemand) conditionOutcome
+// grammarDefaultDemandFunc evaluates a conditional default relationship against
+// the current grammar execution owners. Unconditional defaults are handled
+// directly by grammar and never call it.
+type grammarDefaultDemandFunc func(*invocation, context.Context, *analysisState, grammarDefaultDemand) grammarConditionMaterialization
 
 // grammarValueLanguageDemand identifies a destination whose invocation-scoped
 // scalar language must be materialized after one positional form's structural
@@ -1862,8 +1832,9 @@ type grammarValueLanguageMaterialization struct {
 }
 
 // grammarValueLanguageDemandFunc realizes an invocation-scoped destination
-// language without changing the already-frozen positional allocation.
-type grammarValueLanguageDemandFunc func(grammarValueLanguageDemand) grammarValueLanguageMaterialization
+// language against the current grammar execution owners without changing the
+// already-frozen positional allocation.
+type grammarValueLanguageDemandFunc func(*invocation, context.Context, *analysisState, grammarValueLanguageDemand) grammarValueLanguageMaterialization
 
 type defaultSelectionStatus uint8
 
@@ -1882,6 +1853,7 @@ type defaultSelection struct {
 	Applicable []CommandDefaultID
 	Blocked    []CommandDefaultID
 	Selected   CommandDefaultID
+	Failures   []error
 }
 
 type grammarConditionObservation struct {
@@ -1917,20 +1889,292 @@ const (
 	grammarRouteTerminalAction
 )
 
+type flagRecognitionWindow uint8
+
+const (
+	flagRecognitionEligible flagRecognitionWindow = iota
+	flagRecognitionPlacementClosed
+	flagRecognitionTransferred
+)
+
+func globalFlagRecognitionWindow(flagsEnabled bool, route grammarRoute, dialect dialect) flagRecognitionWindow {
+	if !flagsEnabled {
+		return flagRecognitionTransferred
+	}
+	if route == grammarRouteArguments && dialect.FlagOrder() == FlagOrderBeforeArguments {
+		return flagRecognitionPlacementClosed
+	}
+	return flagRecognitionEligible
+}
+
+func argumentPathFlagRecognitionWindow(global flagRecognitionWindow, path argumentStructuralPath) flagRecognitionWindow {
+	if global == flagRecognitionTransferred || argumentPathTransferred(path) {
+		return flagRecognitionTransferred
+	}
+	return global
+}
+
+type lexicalFrontierTokenKind uint8
+
+const (
+	lexicalFrontierOrdinary lexicalFrontierTokenKind = iota
+	lexicalFrontierGenericEndOfOptions
+	lexicalFrontierKnownFlag
+	lexicalFrontierUnknownHyphen
+)
+
+type lexicalFrontierAction uint8
+
+const (
+	lexicalFrontierActionNone lexicalFrontierAction = iota
+	lexicalFrontierActionPositional
+	lexicalFrontierActionPassThrough
+	lexicalFrontierActionFlag
+	lexicalFrontierActionMisplacedFlag
+	lexicalFrontierActionEndOfOptions
+	lexicalFrontierActionUnknownFlag
+)
+
+type lexicalFrontierDecision struct {
+	actions     map[lexicalFrontierAction]struct{}
+	transitions map[lexicalFrontierAction][]argumentStructuralPath
+}
+
+func (decision *lexicalFrontierDecision) add(action lexicalFrontierAction, target *argumentStructuralPath) {
+	if decision.actions == nil {
+		decision.actions = make(map[lexicalFrontierAction]struct{})
+	}
+	decision.actions[action] = struct{}{}
+	if target == nil {
+		return
+	}
+	if decision.transitions == nil {
+		decision.transitions = make(map[lexicalFrontierAction][]argumentStructuralPath)
+	}
+	decision.transitions[action] = appendUniqueArgumentPath(decision.transitions[action], *target)
+}
+
+func (decision *lexicalFrontierDecision) only() (lexicalFrontierAction, bool) {
+	if len(decision.actions) != 1 {
+		return lexicalFrontierActionNone, false
+	}
+	for action := range decision.actions {
+		return action, true
+	}
+	return lexicalFrontierActionNone, false
+}
+
+func (frontier *argumentFrontier) lexicalDecision(args []string, index int, genericEndOfOptions grammarTokenIndex, global flagRecognitionWindow, tokenKind lexicalFrontierTokenKind) lexicalFrontierDecision {
+	var decision lexicalFrontierDecision
+	variants := frontier.variants()
+	if len(variants) == 0 {
+		switch tokenKind {
+		case lexicalFrontierGenericEndOfOptions:
+			if global != flagRecognitionTransferred {
+				decision.add(lexicalFrontierActionEndOfOptions, nil)
+			}
+		case lexicalFrontierKnownFlag:
+			switch global {
+			case flagRecognitionEligible:
+				decision.add(lexicalFrontierActionFlag, nil)
+			case flagRecognitionPlacementClosed:
+				decision.add(lexicalFrontierActionMisplacedFlag, nil)
+			case flagRecognitionTransferred:
+			}
+		case lexicalFrontierUnknownHyphen:
+			if global == flagRecognitionEligible {
+				decision.add(lexicalFrontierActionUnknownFlag, nil)
+			}
+		case lexicalFrontierOrdinary:
+		}
+		return decision
+	}
+	for _, path := range variants {
+		window := argumentPathFlagRecognitionWindow(global, path)
+		switch tokenKind {
+		case lexicalFrontierOrdinary:
+		case lexicalFrontierGenericEndOfOptions:
+			if window != flagRecognitionTransferred {
+				decision.add(lexicalFrontierActionEndOfOptions, &path)
+				continue
+			}
+		case lexicalFrontierKnownFlag:
+			switch window {
+			case flagRecognitionEligible:
+				decision.add(lexicalFrontierActionFlag, &path)
+				continue
+			case flagRecognitionPlacementClosed:
+				decision.add(lexicalFrontierActionMisplacedFlag, &path)
+				continue
+			case flagRecognitionTransferred:
+			}
+		case lexicalFrontierUnknownHyphen:
+			if window == flagRecognitionEligible {
+				transition, ok := argumentVariantTokenTransition(path, ArgumentTermID(0), args, index, genericEndOfOptions, func(_ argumentStructuralPath, term argumentTermGrammar) bool {
+					return argumentTermCanOwnUnknownHyphen(term, args[index])
+				})
+				if !ok {
+					decision.add(lexicalFrontierActionUnknownFlag, &path)
+					continue
+				}
+				action := lexicalFrontierActionPositional
+				if transition.term.kind == ArgumentTermPassThrough {
+					action = lexicalFrontierActionPassThrough
+				}
+				decision.add(action, &transition.target)
+				continue
+			}
+		}
+		transition, ok := argumentVariantTokenTransition(path, ArgumentTermID(0), args, index, genericEndOfOptions, nil)
+		if !ok {
+			continue
+		}
+		action := lexicalFrontierActionPositional
+		if transition.term.kind == ArgumentTermPassThrough {
+			action = lexicalFrontierActionPassThrough
+		}
+		decision.add(action, &transition.target)
+	}
+	return decision
+}
+
+type lexicalFrontierAlternative struct {
+	action lexicalFrontierAction
+	path   argumentStructuralPath
+}
+
+// resolveCompleteLexicalFrontierDecision uses fixed remaining input only to
+// discard structural histories that provably cannot complete. Allocation
+// preference is then applied within each argument form before incompatible
+// external lexical actions are exposed to the scanner.
+func resolveCompleteLexicalFrontierDecision(decision lexicalFrontierDecision, args []string, index int, genericEndOfOptions grammarTokenIndex) lexicalFrontierDecision {
+	if len(decision.actions) <= 1 || len(decision.transitions) == 0 {
+		return decision
+	}
+
+	byForm := make(map[ArgumentFormID][]lexicalFrontierAlternative)
+	var order []ArgumentFormID
+	for action, paths := range decision.transitions {
+		for _, path := range paths {
+			postBoundary := genericEndOfOptions
+			if action == lexicalFrontierActionEndOfOptions {
+				postBoundary = grammarTokenAt(index)
+			}
+			if !argumentPathMayCompleteWithSuffix(path, args, index+1, postBoundary) {
+				continue
+			}
+			if _, ok := byForm[path.form.id]; !ok {
+				order = append(order, path.form.id)
+			}
+			byForm[path.form.id] = append(byForm[path.form.id], lexicalFrontierAlternative{
+				action: action,
+				path:   path,
+			})
+		}
+	}
+	if len(byForm) == 0 {
+		return decision
+	}
+
+	var hasStructuralOwner bool
+	for _, form := range order {
+		alternatives := byForm[form]
+		if lexicalFrontierAlternativesDiverge(alternatives) {
+			paths := make([]argumentStructuralPath, 0, len(alternatives))
+			for _, alternative := range alternatives {
+				paths = append(paths, alternative.path)
+			}
+			preferred := preferArgumentPaths(paths)
+			filtered := alternatives[:0]
+			for _, alternative := range alternatives {
+				for _, path := range preferred {
+					if sameArgumentPath(alternative.path, path) {
+						filtered = append(filtered, alternative)
+						break
+					}
+				}
+			}
+			alternatives = filtered
+			byForm[form] = alternatives
+		}
+		for _, alternative := range alternatives {
+			if alternative.action == lexicalFrontierActionPositional || alternative.action == lexicalFrontierActionPassThrough {
+				hasStructuralOwner = true
+				break
+			}
+		}
+	}
+
+	var resolved lexicalFrontierDecision
+	for _, form := range order {
+		for _, alternative := range byForm[form] {
+			if hasStructuralOwner && (alternative.action == lexicalFrontierActionMisplacedFlag || alternative.action == lexicalFrontierActionUnknownFlag) {
+				continue
+			}
+			path := alternative.path
+			resolved.add(alternative.action, &path)
+		}
+	}
+	if len(resolved.actions) == 0 {
+		return decision
+	}
+	return resolved
+}
+
+func lexicalFrontierAlternativesDiverge(alternatives []lexicalFrontierAlternative) bool {
+	if len(alternatives) <= 1 {
+		return false
+	}
+	action := alternatives[0].action
+	for _, alternative := range alternatives[1:] {
+		if alternative.action != action {
+			return true
+		}
+	}
+	return false
+}
+
+func argumentTermCanOwnUnknownHyphen(term argumentTermGrammar, token string) bool {
+	switch term.kind {
+	case ArgumentTermLiteral:
+		return term.literal == token
+	case ArgumentTermRemainder, ArgumentTermPassThrough:
+		return true
+	case ArgumentTermValue, ArgumentTermTokens:
+		return hyphenValueAllowed(term.hyphenValues, token)
+	case ArgumentTermUnknown, ArgumentTermSequence:
+		return false
+	}
+	return false
+}
+
+func (scanner *grammarScanner) ensureArgumentFrontier(view grammarView, tokenIndex grammarTokenIndex) (grammarView, bool) {
+	available, settled := applyArgumentAvailabilityAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, view, scanner.current, tokenIndex)
+	if !settled {
+		return view, false
+	}
+	forms := available.ArgumentForms(scanner.current)
+	if !scanner.argumentFrontier.matches(forms) {
+		scanner.argumentFrontier.rebuild(forms, scanner.args, scanner.genericEndOfOptions)
+	}
+	return available, true
+}
+
 // grammarPrefixResult is the structural state after consuming a strict argv
 // prefix without applying end-of-invocation completeness requirements. It is
 // used by incomplete-input operations such as Completion so they share the
 // ordinary grammar recognizer rather than reconstructing command/flag state.
 type grammarPrefixResult struct {
-	Grammar           grammarResult
-	Current           CommandID
-	FlagsEnabled      bool
-	FlagOccurrences   map[FlagID]int
-	PendingFlagValue  *flagOccurrence
-	PositionalIndices []int
+	Grammar             grammarResult
+	Current             CommandID
+	FlagsEnabled        bool
+	GenericEndOfOptions grammarTokenIndex
+	FlagOccurrences     map[FlagID]int
+	PendingFlagValue    *flagOccurrence
+	argumentFrontier    argumentFrontier
 
 	route              grammarRoute
-	actionIncompatible int
+	actionIncompatible grammarTokenIndex
 }
 
 func (prefix grammarPrefixResult) Selecting() bool {
@@ -1961,7 +2205,7 @@ func adoptGrammarPrefixRoute(prefix, source grammarPrefixResult) grammarPrefixRe
 // argumentCompletionTarget is one operation-effective argument term that can
 // own the incomplete cursor token after the already-consumed positional
 // prefix. PriorIndices are exactly the completed tokens owned by this term on
-// that viable path; bounded token-language completion uses them as its only
+// that candidate path; bounded token-language completion uses them as its only
 // prior token view.
 type argumentCompletionTarget struct {
 	Form         ArgumentFormID
@@ -1972,16 +2216,15 @@ type argumentCompletionTarget struct {
 	Element      int
 	PriorIndices []int
 
-	// Allocation contains the complete positional tokens on this viable
+	// Allocation contains the complete positional tokens on this candidate
 	// completion path. It deliberately excludes the incomplete cursor token.
-	// Completion uses it only when fixed trailing input makes post-cursor
-	// positional ownership semantically relevant.
 	Allocation argumentAllocation
 }
 
 type argumentCompletionAnalysis struct {
 	Grammar   grammarResult
 	Targets   []argumentCompletionTarget
+	Failure   grammarIssue
 	Ambiguous bool
 	Settled   bool
 }

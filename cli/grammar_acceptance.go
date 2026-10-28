@@ -76,6 +76,17 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	if !ok {
 		return flagGrammarSemantics{}, false
 	}
+	if value.required && semanticOccurrences.Minimum() == 0 {
+		maximum, bounded := semanticOccurrences.Maximum()
+		if bounded {
+			if maximum == 0 {
+				return flagGrammarSemantics{}, false
+			}
+			semanticOccurrences = boundedCount(1, maximum)
+		} else {
+			semanticOccurrences = unboundedCount(1)
+		}
+	}
 	semanticValues, ok := prepareCountRange(values)
 	if !ok {
 		return flagGrammarSemantics{}, false

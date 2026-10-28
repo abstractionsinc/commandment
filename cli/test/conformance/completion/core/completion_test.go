@@ -3,6 +3,8 @@ package conformance
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
@@ -11,12 +13,400 @@ import (
 
 var _ = errors.Is
 
+func completionDiagnosticsContainCode(diagnostics []cli.Diagnostic, code cli.DiagnosticCode) bool {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
 type authoringCompletionNamePairConfig struct {
 	Name string
 	Pair string
 }
 
 type authoringCompletionABCDEFGConfig struct{ A, B, C, D, E, F, G string }
+
+func TestCompleteArgumentFormPrunesRejectedPriorAllocationBeforeDependencies(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Resource  string
+		Names     []string
+		Qualified []string
+	}
+	resourceLanguage := cli.ValueCodec[string]{
+		Name: "resource-type",
+		Parse: func(text string) (string, error) {
+			if strings.Contains(text, "/") {
+				return "", cli.Rejection.Message("resource-type", "resource type must be unqualified", cli.Rejection.At(0, 0, len(text)))
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	qualifiedLanguage := cli.ValueCodec[string]{
+		Name: "qualified-resource",
+		Parse: func(text string) (string, error) {
+			if strings.Contains(text, "/") {
+				return text, nil
+			}
+			return "", cli.Rejection.Message("qualified-resource", "qualified resource requires a slash", cli.Rejection.At(0, 0, len(text)))
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	qualifiedCalls := 0
+	resourceCalls := 0
+	var resourceState cli.ResolutionState
+	var resourceStateOK bool
+	var observedResource string
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			resource := root.Values.Value(&root.Config.Resource, resourceLanguage)
+			names := root.Values.Sequence(&root.Config.Names, cli.Value.String())
+			qualified := root.Values.Sequence(&root.Config.Qualified, qualifiedLanguage)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(resource, "TYPE")
+				form.Sequence(names, "NAME", cli.Count.ZeroOrMore()).CompleteBy(func(ctx context.Context, cfg *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					resourceCalls++
+					state, ok := cli.ValueStateFromContext(ctx, resource)
+					resourceStateOK = ok
+					if ok {
+						resourceState = state.State()
+					}
+					observedResource = cfg.Resource
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "pod-a",
+						}},
+					}
+					return contribution, nil
+				}).From(resource)
+			})
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.Sequence(qualified, "TYPE/NAME", cli.Count.OneOrMore()).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					qualifiedCalls++
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "pods/pod-a",
+						}},
+					}
+					return contribution, nil
+				})
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"pods", "po"},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+			Byte:     2,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t, clitest.DiagnosticsExactly(), clitest.CompletionItem("pod-a").Present())
+	if resourceCalls != 1 || !resourceStateOK || resourceState != cli.ResolutionStateResolved || observedResource != "pods" {
+		t.Fatalf("resource dependency = calls %d state %v ok=%v resource=%q", resourceCalls, resourceState, resourceStateOK, observedResource)
+	}
+	if qualifiedCalls != 0 {
+		t.Fatalf("qualified completion calls = %d, want 0", qualifiedCalls)
+	}
+}
+
+func TestCompleteArgumentFormPreservesPriorParserFailure(t *testing.T) {
+	t.Parallel()
+	type config struct{ Kind, Name string }
+	parserFailure := errors.New("parser exploded")
+	kindLanguage := cli.ValueCodec[string]{
+		Name: "kind",
+		Parse: func(text string) (string, error) {
+			if text == "boom" {
+				return "", parserFailure
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	callbackCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			kind := root.Values.Value(&root.Config.Kind, kindLanguage)
+			name := root.Values.String(&root.Config.Name)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(kind, "KIND")
+				form.ValueFor(name, "NAME").CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					callbackCalls++
+					return cli.CompletionContribution{}, nil
+				}).From(kind)
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"boom", "ca"},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+			Byte:     2,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInputParserFailure).Present()), clitest.CompletionPartial())
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, parserFailure) {
+		t.Fatalf("Complete() error = %v, want parser failure", err)
+	}
+	if callbackCalls != 0 {
+		t.Fatalf("completion callback calls = %d, want 0", callbackCalls)
+	}
+}
+
+func TestCompleteArgumentFormPreservesViablePeerWhenPriorEvaluationFails(t *testing.T) {
+	t.Parallel()
+	type config struct{ Kind, FailedTarget, ViableTarget string }
+	parserFailure := errors.New("parser exploded")
+	kindLanguage := cli.ValueCodec[string]{
+		Name: "kind",
+		Parse: func(text string) (string, error) {
+			if text == "boom" {
+				return "", parserFailure
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	failedCalls := 0
+	viableCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			kind := root.Values.Value(&root.Config.Kind, kindLanguage)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(kind, "KIND")
+				form.String(&form.Config.FailedTarget, "FAILED").CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					failedCalls++
+					return cli.CompletionContribution{}, nil
+				})
+			})
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.Literal("boom")
+				form.String(&form.Config.ViableTarget, "VIABLE").CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					viableCalls++
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "candidate",
+						}},
+					}
+					return contribution, nil
+				})
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"boom", "ca"},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+			Byte:     2,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t,
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInputParserFailure).Present()),
+		clitest.CompletionPartial(),
+		clitest.CompletionItem("candidate").Present(),
+	)
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, parserFailure) {
+		t.Fatalf("Complete() error = %v, want parser failure", err)
+	}
+	if failedCalls != 0 {
+		t.Fatalf("failed-target completion calls = %d, want 0", failedCalls)
+	}
+	if viableCalls != 1 {
+		t.Fatalf("viable-target completion calls = %d, want 1", viableCalls)
+	}
+}
+
+func TestCompleteArgumentFormPrunesRejectedPriorAllocationWithTrailingInput(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Resource  string
+		Name      string
+		Qualified []string
+	}
+	resourceLanguage := cli.ValueCodec[string]{
+		Name: "resource-type",
+		Parse: func(text string) (string, error) {
+			if strings.Contains(text, "/") {
+				return "", cli.Rejection.Message("resource-type", "resource type must be unqualified", cli.Rejection.At(0, 0, len(text)))
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	qualifiedLanguage := cli.ValueCodec[string]{
+		Name: "qualified-resource",
+		Parse: func(text string) (string, error) {
+			if strings.Contains(text, "/") {
+				return text, nil
+			}
+			return "", cli.Rejection.Message("qualified-resource", "qualified resource requires a slash", cli.Rejection.At(0, 0, len(text)))
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	qualifiedCalls := 0
+	resourceCalls := 0
+	var resourceState cli.ResolutionState
+	var resourceStateOK bool
+	var observedResource string
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			resource := root.Values.Value(&root.Config.Resource, resourceLanguage)
+			name := root.Values.String(&root.Config.Name)
+			qualified := root.Values.Sequence(&root.Config.Qualified, qualifiedLanguage)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(resource, "TYPE")
+				form.ValueFor(name, "NAME").CompleteBy(func(ctx context.Context, cfg *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					resourceCalls++
+					state, ok := cli.ValueStateFromContext(ctx, resource)
+					resourceStateOK = ok
+					if ok {
+						resourceState = state.State()
+					}
+					observedResource = cfg.Resource
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "pod-a",
+						}},
+					}
+					return contribution, nil
+				}).From(resource)
+				form.Literal("end")
+			})
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.Sequence(qualified, "TYPE/NAME", cli.Count.OneOrMore()).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					qualifiedCalls++
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "pods/pod-a",
+						}},
+					}
+					return contribution, nil
+				})
+				form.Literal("end")
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"pods", "po", "end"},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+			Byte:     2,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t, clitest.DiagnosticsExactly(), clitest.CompletionItem("pod-a").Present())
+	if resourceCalls != 1 || !resourceStateOK || resourceState != cli.ResolutionStateResolved || observedResource != "pods" {
+		t.Fatalf("resource dependency = calls %d state %v ok=%v resource=%q", resourceCalls, resourceState, resourceStateOK, observedResource)
+	}
+	if qualifiedCalls != 0 {
+		t.Fatalf("qualified completion calls = %d, want 0", qualifiedCalls)
+	}
+}
+
+func TestCompleteArgumentFormDoesNotValidateIncompleteCursorValue(t *testing.T) {
+	t.Parallel()
+	type config struct{ Kind, Name string }
+	cursorFailure := errors.New("cursor parser must not run")
+	nameLanguage := cli.ValueCodec[string]{
+		Name: "name",
+		Parse: func(string) (string, error) {
+			return "", cursorFailure
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	callbackCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			kind := root.Values.String(&root.Config.Kind)
+			name := root.Values.Value(&root.Config.Name, nameLanguage)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(kind, "KIND")
+				form.ValueFor(name, "NAME").CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					callbackCalls++
+					contribution := cli.CompletionContribution{
+						Candidates: []cli.CompletionCandidate{{
+							Value: "candidate",
+						}},
+					}
+					return contribution, nil
+				}).From(kind)
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"kind", "ca"},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+			Byte:     2,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t, clitest.DiagnosticsExactly(), clitest.CompletionItem("candidate").Present())
+	_, err := proof.Completion()
+	if errors.Is(err, cursorFailure) {
+		t.Fatalf("Complete() evaluated incomplete cursor value: %v", err)
+	}
+	if callbackCalls != 1 {
+		t.Fatalf("completion callback calls = %d, want 1", callbackCalls)
+	}
+}
+
+func TestCompleteRetainsDistinctArgumentFormAllocationsAsAmbiguous(t *testing.T) {
+	t.Parallel()
+	type config struct{ Left, Right, Target string }
+	callbackCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.String(&form.Config.Left, "left").Optional()
+				form.String(&form.Config.Right, "right").Optional()
+				form.String(&form.Config.Target, "target").CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					callbackCalls++
+					return cli.CompletionContribution{}, nil
+				})
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"owned", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticAmbiguousCompletionTarget).Present()), clitest.CompletionPartial())
+	if callbackCalls != 0 {
+		t.Fatalf("completion callback calls = %d, want 0", callbackCalls)
+	}
+}
 
 func TestFlagCompletionContinuationPreservesValueType(t *testing.T) {
 	t.Parallel()
@@ -661,6 +1051,25 @@ func TestNormalizeCompletionMessages(t *testing.T) {
 	}))
 }
 
+func completionRejectingString() cli.ValueCodec[string] {
+	codec := cli.ValueCodec[string]{
+		Name: "source",
+		Parse: func(text string) (string, error) {
+			if text == "bad" {
+				return "", cli.Rejection.Message(
+					"source",
+					"bad source",
+					cli.Rejection.At(0, 0, len(text)),
+				)
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	return codec
+}
+
 func TestCompletionCallbackContext(t *testing.T) {
 	t.Parallel()
 
@@ -691,6 +1100,193 @@ func TestCompletionCallbackContext(t *testing.T) {
 		}
 		if called {
 			t.Fatal("completion callback ran with an invalid required dependency")
+		}
+	})
+
+	t.Run("failed optional value dependency", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source string
+			Path   string
+		}
+		called := false
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, completionRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				root.Flags.String(&root.Config.Path).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					called = true
+					return cli.CompletionContribution{}, nil
+				}).From(source.OptionalDependency()).
+					Long("path")
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--source", "bad", "--path", ""},
+			Cursor: cli.CompletionCursor{
+				Argument: 3,
+			},
+		}
+		_, err := clitest.Complete(t.Context(), app, request).Completion()
+		if err == nil {
+			t.Fatal("Complete() unexpectedly succeeded with a failed optional dependency")
+		}
+		if called {
+			t.Fatal("completion callback ran with a failed optional dependency")
+		}
+	})
+
+	t.Run("failed optional token-language dependency", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source string
+			Pair   string
+		}
+		called := false
+		language := cli.TokenLanguage[string]{
+			Name:   "pair",
+			Count:  cli.Count.Exactly(2),
+			Parse:  func(context.Context, []string) (string, error) { return "pair", nil },
+			Format: func(string) []string { return []string{"left", "right"} },
+		}
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, completionRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				pair := root.Values.String(&root.Config.Pair)
+				root.Flags.Tokens(pair, language).
+					CompleteTokensBy(func(context.Context, *config, cli.TokenLanguageCompletionRequest) (cli.CompletionContribution, error) {
+						called = true
+						return cli.CompletionContribution{}, nil
+					}).
+					From(source.OptionalDependency()).
+					Long("pair")
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--source", "bad", "--pair", ""},
+			Cursor: cli.CompletionCursor{
+				Argument: 3,
+			},
+		}
+		_, err := clitest.Complete(t.Context(), app, request).Completion()
+		if err == nil {
+			t.Fatal("Complete() unexpectedly succeeded with a failed optional token-language dependency")
+		}
+		if called {
+			t.Fatal("token-language completion callback ran with a failed optional dependency")
+		}
+	})
+
+	t.Run("failed optional delegation dependency", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source string
+			Rest   []string
+		}
+		called := false
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, completionRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				rest := root.Values.Sequence(&root.Config.Rest, cli.Value.String())
+				root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+					form.Remainder(rest, "rest", cli.Count.ZeroOrMore()).
+						DelegateCompletionBy(func(context.Context, *config, cli.CompletionDelegationRequest) (cli.CompletionDelegation, error) {
+							called = true
+							return cli.CompletionDelegation{}, nil
+						}).
+						From(source.OptionalDependency())
+				})
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--source", "bad", "tail"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     4,
+			},
+		}
+		_, err := clitest.Complete(t.Context(), app, request).Completion()
+		if err == nil {
+			t.Fatal("Complete() unexpectedly succeeded with a failed optional delegation dependency")
+		}
+		if called {
+			t.Fatal("delegation callback ran with a failed optional dependency")
+		}
+	})
+
+	t.Run("inactive optional dependency", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Profile string
+			Source  string
+			Target  string
+		}
+		called := false
+		observedPresent := false
+		observed := cli.ResolutionStateUnknown
+		profileDomain := cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) {
+			values.Value("active", "active")
+			values.Value("inactive", "inactive")
+		})
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				profile := root.Values.Value(&root.Config.Profile, profileDomain)
+				root.Values.Default(profile, "active")
+				source := root.Values.String(&root.Config.Source)
+				root.Profiles.Switch(profile, func(cases *cli.GrammarProfileCases[config, string]) {
+					cases.Case("inactive", func(profile *cli.CommandBuilder[config]) {
+						profile.Flags.ValueFor(source).Long("source")
+					})
+					cases.Default(func(*cli.CommandBuilder[config]) {})
+				})
+				root.Flags.String(&root.Config.Target).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					called = true
+					state, ok := cli.ValueStateFromContext(ctx, source)
+					observedPresent = ok
+					if ok {
+						observed = state.State()
+					}
+					return cli.CompletionContribution{}, nil
+				}).From(source.OptionalDependency()).
+					Long("target")
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--target", ""},
+			Cursor: cli.CompletionCursor{
+				Argument: 1,
+			},
+		}
+		clitest.Complete(t.Context(), app, request).Require(t, clitest.DiagnosticsExactly())
+		if !called || !observedPresent || observed != cli.ResolutionStateInactive {
+			t.Fatalf(
+				"callback called = %v, state present = %v, observed = %v, want true, true, inactive",
+				called,
+				observedPresent,
+				observed,
+			)
 		}
 	})
 
@@ -2017,6 +2613,427 @@ func TestCompleteTrailingRequiredFlagValueProjectsNativeTarget(t *testing.T) {
 	)
 }
 
+func TestCompletionHonorsApplicationLocaleSelectorPrecedence(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Locale string
+		Path   string
+	}
+	cause := errors.New("locale selector failure")
+	localeLanguage := cli.ValueCodec[string]{
+		Name: "locale",
+		Parse: func(text string) (string, error) {
+			switch text {
+			case "boom":
+				return "", cause
+			case "reject":
+				return "", cli.Rejection.Message(
+					"locale",
+					"rejected locale",
+					cli.Rejection.At(0, 0, len(text)),
+				)
+			default:
+				return text, nil
+			}
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	compileApp := func(t *testing.T) cli.Application {
+		t.Helper()
+
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Localization: cli.Localization{
+				DefaultLocale: "en",
+				Bundles: []cli.TranslationBundle{
+					{
+						Locale: "fr",
+						Translations: cli.Translations{
+							"scan command": "commande scan",
+						},
+					},
+				},
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				locale := root.Values.Value(&root.Config.Locale, localeLanguage)
+				root.Flags.ValueFor(locale).
+					LocaleSelector().
+					Occurrences(cli.Count.Optional()).
+					Long("locale")
+				root.Flags.String(&root.Config.Path).
+					CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+						contribution := cli.CompletionContribution{
+							Candidates: []cli.CompletionCandidate{
+								{
+									Value: string(cli.EffectiveLocale(ctx)),
+								},
+							},
+						}
+						return contribution, nil
+					}).
+					Long("path")
+				command := cli.Command[struct{}]{
+					Name: "scan",
+					Description: cli.Description{
+						Short: "scan command",
+					},
+				}
+				root.Subcommands.Command(command)
+			},
+		}
+		return clitest.Compile(t, definition)
+	}
+
+	t.Run("selector drives callbacks", func(t *testing.T) {
+		t.Parallel()
+
+		app := compileApp(t)
+		request := cli.CompletionRequest{
+			Args: []string{"--locale", "fr", "--path", ""},
+			Cursor: cli.CompletionCursor{
+				Argument: 3,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if result.Locale != "fr" {
+			t.Fatalf("Completion.Locale = %q, want fr", result.Locale)
+		}
+		if len(result.Items) != 1 || result.Items[0].Value != "fr" {
+			t.Fatalf("Completion.Items = %#v, want callback locale fr", result.Items)
+		}
+	})
+
+	t.Run("selector drives static presentation", func(t *testing.T) {
+		t.Parallel()
+
+		app := compileApp(t)
+		request := cli.CompletionRequest{
+			Args: []string{"--locale", "fr", "sc"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     2,
+			},
+			Client: cli.CompletionClient{
+				Capabilities: cli.CompletionClientCapabilities{
+					Descriptions: true,
+				},
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if result.Locale != "fr" {
+			t.Fatalf("Completion.Locale = %q, want fr", result.Locale)
+		}
+		for _, item := range result.Items {
+			if item.Value == "scan" {
+				if item.Description != "commande scan" {
+					t.Fatalf("scan description = %q, want translated description", item.Description)
+				}
+				return
+			}
+		}
+		t.Fatalf("Completion.Items = %#v, want scan", result.Items)
+	})
+
+	t.Run("host locale overrides selector", func(t *testing.T) {
+		t.Parallel()
+
+		app := compileApp(t)
+		request := cli.CompletionRequest{
+			Args: []string{"--locale", "fr", "--path", ""},
+			Cursor: cli.CompletionCursor{
+				Argument: 3,
+			},
+			Locale: "de",
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		if result.Locale != "de" {
+			t.Fatalf("Completion.Locale = %q, want de", result.Locale)
+		}
+		if len(result.Items) != 1 || result.Items[0].Value != "de" {
+			t.Fatalf("Completion.Items = %#v, want callback locale de", result.Items)
+		}
+	})
+
+	t.Run("selector operational failure", func(t *testing.T) {
+		t.Parallel()
+
+		app := compileApp(t)
+		request := cli.CompletionRequest{
+			Args: []string{"--locale", "boom", "sc"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err == nil || !errors.Is(err, cause) {
+			t.Fatalf("Complete() error = %v, want selector cause", err)
+		}
+		if !result.Partial {
+			t.Fatal("Completion.Partial = false, want true")
+		}
+	})
+
+	t.Run("selector rejection", func(t *testing.T) {
+		t.Parallel()
+
+		app := compileApp(t)
+		request := cli.CompletionRequest{
+			Args: []string{"--locale", "reject", "sc"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err == nil || len(cli.Diagnostics(err).Diagnostics) == 0 {
+			t.Fatalf("Complete() error = %v diagnostics=%#v, want selector rejection", err, cli.Diagnostics(err))
+		}
+		if !result.Partial {
+			t.Fatal("Completion.Partial = false, want true")
+		}
+	})
+}
+
+func TestCompletionPreservesLateDefaultSelectionFailure(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Selector string
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Flags.ValueFor(selector).Long("selector")
+			firstCommand := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(firstCommand).
+				DefaultWhen(root.When.Matches(selector, "a"))
+			secondCommand := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(secondCommand).
+				DefaultWhen(root.When.Matches(selector, ".*"))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"--selector", "a", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 2,
+		},
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err == nil {
+		t.Fatal("Complete() error = nil, want ambiguous default failure")
+	}
+	diagnostics := cli.Diagnostics(err).Diagnostics
+	if len(diagnostics) == 0 || diagnostics[0].Code != cli.DiagnosticAmbiguousCommandDefault {
+		t.Fatalf("Complete() diagnostics = %#v, want ambiguous command default", diagnostics)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+}
+
+func TestCompletionPreservesIndependentLateFailures(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Selector string
+		Late     string
+		Visible  bool
+	}
+	cause := errors.New("late default supply failure")
+	var late cli.Destination[config, string]
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Flags.ValueFor(selector).Long("selector")
+
+			firstCommand := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(firstCommand).
+				DefaultWhen(root.When.Matches(selector, "a"))
+			secondCommand := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(secondCommand).
+				DefaultWhen(root.When.Matches(selector, ".*"))
+
+			late = root.Values.String(&root.Config.Late)
+			visible := root.Flags.Bool(&root.Config.Visible)
+			visible.Long("visible")
+			visible.VisibleWhen(root.When.Resolved(late))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	args := []string{"--selector", "a", ""}
+	cursor := cli.CompletionCursor{
+		Argument: 2,
+	}
+	controlDefaults := []cli.DefaultProvider{
+		cli.DefaultsFor[config](func(_ context.Context, supply *cli.DefaultSupply[config]) error {
+			supply.Set(late, "ready")
+			return nil
+		}),
+	}
+	controlRequest := cli.CompletionRequest{
+		Args:     args,
+		Cursor:   cursor,
+		Defaults: controlDefaults,
+	}
+
+	controlResult, controlErr := app.Complete(t.Context(), controlRequest)
+	if controlErr == nil {
+		t.Fatal("control Complete() error = nil, want ambiguous default failure")
+	}
+	controlDiagnostics := cli.Diagnostics(controlErr).Diagnostics
+	if !completionDiagnosticsContainCode(controlDiagnostics, cli.DiagnosticAmbiguousCommandDefault) {
+		t.Fatalf("control Complete() diagnostics = %#v, want ambiguous command default", controlDiagnostics)
+	}
+	if !controlResult.Partial {
+		t.Fatal("control Completion.Partial = false, want true")
+	}
+
+	failingDefaults := []cli.DefaultProvider{
+		cli.DefaultsFor[config](func(context.Context, *cli.DefaultSupply[config]) error {
+			return cause
+		}),
+	}
+	request := cli.CompletionRequest{
+		Args:     args,
+		Cursor:   cursor,
+		Defaults: failingDefaults,
+	}
+	result, err := app.Complete(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want default supply cause", err)
+	}
+	diagnostics := cli.Diagnostics(err).Diagnostics
+	if !completionDiagnosticsContainCode(diagnostics, cli.DiagnosticAmbiguousCommandDefault) {
+		t.Fatalf("Complete() diagnostics = %#v, want ambiguous command default", diagnostics)
+	}
+	if !completionDiagnosticsContainCode(diagnostics, cli.DiagnosticDefaultSupplyFailure) {
+		t.Fatalf("Complete() diagnostics = %#v, want default supply failure", diagnostics)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+}
+
+func TestCompletionPreservesDefaultSelectionAndLaterFactFailures(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Selector string
+		Fact     string
+	}
+	cause := errors.New("late fact supply failure")
+	var fact cli.Destination[config, string]
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Flags.ValueFor(selector).Long("selector")
+
+			firstCommand := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(firstCommand).
+				DefaultWhen(root.When.Matches(selector, "a"))
+			secondCommand := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(secondCommand).
+				DefaultWhen(root.When.Matches(selector, ".*"))
+
+			fact = root.Facts.Require(&root.Config.Fact)
+			thirdCommand := cli.Command[struct{}]{
+				Name: "third",
+				Declare: func(child *cli.CommandBuilder[struct{}]) {
+					child.VisibleWhen(root.When.Resolved(fact))
+				},
+			}
+			root.Subcommands.Command(thirdCommand)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	args := []string{"--selector", "a", ""}
+	cursor := cli.CompletionCursor{
+		Argument: 2,
+	}
+	controlFacts := []cli.FactProvider{
+		cli.FactsFor[config](func(_ context.Context, supply *cli.FactSupply[config]) error {
+			supply.Set(fact, "ready")
+			return nil
+		}),
+	}
+	controlRequest := cli.CompletionRequest{
+		Args:   args,
+		Cursor: cursor,
+		Facts:  controlFacts,
+	}
+	controlResult, controlErr := app.Complete(t.Context(), controlRequest)
+	if controlErr == nil {
+		t.Fatal("control Complete() error = nil, want ambiguous default failure")
+	}
+	controlDiagnostics := cli.Diagnostics(controlErr).Diagnostics
+	if !completionDiagnosticsContainCode(controlDiagnostics, cli.DiagnosticAmbiguousCommandDefault) {
+		t.Fatalf("control Complete() diagnostics = %#v, want ambiguous command default", controlDiagnostics)
+	}
+	if !controlResult.Partial {
+		t.Fatal("control Completion.Partial = false, want true")
+	}
+
+	failingFacts := []cli.FactProvider{
+		cli.FactsFor[config](func(context.Context, *cli.FactSupply[config]) error {
+			return cause
+		}),
+	}
+	request := cli.CompletionRequest{
+		Args:   args,
+		Cursor: cursor,
+		Facts:  failingFacts,
+	}
+	result, err := app.Complete(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want fact supply cause", err)
+	}
+	diagnostics := cli.Diagnostics(err).Diagnostics
+	ambiguousDefaults := 0
+	factSupplyFailures := 0
+	for _, diagnostic := range diagnostics {
+		switch diagnostic.Code {
+		case cli.DiagnosticAmbiguousCommandDefault:
+			ambiguousDefaults++
+		case cli.DiagnosticFactSupplyFailure:
+			factSupplyFailures++
+		}
+	}
+	if ambiguousDefaults != 1 || factSupplyFailures != 1 {
+		t.Fatalf(
+			"Complete() diagnostics = %#v, want one ambiguous command default and one fact supply failure",
+			diagnostics,
+		)
+	}
+	if !result.Partial {
+		t.Fatal("Completion.Partial = false, want true")
+	}
+}
+
 func TestCompleteValueCallbackSeesOnlyPriorResolvedDependencyAndComposesFallback(t *testing.T) {
 	t.Parallel()
 	type config = completionValueModePathConfig
@@ -2214,6 +3231,127 @@ func TestCompleteValueCallbackFailureDiscardsContributionAndReturnsPartialResult
 	_, err := proof.Completion()
 	if err == nil || !errors.Is(err, callbackFailure) {
 		t.Fatalf("Complete() error = %v", err)
+	}
+}
+
+func TestCompleteTokenLanguageCallbackReceivesAttachedPriorChildToken(t *testing.T) {
+	t.Parallel()
+	type config = struct {
+		Pair    string
+		Verbose bool
+	}
+	language := cli.TokenLanguage[string]{
+		Name:   "pair",
+		Count:  cli.Count.Exactly(2),
+		Parse:  func(context.Context, []string) (string, error) { return "pair", nil },
+		Format: func(string) []string { return []string{"left", "right"} },
+	}
+	tests := []struct {
+		name      string
+		args      []string
+		joined    bool
+		clustered bool
+	}{
+		{
+			name: "assigned",
+			args: []string{"--pair=left", ""},
+		},
+		{
+			name:   "joined",
+			args:   []string{"-pleft", ""},
+			joined: true,
+		},
+		{
+			name:      "cluster-joined",
+			args:      []string{"-vpleft", ""},
+			joined:    true,
+			clustered: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var observed cli.TokenLanguageCompletionRequest
+			definition := cli.Definition[config]{
+				Name: "tool",
+				Declare: func(root *cli.CommandBuilder[config]) {
+					if test.clustered {
+						root.Dialect.ShortFlagClustering(cli.ShortFlagClusteringEnabled)
+						root.Flags.Bool(&root.Config.Verbose).Short('v')
+					}
+					destination := root.Values.String(&root.Config.Pair)
+					flag := root.Flags.Tokens(destination, language).
+						CompleteTokensBy(func(_ context.Context, _ *config, request cli.TokenLanguageCompletionRequest) (cli.CompletionContribution, error) {
+							observed = request
+							return cli.CompletionContribution{}, nil
+						})
+					if test.joined {
+						flag.Short('p').ValueForms(cli.FlagValueFormJoined)
+					} else {
+						flag.Long("pair").ValueForms(cli.FlagValueFormAssigned)
+					}
+				},
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.CompletionRequest{
+				Args: test.args,
+				Cursor: cli.CompletionCursor{
+					Argument: 1,
+				},
+			}
+			proof := clitest.Complete(t.Context(), app, request)
+			if _, err := proof.Completion(); err != nil {
+				t.Fatalf("Complete() error = %v", err)
+			}
+			if !slices.Equal(observed.Tokens, []string{"left"}) || observed.Text != "" || observed.Cursor != 0 {
+				t.Fatalf("token-language request = %#v", observed)
+			}
+		})
+	}
+}
+
+func TestCompleteRejectsImpossibleShortClusterValueTail(t *testing.T) {
+	t.Parallel()
+	type config = struct {
+		Pair    string
+		Verbose bool
+	}
+	var called bool
+	language := cli.TokenLanguage[string]{
+		Name:   "pair",
+		Count:  cli.Count.Exactly(2),
+		Parse:  func(context.Context, []string) (string, error) { return "pair", nil },
+		Format: func(string) []string { return []string{"left", "right"} },
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.ShortFlagClustering(cli.ShortFlagClusteringEnabled)
+			root.Flags.Bool(&root.Config.Verbose).Short('v')
+			destination := root.Values.String(&root.Config.Pair)
+			root.Flags.Tokens(destination, language).
+				CompleteTokensBy(func(context.Context, *config, cli.TokenLanguageCompletionRequest) (cli.CompletionContribution, error) {
+					called = true
+					return cli.CompletionContribution{}, nil
+				}).
+				Short('p').
+				ValueForms(cli.FlagValueFormSeparate)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"-vpleft", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+	}
+	proof := clitest.Complete(t.Context(), app, request)
+	proof.Require(t,
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticMissingValue).Present()),
+		clitest.CompletionPartial(),
+	)
+	if called {
+		t.Fatal("token-language completion callback was invoked for impossible joined cluster input")
 	}
 }
 
@@ -2643,4 +3781,165 @@ func TestCompletionCarriesGrammarDiagnosticsAndTruncation(t *testing.T) {
 	if completion.Truncated {
 		t.Fatal("Completion.Truncated = true, diagnostic truncation must remain independent")
 	}
+}
+
+func TestCompletionConservesAvailabilityConditionState(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Gate string
+		Name string
+	}
+	cause := errors.New("availability dependency failure")
+	gateLanguage := cli.ValueCodec[string]{
+		Name: "gate",
+		Parse: func(text string) (string, error) {
+			if text == "boom" {
+				return "", cause
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	declareChild := func(root *cli.CommandBuilder[config], condition cli.Condition) {
+		command := cli.Command[config]{
+			Name:    "child",
+			Aliases: cli.Aliases("alias"),
+			Declare: func(child *cli.CommandBuilder[config]) {
+				child.AvailableWhen(condition)
+				child.Arguments.String(&child.Config.Name, "name").Optional()
+				shortcut := cli.CommandShortcut{
+					Name: "quick",
+					Args: []string{"fixed"},
+				}
+				child.Shortcut(shortcut)
+			},
+		}
+		root.Subcommands.Command(command)
+	}
+
+	t.Run("failed", func(t *testing.T) {
+		t.Parallel()
+
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.Value(&root.Config.Gate, gateLanguage)
+				root.Flags.ValueFor(gate).Long("gate")
+				declareChild(root, root.When.Equal(gate, "on"))
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"--gate", "boom", "ch"},
+			Cursor: cli.CompletionCursor{
+				Argument: 2,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if !errors.Is(err, cause) {
+			t.Fatalf("Complete() error = %v, want availability dependency cause", err)
+		}
+		assertCompletionOmitsAvailabilityEntries(t, result)
+	})
+
+	t.Run("unsatisfied", func(t *testing.T) {
+		t.Parallel()
+
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				gate := root.Values.String(&root.Config.Gate)
+				root.Values.Default(gate, "off")
+				declareChild(root, root.When.Equal(gate, "on"))
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args: []string{"ch"},
+			Cursor: cli.CompletionCursor{
+				Argument: 0,
+				Byte:     2,
+			},
+		}
+		result, err := app.Complete(t.Context(), request)
+		if err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		assertCompletionOmitsAvailabilityEntries(t, result)
+	})
+}
+
+func assertCompletionOmitsAvailabilityEntries(t *testing.T, result cli.Completion) {
+	t.Helper()
+	for _, item := range result.Items {
+		switch item.Value {
+		case "child", "alias", "quick":
+			t.Fatalf("Completion exposed unavailable entry %q: %#v", item.Value, result)
+		}
+	}
+}
+
+func TestCompletionAmbiguousCommandDefaultsPreserveIndependentConditionFailure(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Selector string
+		Gate     string
+	}
+	cause := errors.New("default condition computation failure")
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Values.Default(selector, "a")
+			gate := root.Values.Derive(
+				&root.Config.Gate,
+				cli.Value.ComputedBy(func(context.Context, *config, cli.Dependencies) (string, error) {
+					return "", cause
+				}).From(selector),
+			)
+			first := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(first).DefaultWhen(root.When.Matches(selector, "a"))
+			second := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(second).DefaultWhen(root.When.Matches(selector, ".*"))
+			third := cli.Command[struct{}]{
+				Name: "third",
+			}
+			root.Subcommands.Command(third).DefaultWhen(root.When.Resolved(gate))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+	}
+
+	proof := clitest.Complete(t.Context(), app, request)
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Complete() error = %v, want condition computation cause", err)
+	}
+	proof.Require(t,
+		clitest.FailsWith(
+			clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+			clitest.Diagnostic(cli.DiagnosticAmbiguousCommandDefault).Present(),
+			clitest.Diagnostic(cli.DiagnosticValueComputationFailure).Present(),
+		),
+		clitest.CompletionPartial(),
+	)
 }

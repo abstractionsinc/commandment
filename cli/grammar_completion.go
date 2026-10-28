@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -37,24 +38,24 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 		for _, entry := range model.CommandEntries(prefix.Current) {
 			if entry.enabled {
 				result.CommandEntries = append(result.CommandEntries, entry.id)
-				completionSyntaxCandidateValue := completionSyntaxCandidate{
+				entryCandidate := completionSyntaxCandidate{
 					Kind:         completionSyntaxCandidateCommandEntry,
 					CommandEntry: entry.id,
 					Position:     entry.position,
 				}
-				result.CommandOrder = append(result.CommandOrder, completionSyntaxCandidateValue)
+				result.CommandOrder = append(result.CommandOrder, entryCandidate)
 			}
 		}
 		if prefix.Selecting() {
 			for _, action := range model.ActionCommands(prefix.Current) {
 				if action.enabled {
 					result.CommandActions = append(result.CommandActions, action.id)
-					completionSyntaxCandidateValue2 := completionSyntaxCandidate{
+					actionCandidate := completionSyntaxCandidate{
 						Kind:        completionSyntaxCandidateCommandAction,
 						ActionEntry: action.id,
 						Position:    action.position,
 					}
-					result.CommandOrder = append(result.CommandOrder, completionSyntaxCandidateValue2)
+					result.CommandOrder = append(result.CommandOrder, actionCandidate)
 				}
 			}
 		}
@@ -80,23 +81,23 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 		}
 		for _, spelling := range flag.Spellings() {
 			result.FlagSpellings = append(result.FlagSpellings, spelling.id)
-			completionSyntaxCandidateValue3 := completionSyntaxCandidate{
+			spellingCandidate := completionSyntaxCandidate{
 				Kind:         completionSyntaxCandidateFlagSpelling,
 				FlagSpelling: spelling.id,
 				Position:     spelling.position,
 			}
-			result.FlagOrder = append(result.FlagOrder, completionSyntaxCandidateValue3)
+			result.FlagOrder = append(result.FlagOrder, spellingCandidate)
 		}
 	}
 	for _, action := range activeActionFlags(model, prefix.Grammar.Selection.Path) {
 		if action.enabled {
 			result.FlagActions = append(result.FlagActions, action.id)
-			completionSyntaxCandidateValue4 := completionSyntaxCandidate{
+			actionCandidate := completionSyntaxCandidate{
 				Kind:        completionSyntaxCandidateFlagAction,
 				ActionEntry: action.id,
 				Position:    action.position,
 			}
-			result.FlagOrder = append(result.FlagOrder, completionSyntaxCandidateValue4)
+			result.FlagOrder = append(result.FlagOrder, actionCandidate)
 		}
 	}
 	slices.SortStableFunc(result.FlagOrder, func(left, right completionSyntaxCandidate) int {
@@ -110,7 +111,7 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 // from each prefix in parallel. StructuralOwner reports that the current token
 // already has a recognized command/action/flag/end-of-options owner, in which
 // case defaults and positional ownership cannot compete with it.
-func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, prefix grammarPrefixResult, tokenIndex int, cursorText string, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc) completionDefaultAnalysis {
+func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, prefix grammarPrefixResult, tokenIndex int, cursorText string, demands grammarDemands) completionDefaultAnalysis {
 	analysis := completionDefaultAnalysis{
 		Prefix:  cloneGrammarPrefix(prefix),
 		Settled: true,
@@ -137,15 +138,17 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 		}
 
 		var settled bool
-		view, settled = applyFlagAvailability(
+		view, settled = applyFlagAvailabilityAt(
+			ctx,
 			operation,
+			operation.analysis,
 			&analysis.Prefix.Grammar,
-			condition,
+			demands.condition,
 			view,
 			analysis.Prefix.Grammar.Selection.Path,
 			dialect,
 			cursorText,
-			tokenIndex,
+			grammarTokenAt(tokenIndex),
 		)
 		if !settled {
 			analysis.Settled = false
@@ -166,14 +169,15 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 			selector := grammarProfileSelector(operation, current)
 			beforeGrammar := grammarDemandSnapshot(analysis.Prefix.Grammar)
 			beforeSeed := operationDependencySeed(operation.analysis)
-			if !resolveGrammarProfile(
+			if !resolveGrammarProfileAt(
 				ctx,
 				operation,
+				operation.analysis,
 				&analysis.Prefix.Grammar,
 				view,
 				operation.Args(),
 				current,
-				tokenIndex,
+				grammarTokenAt(tokenIndex),
 			) {
 				afterSeed := operationDependencySeed(operation.analysis)
 				resolution, present := afterSeed.Destinations[selector]
@@ -195,9 +199,9 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 			return analysis
 		}
 
-		if _, demanded := demandedNamespaces[current]; !demanded && materialize != nil {
+		if _, demanded := demandedNamespaces[current]; !demanded && demands.namespace != nil {
 			demandedNamespaces[current] = struct{}{}
-			state := materialize(grammarNamespaceDemand{
+			state := demands.namespace(operation, ctx, operation.analysis, grammarNamespaceDemand{
 				Command: current,
 				Grammar: grammarDemandSnapshot(analysis.Prefix.Grammar),
 			})
@@ -214,6 +218,13 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 					analysis.Prefix.Grammar.IncompleteNamespaces,
 					current,
 				)
+				preserveCompletionKnownDefaultAmbiguity(
+					ctx,
+					operation,
+					&analysis.Prefix.Grammar,
+					current,
+					tokenIndex,
+				)
 				analysis.Settled = false
 				return analysis
 			}
@@ -228,15 +239,17 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 			analysis.Settled = false
 			return analysis
 		}
-		view, settled = applyCommandAvailability(
+		view, settled = applyCommandAvailabilityAt(
+			ctx,
 			operation,
+			operation.analysis,
 			&analysis.Prefix.Grammar,
-			condition,
+			demands.condition,
 			view,
 			current,
 			dialect,
 			cursorText,
-			tokenIndex,
+			grammarTokenAt(tokenIndex),
 		)
 		if !settled {
 			analysis.Settled = false
@@ -247,14 +260,16 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 			return analysis
 		}
 
-		next, selected := selectDefaultCommand(
+		next, selected := selectDefaultCommandAt(
+			ctx,
 			operation,
+			operation.analysis,
 			&analysis.Prefix.Grammar,
-			defaults,
-			condition,
+			demands.defaults,
+			demands.condition,
 			view,
 			current,
-			tokenIndex,
+			grammarTokenAt(tokenIndex),
 		)
 		if !selected {
 			analysis.Settled = false
@@ -269,13 +284,168 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 	}
 }
 
+// preserveCompletionKnownDefaultAmbiguity records only a monotonic failure:
+// once two already-known defaults are applicable, later namespace materialization
+// can add candidates but cannot make those two cease to be ambiguous. The
+// recovery evaluator refuses Fact- or dynamic-domain-dependent conditions, so a
+// failed namespace demand cannot be guessed through merely to manufacture the
+// ambiguity.
+func preserveCompletionKnownDefaultAmbiguity(ctx context.Context, operation *invocation, grammar *grammarResult, command CommandID, tokenIndex int) {
+	if operation == nil || grammar == nil {
+		return
+	}
+	probe := grammarDemandSnapshot(*grammar)
+	selection := evaluateCommandDefaultsAt(
+		ctx,
+		operation,
+		operation.analysis,
+		&probe,
+		(*invocation).evaluateDefaultCommandWithoutSupplyAt,
+		command,
+	)
+	if len(selection.Applicable) <= 1 {
+		return
+	}
+	issue := grammarIssue{
+		Kind:       grammarIssueAmbiguousDefault,
+		TokenIndex: grammarTokenAt(tokenIndex),
+		Command:    command,
+		Defaults:   append([]CommandDefaultID(nil), selection.Applicable...),
+	}
+	appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
+}
+
 // analyzeArgumentCompletion determines positional cursor ownership from the
 // same effective grammar used by ordinary invocation analysis. It does not
 // claim the incomplete token. Several distinct terms may remain viable; a
 // single term reached through incompatible prior allocations is reported as
 // ambiguous because its callback-visible token history would otherwise be
 // guessed.
-func analyzeArgumentCompletion(operation *invocation, prefix grammarPrefixResult, cursorText string, materialize grammarConditionDemandFunc) argumentCompletionAnalysis {
+type argumentCompletionBranch struct {
+	target argumentCompletionTarget
+	path   argumentStructuralPath
+}
+
+func argumentFrontierCompletionBranches(frontier argumentFrontier, cursorIndex int, cursor string, genericEndOfOptions grammarTokenIndex, global flagRecognitionWindow) []argumentCompletionBranch {
+	var candidates []argumentCompletionBranch
+	for _, path := range frontier.variants() {
+		if path.term >= len(path.terms) || !argumentTermMayConsumeAt(path, cursorIndex, genericEndOfOptions) {
+			continue
+		}
+		term := path.terms[path.term]
+		_, maximum, bounded := argumentTermCountBounds(term, ArgumentTermID(0))
+		count := path.counts[path.term]
+		if bounded && count >= maximum {
+			continue
+		}
+		window := argumentPathFlagRecognitionWindow(global, path)
+		if term.kind == ArgumentTermLiteral {
+			if !strings.HasPrefix(term.literal, cursor) {
+				continue
+			}
+		} else if window == flagRecognitionEligible && isUnknownHyphenFlagToken(cursor) && !argumentTermCanOwnUnknownHyphen(term, cursor) {
+			continue
+		}
+
+		var termIndex int
+		var termFound bool
+		for index, declared := range path.form.Terms() {
+			if declared.id == term.id {
+				termIndex = index
+				termFound = true
+				break
+			}
+		}
+		if !termFound {
+			continue
+		}
+		var offset int
+		for index := range path.term {
+			offset += path.counts[index]
+		}
+		prior := append([]int(nil), frontier.indices[offset:offset+count]...)
+		destination, _ := term.Destination()
+		target := argumentCompletionTarget{
+			Form:         path.form.id,
+			Term:         term.id,
+			TermIndex:    termIndex,
+			Kind:         term.kind,
+			Destination:  destination,
+			Element:      count,
+			PriorIndices: prior,
+			Allocation: argumentAllocation{
+				Form:  path.form.id,
+				Terms: argumentPathAllocation(path, frontier.indices),
+			},
+		}
+		next := cloneArgumentPath(path)
+		next.counts[next.term]++
+		if term.kind == ArgumentTermLiteral {
+			next.term++
+		}
+		candidates = append(candidates, argumentCompletionBranch{
+			target: target,
+			path:   next,
+		})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// Allocation preference remains form-local. Never rank distinct forms.
+	return preferArgumentCompletionBranches(candidates, nil)
+}
+
+func preferArgumentCompletionBranches(candidates []argumentCompletionBranch, order []ArgumentFormID) []argumentCompletionBranch {
+	byForm := make(map[ArgumentFormID][]argumentCompletionBranch)
+	if len(order) == 0 {
+		for _, candidate := range candidates {
+			if _, ok := byForm[candidate.target.Form]; !ok {
+				order = append(order, candidate.target.Form)
+			}
+			byForm[candidate.target.Form] = append(byForm[candidate.target.Form], candidate)
+		}
+	} else {
+		for _, candidate := range candidates {
+			byForm[candidate.target.Form] = append(byForm[candidate.target.Form], candidate)
+		}
+	}
+
+	var result []argumentCompletionBranch
+	for _, formID := range order {
+		active := byForm[formID]
+		if len(active) > 1 {
+			paths := make([]argumentStructuralPath, 0, len(active))
+			for _, candidate := range active {
+				paths = append(paths, candidate.path)
+			}
+			preferred := preferArgumentPaths(paths)
+			filtered := active[:0]
+			for _, candidate := range active {
+				for _, path := range preferred {
+					if sameArgumentPath(candidate.path, path) {
+						filtered = append(filtered, candidate)
+						break
+					}
+				}
+			}
+			active = filtered
+		}
+		result = append(result, active...)
+	}
+	return result
+}
+
+func argumentFrontierCompletionTargets(frontier argumentFrontier, cursorIndex int, cursor string, genericEndOfOptions grammarTokenIndex, global flagRecognitionWindow) []argumentCompletionTarget {
+	branches := argumentFrontierCompletionBranches(frontier, cursorIndex, cursor, genericEndOfOptions, global)
+	result := make([]argumentCompletionTarget, 0, len(branches))
+	for _, branch := range branches {
+		result = append(result, branch.target)
+	}
+	return result
+}
+
+func analyzeArgumentCompletion(ctx context.Context, operation *invocation, prefix grammarPrefixResult, cursorText string, materialize grammarConditionDemandFunc, valueLanguages grammarValueLanguageDemandFunc) argumentCompletionAnalysis {
 	result := argumentCompletionAnalysis{
 		Grammar: grammarDemandSnapshot(prefix.Grammar),
 		Settled: true,
@@ -292,13 +462,15 @@ func analyzeArgumentCompletion(operation *invocation, prefix grammarPrefixResult
 		operation: operation,
 		analysis:  operation.analysis,
 	}.effectiveScope(model, result.Grammar.SelectedProfiles)
-	model, settled := applyArgumentAvailability(
+	model, settled := applyArgumentAvailabilityAt(
+		ctx,
 		operation,
+		operation.analysis,
 		&result.Grammar,
 		materialize,
 		model,
 		prefix.Current,
-		len(operation.Args())-1,
+		grammarTokenAt(len(operation.Args())-1),
 	)
 	if !settled {
 		result.Settled = false
@@ -309,52 +481,51 @@ func analyzeArgumentCompletion(operation *invocation, prefix grammarPrefixResult
 		result.Settled = false
 		return result
 	}
-	for _, form := range model.ArgumentForms(prefix.Current) {
-		if !form.enabled {
+	frontier := prefix.argumentFrontier.clone()
+	forms := model.ArgumentForms(prefix.Current)
+	if !frontier.matches(forms) {
+		frontier.rebuild(forms, operation.Args(), prefix.GenericEndOfOptions)
+	}
+	global := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
+	for _, target := range argumentFrontierCompletionTargets(frontier, len(operation.Args())-1, cursorText, prefix.GenericEndOfOptions, global) {
+		var form argumentFormGrammar
+		for _, candidate := range forms {
+			if candidate.id == target.Form {
+				form = candidate
+				break
+			}
+		}
+		status, _, err := operation.evaluateArgumentForm(ctx, result.Grammar, valueLanguages, form, target.Allocation.Terms, operation.Args())
+		switch status {
+		case argumentFormEvaluationAccepted:
+		case argumentFormEvaluationRejected:
+			continue
+		case argumentFormEvaluationFailed:
+			recordArgumentCompletionFailure(&result, prefix, target.Form, err)
+			continue
+		default:
+			result.Settled = false
 			continue
 		}
-		targets := argumentFormCompletionTargets(
-			form,
-			operation.Args(),
-			prefix.PositionalIndices,
-			cursorText,
-			prefix.FlagsEnabled,
-			prefix.Arguments(),
-			dialect,
-		)
-		for _, target := range targets {
-			duplicate := -1
-			for i := range result.Targets {
-				if result.Targets[i].Form == target.Form && result.Targets[i].Term == target.Term {
-					duplicate = i
-					break
-				}
-			}
-			if duplicate < 0 {
-				result.Targets = append(result.Targets, target)
-				continue
-			}
-			if !equalArgumentCompletionPrior(result.Targets[duplicate], target) {
-				result.Ambiguous = true
-			}
-		}
+		appendArgumentCompletionTarget(&result, target)
 	}
 	return result
 }
 
-// analyzeArgumentCompletionAt determines cursor ownership when the supplied
-// prefix contains complete positional tokens on both sides of the incomplete
-// cursor. This is the same Completion allocation model as AnalyzeArgumentCompletion;
-// the explicit cursor coordinate preserves lexical order for fixed trailing input.
-func analyzeArgumentCompletionAt(operation *invocation, prefix grammarPrefixResult, cursorArgument int, cursorText string, materialize grammarConditionDemandFunc) argumentCompletionAnalysis {
+// analyzeArgumentCompletionWithFixedTail determines positional cursor ownership
+// after shortcut fixed input has already been applied through the ordinary
+// scanner and semantic owners. The fixed suffix is not rescanned after the
+// provisional cursor: its lexical effects are already authoritative shortcut
+// input. Positional structure still inserts the cursor at its original decoded
+// coordinate and uses the shared argument transition law for every complete
+// positional token that follows it.
+func analyzeArgumentCompletionWithFixedTail(ctx context.Context, operation *invocation, prefix, fixed grammarPrefixResult, cursorArgument int, cursorText string, condition grammarConditionDemandFunc, valueLanguages grammarValueLanguageDemandFunc) argumentCompletionAnalysis {
 	result := argumentCompletionAnalysis{
-		Grammar: grammarDemandSnapshot(prefix.Grammar),
+		Grammar: grammarDemandSnapshot(fixed.Grammar),
 		Settled: true,
 	}
 	if operation == nil || cursorArgument < 0 || cursorArgument >= len(operation.Args()) ||
-		prefix.PendingFlagValue != nil ||
-		prefix.HelpPath() ||
-		prefix.TerminalAction() {
+		prefix.PendingFlagValue != nil || prefix.HelpPath() || prefix.TerminalAction() || fixed.Current != prefix.Current {
 		return result
 	}
 	model, ok := operation.analysis.effectiveModel.EffectiveGrammar()
@@ -366,13 +537,15 @@ func analyzeArgumentCompletionAt(operation *invocation, prefix grammarPrefixResu
 		operation: operation,
 		analysis:  operation.analysis,
 	}.effectiveScope(model, result.Grammar.SelectedProfiles)
-	model, settled := applyArgumentAvailability(
+	model, settled := applyArgumentAvailabilityAt(
+		ctx,
 		operation,
+		operation.analysis,
 		&result.Grammar,
-		materialize,
+		condition,
 		model,
 		prefix.Current,
-		cursorArgument,
+		grammarTokenAt(cursorArgument),
 	)
 	if !settled {
 		result.Settled = false
@@ -383,232 +556,280 @@ func analyzeArgumentCompletionAt(operation *invocation, prefix grammarPrefixResu
 		result.Settled = false
 		return result
 	}
-	for _, form := range model.ArgumentForms(prefix.Current) {
-		if !form.enabled {
-			continue
+
+	forms := model.ArgumentForms(prefix.Current)
+	frontier := prefix.argumentFrontier.clone()
+	if !frontier.matches(forms) {
+		frontier.rebuild(forms, operation.Args(), fixed.GenericEndOfOptions)
+	}
+	global := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
+	branches := argumentFrontierCompletionBranches(
+		frontier,
+		cursorArgument,
+		cursorText,
+		fixed.GenericEndOfOptions,
+		global,
+	)
+	if len(branches) == 0 {
+		return result
+	}
+
+	var completed []argumentCompletionBranch
+	for _, candidate := range branches {
+		candidateFrontier := argumentFrontier{
+			indices: append(append([]int(nil), frontier.indices...), cursorArgument),
+			forms:   append([]argumentFormGrammar(nil), forms...),
+			paths:   []argumentStructuralPath{cloneArgumentPath(candidate.path)},
 		}
-		allocations := argumentFormCompletionAllocationsAt(
-			form,
-			operation.Args(),
-			prefix.PositionalIndices,
-			cursorArgument,
-			cursorText,
-			prefix.FlagsEnabled,
-			prefix.Arguments(),
-			dialect,
-		)
-		for _, allocation := range allocations {
-			target := allocation.target
-			target.Allocation = allocation.allocation
-			duplicate := -1
-			for i := range result.Targets {
-				if result.Targets[i].Form == target.Form && result.Targets[i].Term == target.Term {
-					duplicate = i
-					break
-				}
-			}
-			if duplicate < 0 {
-				result.Targets = append(result.Targets, target)
+		valid := true
+		for _, index := range fixed.argumentFrontier.indices {
+			if index <= cursorArgument {
 				continue
 			}
-			if !equalArgumentCompletionPrior(result.Targets[duplicate], target) ||
-				!equalArgumentAllocation(result.Targets[duplicate].Allocation, target.Allocation) {
-				result.Ambiguous = true
+			if !candidateFrontier.consume(operation.Args(), index, fixed.GenericEndOfOptions, nil) {
+				valid = false
+				break
 			}
+		}
+		if !valid {
+			continue
+		}
+		for _, path := range candidateFrontier.paths {
+			if path.form.id != candidate.target.Form {
+				continue
+			}
+			completed = append(completed, argumentCompletionBranch{
+				target: candidate.target,
+				path:   path,
+			})
+		}
+	}
+	completed = preferArgumentCompletionBranches(completed, nil)
+	for _, candidate := range completed {
+		target := candidate.target
+		indices := append(append([]int(nil), frontier.indices...), cursorArgument)
+		for _, index := range fixed.argumentFrontier.indices {
+			if index > cursorArgument {
+				indices = append(indices, index)
+			}
+		}
+		target.Allocation = argumentAllocation{
+			Form:  target.Form,
+			Terms: argumentAllocationWithoutIndex(argumentPathAllocation(candidate.path, indices), cursorArgument),
+		}
+		status, _, err := operation.evaluateArgumentForm(
+			ctx,
+			result.Grammar,
+			valueLanguages,
+			candidate.path.form,
+			target.Allocation.Terms,
+			operation.Args(),
+		)
+		switch status {
+		case argumentFormEvaluationAccepted:
+		case argumentFormEvaluationRejected:
+			continue
+		case argumentFormEvaluationFailed:
+			recordArgumentCompletionFailure(&result, prefix, target.Form, err)
+			continue
+		default:
+			result.Settled = false
+			continue
+		}
+		appendArgumentCompletionTarget(&result, target)
+	}
+	return result
+}
+
+// analyzeArgumentCompletionWithTrailingInput determines positional cursor
+// ownership when ordinary complete user input follows the incomplete cursor.
+// Each candidate begins from the exact pre-cursor scanner/frontier snapshot,
+// provisionally advances only that candidate's structural ownership, then
+// replays the immutable suffix through the ordinary scanner. The cursor itself
+// never enters semantic value conversion merely to choose its owner.
+func analyzeArgumentCompletionWithTrailingInput(ctx context.Context, operation *invocation, prefix grammarPrefixResult, cursorArgument int, cursorText string, demands grammarDemands, valueLanguages grammarValueLanguageDemandFunc) argumentCompletionAnalysis {
+	result := argumentCompletionAnalysis{
+		Grammar: grammarDemandSnapshot(prefix.Grammar),
+		Settled: true,
+	}
+	if operation == nil || cursorArgument < 0 || cursorArgument >= len(operation.Args()) ||
+		prefix.PendingFlagValue != nil || prefix.HelpPath() || prefix.TerminalAction() {
+		return result
+	}
+	model, ok := operation.analysis.effectiveModel.EffectiveGrammar()
+	if !ok {
+		result.Settled = false
+		return result
+	}
+	model = grammarOperationSource{
+		operation: operation,
+		analysis:  operation.analysis,
+	}.effectiveScope(model, result.Grammar.SelectedProfiles)
+	model, settled := applyArgumentAvailabilityAt(
+		ctx,
+		operation,
+		operation.analysis,
+		&result.Grammar,
+		demands.condition,
+		model,
+		prefix.Current,
+		grammarTokenAt(cursorArgument),
+	)
+	if !settled {
+		result.Settled = false
+		return result
+	}
+	dialect, ok := model.Dialect(prefix.Current)
+	if !ok {
+		result.Settled = false
+		return result
+	}
+
+	frontier := prefix.argumentFrontier.clone()
+	forms := model.ArgumentForms(prefix.Current)
+	if !frontier.matches(forms) {
+		frontier.rebuild(forms, operation.Args(), prefix.GenericEndOfOptions)
+	}
+	global := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
+	branches := argumentFrontierCompletionBranches(
+		frontier,
+		cursorArgument,
+		cursorText,
+		prefix.GenericEndOfOptions,
+		global,
+	)
+	for _, candidate := range branches {
+		branch, ok := completionScannerFromPrefix(ctx, operation, prefix, result.Grammar, frontier, candidate, cursorArgument, demands)
+		if !ok {
+			continue
+		}
+		branch.scan(grammarScanPrefix)
+		if !branch.ownershipCertain || len(branch.result.Issues) != 0 || branch.current != prefix.Current {
+			continue
+		}
+
+		for _, path := range branch.argumentFrontier.paths {
+			if path.form.id != candidate.target.Form {
+				continue
+			}
+			target := candidate.target
+			target.Allocation = argumentAllocation{
+				Form:  target.Form,
+				Terms: argumentAllocationWithoutIndex(argumentPathAllocation(path, branch.argumentFrontier.indices), cursorArgument),
+			}
+			status, _, err := operation.evaluateArgumentForm(
+				ctx,
+				branch.result,
+				valueLanguages,
+				path.form,
+				target.Allocation.Terms,
+				operation.Args(),
+			)
+			switch status {
+			case argumentFormEvaluationAccepted:
+			case argumentFormEvaluationRejected:
+				continue
+			case argumentFormEvaluationFailed:
+				recordArgumentCompletionFailure(&result, prefix, target.Form, err)
+				continue
+			default:
+				result.Settled = false
+				continue
+			}
+			appendArgumentCompletionTarget(&result, target)
 		}
 	}
 	return result
 }
 
-type completionArgumentToken struct {
-	index  int
-	cursor bool
+func completionScannerFromPrefix(ctx context.Context, operation *invocation, prefix grammarPrefixResult, grammar grammarResult, frontier argumentFrontier, candidate argumentCompletionBranch, cursorArgument int, demands grammarDemands) (*grammarScanner, bool) {
+	model, ok := operation.analysis.effectiveModel.EffectiveGrammar()
+	if !ok {
+		return nil, false
+	}
+	scanner := &grammarScanner{
+		ctx:                 ctx,
+		operation:           operation,
+		analysis:            operation.analysis,
+		args:                operation.Args(),
+		demands:             demands,
+		model:               model,
+		result:              grammarDemandSnapshot(grammar),
+		current:             prefix.Current,
+		flagsEnabled:        prefix.FlagsEnabled,
+		genericEndOfOptions: prefix.GenericEndOfOptions,
+		route:               grammarRouteArguments,
+		occurrences:         cloneFlagOccurrences(prefix.FlagOccurrences),
+		argumentFrontier:    frontier.clone(),
+		actionIncompatible:  prefix.actionIncompatible,
+		ownershipCertain:    true,
+		pendingFlagValue:    cloneFlagOccurrence(prefix.PendingFlagValue),
+		index:               cursorArgument + 1,
+	}
+	scanner.argumentFrontier.paths = []argumentStructuralPath{candidate.path}
+	scanner.argumentFrontier.indices = append(append([]int(nil), frontier.indices...), cursorArgument)
+	scanner.ensureOwnership()
+	return scanner, true
 }
 
-func argumentFormCompletionAllocationsAt(form argumentFormGrammar, args []string, indices []int, cursorArgument int, cursor string, flagsEnabled, argumentsStarted bool, dialect dialect) []argumentCompletionAllocation {
-	declared := form.Terms()
-	terms := make([]argumentTermGrammar, 0, len(declared))
-	termIndexes := make([]int, 0, len(declared))
-	for index, term := range declared {
-		if term.Enabled() {
-			terms = append(terms, term)
-			termIndexes = append(termIndexes, index)
-		}
-	}
-
-	tokens := make([]completionArgumentToken, 0, len(indices)+1)
-	inserted := false
-	for _, index := range indices {
-		if index == cursorArgument {
-			continue
-		}
-		if !inserted && index > cursorArgument {
-			tokens = append(tokens, completionArgumentToken{
-				index:  cursorArgument,
-				cursor: true,
-			})
-			inserted = true
-		}
-		tokens = append(tokens, completionArgumentToken{
-			index: index,
-		})
-	}
-	if !inserted {
-		tokens = append(tokens, completionArgumentToken{
-			index:  cursorArgument,
-			cursor: true,
-		})
-	}
-
-	var candidates []argumentCompletionAllocation
-	var visit func(int, int, []int, []termAllocation, *argumentCompletionTarget)
-	visit = func(termIndex, tokenIndex int, counts []int, allocations []termAllocation, target *argumentCompletionTarget) {
-		if tokenIndex == len(tokens) {
-			if target == nil {
-				return
-			}
-			copyTarget := *target
-			copyTarget.PriorIndices = append([]int(nil), target.PriorIndices...)
-			candidate := argumentCompletionAllocation{
-				target: copyTarget,
-				counts: append([]int(nil), counts...),
-				allocation: argumentAllocation{
-					Form:  form.id,
-					Terms: cloneTermAllocations(allocations),
-				},
-			}
-			candidates = append(candidates, candidate)
-			return
-		}
-		if termIndex >= len(terms) {
-			return
-		}
-
-		term := terms[termIndex]
-		if term.kind == ArgumentTermLiteral {
-			token := tokens[tokenIndex]
-			if token.cursor {
-				if !strings.HasPrefix(term.literal, cursor) {
-					return
-				}
-				nextTarget := &argumentCompletionTarget{
-					Form:      form.id,
-					Term:      term.id,
-					TermIndex: termIndexes[termIndex],
-					Kind:      term.kind,
-				}
-				visit(termIndex+1, tokenIndex+1, appendCompletionAllocationCount(counts, 1), allocations, nextTarget)
-				return
-			}
-			if token.index < 0 || token.index >= len(args) || args[token.index] != term.literal {
-				return
-			}
-			visit(
-				termIndex+1,
-				tokenIndex+1,
-				appendCompletionAllocationCount(counts, 1),
-				appendCompletionTermAllocation(allocations, term.id, []int{token.index}),
-				target,
-			)
-			return
-		}
-
-		remaining := len(tokens) - tokenIndex
-		maximum, bounded := term.count.Maximum()
-		if !bounded || maximum > remaining {
-			maximum = remaining
-		}
-		for count := 0; count <= maximum; count++ {
-			segment := tokens[tokenIndex : tokenIndex+count]
-			cursorOffset := -1
-			complete := make([]int, 0, len(segment))
-			prior := make([]int, 0, len(segment))
-			for offset, token := range segment {
-				if token.cursor {
-					cursorOffset = offset
-					continue
-				}
-				complete = append(complete, token.index)
-				if cursorOffset < 0 {
-					prior = append(prior, token.index)
-				}
-			}
-
-			transfer := term.kind == ArgumentTermRemainder ||
-				term.kind == ArgumentTermPassThrough
-			if transfer && count != remaining {
-				continue
-			}
-			if cursorOffset < 0 && count < term.count.Minimum() {
-				continue
-			}
-			if cursorOffset >= 0 &&
-				!argumentCompletionTermCanOwnCursor(term, cursor, flagsEnabled, argumentsStarted, dialect) {
-				continue
-			}
-
-			nextTarget := target
-			if cursorOffset >= 0 {
-				if target != nil {
-					continue
-				}
-				destination, _ := term.Destination()
-				nextTarget = &argumentCompletionTarget{
-					Form:         form.id,
-					Term:         term.id,
-					TermIndex:    termIndexes[termIndex],
-					Kind:         term.kind,
-					Destination:  destination,
-					Element:      cursorOffset,
-					PriorIndices: append([]int(nil), prior...),
-				}
-			}
-			nextAllocations := allocations
-			if len(complete) != 0 {
-				nextAllocations = appendCompletionTermAllocation(allocations, term.id, complete)
-			}
-			visit(
-				termIndex+1,
-				tokenIndex+count,
-				appendCompletionAllocationCount(counts, count),
-				nextAllocations,
-				nextTarget,
-			)
-		}
-	}
-	visit(0, 0, nil, nil, nil)
-	if len(candidates) == 0 {
+func cloneFlagOccurrences(source map[FlagID]int) map[FlagID]int {
+	if len(source) == 0 {
 		return nil
 	}
+	result := make(map[FlagID]int, len(source))
+	maps.Copy(result, source)
+	return result
+}
 
-	active := append([]argumentCompletionAllocation(nil), candidates...)
-	for termIndex, term := range terms {
-		minimum, maximum, differs := completionAllocationRange(active, termIndex)
-		if !differs {
-			continue
+func argumentAllocationWithoutIndex(allocation []termAllocation, excluded int) []termAllocation {
+	result := make([]termAllocation, 0, len(allocation))
+	for _, owned := range allocation {
+		indices := make([]int, 0, len(owned.Indices))
+		for _, index := range owned.Indices {
+			if index != excluded {
+				indices = append(indices, index)
+			}
 		}
-		switch term.allocation {
-		case semanticArgumentAllocationGreedy:
-			active = filterCompletionAllocations(active, termIndex, maximum)
-		case semanticArgumentAllocationMinimal:
-			active = filterCompletionAllocations(active, termIndex, minimum)
-		default:
-			return active
-		}
-		if len(active) <= 1 {
+		result = append(result, termAllocation{
+			Term:    owned.Term,
+			Indices: indices,
+		})
+	}
+	return result
+}
+
+func appendArgumentCompletionTarget(result *argumentCompletionAnalysis, target argumentCompletionTarget) {
+	var duplicate int
+	var found bool
+	for index := range result.Targets {
+		if result.Targets[index].Form == target.Form && result.Targets[index].Term == target.Term {
+			duplicate = index
+			found = true
 			break
 		}
 	}
-	return active
+	if !found {
+		result.Targets = append(result.Targets, target)
+		return
+	}
+	if !equalArgumentCompletionPrior(result.Targets[duplicate], target) ||
+		!equalArgumentAllocation(result.Targets[duplicate].Allocation, target.Allocation) {
+		result.Ambiguous = true
+	}
 }
 
-func appendCompletionTermAllocation(allocations []termAllocation, term ArgumentTermID, indices []int) []termAllocation {
-	result := cloneTermAllocations(allocations)
-	result = append(result, termAllocation{
-		Term:    term,
-		Indices: append([]int(nil), indices...),
-	})
-	return result
+func recordArgumentCompletionFailure(result *argumentCompletionAnalysis, prefix grammarPrefixResult, form ArgumentFormID, err error) {
+	if result.Failure.Kind == grammarIssueNone {
+		result.Failure = grammarIssue{
+			Kind:       grammarIssueArgumentFormFailure,
+			TokenIndex: firstIndex(prefix.argumentFrontier.indices),
+			Command:    prefix.Current,
+			Err:        err,
+		}
+	}
+	if !slices.Contains(result.Failure.Forms, form) {
+		result.Failure.Forms = append(result.Failure.Forms, form)
+	}
 }
 
 func cloneTermAllocations(allocations []termAllocation) []termAllocation {
@@ -637,195 +858,6 @@ func equalArgumentAllocation(left, right argumentAllocation) bool {
 		}
 	}
 	return true
-}
-
-func argumentFormCompletionTargets(form argumentFormGrammar, args []string, indices []int, cursor string, flagsEnabled, argumentsStarted bool, dialect dialect) []argumentCompletionTarget {
-	declared := form.Terms()
-	terms := make([]argumentTermGrammar, 0, len(declared))
-	termIndexes := make([]int, 0, len(declared))
-	for index, term := range declared {
-		if term.Enabled() {
-			terms = append(terms, term)
-			termIndexes = append(termIndexes, index)
-		}
-	}
-	type key struct{ term, token int }
-	visiting := make(map[key]struct{})
-	var candidates []argumentCompletionAllocation
-	var visit func(int, int, []int)
-	visit = func(termIndex, tokenIndex int, counts []int) {
-		if termIndex >= len(terms) {
-			return
-		}
-		k := key{termIndex, tokenIndex}
-		if _, ok := visiting[k]; ok {
-			return
-		}
-		visiting[k] = struct{}{}
-		defer delete(visiting, k)
-		term := terms[termIndex]
-		if term.kind == ArgumentTermLiteral {
-			if tokenIndex < len(indices) {
-				if args[indices[tokenIndex]] == term.literal {
-					visit(termIndex+1, tokenIndex+1, appendCompletionAllocationCount(counts, 1))
-				}
-				return
-			}
-			if strings.HasPrefix(term.literal, cursor) {
-				candidates = append(candidates, argumentCompletionAllocation{
-					target: argumentCompletionTarget{
-						Form:      form.id,
-						Term:      term.id,
-						TermIndex: termIndexes[termIndex],
-						Kind:      term.kind,
-					},
-					counts: appendCompletionAllocationCount(counts, 1),
-				})
-			}
-			return
-		}
-
-		remaining := len(indices) - tokenIndex
-		minimum := term.count.Minimum()
-		maximum, bounded := term.count.Maximum()
-		if !bounded || maximum > remaining {
-			maximum = remaining
-		}
-		for count := 0; count <= maximum; count++ {
-			if count > remaining {
-				break
-			}
-			transfer := term.kind == ArgumentTermRemainder ||
-				term.kind == ArgumentTermPassThrough
-			if count >= minimum && (!transfer || count == remaining) {
-				visit(termIndex+1, tokenIndex+count, appendCompletionAllocationCount(counts, count))
-			}
-			if tokenIndex+count != len(indices) ||
-				!argumentCompletionTermCanOwnCursor(term, cursor, flagsEnabled, argumentsStarted, dialect) {
-				continue
-			}
-			if boundedMaximum, bounded := term.count.Maximum(); bounded && count >= boundedMaximum {
-				continue
-			}
-			destination, _ := term.Destination()
-			candidates = append(candidates, argumentCompletionAllocation{
-				target: argumentCompletionTarget{
-					Form:         form.id,
-					Term:         term.id,
-					TermIndex:    termIndexes[termIndex],
-					Kind:         term.kind,
-					Destination:  destination,
-					Element:      count,
-					PriorIndices: append([]int(nil), indices[tokenIndex:tokenIndex+count]...),
-				},
-				counts: appendCompletionAllocationCount(counts, count+1),
-			})
-		}
-	}
-	visit(0, 0, nil)
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	// Completion applies the same declaration-order structural ownership rule
-	// as complete-input allocation. The cursor token participates in the count
-	// vector for its prospective owner. This is the only way a Greedy/Minimal
-	// declaration can decide whether the incomplete token belongs to an earlier
-	// variable term or to a later term without introducing a completion-only
-	// ownership rule.
-	active := append([]argumentCompletionAllocation(nil), candidates...)
-	for termIndex, term := range terms {
-		minimum, maximum, differs := completionAllocationRange(active, termIndex)
-		if !differs {
-			continue
-		}
-		switch term.allocation {
-		case semanticArgumentAllocationGreedy:
-			active = filterCompletionAllocations(active, termIndex, maximum)
-		case semanticArgumentAllocationMinimal:
-			active = filterCompletionAllocations(active, termIndex, minimum)
-		default:
-			// In incomplete-input analysis, an unspecified first differing
-			// allocation remains several viable cursor targets rather than an
-			// invocation rejection. Target identity preserves that uncertainty.
-			// Ambiguous is reserved for one target identity reached through
-			// incompatible prior ownership histories, which a callback request
-			// cannot represent without guessing.
-			return completionAllocationTargets(active)
-		}
-		if len(active) <= 1 {
-			break
-		}
-	}
-	return completionAllocationTargets(active)
-}
-
-func appendCompletionAllocationCount(counts []int, count int) []int {
-	result := make([]int, len(counts)+1)
-	copy(result, counts)
-	result[len(counts)] = count
-	return result
-}
-
-type argumentCompletionAllocation struct {
-	target     argumentCompletionTarget
-	counts     []int
-	allocation argumentAllocation
-}
-
-func completionAllocationRange(candidates []argumentCompletionAllocation, termIndex int) (int, int, bool) {
-	set := false
-	minimum, maximum := 0, 0
-	for _, candidate := range candidates {
-		if termIndex >= len(candidate.counts) {
-			continue
-		}
-		count := candidate.counts[termIndex]
-		if !set {
-			minimum, maximum, set = count, count, true
-			continue
-		}
-		if count < minimum {
-			minimum = count
-		}
-		if count > maximum {
-			maximum = count
-		}
-	}
-	return minimum, maximum, set && minimum != maximum
-}
-
-func filterCompletionAllocations(candidates []argumentCompletionAllocation, termIndex, count int) []argumentCompletionAllocation {
-	filtered := candidates[:0]
-	for _, candidate := range candidates {
-		if termIndex < len(candidate.counts) && candidate.counts[termIndex] == count {
-			filtered = append(filtered, candidate)
-		}
-	}
-	return filtered
-}
-
-func completionAllocationTargets(candidates []argumentCompletionAllocation) []argumentCompletionTarget {
-	result := make([]argumentCompletionTarget, 0, len(candidates))
-	for _, candidate := range candidates {
-		result = append(result, candidate.target)
-	}
-	return result
-}
-
-func argumentCompletionTermCanOwnCursor(term argumentTermGrammar, cursor string, flagsEnabled, argumentsStarted bool, dialect dialect) bool {
-	if term.kind == ArgumentTermLiteral {
-		return strings.HasPrefix(term.literal, cursor)
-	}
-	if !flagsEnabled || argumentsStarted || !isUnknownHyphenFlagToken(cursor) {
-		return true
-	}
-	// When the incomplete token is flag-shaped, positional ownership is viable
-	// only under the same hyphen-value rule ordinary grammar uses before the
-	// positional stream begins. Interspersed flag order does not grant a value
-	// term ownership of an otherwise flag-owned spelling.
-	_ = dialect
-	return hyphenValueAllowed(term.hyphenValues, cursor)
 }
 
 func equalArgumentCompletionPrior(left, right argumentCompletionTarget) bool {

@@ -1413,3 +1413,60 @@ func TestInputRejectionDiagnosticsHonorLimitAndPreserveSameSourceAcrossSpans(t *
 		t.Fatalf("Across spans = %#v", spans)
 	}
 }
+
+func TestAttachedFlagTokenLanguageRejectionPreservesOwnedInputSpans(t *testing.T) {
+	t.Parallel()
+	type config = diagnosticTokenLanguageRejectionValueConfig
+	first := cli.Rejection.Message("empty-first", "first token is invalid", cli.Rejection.At(0, 0, 0))
+	second := cli.Rejection.Message("bad-second", "second token is invalid", cli.Rejection.At(1, 0, 1))
+	language := cli.TokenLanguage[string]{
+		Name:  "pair",
+		Count: cli.Count.Exactly(2),
+		Parse: func(context.Context, []string) (string, error) {
+			return "", errors.Join(first, second)
+		},
+		Format: func(string) []string { return []string{"", "b"} },
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			value := root.Values.String(&root.Config.Value)
+			root.Flags.Tokens(value, language).
+				Long("pair").
+				ValueForms(cli.FlagValueFormAssigned)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{
+		Args: []string{"--pair=", "b"},
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
+	_, err := proof.Inspection()
+	if err == nil {
+		t.Fatal("Inspect() error = nil")
+	}
+	report := cli.Diagnostics(err)
+	if len(report.Diagnostics) != 2 {
+		t.Fatalf("Diagnostics = %d, want 2", len(report.Diagnostics))
+	}
+	attachedOffset := len("--pair=")
+	firstDiagnostic := report.Diagnostics[0]
+	if firstDiagnostic.Rejection == nil || len(firstDiagnostic.Rejection.Spans) != 1 {
+		t.Fatalf("first rejection = %#v", firstDiagnostic.Rejection)
+	}
+	firstSpan := firstDiagnostic.Rejection.Spans[0]
+	if firstDiagnostic.Input != "" || firstSpan.Entry != 0 || firstSpan.Start.Offset != attachedOffset || firstSpan.End.Offset != attachedOffset {
+		t.Fatalf("first diagnostic = %#v", firstDiagnostic)
+	}
+	secondDiagnostic := report.Diagnostics[1]
+	if secondDiagnostic.Rejection == nil || len(secondDiagnostic.Rejection.Spans) != 1 {
+		t.Fatalf("second rejection = %#v", secondDiagnostic.Rejection)
+	}
+	secondSpan := secondDiagnostic.Rejection.Spans[0]
+	if secondDiagnostic.Input != "b" || secondSpan.Entry != 1 || secondSpan.Start.Offset != 0 || secondSpan.End.Offset != 1 {
+		t.Fatalf("second diagnostic = %#v", secondDiagnostic)
+	}
+}

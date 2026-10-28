@@ -14,19 +14,13 @@ func (operation *completionOperation) completionCallbackContext(ctx context.Cont
 	snapshot := operation
 	ctx = withInvocationObservationContext(ctx, reference.Locale, selection, true)
 	values := analyzeValues(ctx, snapshot.invocation, prefix.Grammar)
-	if values.Unsupported || completionValueIssuesBlockCallback(values.Issues, dependencies) {
+	if values.Unsupported || len(values.Issues) != 0 {
 		return ctx, values, false
 	}
 	states := make(map[uint32]ValueState, len(dependencies))
 	for _, dependency := range dependencies {
 		resolution, ok := values.Destinations[dependency.Destination()]
-		if !ok {
-			if dependency.Optional() {
-				continue
-			}
-			return ctx, values, false
-		}
-		if !dependency.Optional() && resolution.State != destinationStateResolved {
+		if !dependencyRequirementReady(dependency, resolution, ok) {
 			return ctx, values, false
 		}
 		state, ok := prepareValueState(model, values, dependency.Destination())
@@ -38,35 +32,23 @@ func (operation *completionOperation) completionCallbackContext(ctx context.Cont
 }
 
 func completionDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, dependencies []dependencyRequirement) error {
+	return completionBlockedDependencyFailure(
+		operation,
+		model,
+		values,
+		blockedDependencyIDs(dependencies, values),
+	)
+}
+
+func completionBlockedDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, blocked []ValueID) error {
 	diagnostics, valueTruncated := runValueDiagnostics(operation, model, values)
 	if len(diagnostics) != 0 {
 		return valueDiagnosticFailure(operation, model, values, diagnostics, valueTruncated)
 	}
-
-	blocked := blockedDependencyIDs(dependencies, values)
 	if len(blocked) == 0 {
 		return nil
 	}
 	return blockedDependencyFailure(operation, model, values, blocked)
-}
-
-func completionValueIssuesBlockCallback(issues []valueIssue, dependencies []dependencyRequirement) bool {
-	for _, issue := range issues {
-		matched := false
-		for _, dependency := range dependencies {
-			if dependency.Destination() != issue.Destination {
-				continue
-			}
-			matched = true
-			if !dependency.Optional() {
-				return true
-			}
-		}
-		if !matched {
-			return true
-		}
-	}
-	return false
 }
 
 func applyValueCompletionContribution(result Completion, snapshot *completionOperation, contribution CompletionContribution, declaration completionDeclaration) (Completion, error) {

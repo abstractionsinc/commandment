@@ -230,6 +230,29 @@ func (state *providerState) outcomes() map[CommandID]providerNamespaceOutcome {
 	return outcomes
 }
 
+func providerBlockedDependencies(namespaces map[CommandID]providerNamespaceOutcome) []ValueID {
+	owners := make([]CommandID, 0, len(namespaces))
+	for owner := range namespaces {
+		owners = append(owners, owner)
+	}
+	slices.SortFunc(owners, func(left, right CommandID) int {
+		return cmp.Compare(left.uint32(), right.uint32())
+	})
+
+	blocked := make([]ValueID, 0)
+	for _, owner := range owners {
+		for _, outcome := range namespaces[owner].results {
+			if outcome.status != providerOutcomeBlocked {
+				continue
+			}
+			for _, destination := range outcome.blockedBy {
+				blocked = appendUniqueDestinationID(blocked, destination)
+			}
+		}
+	}
+	return blocked
+}
+
 func (operation *invocation) evaluateProviderNamespaceAt(ctx context.Context, analysis *analysisState, owner CommandID, grammar grammarResult) (providerNamespaceOutcome, *providerCommit) {
 	model := analysis.effectiveModel
 	providers := effectiveProviderRecords(

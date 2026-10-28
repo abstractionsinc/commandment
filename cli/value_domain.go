@@ -1142,7 +1142,10 @@ func stageDynamicValueDomain[C any, T comparable](values *Values[C], provide fun
 			return typed, ok
 		},
 	}
-	if values == nil || values.session == nil || provide == nil {
+	if values == nil || values.session == nil {
+		panicBuilderMisuse()
+	}
+	if provide == nil {
 		state.issues = append(state.issues, "invalid dynamic domain declaration")
 		domain := ValueDomain[T]{
 			state: state,

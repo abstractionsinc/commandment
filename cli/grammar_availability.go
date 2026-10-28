@@ -11,7 +11,7 @@ import (
 // the underlying application grammar facet is captured at one accepted-provider
 // generation so parser caches cannot cross publication frontiers.
 func (source grammarOperationSource) effectiveScope(model grammarView, selected map[CommandID]GrammarProfileID) grammarView {
-	generation := 0
+	var generation int
 	if source.analysis != nil && source.analysis.effectiveModel != nil {
 		if captured, ok := source.analysis.effectiveModel.GrammarGeneration(model); ok {
 			generation = captured
@@ -23,7 +23,7 @@ func (source grammarOperationSource) effectiveScope(model grammarView, selected 
 // structuralAvailabilityAt settles one effective availability condition exactly
 // once for this grammar operation. Unsatisfied preserves declaration identity
 // while disabling participation; blocked/unsupported is an analysis failure.
-func structuralAvailabilityAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, target conditionTarget, tokenIndex int) (bool, bool) {
+func structuralAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, target conditionTarget, tokenIndex grammarTokenIndex) (bool, bool) {
 	policy, ok := effectiveAvailabilityPolicyAt(analysis, target, grammar.SelectedProfiles)
 	if !ok {
 		return true, true
@@ -40,19 +40,22 @@ func structuralAvailabilityAt(operation *invocation, analysis *analysisState, gr
 			}
 		}
 	}
-	outcome := conditionOutcomeUnsupported
+	materialization := grammarConditionMaterialization{
+		Outcome: conditionOutcomeUnsupported,
+	}
 	if materialize != nil {
-		outcome = materialize(grammarConditionDemand{
+		materialization = materialize(operation, ctx, analysis, grammarConditionDemand{
 			Policy:  policy,
 			Grammar: grammarDemandSnapshot(*grammar),
 		})
 	}
-	observation2 := grammarConditionObservation{
+	outcome := materialization.Outcome
+	observation := grammarConditionObservation{
 		Target:  target,
 		Effect:  ConditionEffectAvailability,
 		Outcome: outcome,
 	}
-	grammar.Conditions = append(grammar.Conditions, observation2)
+	grammar.Conditions = append(grammar.Conditions, observation)
 	switch outcome {
 	case conditionOutcomeSatisfied:
 		return true, true
@@ -64,6 +67,7 @@ func structuralAvailabilityAt(operation *invocation, analysis *analysisState, gr
 			TokenIndex:      tokenIndex,
 			Command:         analysisConditionTargetCommandAt(analysis, target),
 			ConditionTarget: target,
+			Err:             materialization.Err,
 		}
 		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue)
 		return false, false
@@ -121,11 +125,7 @@ func analysisConditionTargetCommandAt(analysis *analysisState, target conditionT
 	return CommandID(0)
 }
 
-func applyCommandAvailability(operation *invocation, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, dialect dialect, token string, tokenIndex int) (grammarView, bool) {
-	return applyCommandAvailabilityAt(operation, operation.analysis, grammar, materialize, model, command, dialect, token, tokenIndex)
-}
-
-func applyCommandAvailabilityAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, dialect dialect, token string, tokenIndex int) (grammarView, bool) {
+func applyCommandAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	// Settle only lexical competitors for this token. Each shortcut keeps its
 	// canonical target path ordered so availability stops at the same first
 	// unreachable command as ordinary canonical traversal.
@@ -157,13 +157,13 @@ func applyCommandAvailabilityAt(operation *invocation, analysis *analysisState, 
 		}
 		path, err := canonicalCommandPath(analysis.effectiveModel, model, command, entry.target)
 		if err != nil || len(path) == 0 {
-			grammarIssueValue2 := grammarIssue{
+			issue := grammarIssue{
 				Kind:       grammarIssueBlockedExplicitEntry,
 				TokenIndex: tokenIndex,
 				Command:    command,
 				Entries:    match.entries,
 			}
-			appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue2)
+			appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
 			return model, false
 		}
 		commands := make([]CommandID, len(path))
@@ -181,6 +181,7 @@ func applyCommandAvailabilityAt(operation *invocation, analysis *analysisState, 
 		enabled := true
 		for _, target := range path {
 			targetEnabled, settled := structuralAvailabilityAt(
+				ctx,
 				operation,
 				analysis,
 				grammar,
@@ -210,13 +211,10 @@ func applyCommandAvailabilityAt(operation *invocation, analysis *analysisState, 
 	return availability, true
 }
 
-func applyFlagAvailability(operation *invocation, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, path []CommandID, dialect dialect, token string, tokenIndex int) (grammarView, bool) {
-	return applyFlagAvailabilityAt(operation, operation.analysis, grammar, materialize, model, path, dialect, token, tokenIndex)
-}
-
-func applyFlagAvailabilityAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, path []CommandID, dialect dialect, token string, tokenIndex int) (grammarView, bool) {
+func applyFlagAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, path []CommandID, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	frontier := buildSelectedPathFlagFrontier(model, path)
 	return applyFlagAvailabilityWithFrontierAt(
+		ctx,
 		operation,
 		analysis,
 		grammar,
@@ -241,7 +239,7 @@ func addShortClusterCandidateFlags(candidateIDs map[FlagID]struct{}, cluster sho
 	}
 }
 
-func applyFlagAvailabilityWithFrontierAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, frontier selectedPathFlagFrontier, dialect dialect, token string, tokenIndex int) (grammarView, bool) {
+func applyFlagAvailabilityWithFrontierAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, frontier selectedPathFlagFrontier, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	if len(frontier.active) == 0 {
 		return model, true
 	}
@@ -261,6 +259,7 @@ func applyFlagAvailabilityWithFrontierAt(operation *invocation, analysis *analys
 	states := make(map[FlagID]bool, len(candidateIDs))
 	for id := range candidateIDs {
 		enabled, settled := structuralAvailabilityAt(
+			ctx,
 			operation,
 			analysis,
 			grammar,
@@ -280,24 +279,17 @@ func applyFlagAvailabilityWithFrontierAt(operation *invocation, analysis *analys
 	return availability, true
 }
 
-func applyRequiredFlagAvailabilityAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, path []CommandID, tokenIndex int) (grammarView, bool) {
+func (scanner *grammarScanner) applyRequiredFlagAvailability(model grammarView, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	// Requiredness is itself a grammar consequence. An unused flag whose
 	// availability is conditional must settle before missing-occurrence
 	// diagnostics are emitted; an unavailable declaration is not a missing one.
 	targets := make(map[FlagID]bool)
-	for _, command := range path {
+	for _, command := range scanner.result.Selection.Path {
 		for _, flag := range model.Flags(command) {
 			if !flag.Enabled() || flag.occurrences.Minimum() == 0 {
 				continue
 			}
-			enabled, settled := structuralAvailabilityAt(
-				operation,
-				analysis,
-				grammar,
-				materialize,
-				flagConditionTarget(flag.id),
-				tokenIndex,
-			)
+			enabled, settled := structuralAvailabilityAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, flagConditionTarget(flag.id), tokenIndex)
 			if !settled {
 				return model, false
 			}
@@ -307,22 +299,18 @@ func applyRequiredFlagAvailabilityAt(operation *invocation, analysis *analysisSt
 	if len(targets) == 0 {
 		return model, true
 	}
-	availability := availabilityGrammar{
+	return availabilityGrammar{
 		base:  model,
 		flags: targets,
-	}
-	return availability, true
+	}, true
 }
 
-func applyArgumentAvailability(operation *invocation, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex int) (grammarView, bool) {
-	return applyArgumentAvailabilityAt(operation, operation.analysis, grammar, materialize, model, command, tokenIndex)
-}
-
-func applyArgumentAvailabilityAt(operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex int) (grammarView, bool) {
+func applyArgumentAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	formStates := make(map[ArgumentFormID]bool)
 	termStates := make(map[ArgumentTermID]bool)
 	for _, form := range model.ArgumentForms(command) {
 		enabled, settled := structuralAvailabilityAt(
+			ctx,
 			operation,
 			analysis,
 			grammar,
@@ -336,6 +324,7 @@ func applyArgumentAvailabilityAt(operation *invocation, analysis *analysisState,
 		formStates[form.id] = enabled
 		for _, term := range form.Terms() {
 			termEnabled, termSettled := structuralAvailabilityAt(
+				ctx,
 				operation,
 				analysis,
 				grammar,
@@ -408,7 +397,7 @@ func profilePrefixShortClusterCanConsumeAt(analysis *analysisState, cluster shor
 	if !cluster.recognized {
 		return false, false
 	}
-	if len(cluster.ambiguous) != 0 || cluster.issueAt >= 0 {
+	if len(cluster.ambiguous) != 0 || cluster.invalid {
 		return true, true // Let the ordinary recognizer publish the exact rejection.
 	}
 	for _, member := range cluster.members {
@@ -481,11 +470,7 @@ func profilePrefixFlagFixed(flag flagGrammar, spelling flagSpellingGrammar, atta
 // profile-dependent ownership: already-owned explicit flag input, environment,
 // and a static default. The resulting selector observation is stored as the
 // operation dependency seed so downstream value analysis does not re-resolve it.
-func resolveGrammarProfile(ctx context.Context, operation *invocation, grammar *grammarResult, model grammarView, args []string, command CommandID, tokenIndex int) bool {
-	return resolveGrammarProfileAt(ctx, operation, operation.analysis, grammar, model, args, command, tokenIndex)
-}
-
-func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysisState *analysisState, grammar *grammarResult, model grammarView, args []string, command CommandID, tokenIndex int) bool {
+func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysisState *analysisState, grammar *grammarResult, model grammarView, args []string, command CommandID, tokenIndex grammarTokenIndex) bool {
 	profiles := grammarProfileRecordsAt(analysisState, command)
 	if len(profiles) == 0 {
 		return true
@@ -533,12 +518,12 @@ func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysi
 	}
 	resolution, ok := analysis.Destinations[selector]
 	if !ok || resolution.State != destinationStateResolved {
-		grammarIssueValue2 := grammarIssue{
+		issue := grammarIssue{
 			Kind:       grammarIssueProfileSelection,
 			TokenIndex: tokenIndex,
 			Command:    command,
 		}
-		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue2)
+		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
 		return false
 	}
 	var fallback GrammarProfileID
@@ -563,12 +548,12 @@ func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysi
 		grammar.SelectedProfiles[command] = fallback
 		return true
 	}
-	grammarIssueValue3 := grammarIssue{
+	issue := grammarIssue{
 		Kind:       grammarIssueProfileSelection,
 		TokenIndex: tokenIndex,
 		Command:    command,
 	}
-	appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue3)
+	appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
 	return false
 }
 
@@ -665,78 +650,69 @@ func activateAutomaticHelpAtBoundaryAt(operation *invocation, analysis *analysis
 	result.Selection.ActionTrigger = actionTriggerStructural
 }
 
-func materializeDefaultBoundaryNamespaceAt(operation *invocation, analysis *analysisState, result *grammarResult, model *grammarView, current CommandID, tokenIndex int, materialize grammarNamespaceDemandFunc, demandedNamespaces *map[CommandID]struct{}) bool {
-	if materialize == nil {
+func (scanner *grammarScanner) materializeDefaultBoundaryNamespace(tokenIndex grammarTokenIndex) bool {
+	if scanner.demands.namespace == nil {
 		return true
 	}
-	if _, demanded := (*demandedNamespaces)[current]; demanded {
+	if _, demanded := scanner.demandedNamespaces[scanner.current]; demanded {
 		return true
 	}
-	if *demandedNamespaces == nil {
-		*demandedNamespaces = make(map[CommandID]struct{})
+	if scanner.demandedNamespaces == nil {
+		scanner.demandedNamespaces = make(map[CommandID]struct{})
 	}
-	(*demandedNamespaces)[current] = struct{}{}
-	state := materialize(grammarNamespaceDemand{
-		Command: current,
-		Grammar: grammarDemandSnapshot(*result),
+	scanner.demandedNamespaces[scanner.current] = struct{}{}
+	state := scanner.demands.namespace(scanner.operation, scanner.ctx, scanner.analysis, grammarNamespaceDemand{
+		Command: scanner.current,
+		Grammar: grammarDemandSnapshot(scanner.result),
 	})
 	if state.Changed {
-		refreshed, ok := analysis.effectiveModel.EffectiveGrammar()
+		refreshed, ok := scanner.analysis.effectiveModel.EffectiveGrammar()
 		if !ok {
-			grammarIssueValue := grammarIssue{
+			issue := grammarIssue{
 				Kind:       grammarIssueMissingDialect,
 				TokenIndex: tokenIndex,
-				Command:    current,
+				Command:    scanner.current,
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
+			appendGrammarIssue(&scanner.result, scanner.operation.input.limits.Diagnostics, issue)
 			return false
 		}
-		*model = refreshed
+		scanner.model = refreshed
 	}
 	if state.Complete {
 		return true
 	}
-	result.IncompleteNamespaces = appendUniqueCommandID(result.IncompleteNamespaces, current)
+	scanner.result.IncompleteNamespaces = appendUniqueCommandID(scanner.result.IncompleteNamespaces, scanner.current)
 	return false
 }
 
-func settleDefaultChainAtBoundaryAt(ctx context.Context, operation *invocation, analysis *analysisState, result *grammarResult, model *grammarView, args []string, current CommandID, tokenIndex int, materialize grammarNamespaceDemandFunc, condition grammarConditionDemandFunc, defaults grammarDefaultDemandFunc, demandedNamespaces *map[CommandID]struct{}) (CommandID, bool) {
+func (scanner *grammarScanner) settleDefaultChainAtBoundary(tokenIndex grammarTokenIndex) bool {
 	for {
-		if grammarProfilePendingAt(analysis, current, result.SelectedProfiles) {
+		if grammarProfilePendingAt(scanner.analysis, scanner.current, scanner.result.SelectedProfiles) {
 			view := grammarOperationSource{
-				operation: operation,
-				analysis:  analysis,
-			}.effectiveScope(*model, result.SelectedProfiles)
-			if !resolveGrammarProfileAt(ctx, operation, analysis, result, view, args, current, tokenIndex) {
-				return current, false
+				operation: scanner.operation,
+				analysis:  scanner.analysis,
+			}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+			if !resolveGrammarProfileAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, view, scanner.args, scanner.current, tokenIndex) {
+				return false
 			}
 		}
 
-		if !materializeDefaultBoundaryNamespaceAt(operation, analysis, result, model, current, tokenIndex, materialize, demandedNamespaces) {
-			return current, false
+		if !scanner.materializeDefaultBoundaryNamespace(tokenIndex) {
+			return false
 		}
 
 		view := grammarOperationSource{
-			operation: operation,
-			analysis:  analysis,
-		}.effectiveScope(*model, result.SelectedProfiles)
-		next, selected := selectDefaultCommandAt(
-			operation,
-			analysis,
-			result,
-			defaults,
-			condition,
-			view,
-			current,
-			tokenIndex,
-		)
+			operation: scanner.operation,
+			analysis:  scanner.analysis,
+		}.effectiveScope(scanner.model, scanner.result.SelectedProfiles)
+		next, selected := selectDefaultCommandAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.defaults, scanner.demands.condition, view, scanner.current, tokenIndex)
 		if !selected {
-			return current, false
+			return false
 		}
-		if next == current {
-			return current, true
+		if next == scanner.current {
+			return true
 		}
-		current = next
+		scanner.current = next
 	}
 }
 
@@ -748,7 +724,6 @@ func cloneGrammarPrefix(prefix grammarPrefixResult) grammarPrefixResult {
 		maps.Copy(cloned.FlagOccurrences, prefix.FlagOccurrences)
 	}
 	cloned.PendingFlagValue = cloneFlagOccurrence(prefix.PendingFlagValue)
-	cloned.PositionalIndices = append([]int(nil), prefix.PositionalIndices...)
 	return cloned
 }
 
@@ -770,7 +745,7 @@ func markDefaultsNotEvaluatedAt(analysis *analysisState, result *grammarResult, 
 	result.DefaultSelections[command] = selection
 }
 
-func evaluateCommandDefaultsAt(analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, command CommandID) defaultSelection {
+func evaluateCommandDefaultsAt(ctx context.Context, operation *invocation, analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, command CommandID) defaultSelection {
 	if existing, ok := result.DefaultSelections[command]; ok {
 		return existing
 	}
@@ -784,13 +759,18 @@ func evaluateCommandDefaultsAt(analysis *analysisState, result *grammarResult, m
 		selection.Candidates = append(selection.Candidates, record.meta.id)
 		outcome := conditionOutcomeSatisfied
 		if _, conditional := record.Condition(); conditional {
-			if materialize == nil {
-				outcome = conditionOutcomeUnsupported
-			} else {
-				outcome = materialize(grammarDefaultDemand{
+			materialization := grammarConditionMaterialization{
+				Outcome: conditionOutcomeUnsupported,
+			}
+			if materialize != nil {
+				materialization = materialize(operation, ctx, analysis, grammarDefaultDemand{
 					Default: record,
 					Grammar: grammarDemandSnapshot(*result),
 				})
+			}
+			outcome = materialization.Outcome
+			if materialization.Err != nil {
+				selection.Failures = append(selection.Failures, materialization.Err)
 			}
 			if result.DefaultConditions == nil {
 				result.DefaultConditions = make(map[CommandDefaultID]conditionOutcome)
@@ -823,12 +803,8 @@ func evaluateCommandDefaultsAt(analysis *analysisState, result *grammarResult, m
 	return selection
 }
 
-func selectDefaultCommand(operation *invocation, result *grammarResult, materialize grammarDefaultDemandFunc, condition grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex int) (CommandID, bool) {
-	return selectDefaultCommandAt(operation, operation.analysis, result, materialize, condition, model, command, tokenIndex)
-}
-
-func selectDefaultCommandAt(operation *invocation, analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, condition grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex int) (CommandID, bool) {
-	selection := evaluateCommandDefaultsAt(analysis, result, materialize, command)
+func selectDefaultCommandAt(ctx context.Context, operation *invocation, analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, condition grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex grammarTokenIndex) (CommandID, bool) {
+	selection := evaluateCommandDefaultsAt(ctx, operation, analysis, result, materialize, command)
 	switch selection.Status {
 	case defaultSelectionNone:
 		return command, true
@@ -838,32 +814,35 @@ func selectDefaultCommandAt(operation *invocation, analysis *analysisState, resu
 			TokenIndex: tokenIndex,
 			Command:    command,
 			Defaults:   append([]CommandDefaultID(nil), selection.Applicable...),
+			Err:        joinOrdered(selection.Failures...),
 		}
 		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
 		return command, false
 	case defaultSelectionBlocked:
-		grammarIssueValue2 := grammarIssue{
+		issue := grammarIssue{
 			Kind:       grammarIssueBlockedDefault,
 			TokenIndex: tokenIndex,
 			Command:    command,
 			Defaults:   append([]CommandDefaultID(nil), selection.Blocked...),
+			Err:        joinOrdered(selection.Failures...),
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue2)
+		appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
 		return command, false
 	case defaultSelectionSelected:
 		record, ok := analysis.effectiveModel.Default(selection.Selected)
 		if !ok {
-			grammarIssueValue3 := grammarIssue{
+			issue := grammarIssue{
 				Kind:       grammarIssueBlockedDefault,
 				TokenIndex: tokenIndex,
 				Command:    command,
 				Defaults:   []CommandDefaultID{selection.Selected},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue3)
+			appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
 			return command, false
 		}
 		next := record.target
 		enabled, settled := structuralAvailabilityAt(
+			ctx,
 			operation,
 			analysis,
 			result,
@@ -879,13 +858,13 @@ func selectDefaultCommandAt(operation *invocation, analysis *analysisState, resu
 			selection.Blocked = appendUniqueDefaultID(selection.Blocked, selection.Selected)
 			selection.Selected = CommandDefaultID(0)
 			result.DefaultSelections[command] = selection
-			grammarIssueValue4 := grammarIssue{
+			issue := grammarIssue{
 				Kind:       grammarIssueBlockedDefault,
 				TokenIndex: tokenIndex,
 				Command:    command,
 				Defaults:   []CommandDefaultID{record.meta.id},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue4)
+			appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
 			return command, false
 		}
 		previous := command
@@ -909,7 +888,7 @@ func appendUniqueDefaultID(values []CommandDefaultID, id CommandDefaultID) []Com
 }
 
 func defaultTargetLifecycleCurrentAt(analysis *analysisState, model grammarView, parent, target CommandID) bool {
-	found := false
+	var found bool
 	for _, entry := range model.CommandEntries(parent) {
 		if entry.kind != CommandEntryCanonical || entry.target != target {
 			continue
@@ -939,7 +918,6 @@ func appendMissingFlagOccurrences(result *grammarResult, limit int, model gramma
 			}
 			grammarIssueValue := grammarIssue{
 				Kind:             grammarIssueMissingFlagOccurrence,
-				TokenIndex:       -1,
 				Command:          command,
 				FlagDeclarations: []FlagID{flag.id},
 			}

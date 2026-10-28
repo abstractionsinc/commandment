@@ -50,7 +50,7 @@ func (advisoryCapability advisoryCapability[C]) Detect(predicate AdvisoryPredica
 
 func stageAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, value advisoryDraft) AdvisoryDeclaration[C] {
 	if session == nil {
-		return AdvisoryDeclaration[C]{}
+		panicBuilderMisuse()
 	}
 
 	var ref advisoryDraftRef
@@ -124,7 +124,7 @@ func eraseAdvisoryPredicate[C any](predicate AdvisoryPredicate[C]) authoringAdvi
 
 func stageAdvisorySubjectDirective(session *declarationSession, advisory advisoryDraftRef, destination *destinationHandle) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
@@ -156,7 +156,7 @@ func stageAdvisorySubjectDirective(session *declarationSession, advisory advisor
 
 func stageAdvisoryDirective(session *declarationSession, advisory advisoryDraftRef, kind advisoryDirectiveKind, dependency Dependency) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

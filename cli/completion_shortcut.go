@@ -70,7 +70,7 @@ func settleCompletionShortcutPrefix(ctx context.Context, snapshot *completionOpe
 	trailingAppend := 0
 	for processed := 0; processed < snapshot.input.analysisCursorArgument; {
 		stop := processed + 1
-		settledStop, err := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, processed, stop, -1)
+		settledStop, err := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, processed, stop, grammarTokenIndex{})
 		delta := settledStop - stop
 		snapshot.input.analysisCursorArgument += delta
 		if err != nil {
@@ -117,7 +117,7 @@ func settleCompletionShortcutPrefix(ctx context.Context, snapshot *completionOpe
 		return state, nil
 	}
 
-	settledStop, err := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, tailStart, len(args), snapshot.input.analysisCursorArgument)
+	settledStop, err := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, tailStart, len(args), grammarTokenAt(snapshot.input.analysisCursorArgument))
 	if err != nil {
 		return state, err
 	}
@@ -147,22 +147,14 @@ func completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx context.Cont
 	if tailStart < 0 || !completionShortcutTailHasResponseFileSensitiveToken(args[tailStart:]) {
 		return false
 	}
-	prefix := analyzeGrammarPrefix(
-		ctx,
-		snapshot.invocation, snapshot.input.analysisCursorArgument,
-		invocation.namespaceFor(ctx), invocation.conditionFor(ctx), invocation.defaultCommandFor(ctx),
-	)
+	prefix := analyzeGrammarPrefix(ctx, snapshot.invocation, snapshot.input.analysisCursorArgument, standardGrammarDemands)
 	cursor := args[snapshot.input.analysisCursorArgument]
 	if completionCursorMaySelectCommand(prefix, cursor) {
-		invocation.namespace(ctx, grammarNamespaceDemand{
+		invocation.materializeGrammarNamespace(ctx, grammarNamespaceDemand{
 			Command: prefix.Current,
 			Grammar: prefix.Grammar,
 		})
-		prefix = analyzeGrammarPrefix(
-			ctx,
-			snapshot.invocation, snapshot.input.analysisCursorArgument,
-			invocation.namespaceFor(ctx), invocation.conditionFor(ctx), invocation.defaultCommandFor(ctx),
-		)
+		prefix = analyzeGrammarPrefix(ctx, snapshot.invocation, snapshot.input.analysisCursorArgument, standardGrammarDemands)
 	}
 	syntax := analyzeCompletionSyntax(snapshot.invocation, prefix)
 	model := snapshot.invocation.analysis.effectiveModel
@@ -250,23 +242,11 @@ func analyzeShortcutPendingFlagCompletion(ctx context.Context, snapshot *complet
 	// never converted or published; the real pending occurrence is restored
 	// before the completion callback observes the request.
 	args[snapshot.input.analysisCursorArgument] = "shortcut-completion-value"
-	var namespace grammarNamespaceDemandFunc
-	var condition grammarConditionDemandFunc
-	var defaults grammarDefaultDemandFunc
+	var demands grammarDemands
 	if invocation != nil {
-		namespace = invocation.namespaceFor(ctx)
-		condition = invocation.conditionFor(ctx)
-		defaults = invocation.defaultCommandFor(ctx)
+		demands = standardGrammarDemands
 	}
-	branch := analyzeGrammarArgumentsPrefixSkipping(
-		ctx,
-		snapshot.invocation,
-		args,
-		-1,
-		namespace,
-		condition,
-		defaults,
-	)
+	branch := analyzeGrammarArgumentsPrefix(ctx, snapshot.invocation, args, grammarTokenIndex{}, demands)
 	cursor := snapshot.input.analysisCursorArgument
 	if cursor >= len(branch.Grammar.Ownership) || len(branch.Grammar.Issues) != 0 ||
 		len(branch.Grammar.IncompleteNamespaces) != 0 {
@@ -293,10 +273,7 @@ func settleNextCompletionShortcut(ctx context.Context, snapshot *completionOpera
 		processed = cursor
 	}
 	for boundary := 1; boundary <= processed; boundary++ {
-		prefix := analyzeGrammarPrefix(
-			ctx,
-			snapshot.invocation, boundary, invocation.namespaceFor(ctx), invocation.conditionFor(ctx), invocation.defaultCommandFor(ctx),
-		)
+		prefix := analyzeGrammarPrefix(ctx, snapshot.invocation, boundary, standardGrammarDemands)
 		if code, err := invocation.supplyFailure(); err != nil {
 			return completionShortcutSettlement{}, operationDiagnosticFailure(
 				snapshot.invocation,
@@ -337,7 +314,7 @@ func settleNextCompletionShortcut(ctx context.Context, snapshot *completionOpera
 		prependStart := selection.selectorIndex + 1
 		prependStop := prependStart + len(prepend)
 		if len(prepend) != 0 {
-			settledStop, expandErr := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, prependStart, prependStop, -1)
+			settledStop, expandErr := settleResponseRange(ctx, snapshot.invocation, snapshot.invocation.analysis, prependStart, prependStop, grammarTokenIndex{})
 			delta := settledStop - prependStop
 			cursor += delta
 			processedDelta += delta

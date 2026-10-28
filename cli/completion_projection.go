@@ -39,12 +39,12 @@ type completionStaticCommand struct {
 	name      string
 }
 
-func completionResultLocale(model *effectiveModel, requested Locale) (Locale, error) {
+func completionResultLocale(model *effectiveModel, requested, selector Locale) (Locale, error) {
 	if !model.Valid() {
 		return "", errInvalidStaticProjectionInput
 	}
 	localization := model.Application().localization
-	locale, err := selectEffectiveLocale(string(requested), "", localization.SourceLocale())
+	locale, err := selectEffectiveLocale(string(requested), string(selector), localization.SourceLocale())
 	if err != nil {
 		return "", errInvalidStaticProjectionInput
 	}
@@ -60,7 +60,7 @@ func prepareCompletionStaticProjector(operation *invocation, visibility Referenc
 	if !ok {
 		panic("cli: accepted completion operation has no effective grammar")
 	}
-	locale, err := completionResultLocale(model, requested)
+	locale, err := completionResultLocale(model, requested, "")
 	if err != nil {
 		return nil, err
 	}

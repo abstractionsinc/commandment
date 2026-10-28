@@ -121,8 +121,7 @@ func TestShortcutAuthoringProjectsDefaultAndReplacement(t *testing.T) {
 	clitest.Schema(app).Require(t,
 		quick.ShortcutDefaultCount(1),
 		def.Destination(root.Flag("--name").Value()),
-		def.ValueCount(1),
-		def.ValueAt(0).Text("fast"),
+		def.Value().Scalar().Text("fast"),
 		quick.ReplacedBy(quicker),
 	)
 }

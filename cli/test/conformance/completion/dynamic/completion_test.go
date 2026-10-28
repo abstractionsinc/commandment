@@ -335,6 +335,55 @@ func TestCompletionSettlesTargetDynamicDomain(t *testing.T) {
 	})
 }
 
+func TestCompletionDynamicDomainPreservesSettledLocaleSelector(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Locale string
+		Mode   string
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Localization: cli.Localization{
+			DefaultLocale: "en",
+			Bundles: []cli.TranslationBundle{
+				{
+					Locale: "fr",
+				},
+			},
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			locale := root.Values.String(&root.Config.Locale)
+			root.Flags.ValueFor(locale).LocaleSelector().Occurrences(cli.Count.Optional()).Long("locale")
+			domain := root.Values.Domain(
+				func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+					builder.Value("prod", "production")
+					return nil
+				},
+			)
+			mode := root.Values.Value(&root.Config.Mode, domain)
+			root.Flags.ValueFor(mode).Long("mode")
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{"--locale", "fr", "--mode", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 3,
+		},
+	}
+
+	result, err := app.Complete(t.Context(), request)
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if result.Locale != "fr" {
+		t.Fatalf("Completion.Locale = %q, want fr", result.Locale)
+	}
+	if len(result.Items) != 1 || result.Items[0].Value != "prod" {
+		t.Fatalf("Completion.Items = %#v, want one prod candidate", result.Items)
+	}
+}
+
 func TestCompletionProjectsOnlyTargetDomainCandidates(t *testing.T) {
 	t.Parallel()
 	type config = completionDomainModeOtherConfig
@@ -458,6 +507,83 @@ func TestCompleteFiniteDomainsUseOperationLocalAuthoritativeSnapshot(t *testing.
 	})
 }
 
+func TestCompleteBlockedDynamicDomainPreservesDependencyFailure(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Source string
+		Mode   string
+	}
+	cause := errors.New("dynamic domain dependency failure")
+	language := cli.ValueCodec[string]{
+		Name: "source",
+		Parse: func(text string) (string, error) {
+			if text == "bad" {
+				return "", cause
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+
+	tests := []struct {
+		name     string
+		optional bool
+	}{
+		{
+			name: "required",
+		},
+		{
+			name:     "optional",
+			optional: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			definition := cli.Definition[config]{
+				Name: "tool",
+				Help: cli.HelpConfig{
+					Disabled: true,
+				},
+				Declare: func(root *cli.CommandBuilder[config]) {
+					source := root.Values.Value(&root.Config.Source, language)
+					root.Flags.ValueFor(source).Long("source")
+					provide := func(context.Context, *config, cli.Dependencies, *cli.ValueDomainBuilder[string]) error {
+						calls++
+						return nil
+					}
+					var dependency cli.Dependency = source
+					if test.optional {
+						dependency = source.OptionalDependency()
+					}
+					domain := root.Values.Domain(provide, dependency)
+					mode := root.Values.Value(&root.Config.Mode, domain)
+					root.Flags.ValueFor(mode).Long("mode")
+				},
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.CompletionRequest{
+				Args: []string{"--source", "bad", "--mode", ""},
+				Cursor: cli.CompletionCursor{
+					Argument: 3,
+				},
+			}
+			result, err := app.Complete(t.Context(), request)
+			if calls != 0 {
+				t.Fatalf("dynamic domain calls = %d, want 0", calls)
+			}
+			if err == nil || !errors.Is(err, cause) {
+				t.Fatalf("Complete() error = %v, want dependency cause", err)
+			}
+			if !result.Partial {
+				t.Fatal("Completion.Partial = false, want true")
+			}
+		})
+	}
+}
+
 func TestCompleteDynamicDomainFailurePreservesValidPeerAsPartial(t *testing.T) {
 	t.Parallel()
 	type config = completionDynamicDynamicPeerConfig
@@ -509,6 +635,69 @@ func TestCompleteDynamicDomainFailurePreservesValidPeerAsPartial(t *testing.T) {
 	if err == nil || !errors.Is(err, cause) {
 		t.Fatalf("Complete() error = %v, want dynamic-domain cause", err)
 	}
+}
+
+func TestCompleteDynamicDomainFailuresPreserveIndependentCauses(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		First  string
+		Second string
+	}
+	firstCause := errors.New("first dynamic domain failure")
+	secondCause := errors.New("second dynamic domain failure")
+	firstCalls := 0
+	secondCalls := 0
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			firstDomain := root.Values.Domain(
+				func(context.Context, *config, cli.Dependencies, *cli.ValueDomainBuilder[string]) error {
+					firstCalls++
+					return firstCause
+				},
+			)
+			first := root.Values.Value(&root.Config.First, firstDomain)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(first, "first")
+			})
+
+			secondDomain := root.Values.Domain(
+				func(context.Context, *config, cli.Dependencies, *cli.ValueDomainBuilder[string]) error {
+					secondCalls++
+					return secondCause
+				},
+			)
+			second := root.Values.Value(&root.Config.Second, secondDomain)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(second, "second")
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+	}
+
+	proof := clitest.Complete(t.Context(), app, request)
+	_, err := proof.Completion()
+	if err == nil || !errors.Is(err, firstCause) || !errors.Is(err, secondCause) {
+		t.Fatalf("Complete() error = %v, want both dynamic-domain causes", err)
+	}
+	if firstCalls != 1 || secondCalls != 1 {
+		t.Fatalf("dynamic domain calls = first %d second %d, want 1/1", firstCalls, secondCalls)
+	}
+	proof.Require(t,
+		clitest.FailsWith(
+			clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+			clitest.DiagnosticAt(0).Code(cli.DiagnosticValueDomainProvisionFailure),
+			clitest.DiagnosticAt(1).Code(cli.DiagnosticValueDomainProvisionFailure),
+		),
+		clitest.CompletionPartial(),
+	)
 }
 
 func TestCompletePreservesDynamicDomainFailureAndIndependentCallerCancellation(t *testing.T) {

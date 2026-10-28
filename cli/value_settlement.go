@@ -254,10 +254,8 @@ func producerValueCandidatePlan(ctx context.Context, operation *invocation, stat
 		if ok && resolution.State == destinationStateResolved && resolution.Sensitive {
 			sensitive = true
 		}
-		if !ok || resolution.State != destinationStateResolved {
-			if !dependency.Optional() {
-				blockedBy = append(blockedBy, dependency.Destination())
-			}
+		if !dependencyRequirementReady(dependency, resolution, ok) {
+			blockedBy = append(blockedBy, dependency.Destination())
 		}
 	}
 	observation.Sensitive = sensitive

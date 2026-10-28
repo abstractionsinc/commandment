@@ -547,7 +547,7 @@ func signalAggregationHint[C any](match SignalMatch[C], hint string) signalAggre
 
 func stageSignalClear[C any](signals *Signals[C]) {
 	if signals == nil || signals.session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	signals.session.use(func(draft *declarationDraft, command commandRef) {
@@ -563,7 +563,7 @@ func stageSignalClear[C any](signals *Signals[C]) {
 
 func stageSignalPolicy[C any](signals *Signals[C], match SignalMatch[C], plan SignalActionPlan[C]) {
 	if signals == nil || signals.session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	m := cloneSignalMatch(signalMatchImpl(match))

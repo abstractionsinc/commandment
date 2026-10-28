@@ -534,7 +534,7 @@ func (declaration resolvedFactDeclaration[C, T]) From(dependencies ...Dependency
 	declaration.resolution.dependencies = append([]Dependency(nil), dependencies...)
 	handle := declaration.destination.handle
 	if handle == nil || handle.session == nil {
-		return declaration
+		panicBuilderMisuse()
 	}
 	handle.session.use(func(draft *declarationDraft, _ commandRef) {
 		computation, ok := eraseFactResolution(declaration.resolution)

@@ -18,14 +18,14 @@ type argumentFormClassification struct {
 	err           error
 }
 
-func reduceArgumentFormClassifications(classifications []argumentFormClassification, tokenIndex int) (argumentAllocation, grammarIssue) {
+func reduceArgumentFormClassifications(classifications []argumentFormClassification, tokenIndex grammarTokenIndex) (argumentAllocation, grammarIssue) {
 	accepted := make([]argumentFormClassification, 0, len(classifications))
 	var rejected []ArgumentFormID
 	var failed []ArgumentFormID
 	var firstRejected error
 	var firstRejectedTerm ArgumentTermID
-	firstRejectedSet := false
-	var firstFailure error
+	var firstRejectedSet bool
+	var failures []error
 	for _, classification := range classifications {
 		switch classification.status {
 		case argumentFormEvaluationAccepted:
@@ -39,9 +39,7 @@ func reduceArgumentFormClassifications(classifications []argumentFormClassificat
 			}
 		case argumentFormEvaluationFailed:
 			failed = append(failed, classification.form)
-			if firstFailure == nil {
-				firstFailure = classification.err
-			}
+			failures = appendError(failures, classification.err)
 		case argumentFormEvaluationUnknown, argumentFormEvaluationNoMatch, argumentFormEvaluationAmbiguousAllocation:
 		}
 	}
@@ -50,7 +48,7 @@ func reduceArgumentFormClassifications(classifications []argumentFormClassificat
 			Kind:       grammarIssueArgumentFormFailure,
 			TokenIndex: tokenIndex,
 			Forms:      failed,
-			Err:        firstFailure,
+			Err:        joinOrdered(failures...),
 		}
 		return argumentAllocation{}, result
 	}
@@ -90,68 +88,66 @@ func reduceArgumentFormClassifications(classifications []argumentFormClassificat
 	return argumentAllocation{}, issue
 }
 
-func allocateArgumentForm(ctx context.Context, operation *invocation, analysis *analysisState, grammar grammarResult, valueLanguages grammarValueLanguageDemandFunc, forms []argumentFormGrammar, args []string, indices []int) (argumentAllocation, []argumentFormEvaluation, grammarIssue) {
+func (scanner *grammarScanner) allocateArgumentFrontier(valueLanguages grammarValueLanguageDemandFunc, forms []argumentFormGrammar) (argumentAllocation, []argumentFormEvaluation, grammarIssue) {
+	pathsByForm := make(map[ArgumentFormID][]argumentStructuralPath)
+	for _, path := range scanner.argumentFrontier.paths {
+		for _, candidate := range argumentPathCompletionVariants(path, ArgumentTermID(0)) {
+			if candidate.term == len(candidate.terms) {
+				pathsByForm[candidate.form.id] = appendUniqueArgumentPath(pathsByForm[candidate.form.id], candidate)
+			}
+		}
+	}
 	var matches []formMatch
 	evaluations := make([]argumentFormEvaluation, 0, len(forms))
 	for _, form := range forms {
 		if !form.enabled {
 			continue
 		}
-		allocation, match, isAmbiguous := matchForm(form, args, indices)
-		if isAmbiguous {
-			argumentFormEvaluationValue2 := argumentFormEvaluation{
-				Form:       form.id,
-				Status:     argumentFormEvaluationAmbiguousAllocation,
-				Allocation: cloneTermAllocations(allocation),
-			}
-			evaluations = append(evaluations, argumentFormEvaluationValue2)
-			continue
-		}
-		if match {
-			matches = append(matches, formMatch{
-				form:       form,
-				allocation: allocation,
-			})
-		} else {
+		paths := pathsByForm[form.id]
+		if len(paths) == 0 {
 			evaluations = append(evaluations, argumentFormEvaluation{
 				Form:   form.id,
 				Status: argumentFormEvaluationNoMatch,
 			})
+			continue
 		}
+		selected, ambiguous := selectCompleteArgumentPath(paths)
+		allocation := argumentPathAllocation(selected, scanner.argumentFrontier.indices)
+		if ambiguous {
+			evaluations = append(evaluations, argumentFormEvaluation{
+				Form:       form.id,
+				Status:     argumentFormEvaluationAmbiguousAllocation,
+				Allocation: cloneTermAllocations(allocation),
+			})
+			continue
+		}
+		matches = append(matches, formMatch{
+			form:       form,
+			allocation: allocation,
+		})
 	}
 	if len(matches) == 0 {
-		return argumentAllocation{}, evaluations, noArgumentFormMatchIssue(forms, args, indices, evaluations)
+		return argumentAllocation{}, evaluations, noArgumentFormMatchIssue(forms, scanner.args, scanner.argumentFrontier.indices, evaluations)
 	}
 
 	classifications := make([]argumentFormClassification, 0, len(matches))
 	for _, match := range matches {
-		status, rejectionTerm, err := evaluateArgumentForm(
-			ctx,
-			operation,
-			analysis,
-			grammar,
-			valueLanguages,
-			match.form,
-			match.allocation,
-			args,
-		)
-		argumentFormEvaluationValue := argumentFormEvaluation{
+		status, rejectionTerm, err := scanner.operation.evaluateArgumentForm(scanner.ctx, scanner.result, valueLanguages, match.form, match.allocation, scanner.args)
+		evaluations = append(evaluations, argumentFormEvaluation{
 			Form:       match.form.id,
 			Status:     status,
 			Allocation: cloneTermAllocations(match.allocation),
 			Err:        err,
-		}
-		evaluations = append(evaluations, argumentFormEvaluationValue)
-		argumentFormClassificationValue := argumentFormClassification{
+		})
+		classifications = append(classifications, argumentFormClassification{
 			form:          match.form.id,
 			allocation:    match.allocation,
 			status:        status,
 			rejectionTerm: rejectionTerm,
 			err:           err,
-		}
-		classifications = append(classifications, argumentFormClassificationValue)
+		})
 	}
-	allocation, issue := reduceArgumentFormClassifications(classifications, firstIndex(indices))
+	allocation, issue := reduceArgumentFormClassifications(classifications, firstIndex(scanner.argumentFrontier.indices))
 	return allocation, evaluations, issue
 }
 
@@ -202,7 +198,6 @@ func noArgumentFormMatchIssue(forms []argumentFormGrammar, args []string, indice
 	if term, ok := uniquelyMissingArgumentTerm(forms, args, indices); ok {
 		issue := grammarIssue{
 			Kind:         grammarIssueNoArgumentForm,
-			TokenIndex:   -1,
 			ArgumentTerm: term,
 		}
 		return issue
@@ -216,7 +211,8 @@ func noArgumentFormMatchIssue(forms []argumentFormGrammar, args []string, indice
 
 func uniquelyMissingArgumentTerm(forms []argumentFormGrammar, args []string, indices []int) (ArgumentTermID, bool) {
 	var candidate ArgumentTermID
-	bestLiteralMatches := -1
+	var bestLiteralMatches int
+	var bestSet bool
 	for _, form := range forms {
 		if !form.enabled || !allArgumentTermsEnabled(form) {
 			continue
@@ -229,16 +225,17 @@ func uniquelyMissingArgumentTerm(forms []argumentFormGrammar, args []string, ind
 			if !matched {
 				continue
 			}
-			literalMatches := 0
+			var literalMatches int
 			for _, candidateTerm := range form.Terms() {
 				if candidateTerm.Enabled() && candidateTerm.kind == ArgumentTermLiteral && candidateTerm.id != term.id {
 					literalMatches++
 				}
 			}
 			switch {
-			case literalMatches > bestLiteralMatches:
+			case !bestSet || literalMatches > bestLiteralMatches:
 				candidate = term.id
 				bestLiteralMatches = literalMatches
+				bestSet = true
 			case literalMatches == bestLiteralMatches && candidate != term.id:
 				candidate = ArgumentTermID(0)
 			}
@@ -247,7 +244,7 @@ func uniquelyMissingArgumentTerm(forms []argumentFormGrammar, args []string, ind
 	return candidate, candidate.present()
 }
 
-func firstExcessArgumentIndex(forms []argumentFormGrammar, args []string, indices []int) int {
+func firstExcessArgumentIndex(forms []argumentFormGrammar, args []string, indices []int) grammarTokenIndex {
 	for prefix := range slices.Backward(indices) {
 		for _, form := range forms {
 			if !form.enabled || !allArgumentTermsEnabled(form) {
@@ -255,22 +252,23 @@ func firstExcessArgumentIndex(forms []argumentFormGrammar, args []string, indice
 			}
 			_, matched, ambiguous := matchForm(form, args, indices[:prefix])
 			if matched && !ambiguous {
-				return indices[prefix]
+				return grammarTokenAt(indices[prefix])
 			}
 		}
 	}
 	return firstIndex(indices)
 }
 
-func evaluateArgumentForm(ctx context.Context, operation *invocation, analysis *analysisState, grammar grammarResult, valueLanguages grammarValueLanguageDemandFunc, form argumentFormGrammar, allocation []termAllocation, args []string) (argumentFormEvaluationStatus, ArgumentTermID, error) {
+func (operation *invocation) evaluateArgumentForm(ctx context.Context, grammar grammarResult, valueLanguages grammarValueLanguageDemandFunc, form argumentFormGrammar, allocation []termAllocation, args []string) (argumentFormEvaluationStatus, ArgumentTermID, error) {
+	analysis := operation.analysis
 	terms := make(map[ArgumentTermID]argumentTermGrammar, len(form.Terms()))
 	for _, term := range form.Terms() {
 		terms[term.id] = term
 	}
-	rejected := false
+	var rejected bool
 	var rejection error
 	var rejectionTerm ArgumentTermID
-	rejectionSet := false
+	var rejectionSet bool
 	var failure error
 	for _, owned := range allocation {
 		term, ok := terms[owned.Term]
@@ -325,8 +323,8 @@ func evaluateArgumentForm(ctx context.Context, operation *invocation, analysis *
 			if !ok {
 				continue
 			}
-			language, ready, materializationErr := materializeArgumentValueLanguage(
-				analysis, grammar, valueLanguages, destination, language,
+			language, ready, materializationErr := operation.materializeArgumentValueLanguage(
+				ctx, analysis, grammar, valueLanguages, destination, language,
 			)
 			if materializationErr != nil {
 				if failure == nil {
@@ -366,14 +364,14 @@ func evaluateArgumentForm(ctx context.Context, operation *invocation, analysis *
 	return argumentFormEvaluationAccepted, ArgumentTermID(0), nil
 }
 
-func materializeArgumentValueLanguage(analysis *analysisState, grammar grammarResult, materialize grammarValueLanguageDemandFunc, destination ValueID, language valueLanguage) (valueLanguage, bool, error) {
+func (operation *invocation) materializeArgumentValueLanguage(ctx context.Context, analysis *analysisState, grammar grammarResult, materialize grammarValueLanguageDemandFunc, destination ValueID, language valueLanguage) (valueLanguage, bool, error) {
 	if !language.DynamicDomain() {
 		return language, true, nil
 	}
 	if materialize == nil {
 		return language, false, nil
 	}
-	state := materialize(grammarValueLanguageDemand{
+	state := materialize(operation, ctx, analysis, grammarValueLanguageDemand{
 		Destination: destination,
 		Grammar:     grammarDemandSnapshot(grammar),
 	})
@@ -403,31 +401,233 @@ func allArgumentTermsEnabled(form argumentFormGrammar) bool {
 	return true
 }
 
-func firstIndex(indices []int) int {
+func firstIndex(indices []int) grammarTokenIndex {
 	if len(indices) == 0 {
-		return -1
+		return grammarTokenIndex{}
 	}
-	return indices[0]
+	return grammarTokenAt(indices[0])
 }
 
-type allocationKey struct{ term, token int }
-
-type allocationState struct {
-	matched    bool
-	ambiguous  bool
-	allocation []termAllocation
+type argumentFrontier struct {
+	indices []int
+	forms   []argumentFormGrammar
+	paths   []argumentStructuralPath
 }
 
-type countedAllocation struct {
-	count int
-	state allocationState
+func newArgumentFrontier(forms []argumentFormGrammar) argumentFrontier {
+	frontier := argumentFrontier{}
+	frontier.reset(forms)
+	return frontier
+}
+
+func (frontier *argumentFrontier) reset(forms []argumentFormGrammar) {
+	frontier.forms = append(frontier.forms[:0], forms...)
+	frontier.paths = frontier.paths[:0]
+	for _, form := range forms {
+		if !form.enabled {
+			continue
+		}
+		declared := form.Terms()
+		terms := make([]argumentTermGrammar, 0, len(declared))
+		for _, term := range declared {
+			if term.Enabled() {
+				terms = append(terms, term)
+			}
+		}
+		frontier.paths = append(frontier.paths, argumentStructuralPath{
+			form:   form,
+			terms:  terms,
+			counts: make([]int, len(terms)),
+		})
+	}
+}
+
+func (frontier *argumentFrontier) matches(forms []argumentFormGrammar) bool {
+	if len(frontier.forms) != len(forms) {
+		return false
+	}
+	for index, form := range forms {
+		current := frontier.forms[index]
+		if current.id != form.id || current.enabled != form.enabled || len(current.terms) != len(form.terms) {
+			return false
+		}
+		for termIndex, term := range form.terms {
+			stored := current.terms[termIndex]
+			if stored.id != term.id || stored.disabled != term.disabled {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (frontier *argumentFrontier) clone() argumentFrontier {
+	cloned := argumentFrontier{
+		indices: append([]int(nil), frontier.indices...),
+		forms:   append([]argumentFormGrammar(nil), frontier.forms...),
+		paths:   make([]argumentStructuralPath, 0, len(frontier.paths)),
+	}
+	for _, path := range frontier.paths {
+		cloned.paths = append(cloned.paths, cloneArgumentPath(path))
+	}
+	return cloned
+}
+
+func (frontier *argumentFrontier) rebuild(forms []argumentFormGrammar, args []string, genericEndOfOptions grammarTokenIndex) {
+	indices := append([]int(nil), frontier.indices...)
+	frontier.reset(forms)
+	frontier.indices = nil
+	for _, index := range indices {
+		if frontier.consume(args, index, genericEndOfOptions, nil) {
+			continue
+		}
+		frontier.paths = nil
+		frontier.indices = indices
+		return
+	}
+}
+
+type argumentPathTransition struct {
+	source argumentStructuralPath
+	term   argumentTermGrammar
+	target argumentStructuralPath
+}
+
+type argumentPathPredicate func(argumentStructuralPath, argumentTermGrammar) bool
+
+func (frontier *argumentFrontier) tokenTransitions(args []string, index int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) []argumentPathTransition {
+	result := make([]argumentPathTransition, 0, len(frontier.paths))
+	for _, path := range frontier.paths {
+		result = append(result, argumentPathTokenTransitions(path, ArgumentTermID(0), args, index, genericEndOfOptions, allow)...)
+	}
+	return result
+}
+
+func (frontier *argumentFrontier) transitions(args []string, index int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) []argumentStructuralPath {
+	var next []argumentStructuralPath
+	for _, transition := range frontier.tokenTransitions(args, index, genericEndOfOptions, allow) {
+		next = appendUniqueArgumentPath(next, transition.target)
+	}
+	return next
+}
+
+func (frontier *argumentFrontier) consume(args []string, index int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) bool {
+	next := frontier.transitions(args, index, genericEndOfOptions, allow)
+	if len(next) == 0 {
+		return false
+	}
+	frontier.paths = next
+	frontier.indices = append(frontier.indices, index)
+	return true
+}
+
+func consumeArgumentPathWhere(path argumentStructuralPath, deficient ArgumentTermID, args []string, argumentIndex int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) []argumentStructuralPath {
+	var result []argumentStructuralPath
+	for _, transition := range argumentPathTokenTransitions(path, deficient, args, argumentIndex, genericEndOfOptions, allow) {
+		result = appendUniqueArgumentPath(result, transition.target)
+	}
+	return result
+}
+
+func argumentPathTokenTransitions(path argumentStructuralPath, deficient ArgumentTermID, args []string, argumentIndex int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) []argumentPathTransition {
+	var result []argumentPathTransition
+	for _, candidate := range argumentPathVariants(path, deficient) {
+		transition, ok := argumentVariantTokenTransition(candidate, deficient, args, argumentIndex, genericEndOfOptions, allow)
+		if ok {
+			result = append(result, transition)
+		}
+	}
+	return result
+}
+
+func argumentVariantTokenTransition(candidate argumentStructuralPath, deficient ArgumentTermID, args []string, argumentIndex int, genericEndOfOptions grammarTokenIndex, allow argumentPathPredicate) (argumentPathTransition, bool) {
+	if candidate.term >= len(candidate.terms) {
+		return argumentPathTransition{}, false
+	}
+	term := candidate.terms[candidate.term]
+	if allow != nil && !allow(candidate, term) {
+		return argumentPathTransition{}, false
+	}
+	_, maximum, bounded := argumentTermCountBounds(term, deficient)
+	count := candidate.counts[candidate.term]
+	if bounded && count >= maximum {
+		return argumentPathTransition{}, false
+	}
+	if !argumentTermMayConsumeAt(candidate, argumentIndex, genericEndOfOptions) {
+		return argumentPathTransition{}, false
+	}
+	if term.kind == ArgumentTermLiteral && args[argumentIndex] != term.literal {
+		return argumentPathTransition{}, false
+	}
+	next := cloneArgumentPath(candidate)
+	next.counts[next.term]++
+	if term.kind == ArgumentTermLiteral {
+		next.term++
+	}
+	transition := argumentPathTransition{
+		source: candidate,
+		term:   term,
+		target: next,
+	}
+	return transition, true
+}
+
+func (frontier *argumentFrontier) variants() []argumentStructuralPath {
+	var result []argumentStructuralPath
+	for _, path := range frontier.paths {
+		for _, candidate := range argumentPathVariants(path, ArgumentTermID(0)) {
+			result = appendUniqueArgumentPath(result, candidate)
+		}
+	}
+	return result
+}
+
+func (frontier *argumentFrontier) retain(keep func(argumentStructuralPath) bool) {
+	paths := frontier.paths[:0]
+	for _, path := range frontier.paths {
+		if keep(path) {
+			paths = append(paths, path)
+		}
+	}
+	frontier.paths = paths
+}
+
+type argumentStructuralPath struct {
+	form   argumentFormGrammar
+	terms  []argumentTermGrammar
+	term   int
+	counts []int
 }
 
 func matchForm(form argumentFormGrammar, args []string, indices []int) ([]termAllocation, bool, bool) {
-	return matchFormWithTermDeficit(form, ArgumentTermID(0), args, indices)
+	return matchFormAtBoundary(form, ArgumentTermID(0), args, indices, grammarTokenIndex{})
 }
 
 func matchFormWithTermDeficit(form argumentFormGrammar, deficient ArgumentTermID, args []string, indices []int) ([]termAllocation, bool, bool) {
+	return matchFormAtBoundary(form, deficient, args, indices, grammarTokenIndex{})
+}
+
+func matchFormAtBoundary(form argumentFormGrammar, deficient ArgumentTermID, args []string, indices []int, genericEndOfOptions grammarTokenIndex) ([]termAllocation, bool, bool) {
+	paths := argumentFormPrefixPaths(form, deficient, args, indices, genericEndOfOptions)
+	complete := make([]argumentStructuralPath, 0, len(paths))
+	for _, path := range paths {
+		for _, candidate := range argumentPathCompletionVariants(path, deficient) {
+			if candidate.term == len(candidate.terms) {
+				complete = appendUniqueArgumentPath(complete, candidate)
+			}
+		}
+	}
+	if len(complete) == 0 {
+		return nil, false, false
+	}
+	selected, ambiguous := selectCompleteArgumentPath(complete)
+	return argumentPathAllocation(selected, indices), true, ambiguous
+}
+
+func argumentFormPrefixPaths(form argumentFormGrammar, deficient ArgumentTermID, args []string, indices []int, genericEndOfOptions grammarTokenIndex) []argumentStructuralPath {
+	if !form.enabled {
+		return nil
+	}
 	declared := form.Terms()
 	terms := make([]argumentTermGrammar, 0, len(declared))
 	for _, term := range declared {
@@ -435,131 +635,248 @@ func matchFormWithTermDeficit(form argumentFormGrammar, deficient ArgumentTermID
 			terms = append(terms, term)
 		}
 	}
-	memo := make(map[allocationKey]allocationState)
-	var visit func(int, int) allocationState
-	visit = func(termIndex, tokenIndex int) allocationState {
-		key := allocationKey{
-			term:  termIndex,
-			token: tokenIndex,
-		}
-		if cached, ok := memo[key]; ok {
-			return cached
-		}
-		if termIndex == len(terms) {
-			state := allocationState{
-				matched: tokenIndex == len(indices),
-			}
-			memo[key] = state
-			return state
-		}
-
-		term := terms[termIndex]
-		if term.kind == ArgumentTermLiteral && term.id == deficient {
-			next := visit(termIndex+1, tokenIndex)
-			if !next.matched {
-				memo[key] = allocationState{}
-				return allocationState{}
-			}
-			state := prependAllocation(term, nil, next)
-			memo[key] = state
-			return state
-		}
-		if term.kind == ArgumentTermLiteral {
-			if tokenIndex >= len(indices) || args[indices[tokenIndex]] != term.literal {
-				memo[key] = allocationState{}
-				return allocationState{}
-			}
-			next := visit(termIndex+1, tokenIndex+1)
-			if !next.matched {
-				memo[key] = allocationState{}
-				return allocationState{}
-			}
-			state := prependAllocation(term, indices[tokenIndex:tokenIndex+1], next)
-			memo[key] = state
-			return state
-		}
-
-		minimum := term.count.Minimum()
-		maximum, bounded := term.count.Maximum()
-		if term.id == deficient {
-			maximum = minimum - 1
-			minimum = 0
-			bounded = true
-		}
-		remaining := len(indices) - tokenIndex
-		if !bounded || maximum > remaining {
-			maximum = remaining
-		}
-		if minimum > maximum {
-			memo[key] = allocationState{}
-			return allocationState{}
-		}
-
-		var candidates []countedAllocation
-		for count := minimum; count <= maximum; count++ {
-			if (term.kind == ArgumentTermRemainder || term.kind == ArgumentTermPassThrough) &&
-				count != remaining {
-				continue
-			}
-			next := visit(termIndex+1, tokenIndex+count)
-			if next.matched {
-				candidates = append(candidates, countedAllocation{
-					count: count,
-					state: next,
-				})
+	paths := []argumentStructuralPath{{
+		form:   form,
+		terms:  terms,
+		counts: make([]int, len(terms)),
+	}}
+	for _, index := range indices {
+		var next []argumentStructuralPath
+		for _, path := range paths {
+			for _, candidate := range consumeArgumentPath(path, deficient, args, index, genericEndOfOptions) {
+				next = appendUniqueArgumentPath(next, candidate)
 			}
 		}
-		if len(candidates) == 0 {
-			memo[key] = allocationState{}
-			return allocationState{}
+		paths = next
+		if len(paths) == 0 {
+			break
 		}
-
-		selected := candidates[0]
-		switch term.allocation {
-		case semanticArgumentAllocationGreedy:
-			for _, candidate := range candidates[1:] {
-				if candidate.count > selected.count {
-					selected = candidate
-				}
-			}
-		case semanticArgumentAllocationMinimal:
-			for _, candidate := range candidates[1:] {
-				if candidate.count < selected.count {
-					selected = candidate
-				}
-			}
-		default:
-			if len(candidates) > 1 {
-				state := prependAllocation(term, indices[tokenIndex:tokenIndex+selected.count], selected.state)
-				state.ambiguous = true
-				memo[key] = state
-				return state
-			}
-		}
-
-		state := prependAllocation(term, indices[tokenIndex:tokenIndex+selected.count], selected.state)
-		memo[key] = state
-		return state
 	}
-
-	state := visit(0, 0)
-	return state.allocation, state.matched, state.ambiguous
+	return paths
 }
 
-func prependAllocation(term argumentTermGrammar, indices []int, tail allocationState) allocationState {
-	allocation := make([]termAllocation, 1, 1+len(tail.allocation))
-	allocation[0] = termAllocation{
-		Term:    term.id,
-		Indices: append([]int(nil), indices...),
+func argumentPathCompletionVariants(path argumentStructuralPath, deficient ArgumentTermID) []argumentStructuralPath {
+	result := argumentPathVariants(path, deficient)
+	for _, candidate := range append([]argumentStructuralPath(nil), result...) {
+		if candidate.term >= len(candidate.terms) {
+			continue
+		}
+		term := candidate.terms[candidate.term]
+		if term.kind != ArgumentTermRemainder && term.kind != ArgumentTermPassThrough {
+			continue
+		}
+		minimum, _, _ := argumentTermCountBounds(term, deficient)
+		if candidate.counts[candidate.term] < minimum {
+			continue
+		}
+		next := cloneArgumentPath(candidate)
+		next.term++
+		result = appendUniqueArgumentPath(result, next)
 	}
-	allocation = append(allocation, tail.allocation...)
-	state := allocationState{
-		matched:    true,
-		ambiguous:  tail.ambiguous,
-		allocation: allocation,
-	}
+	return result
+}
 
-	return state
+func argumentPathVariants(path argumentStructuralPath, deficient ArgumentTermID) []argumentStructuralPath {
+	result := []argumentStructuralPath{path}
+	current := path
+	for current.term < len(current.terms) {
+		term := current.terms[current.term]
+		minimum, _, _ := argumentTermCountBounds(term, deficient)
+		if term.kind == ArgumentTermRemainder || term.kind == ArgumentTermPassThrough || current.counts[current.term] < minimum {
+			break
+		}
+		current = cloneArgumentPath(current)
+		current.term++
+		result = appendUniqueArgumentPath(result, current)
+	}
+	return result
+}
+
+func consumeArgumentPath(path argumentStructuralPath, deficient ArgumentTermID, args []string, argumentIndex int, genericEndOfOptions grammarTokenIndex) []argumentStructuralPath {
+	return consumeArgumentPathWhere(path, deficient, args, argumentIndex, genericEndOfOptions, nil)
+}
+
+func argumentTermCountBounds(term argumentTermGrammar, deficient ArgumentTermID) (int, int, bool) {
+	if term.kind == ArgumentTermLiteral && term.id == deficient {
+		return 0, 0, true
+	}
+	minimum := term.count.Minimum()
+	maximum, bounded := term.count.Maximum()
+	if term.id == deficient {
+		maximum = minimum - 1
+		minimum = 0
+		bounded = true
+	}
+	return minimum, maximum, bounded
+}
+
+func argumentTermMayConsumeAt(path argumentStructuralPath, argumentIndex int, genericEndOfOptions grammarTokenIndex) bool {
+	endOfOptions, present := genericEndOfOptions.value()
+	if !present {
+		return true
+	}
+	var passThrough int
+	var hasPassThrough bool
+	for index, term := range path.terms {
+		if term.kind == ArgumentTermPassThrough {
+			passThrough = index
+			hasPassThrough = true
+			break
+		}
+	}
+	if !hasPassThrough {
+		return true
+	}
+	if argumentIndex < endOfOptions {
+		return path.term < passThrough
+	}
+	if argumentIndex > endOfOptions {
+		return path.term == passThrough
+	}
+	return false
+}
+
+func cloneArgumentPath(path argumentStructuralPath) argumentStructuralPath {
+	cloned := path
+	cloned.counts = append([]int(nil), path.counts...)
+	return cloned
+}
+
+func sameArgumentPath(left, right argumentStructuralPath) bool {
+	if left.form.id != right.form.id || left.term != right.term || len(left.counts) != len(right.counts) {
+		return false
+	}
+	for index := range left.counts {
+		if left.counts[index] != right.counts[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func appendUniqueArgumentPath(paths []argumentStructuralPath, candidate argumentStructuralPath) []argumentStructuralPath {
+	for _, path := range paths {
+		if sameArgumentPath(path, candidate) {
+			return paths
+		}
+	}
+	return append(paths, candidate)
+}
+
+// preferArgumentPaths applies declaration allocation preference only among
+// structural histories of one argument form. Distinct forms are never ranked
+// by Greedy or Minimal.
+func preferArgumentPaths(paths []argumentStructuralPath) []argumentStructuralPath {
+	remaining := append([]argumentStructuralPath(nil), paths...)
+	if len(remaining) <= 1 {
+		return remaining
+	}
+	form := remaining[0].form.id
+	for _, path := range remaining[1:] {
+		if path.form.id != form {
+			return remaining
+		}
+	}
+	for termIndex, term := range remaining[0].terms {
+		minimum := remaining[0].counts[termIndex]
+		maximum := minimum
+		for _, path := range remaining[1:] {
+			count := path.counts[termIndex]
+			if count < minimum {
+				minimum = count
+			}
+			if count > maximum {
+				maximum = count
+			}
+		}
+		if minimum == maximum {
+			continue
+		}
+		var selected int
+		switch term.allocation {
+		case semanticArgumentAllocationGreedy:
+			selected = maximum
+		case semanticArgumentAllocationMinimal:
+			selected = minimum
+		default:
+			return remaining
+		}
+		filtered := remaining[:0]
+		for _, path := range remaining {
+			if path.counts[termIndex] == selected {
+				filtered = append(filtered, path)
+			}
+		}
+		remaining = filtered
+		if len(remaining) <= 1 {
+			return remaining
+		}
+	}
+	return remaining
+}
+
+func selectCompleteArgumentPath(paths []argumentStructuralPath) (argumentStructuralPath, bool) {
+	remaining := preferArgumentPaths(paths)
+	return remaining[0], len(remaining) > 1
+}
+
+// argumentPathMayCompleteWithSuffix is an optimistic structural feasibility
+// test for fixed complete input. Suffix tokens may be skipped because another
+// lexical owner could legitimately consume them. A false result therefore
+// proves that the path cannot complete; a true result does not claim that it
+// will complete under lexical orchestration.
+func argumentPathMayCompleteWithSuffix(path argumentStructuralPath, args []string, start int, genericEndOfOptions grammarTokenIndex) bool {
+	paths := []argumentStructuralPath{path}
+	for index := start; index < len(args); index++ {
+		if argumentPathsContainComplete(paths) {
+			return true
+		}
+		next := append([]argumentStructuralPath(nil), paths...)
+		for _, current := range paths {
+			for _, transition := range argumentPathTokenTransitions(current, ArgumentTermID(0), args, index, genericEndOfOptions, nil) {
+				next = appendUniqueArgumentPath(next, transition.target)
+			}
+		}
+		paths = next
+	}
+	return argumentPathsContainComplete(paths)
+}
+
+func argumentPathsContainComplete(paths []argumentStructuralPath) bool {
+	for _, path := range paths {
+		for _, candidate := range argumentPathCompletionVariants(path, ArgumentTermID(0)) {
+			if candidate.term == len(candidate.terms) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func argumentPathAllocation(path argumentStructuralPath, indices []int) []termAllocation {
+	allocation := make([]termAllocation, 0, len(path.terms))
+	var offset int
+	for index, term := range path.terms {
+		count := path.counts[index]
+		allocation = append(allocation, termAllocation{
+			Term:    term.id,
+			Indices: append([]int(nil), indices[offset:offset+count]...),
+		})
+		offset += count
+	}
+	return allocation
+}
+
+func argumentPathTransferred(path argumentStructuralPath) bool {
+	for index, term := range path.terms {
+		if path.counts[index] == 0 {
+			continue
+		}
+		if term.endOfOptions || term.kind == ArgumentTermRemainder {
+			return true
+		}
+	}
+	return false
 }
 
 func claimArgumentAllocation(result *grammarResult, model grammarView, allocation argumentAllocation) {

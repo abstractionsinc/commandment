@@ -401,7 +401,10 @@ func stageConditionLeaf[C, T any](owner *declarationSession, kind conditionKind,
 	state := &conditionState{
 		kind: kind,
 	}
-	if owner == nil || destination == nil {
+	if owner == nil {
+		panicBuilderMisuse()
+	}
+	if destination == nil {
 		condition := Condition{
 			state: state,
 		}
@@ -436,11 +439,12 @@ func stageConditionGroup(owner *declarationSession, kind conditionKind, first Co
 	state := &conditionState{
 		kind: kind,
 	}
-	if owner != nil {
-		owner.useCondition(func(draft *declarationDraft) {
-			state.owner = draft.identity
-		})
+	if owner == nil {
+		panicBuilderMisuse()
 	}
+	owner.useCondition(func(draft *declarationDraft) {
+		state.owner = draft.identity
+	})
 	state.valid = state.owner != nil
 	conditions := make([]Condition, 0, len(rest)+1)
 	conditions = append(conditions, first)

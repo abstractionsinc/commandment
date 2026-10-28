@@ -54,7 +54,7 @@ type CommandBuilder[C any] struct {
 
 // AvailableWhen makes the command structurally available only when condition holds.
 func (command *CommandBuilder[C]) AvailableWhen(condition Condition) *CommandBuilder[C] {
-	if command == nil {
+	if command == nil || command.session == nil {
 		panicBuilderMisuse()
 	}
 	stageAvailabilityCondition(command.session, command.profile, authoringCommandConditionTarget{
@@ -65,7 +65,7 @@ func (command *CommandBuilder[C]) AvailableWhen(condition Condition) *CommandBui
 
 // VisibleWhen makes the command visible only when condition holds.
 func (command *CommandBuilder[C]) VisibleWhen(condition Condition) *CommandBuilder[C] {
-	if command == nil {
+	if command == nil || command.session == nil {
 		panicBuilderMisuse()
 	}
 	stageVisibilityCondition(command.session, command.profile, authoringCommandConditionTarget{
@@ -332,7 +332,7 @@ func (declaration CommandDeclaration[C]) DefaultWhen(condition Condition) Comman
 
 func stageCommandDefault[C any](declaration CommandDeclaration[C], value commandDefaultDraft) CommandDeclaration[C] {
 	if !declaration.command.valid() {
-		return declaration
+		panicBuilderMisuse()
 	}
 	declaration.session.use(func(draft *declarationDraft, _ commandRef) {
 		command, ok := draft.commands.resolve(draft, declaration.command)
@@ -348,7 +348,7 @@ func stageCommandDefault[C any](declaration CommandDeclaration[C], value command
 // AvailableWhen makes the command declaration structurally available only when condition holds.
 func (declaration CommandDeclaration[C]) AvailableWhen(condition Condition) CommandDeclaration[C] {
 	if !declaration.command.valid() {
-		return declaration
+		panicBuilderMisuse()
 	}
 	stageAvailabilityCondition(declaration.session, grammarProfileCaseRef{}, authoringCommandConditionTarget{
 		reference: declaration.command,
@@ -359,7 +359,7 @@ func (declaration CommandDeclaration[C]) AvailableWhen(condition Condition) Comm
 // VisibleWhen makes the command declaration visible only when condition holds.
 func (declaration CommandDeclaration[C]) VisibleWhen(condition Condition) CommandDeclaration[C] {
 	if !declaration.command.valid() {
-		return declaration
+		panicBuilderMisuse()
 	}
 	stageVisibilityCondition(declaration.session, grammarProfileCaseRef{}, authoringCommandConditionTarget{
 		reference: declaration.command,

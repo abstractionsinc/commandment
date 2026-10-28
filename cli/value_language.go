@@ -128,25 +128,33 @@ func (operation *invocation) flagConversionRange(analysis *analysisState, occurr
 	if operation == nil || analysis == nil {
 		return nil, false
 	}
-	if occurrence.Attached == "" {
+	attached, hasAttached := occurrence.attachedValue()
+	if !hasAttached {
 		return operation.argumentConversionRange(analysis, occurrence.ValueIndices)
 	}
 	index := occurrence.TokenIndex
-	if index < 0 || index >= len(analysis.args) || !strings.HasSuffix(analysis.args[index], occurrence.Attached) {
+	if index < 0 || index >= len(analysis.args) || !strings.HasSuffix(analysis.args[index], attached) {
 		return nil, false
 	}
 	origin, ok := analysis.argumentOrigin(index)
 	if !ok {
 		return nil, false
 	}
+	separate, ok := operation.argumentConversionRange(analysis, occurrence.ValueIndices)
+	if !ok {
+		return nil, false
+	}
 	end := len(analysis.args[index])
-	coordinate := conversionRangeCoordinate{
+	attachedCoordinate := conversionRangeCoordinate{
 		origin:        origin.ID(),
 		physicalIndex: index,
-		start:         end - len(occurrence.Attached),
+		start:         end - len(attached),
 		end:           end,
 	}
-	return []conversionRangeCoordinate{coordinate}, true
+	coordinates := make([]conversionRangeCoordinate, 0, 1+len(separate))
+	coordinates = append(coordinates, attachedCoordinate)
+	coordinates = append(coordinates, separate...)
+	return coordinates, true
 }
 
 func (operation *invocation) evaluateValueLanguage(analysis *analysisState, destination ValueID, language valueLanguage, text string, index int) conversionOutcome {

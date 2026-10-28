@@ -220,7 +220,7 @@ func (destination Destination[C, T]) Sensitive() Destination[C, T] {
 
 func setDestinationSensitive(handle *destinationHandle, sensitive bool) {
 	if handle == nil || handle.session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	handle.session.use(func(draft *declarationDraft, _ commandRef) {
@@ -290,7 +290,7 @@ func stageDestinationRecordOnDraft(session *declarationSession, draft *declarati
 
 func stageDestination(session *declarationSession, profile grammarProfileCaseRef, destinationValue destinationDraft) *destinationHandle {
 	if session == nil {
-		return nil
+		panicBuilderMisuse()
 	}
 
 	var handle *destinationHandle

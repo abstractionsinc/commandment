@@ -748,7 +748,10 @@ func contributedByRuleCondition[D, T any](state *declarationSession, destination
 	result := &ruleConditionState{
 		kind: ruleConditionContributedBy,
 	}
-	if state != nil && destination != nil {
+	if state == nil {
+		panicBuilderMisuse()
+	}
+	if destination != nil {
 		rawDestination := destination.destinationHandle()
 		state.use(func(draft *declarationDraft, _ commandRef) {
 			result.owner = draft.identity
@@ -767,11 +770,12 @@ func combineRuleConditions(state *declarationSession, kind ruleConditionKind, fi
 	result := &ruleConditionState{
 		kind: kind,
 	}
-	if state != nil {
-		state.use(func(draft *declarationDraft, _ commandRef) {
-			result.owner = draft.identity
-		})
+	if state == nil {
+		panicBuilderMisuse()
 	}
+	state.use(func(draft *declarationDraft, _ commandRef) {
+		result.owner = draft.identity
+	})
 	conditions := append([]RuleCondition{first}, rest...)
 	if kind == ruleConditionNot && len(conditions) != 1 {
 		result.valid = false
@@ -814,7 +818,7 @@ func validValueProducerKinds(producerKinds []ValueProducerKind) bool {
 
 func activatedUnlessRuleScope[C any](scope ruleScope[C], condition RuleCondition) ruleScope[C] {
 	if scope.session == nil {
-		return scope
+		panicBuilderMisuse()
 	}
 	condition = combineRuleConditions(scope.session, ruleConditionNot, condition)
 	return activatedRuleScope(scope, condition)
@@ -822,7 +826,7 @@ func activatedUnlessRuleScope[C any](scope ruleScope[C], condition RuleCondition
 
 func activatedRuleScope[C any](scope ruleScope[C], condition RuleCondition) ruleScope[C] {
 	if scope.session == nil {
-		return scope
+		panicBuilderMisuse()
 	}
 	conditionState := ruleConditionStateOf(condition)
 	if conditionState == nil || !conditionState.valid {
@@ -854,7 +858,7 @@ func stageInvalidRule(session *declarationSession, profile grammarProfileCaseRef
 
 func stageRule(session *declarationSession, profile grammarProfileCaseRef, rule ruleDraft) ruleDraftRef {
 	if session == nil {
-		return ruleDraftRef{}
+		panicBuilderMisuse()
 	}
 
 	var ref ruleDraftRef
@@ -895,7 +899,7 @@ func stageBuiltinRule(session *declarationSession, profile grammarProfileCaseRef
 
 func stageBuiltinRuleWithPredicate(session *declarationSession, profile grammarProfileCaseRef, activation RuleCondition, kind RuleKind, destinations []*destinationHandle, operands []any, count CountRange, pattern string, predicate authoringBuiltinRulePredicate) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
@@ -1051,7 +1055,7 @@ func eraseRuleValidate[C any](validate RuleValidator[C]) authoringRuleCallback {
 
 func stageRuleSubjectDirective(session *declarationSession, rule ruleDraftRef, destination *destinationHandle) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
@@ -1083,7 +1087,7 @@ func stageRuleSubjectDirective(session *declarationSession, rule ruleDraftRef, d
 
 func stageRuleDirective(session *declarationSession, rule ruleDraftRef, kind ruleDirectiveKind, dependency Dependency) {
 	if session == nil {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

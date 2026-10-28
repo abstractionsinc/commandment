@@ -133,24 +133,26 @@ func analyzeDependenciesAt(ctx context.Context, operation *invocation, state *an
 	}
 	for _, requirement := range requirements {
 		resolution, ok := analysis.Destinations[requirement.Destination()]
-		if !ok {
-			result.Ready = false
-			result.BlockedBy = appendUniqueDestinationID(result.BlockedBy, requirement.Destination())
-			continue
-		}
-		switch resolution.State {
-		case destinationStateResolved:
-		case destinationStateAbsent, destinationStateInactive:
-			if !requirement.Optional() {
-				result.Ready = false
-				result.BlockedBy = appendUniqueDestinationID(result.BlockedBy, requirement.Destination())
-			}
-		default:
+		if !dependencyRequirementReady(requirement, resolution, ok) {
 			result.Ready = false
 			result.BlockedBy = appendUniqueDestinationID(result.BlockedBy, requirement.Destination())
 		}
 	}
 	return result
+}
+
+func dependencyRequirementReady(requirement dependencyRequirement, resolution destinationResolution, present bool) bool {
+	if !present {
+		return false
+	}
+	switch resolution.State {
+	case destinationStateResolved:
+		return true
+	case destinationStateAbsent, destinationStateInactive:
+		return requirement.Optional()
+	default:
+		return false
+	}
 }
 
 func (operation *invocation) settleDependencies(ctx context.Context, grammar grammarResult, requirements []dependencyRequirement) (valueAnalysis, error) {
@@ -385,17 +387,7 @@ func blockedDependencyIDs(requirements []dependencyRequirement, values valueAnal
 	for _, requirement := range requirements {
 		id := requirement.Destination()
 		resolution, ok := values.Destinations[id]
-		if !ok {
-			blocked = appendUniqueDestinationID(blocked, id)
-			continue
-		}
-		switch resolution.State {
-		case destinationStateResolved:
-		case destinationStateAbsent, destinationStateInactive:
-			if !requirement.Optional() {
-				blocked = appendUniqueDestinationID(blocked, id)
-			}
-		default:
+		if !dependencyRequirementReady(requirement, resolution, ok) {
 			blocked = appendUniqueDestinationID(blocked, id)
 		}
 	}
@@ -914,12 +906,10 @@ func dependenciesFromValueAnalysis(scope identityScope, model *effectiveModel, r
 	for _, requirement := range requirements {
 		id := requirement.Destination()
 		resolution, ok := values.Destinations[id]
-		if !ok {
+		if !dependencyRequirementReady(requirement, resolution, ok) {
 			ready = false
-			continue
 		}
-		switch resolution.State {
-		case destinationStateResolved:
+		if ok && resolution.State == destinationStateResolved {
 			record, exists := model.Destination(id)
 			if !exists {
 				panic("cli: resolved dependency destination is absent from effective model")
@@ -933,12 +923,6 @@ func dependenciesFromValueAnalysis(scope identityScope, model *effectiveModel, r
 				panic("cli: resolved dependency value failed canonical snapshot")
 			}
 			byDestination[id] = detached
-		case destinationStateAbsent, destinationStateInactive:
-			if !requirement.Optional() {
-				ready = false
-			}
-		default:
-			ready = false
 		}
 	}
 	view := Dependencies{

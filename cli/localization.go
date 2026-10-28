@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"strings"
@@ -273,6 +274,43 @@ func selectEffectiveLocale(host, selector, source string) (string, error) {
 }
 
 var errInvalidResolvedLocaleSelector = errors.New("semantic: invalid resolved locale selector")
+
+func settleInvocationLocaleSelector(ctx context.Context, operation *invocation, grammar grammarResult) (Locale, error) {
+	if operation == nil || operation.analysis == nil {
+		panic("cli: locale selection requires an invocation analysis")
+	}
+	if operation.input.locale != "" || len(grammar.Issues) != 0 || len(grammar.IncompleteNamespaces) != 0 {
+		return "", nil
+	}
+
+	model := operation.analysis.effectiveModel
+	requirements := make([]dependencyRequirement, 0, 1)
+	for _, command := range grammar.Selection.Path {
+		for _, flag := range model.FlagsForCommand(command) {
+			if !flag.localeSelector || !structuralProfileActive(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
+				continue
+			}
+			requirements = append(requirements, acceptDependencyRequirement(flag.destination, true))
+		}
+	}
+	if len(requirements) == 0 {
+		return "", nil
+	}
+	values, err := operation.settleDependencies(ctx, grammar, requirements)
+	if err != nil {
+		return "", err
+	}
+	selector, err := resolvedLocaleSelector(model, grammar, values)
+	if err != nil {
+		return "", operationDiagnosticFailure(
+			operation,
+			DiagnosticInvalidValue,
+			"invalid locale selector",
+			err,
+		)
+	}
+	return selector, nil
+}
 
 func resolvedLocaleSelector(model *effectiveModel, grammar grammarResult, values valueAnalysis) (Locale, error) {
 	var selector Locale

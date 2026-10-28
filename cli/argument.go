@@ -250,7 +250,7 @@ const (
 
 func declareArgumentForm[C any](arguments *Arguments[C], declare func(*ArgumentFormBuilder[C])) ArgumentFormDeclaration[C] {
 	if arguments == nil || arguments.session == nil || arguments.authoring == nil {
-		return ArgumentFormDeclaration[C]{}
+		panicBuilderMisuse()
 	}
 
 	validMode := arguments.authoring.mode != argumentAuthoringModeImplicit
@@ -299,7 +299,7 @@ func declareArgumentForm[C any](arguments *Arguments[C], declare func(*ArgumentF
 
 func implicitArgumentForm[C any](arguments *Arguments[C]) *ArgumentFormBuilder[C] {
 	if arguments == nil || arguments.session == nil || arguments.authoring == nil {
-		return nil
+		panicBuilderMisuse()
 	}
 
 	if !arguments.authoring.implicitForm.valid() {
@@ -529,7 +529,7 @@ func formRecord[C any](form *ArgumentFormBuilder[C]) argumentFormDraftRef {
 // forms are excluded before downstream selection and execution.
 func (form ArgumentFormDeclaration[C]) AvailableWhen(condition Condition) ArgumentFormDeclaration[C] {
 	if !form.form.valid() {
-		return form
+		panicBuilderMisuse()
 	}
 	stageAvailabilityCondition(form.state, grammarProfileCaseRef{}, authoringArgumentFormConditionTarget{
 		reference: form.form,
@@ -541,7 +541,7 @@ func (form ArgumentFormDeclaration[C]) AvailableWhen(condition Condition) Argume
 // whether an otherwise available form may be selected.
 func (form ArgumentFormDeclaration[C]) VisibleWhen(condition Condition) ArgumentFormDeclaration[C] {
 	if !form.form.valid() {
-		return form
+		panicBuilderMisuse()
 	}
 	stageVisibilityCondition(form.state, grammarProfileCaseRef{}, authoringArgumentFormConditionTarget{
 		reference: form.form,
@@ -552,7 +552,7 @@ func (form ArgumentFormDeclaration[C]) VisibleWhen(condition Condition) Argument
 // Selects declares the destination value selected when this argument form is the effective form.
 func (form ArgumentFormDeclaration[C]) Selects[T any](destination destinationLike[C, T], value T) ArgumentFormDeclaration[C] {
 	if !form.form.valid() || form.state == nil {
-		return form
+		panicBuilderMisuse()
 	}
 	stageArgumentFormSelection(form.state, form.form, destinationHandleOf(destination), value)
 	return form
@@ -560,7 +560,7 @@ func (form ArgumentFormDeclaration[C]) Selects[T any](destination destinationLik
 
 func mutateArgumentTerm(session *declarationSession, ref argumentTermDraftRef, mutate func(*argumentTermDraft)) {
 	if session == nil || !ref.issued() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, _ commandRef) {
@@ -770,7 +770,7 @@ const (
 
 func stageArgumentFormLifecycle(session *declarationSession, target argumentFormDraftRef, lifecycle ReleaseLifecycle) {
 	if session == nil || !target.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
@@ -794,7 +794,7 @@ func stageArgumentFormLifecycle(session *declarationSession, target argumentForm
 
 func stageArgumentTermLifecycle(session *declarationSession, target argumentTermDraftRef, lifecycle ReleaseLifecycle) {
 	if session == nil || !target.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
@@ -848,7 +848,7 @@ func stageArgumentTermOnDraft(draft *declarationDraft, command commandRef, profi
 
 func stageAttachedArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft, destination *destinationHandle) (argumentTermDraftRef, *destinationHandle) {
 	if session == nil || !form.valid() {
-		return argumentTermDraftRef{}, destination
+		panicBuilderMisuse()
 	}
 
 	var ref argumentTermDraftRef
@@ -873,7 +873,7 @@ func stageAttachedArgumentTerm(session *declarationSession, profile grammarProfi
 
 func stageEmbeddedArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft, destination destinationDraft) (argumentTermDraftRef, *destinationHandle) {
 	if session == nil || !form.valid() {
-		return argumentTermDraftRef{}, nil
+		panicBuilderMisuse()
 	}
 
 	var ref argumentTermDraftRef
@@ -898,7 +898,7 @@ func stageEmbeddedArgumentTerm(session *declarationSession, profile grammarProfi
 
 func stageLiteralArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft) argumentTermDraftRef {
 	if session == nil || !form.valid() {
-		return argumentTermDraftRef{}
+		panicBuilderMisuse()
 	}
 
 	var ref argumentTermDraftRef
@@ -910,7 +910,10 @@ func stageLiteralArgumentTerm(session *declarationSession, profile grammarProfil
 }
 
 func stageArgumentFormSelection(session *declarationSession, form argumentFormDraftRef, destination *destinationHandle, value any) {
-	if session == nil || !form.valid() || destination == nil {
+	if session == nil || !form.valid() {
+		panicBuilderMisuse()
+	}
+	if destination == nil {
 		return
 	}
 

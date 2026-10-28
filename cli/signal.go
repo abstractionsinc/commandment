@@ -27,7 +27,10 @@ type SignalEndpointDeclaration[C any] struct {
 
 // Endpoint declares one structured SignalEvent endpoint bound to storage.
 func (signals *Signals[C]) Endpoint[Events ~<-chan SignalEvent](storage *Events) SignalEndpointDeclaration[C] {
-	if signals == nil || signals.session == nil || signals.Config == nil || storage == nil {
+	if signals == nil || signals.session == nil {
+		panicBuilderMisuse()
+	}
+	if signals.Config == nil || storage == nil {
 		return SignalEndpointDeclaration[C]{}
 	}
 	binding, ok := bindConfigurationStorage(signals.Config, storage)

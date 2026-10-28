@@ -1080,7 +1080,7 @@ func (err *responseArgumentExpansionError) Unwrap() error {
 
 func responseExpansionFailureArgument(err error) (int, bool) {
 	expansionErr, ok := errors.AsType[*responseArgumentExpansionError](err)
-	if !ok || expansionErr.argument < 0 {
+	if !ok {
 		return 0, false
 	}
 	return expansionErr.argument, true
@@ -1098,32 +1098,19 @@ func responseExpansionFailurePrefix(err error) (grammarPrefixResult, bool) {
 // operation-local grammar frontier that recognizes ordinary committed input.
 // It mutates only the supplied analysis snapshot; an authoritative include is
 // first applied to a full child snapshot and then published atomically.
-func settleResponseRange(ctx context.Context, operation *invocation, analysis *analysisState, start, stopBefore, skipArgument int) (int, error) {
+func settleResponseRange(ctx context.Context, operation *invocation, analysis *analysisState, start, stopBefore int, skipArgument grammarTokenIndex) (int, error) {
 	cursor := stopBefore
 	if operation == nil || analysis == nil || analysis.responses == nil {
 		panic("cli: response settlement requires active analysis")
 	}
-	if start < 0 || start > len(analysis.args) || (cursor >= 0 && start > cursor) {
+	if start < 0 || start > len(analysis.args) || start > cursor {
 		panic("cli: response settlement range is invalid")
 	}
 
-	grammarCursor := prepareOperationGrammarPrefixCursorAt(
-		ctx,
-		operation,
-		analysis,
-		start,
-		skipArgument,
-		operation.namespaceForAt(ctx, analysis),
-		operation.conditionForAt(ctx, analysis),
-		operation.defaultCommandForAt(ctx, analysis),
-	)
+	grammarCursor := prepareOperationGrammarPrefixCursorAt(ctx, operation, analysis, start, skipArgument)
 
 	for index := start; ; {
-		limit := len(analysis.args)
-		if cursor >= 0 {
-			limit = cursor
-		}
-		if index >= limit {
+		if index >= cursor {
 			return cursor, nil
 		}
 		if !grammarCursor.Ready() {
@@ -1136,7 +1123,7 @@ func settleResponseRange(ctx context.Context, operation *invocation, analysis *a
 		}
 		argument := analysis.args[index]
 		if !ok || !dialect.ResponseFiles() {
-			grammarCursor.Append(ctx, argument)
+			grammarCursor.Append(argument)
 			index++
 			continue
 		}
@@ -1152,7 +1139,7 @@ func settleResponseRange(ctx context.Context, operation *invocation, analysis *a
 					return cursor, failure
 				}
 			}
-			grammarCursor.Append(ctx, literal)
+			grammarCursor.Append(literal)
 			index++
 			continue
 		}
@@ -1181,25 +1168,14 @@ func settleResponseRange(ctx context.Context, operation *invocation, analysis *a
 				return cursor, failure
 			}
 			grammarCursor.RefreshCommittedOrigins()
-			if cursor >= 0 {
-				cursor += produced - 1
-			}
+			cursor += produced - 1
 			index += produced
 			continue
 		}
 
-		prefix := grammarCursor.Prefix(ctx)
+		prefix := grammarCursor.Prefix()
 		child := analysis.forkResponse(operation)
-		childCursor := prepareOperationGrammarPrefixCursorAt(
-			ctx,
-			operation,
-			child,
-			index,
-			skipArgument,
-			operation.namespaceForAt(ctx, child),
-			operation.conditionForAt(ctx, child),
-			operation.defaultCommandForAt(ctx, child),
-		)
+		childCursor := prepareOperationGrammarPrefixCursorAt(ctx, operation, child, index, skipArgument)
 		expansion, err := stageResponseExpansion(ctx, operation, child, childCursor, path)
 		if err != nil {
 			failure := &responseArgumentExpansionError{
@@ -1227,37 +1203,26 @@ func settleResponseRange(ctx context.Context, operation *invocation, analysis *a
 		operation.publishResponse(prepareResponseCommit(analysis, child))
 
 		analysis = child
-		if cursor >= 0 {
-			cursor += produced - 1
-		}
+		cursor += produced - 1
 		index += produced
-		grammarCursor = prepareOperationGrammarPrefixCursorAt(
-			ctx,
-			operation,
-			child,
-			index,
-			skipArgument,
-			operation.namespaceForAt(ctx, child),
-			operation.conditionForAt(ctx, child),
-			operation.defaultCommandForAt(ctx, child),
-		)
+		grammarCursor = prepareOperationGrammarPrefixCursorAt(ctx, operation, child, index, skipArgument)
 	}
 }
 
-func grammarResponseStreamRecognition(ctx context.Context, grammarCursor *grammarPrefixCursor) responseStreamRecognition {
+func grammarResponseStreamRecognition(grammarCursor *grammarPrefixCursor) responseStreamRecognition {
 	return func(lexeme responseLexeme) (string, string, bool, error) {
 		if !grammarCursor.Ready() {
-			grammarCursor.Append(ctx, lexeme.Text)
+			grammarCursor.Append(lexeme.Text)
 			return "", lexeme.Text, false, nil
 		}
 		selectedDialect, dialectOK := grammarCursor.Dialect()
 		if !dialectOK || !selectedDialect.ResponseFiles() {
-			grammarCursor.Append(ctx, lexeme.Text)
+			grammarCursor.Append(lexeme.Text)
 			return "", lexeme.Text, false, nil
 		}
 		childPath, childLiteral, childInclude := recognizeResponseToken(lexeme.Text, lexeme.EscapedLeadingAt())
 		if !childInclude {
-			grammarCursor.Append(ctx, childLiteral)
+			grammarCursor.Append(childLiteral)
 		}
 		return childPath, childLiteral, childInclude, nil
 	}
@@ -1268,7 +1233,7 @@ func stageResponseExpansion(ctx context.Context, operation *invocation, analysis
 		Path: path,
 		Base: operation.input.workingDirectory,
 	}
-	recognition := grammarResponseStreamRecognition(ctx, grammarCursor)
+	recognition := grammarResponseStreamRecognition(grammarCursor)
 	return analysis.responses.StageWithStreamRecognition(
 		ctx,
 		responseFileLoad(operation.input.responseFiles),

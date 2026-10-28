@@ -99,8 +99,8 @@ func executeShellCompletionExport(snapshot *runState, model *effectiveModel, gra
 		if occurrence.Flag != catalog.VersionFlag() {
 			continue
 		}
-		if occurrence.Attached != "" {
-			version = occurrence.Attached
+		if attached, ok := occurrence.attachedValue(); ok {
+			version = attached
 			break
 		}
 		for _, index := range occurrence.ValueIndices {

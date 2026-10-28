@@ -99,24 +99,12 @@ func (operation *invocation) analysisConfigurationForDependenciesAt(analysis *an
 	return configuration, true
 }
 
-func (operation *invocation) valueLanguage(ctx context.Context) grammarValueLanguageDemandFunc {
-	return operation.dynamicDomainValueLanguage(ctx)
-}
-
 func (operation *invocation) providerNamespaces() map[CommandID]providerNamespaceOutcome {
 	return operation.analysis.providers.outcomes()
 }
 
 func (operation *invocation) dynamicDomainResults() map[int]dynamicDomainOutcome {
 	return operation.analysis.domains.outcomes()
-}
-
-func (operation *invocation) namespace(ctx context.Context, demand grammarNamespaceDemand) grammarNamespaceMaterialization {
-	return operation.materializeGrammarNamespace(ctx, demand)
-}
-
-func (operation *invocation) condition(ctx context.Context, demand grammarConditionDemand) conditionOutcome {
-	return operation.evaluateGrammarCondition(ctx, demand)
 }
 
 func (operation *invocation) supplyDefaults(ctx context.Context, selection commandSelection) bool {
@@ -171,13 +159,16 @@ func (operation *invocation) materializeGrammarNamespaceAt(ctx context.Context, 
 	return materialization
 }
 
-func (operation *invocation) evaluateGrammarCondition(ctx context.Context, demand grammarConditionDemand) conditionOutcome {
+func (operation *invocation) evaluateGrammarCondition(ctx context.Context, demand grammarConditionDemand) grammarConditionMaterialization {
 	return operation.evaluateGrammarConditionAt(ctx, operation.analysis, demand)
 }
 
-func (operation *invocation) evaluateGrammarConditionAt(ctx context.Context, analysis *analysisState, demand grammarConditionDemand) conditionOutcome {
+func (operation *invocation) evaluateGrammarConditionAt(ctx context.Context, analysis *analysisState, demand grammarConditionDemand) grammarConditionMaterialization {
 	if !operation.supplyFactsAt(ctx, analysis, demand.Grammar.Selection.Path) {
-		return conditionOutcomeUnsupported
+		materialization := grammarConditionMaterialization{
+			Outcome: conditionOutcomeUnsupported,
+		}
+		return materialization
 	}
 	dependencies := demand.Policy.condition.Dependencies()
 	requirements := make([]dependencyRequirement, len(dependencies))
@@ -191,30 +182,93 @@ func (operation *invocation) evaluateGrammarConditionAt(ctx context.Context, ana
 	if len(requirements) != 0 {
 		values = analyzeDependenciesAt(ctx, operation, analysis, demand.Grammar, requirements).Values
 	}
-	return evaluateCondition(demand.Policy.condition, values)
+	materialization := grammarConditionMaterialization{
+		Outcome: evaluateCondition(demand.Policy.condition, values),
+		Err:     grammarConditionDependencyFailure(operation, analysis, demand.Grammar, values),
+	}
+	return materialization
 }
 
-func (operation *invocation) evaluateDefaultCommandAt(ctx context.Context, analysis *analysisState, demand grammarDefaultDemand) conditionOutcome {
-	if !operation.supplyFactsAt(ctx, analysis, demand.Grammar.Selection.Path) {
-		return conditionOutcomeUnsupported
-	}
-	condition, conditional := demand.Default.Condition()
+func defaultConditionRequirements(record defaultRecord) (condition, []dependencyRequirement, bool) {
+	value, conditional := record.Condition()
 	if !conditional {
-		return conditionOutcomeSatisfied
+		return condition{}, nil, false
 	}
-	dependencies := condition.Dependencies()
+	dependencies := value.Dependencies()
 	requirements := make([]dependencyRequirement, len(dependencies))
 	for index, destination := range dependencies {
 		requirements[index] = acceptDependencyRequirement(destination, false)
 	}
+	return value, requirements, true
+}
+
+func (operation *invocation) evaluateDefaultConditionAt(ctx context.Context, analysis *analysisState, grammar grammarResult, value condition, requirements []dependencyRequirement) grammarConditionMaterialization {
 	values := valueAnalysis{
 		Destinations: map[ValueID]destinationResolution{},
 		Candidates:   map[valueCandidateRef]valueCandidateObservation{},
 	}
 	if len(requirements) != 0 {
-		values = analyzeDependenciesAt(ctx, operation, analysis, demand.Grammar, requirements).Values
+		values = analyzeDependenciesAt(ctx, operation, analysis, grammar, requirements).Values
 	}
-	return evaluateCondition(condition, values)
+	materialization := grammarConditionMaterialization{
+		Outcome: evaluateCondition(value, values),
+		Err:     grammarConditionDependencyFailure(operation, analysis, grammar, values),
+	}
+	return materialization
+}
+
+// evaluateDefaultCommandWithoutSupplyAt is the recovery evaluator used after
+// namespace materialization cannot complete. It only observes dependency state
+// that can be analyzed without demanding Facts or dynamic domains, so
+// Completion may preserve a default ambiguity that is already independently
+// provable without guessing through the failed materialization.
+func (operation *invocation) evaluateDefaultCommandWithoutSupplyAt(ctx context.Context, analysis *analysisState, demand grammarDefaultDemand) grammarConditionMaterialization {
+	value, requirements, conditional := defaultConditionRequirements(demand.Default)
+	if !conditional {
+		materialization := grammarConditionMaterialization{
+			Outcome: conditionOutcomeSatisfied,
+		}
+		return materialization
+	}
+	destinations, domains := dependencyDemandClosure(analysis.effectiveModel, demand.Grammar, requirements)
+	if dependencyDestinationsNeedFacts(analysis.effectiveModel, destinations) || len(domains) != 0 {
+		materialization := grammarConditionMaterialization{
+			Outcome: conditionOutcomeUnsupported,
+		}
+		return materialization
+	}
+	return operation.evaluateDefaultConditionAt(ctx, analysis, demand.Grammar, value, requirements)
+}
+
+func (operation *invocation) evaluateDefaultCommandAt(ctx context.Context, analysis *analysisState, demand grammarDefaultDemand) grammarConditionMaterialization {
+	if !operation.supplyFactsAt(ctx, analysis, demand.Grammar.Selection.Path) {
+		materialization := grammarConditionMaterialization{
+			Outcome: conditionOutcomeUnsupported,
+		}
+		return materialization
+	}
+	value, requirements, conditional := defaultConditionRequirements(demand.Default)
+	if !conditional {
+		materialization := grammarConditionMaterialization{
+			Outcome: conditionOutcomeSatisfied,
+		}
+		return materialization
+	}
+	return operation.evaluateDefaultConditionAt(ctx, analysis, demand.Grammar, value, requirements)
+}
+
+func grammarConditionDependencyFailure(operation *invocation, analysis *analysisState, grammar grammarResult, values valueAnalysis) error {
+	diagnostics, truncated := runValueDiagnostics(operation, analysis.effectiveModel, values)
+	if len(diagnostics) == 0 {
+		return nil
+	}
+	return valueDiagnosticFailure(
+		operation,
+		analysis.effectiveModel,
+		values,
+		diagnostics,
+		grammar.Truncated || truncated,
+	)
 }
 
 func (operation *invocation) finalizeSupplies(ctx context.Context, selection commandSelection) (DiagnosticCode, error) {
@@ -223,36 +277,6 @@ func (operation *invocation) finalizeSupplies(ctx context.Context, selection com
 		return analysis.supplyCode, analysis.supplyErr
 	}
 	return analysis.supplies.supplyAll(ctx, operation, analysis, selection)
-}
-
-func (operation *invocation) namespaceFor(ctx context.Context) grammarNamespaceDemandFunc {
-	return operation.namespaceForAt(ctx, operation.analysis)
-}
-
-func (operation *invocation) namespaceForAt(ctx context.Context, analysis *analysisState) grammarNamespaceDemandFunc {
-	return func(demand grammarNamespaceDemand) grammarNamespaceMaterialization {
-		return operation.materializeGrammarNamespaceAt(ctx, analysis, demand)
-	}
-}
-
-func (operation *invocation) conditionFor(ctx context.Context) grammarConditionDemandFunc {
-	return operation.conditionForAt(ctx, operation.analysis)
-}
-
-func (operation *invocation) conditionForAt(ctx context.Context, analysis *analysisState) grammarConditionDemandFunc {
-	return func(demand grammarConditionDemand) conditionOutcome {
-		return operation.evaluateGrammarConditionAt(ctx, analysis, demand)
-	}
-}
-
-func (operation *invocation) defaultCommandFor(ctx context.Context) grammarDefaultDemandFunc {
-	return operation.defaultCommandForAt(ctx, operation.analysis)
-}
-
-func (operation *invocation) defaultCommandForAt(ctx context.Context, analysis *analysisState) grammarDefaultDemandFunc {
-	return func(demand grammarDefaultDemand) conditionOutcome {
-		return operation.evaluateDefaultCommandAt(ctx, analysis, demand)
-	}
 }
 
 func (operation *invocation) supplyFailure() (DiagnosticCode, error) {

@@ -6,43 +6,6 @@ import (
 	"slices"
 )
 
-func settleInspectionLocaleSelector(ctx context.Context, operation *invocation, grammar grammarResult) (Locale, error) {
-	if operation == nil || operation.analysis == nil {
-		panic("cli: Inspection locale selection requires an invocation analysis")
-	}
-	if operation.input.locale != "" || len(grammar.Issues) != 0 || len(grammar.IncompleteNamespaces) != 0 {
-		return "", nil
-	}
-
-	model := operation.analysis.effectiveModel
-	requirements := make([]dependencyRequirement, 0, 1)
-	for _, command := range grammar.Selection.Path {
-		for _, flag := range model.FlagsForCommand(command) {
-			if !flag.localeSelector || !structuralProfileActive(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
-				continue
-			}
-			requirements = append(requirements, acceptDependencyRequirement(flag.destination, true))
-		}
-	}
-	if len(requirements) == 0 {
-		return "", nil
-	}
-	values, err := operation.settleDependencies(ctx, grammar, requirements)
-	if err != nil {
-		return "", err
-	}
-	selector, err := resolvedLocaleSelector(model, grammar, values)
-	if err != nil {
-		return "", operationDiagnosticFailure(
-			operation,
-			DiagnosticInvalidValue,
-			"invalid locale selector",
-			err,
-		)
-	}
-	return selector, nil
-}
-
 // inspectApplicationWithSignals runs one Inspection over the canonical invocation and analysis owners.
 // When a downstream semantic fact cannot be established authoritatively, Inspection reports
 // InspectionStatusIncomplete rather than treating a zero or Unknown projection as Ready.
@@ -69,7 +32,7 @@ func inspectApplicationWithSignalsUnpreserved(ctx context.Context, model staticP
 		return rejectedInspection(), operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
 	}
 
-	selector, err := settleInspectionLocaleSelector(ctx, operation.invocation, grammar)
+	selector, err := settleInvocationLocaleSelector(ctx, operation.invocation, grammar)
 	if err != nil {
 		return rejectedInspection(), err
 	}
@@ -320,7 +283,7 @@ func providerMaterializationDiagnostics(namespaces map[CommandID]providerNamespa
 	}
 	slices.SortFunc(owners, func(left, right CommandID) int { return cmp.Compare(left.uint32(), right.uint32()) })
 	var diagnostics []Diagnostic
-	var cause error
+	var causes []error
 	for _, owner := range owners {
 		for _, outcome := range namespaces[owner].results {
 			code, ok := providerMaterializationDiagnosticCode(outcome.status)
@@ -333,12 +296,10 @@ func providerMaterializationDiagnostics(namespaces map[CommandID]providerNamespa
 				Provider: CommandProviderID(outcome.provider.uint32()),
 			}
 			diagnostics = append(diagnostics, diagnosticValue)
-			if cause == nil && outcome.err != nil {
-				cause = outcome.err
-			}
+			causes = appendError(causes, outcome.err)
 		}
 	}
-	return diagnostics, cause
+	return diagnostics, joinOrdered(causes...)
 }
 
 func providerDiagnosticFailure(operation *invocation, namespaces map[CommandID]providerNamespaceOutcome, cause error) error {

@@ -95,7 +95,9 @@ func (operation *invocation) matchEnvironmentProducersAt(analysis *analysisState
 		for index, entry := range operation.input.environment {
 			indexed, exists := exactEntries[entry.Name]
 			if !exists {
-				exactEntries[entry.Name] = exactEnvironmentEntries{first: index}
+				exactEntries[entry.Name] = exactEnvironmentEntries{
+					first: index,
+				}
 				continue
 			}
 			indexed.overflow = append(indexed.overflow, index)
@@ -357,7 +359,7 @@ func (declaration EnvironmentPrefixDeclaration[C, K, V]) Sensitive() Environment
 
 func stageEnvironmentLifecycle(session *declarationSession, target valueDirectiveRef, lifecycle ReleaseLifecycle) {
 	if session == nil || !target.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {

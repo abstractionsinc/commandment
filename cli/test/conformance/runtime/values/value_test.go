@@ -173,26 +173,196 @@ func TestComputationOptionalDependenciesAndGetAffectObservedValues(t *testing.T)
 	)
 }
 
-func TestComputationAvailableWhenAcceptsZeroValueDeclaration(t *testing.T) {
-	t.Parallel()
-
-	var form cli.ArgumentFormDeclaration[int]
-	form.AvailableWhen(cli.Condition{})
+func valueRejectingString() cli.ValueCodec[string] {
+	codec := cli.ValueCodec[string]{
+		Name: "source",
+		Parse: func(text string) (string, error) {
+			if text == "bad" {
+				return "", cli.Rejection.Message(
+					"source",
+					"bad source",
+					cli.Rejection.At(0, 0, len(text)),
+				)
+			}
+			return text, nil
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	return codec
 }
 
-func TestComputationVisibleWhenAcceptsZeroValueDeclaration(t *testing.T) {
+func TestOptionalDependencyDoesNotTreatFailedValueAsAbsent(t *testing.T) {
 	t.Parallel()
 
-	var form cli.ArgumentFormDeclaration[int]
-	form.VisibleWhen(cli.Condition{})
+	t.Run("derived", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source  string
+			Derived string
+		}
+		calls := 0
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, valueRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				producer := cli.Value.ComputedBy(func(_ context.Context, _ *config, dependencies cli.Dependencies) (string, error) {
+					calls++
+					value, _ := dependencies.Get(source)
+					return value, nil
+				}).From(source.OptionalDependency())
+				root.Values.Derive(&root.Config.Derived, producer)
+			},
+			Run: func(context.Context, *config) error { return nil },
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.RunRequest{
+			Args: []string{"--source", "bad"},
+		}
+		err := app.Run(t.Context(), request)
+		if err == nil {
+			t.Fatal("Run() error = nil, want source rejection")
+		}
+		clitest.Diagnostics(err).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidValue).Present())
+		if calls != 0 {
+			t.Fatalf("derived callback calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("computed default", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source string
+			Target string
+		}
+		calls := 0
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, valueRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				target := root.Values.String(&root.Config.Target)
+				producer := cli.Value.ComputedBy(func(_ context.Context, _ *config, dependencies cli.Dependencies) (string, error) {
+					calls++
+					value, _ := dependencies.Get(source)
+					return value, nil
+				}).From(source.OptionalDependency())
+				root.Values.ComputedDefault(target, producer)
+			},
+			Run: func(context.Context, *config) error { return nil },
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.RunRequest{
+			Args: []string{"--source", "bad"},
+		}
+		err := app.Run(t.Context(), request)
+		if err == nil {
+			t.Fatal("Run() error = nil, want source rejection")
+		}
+		clitest.Diagnostics(err).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidValue).Present())
+		if calls != 0 {
+			t.Fatalf("computed-default callback calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("resolved fact", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Source string
+			Fact   string
+		}
+		calls := 0
+		definition := cli.Definition[config]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[config]) {
+				source := root.Values.Value(&root.Config.Source, valueRejectingString())
+				root.Flags.ValueFor(source).Long("source")
+				root.Facts.Resolve(
+					&root.Config.Fact,
+					func(_ context.Context, _ *config, dependencies cli.Dependencies) (string, error) {
+						calls++
+						value, _ := dependencies.Get(source)
+						return value, nil
+					},
+				).From(source.OptionalDependency())
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.InspectionRequest{
+			Args: []string{"--source", "bad"},
+		}
+		clitest.Inspect(t.Context(), app, request).Require(t,
+			clitest.InspectionRejected(),
+			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidValue).Present()),
+		)
+		if calls != 0 {
+			t.Fatalf("fact resolver calls = %d, want 0", calls)
+		}
+	})
 }
 
-func TestSelectsAcceptsZeroValueDeclaration(t *testing.T) {
+func TestValueAnalysisPreservesIndependentParserCauses(t *testing.T) {
 	t.Parallel()
 
-	var form cli.ArgumentFormDeclaration[int]
-	var destination cli.Destination[int, string]
-	form.Selects(destination, "value").Selects(destination, "other")
+	type config struct {
+		First  string
+		Second string
+	}
+	firstCause := errors.New("first parser failure")
+	secondCause := errors.New("second parser failure")
+	firstLanguage := cli.ValueCodec[string]{
+		Name: "first",
+		Parse: func(string) (string, error) {
+			return "", firstCause
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	secondLanguage := cli.ValueCodec[string]{
+		Name: "second",
+		Parse: func(string) (string, error) {
+			return "", secondCause
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			first := root.Values.Value(&root.Config.First, firstLanguage)
+			second := root.Values.Value(&root.Config.Second, secondLanguage)
+			root.Flags.ValueFor(first).Long("first")
+			root.Flags.ValueFor(second).Long("second")
+		},
+		Run: func(context.Context, *config) error { return nil },
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.RunRequest{
+		Args: []string{"--first", "x", "--second", "y"},
+	}
+
+	err := app.Run(t.Context(), request)
+	if err == nil || !errors.Is(err, firstCause) || !errors.Is(err, secondCause) {
+		t.Fatalf("Run() error = %v, want both parser causes", err)
+	}
+	clitest.Diagnostics(err).Require(t,
+		clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+		clitest.DiagnosticAt(0).Code(cli.DiagnosticInputParserFailure),
+		clitest.DiagnosticAt(1).Code(cli.DiagnosticInputParserFailure),
+	)
 }
 
 func TestArgumentFormSelectsRejectsDuplicateDestination(t *testing.T) {
@@ -856,41 +1026,30 @@ func TestValueCandidateRelationsExposeSuppressionAndConflicts(t *testing.T) {
 	t.Run("conflict", func(t *testing.T) {
 		t.Parallel()
 		type config = valueStateModePathConfig
-		observed := false
-		app := clitest.Compile(t, cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
 			Declare: func(root *cli.CommandBuilder[config]) {
 				mode := root.Values.String(&root.Config.Mode)
 				root.Flags.ValueFor(mode).Occurrences(cli.Count.Between(1, 2)).Long("mode")
-				root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-					state, ok := cli.ValueStateFromContext(ctx, mode)
-					if !ok || state.State() != cli.ResolutionStateFailed || len(state.Candidates()) != 2 {
-						t.Fatalf("conflicting ValueState = %#v, ok=%v", state, ok)
-					}
-					found := false
-					for _, candidate := range state.Candidates() {
-						if len(candidate.ConflictsWith()) != 0 {
-							found = true
-						}
-					}
-					if !found {
-						t.Fatal("no candidate exposed its conflict relation")
-					}
-					observed = true
-					return cli.CompletionContribution{}, nil
-				}).From(mode.OptionalDependency()).
-					Long("path")
 			},
-		})
-		clitest.Complete(t.Context(), app, cli.CompletionRequest{
-			Args: []string{"--mode", "first", "--mode", "second", "--path", ""},
-			Cursor: cli.CompletionCursor{
-				Argument: 5,
-			},
-		})
-		if !observed {
-			t.Fatal("optional completion dependency did not observe conflicting ValueState")
 		}
+		app := clitest.Compile(t, definition)
+		value := clitest.RootCommand().Flag("--mode").Value()
+		first, second := value.CandidateAt(0), value.CandidateAt(1)
+		request := cli.InspectionRequest{
+			Args: []string{"--mode", "first", "--mode", "second"},
+		}
+		clitest.Inspect(t.Context(), app, request).Require(t,
+			clitest.InspectionRejected(),
+			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidValue).Present()),
+			value.Failed(),
+			value.CandidatesExactly(first, second),
+			first.ConflictsWithExactly(second),
+			second.ConflictsWithExactly(first),
+		)
 	})
 }
 

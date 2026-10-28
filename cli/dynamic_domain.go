@@ -164,24 +164,22 @@ func cloneDynamicDomainOutcome(outcome dynamicDomainOutcome) dynamicDomainOutcom
 	return cloned
 }
 
-func (operation *invocation) dynamicDomainValueLanguage(ctx context.Context) grammarValueLanguageDemandFunc {
-	return func(demand grammarValueLanguageDemand) grammarValueLanguageMaterialization {
-		index, ok := dynamicDomainIndexForDestination(operation.analysis.effectiveModel, demand.Destination)
-		if !ok {
-			return grammarValueLanguageMaterialization{}
-		}
-		outcome := operation.materializeDynamicDomain(ctx, demand.Grammar, index)
-		if outcome.status == dynamicDomainOutcomeReady {
-			materialization := grammarValueLanguageMaterialization{
-				Ready: true,
-			}
-			return materialization
-		}
+func (operation *invocation) materializeGrammarValueLanguageAt(ctx context.Context, analysis *analysisState, demand grammarValueLanguageDemand) grammarValueLanguageMaterialization {
+	index, ok := dynamicDomainIndexForDestination(analysis.effectiveModel, demand.Destination)
+	if !ok {
+		return grammarValueLanguageMaterialization{}
+	}
+	outcome := operation.materializeDynamicDomainAt(ctx, analysis, demand.Grammar, index)
+	if outcome.status == dynamicDomainOutcomeReady {
 		materialization := grammarValueLanguageMaterialization{
-			Err: outcome.err,
+			Ready: true,
 		}
 		return materialization
 	}
+	materialization := grammarValueLanguageMaterialization{
+		Err: outcome.err,
+	}
+	return materialization
 }
 
 func dynamicDomainIndexesForDestination(model *effectiveModel, destination ValueID) []int {
@@ -473,6 +471,26 @@ func demandedDynamicDomainsForValueAnalysis(operation *invocation, grammar gramm
 	return result
 }
 
+func dynamicDomainBlockedDependencies(results map[int]dynamicDomainOutcome) []ValueID {
+	indexes := make([]int, 0, len(results))
+	for index := range results {
+		indexes = append(indexes, index)
+	}
+	slices.Sort(indexes)
+
+	blocked := make([]ValueID, 0)
+	for _, index := range indexes {
+		outcome := results[index]
+		if outcome.status != dynamicDomainOutcomeBlocked {
+			continue
+		}
+		for _, destination := range outcome.blockedBy {
+			blocked = appendUniqueDestinationID(blocked, destination)
+		}
+	}
+	return blocked
+}
+
 func dynamicDomainMaterializationDiagnosticCode(status dynamicDomainOutcomeStatus) (DiagnosticCode, bool) {
 	switch status {
 	case dynamicDomainOutcomeInvalid:
@@ -493,7 +511,7 @@ func dynamicDomainMaterializationDiagnostics(results map[int]dynamicDomainOutcom
 	}
 	slices.Sort(indexes)
 	diagnostics := make([]Diagnostic, 0, len(indexes))
-	var cause error
+	var causes []error
 	for _, index := range indexes {
 		outcome := results[index]
 		code, ok := dynamicDomainMaterializationDiagnosticCode(outcome.status)
@@ -503,11 +521,9 @@ func dynamicDomainMaterializationDiagnostics(results map[int]dynamicDomainOutcom
 		diagnostics = append(diagnostics, Diagnostic{
 			Code: code,
 		})
-		if cause == nil && outcome.err != nil {
-			cause = outcome.err
-		}
+		causes = appendError(causes, outcome.err)
 	}
-	return diagnostics, cause
+	return diagnostics, joinOrdered(causes...)
 }
 
 func dynamicDomainDiagnosticFailure(operation *invocation, results map[int]dynamicDomainOutcome, cause error) error {

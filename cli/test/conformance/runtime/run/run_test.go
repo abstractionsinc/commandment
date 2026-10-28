@@ -1820,3 +1820,104 @@ func TestEscapedMiddlewareNextReturnsProtocolDiagnostic(t *testing.T) {
 		t.Fatalf("handler calls after late continuation = %d, want 0", handlerCalls)
 	}
 }
+
+func TestRunArgumentFormsPreserveIndependentParserFailures(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		First  string
+		Second string
+	}
+	firstCause := errors.New("first argument parser failure")
+	secondCause := errors.New("second argument parser failure")
+	firstLanguage := cli.ValueCodec[string]{
+		Name: "first",
+		Parse: func(string) (string, error) {
+			return "", firstCause
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	secondLanguage := cli.ValueCodec[string]{
+		Name: "second",
+		Parse: func(string) (string, error) {
+			return "", secondCause
+		},
+		Format:   func(value string) string { return value },
+		Snapshot: cli.Value.Assign[string](),
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			first := root.Values.Value(&root.Config.First, firstLanguage)
+			second := root.Values.Value(&root.Config.Second, secondLanguage)
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(first, "FIRST")
+			})
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.ValueFor(second, "SECOND")
+			})
+		},
+		Run: func(context.Context, *config) error { return nil },
+	}
+	app := clitest.Compile(t, definition)
+
+	request := cli.RunRequest{
+		Args: []string{"boom"},
+	}
+	err := app.Run(t.Context(), request)
+	if err == nil || !errors.Is(err, firstCause) || !errors.Is(err, secondCause) {
+		t.Fatalf("Run() error = %v, want both parser causes", err)
+	}
+	clitest.Diagnostics(err).Require(t,
+		clitest.DiagnosticsExactly(clitest.DiagnosticAt(0)),
+		clitest.DiagnosticAt(0).Code(cli.DiagnosticInputParserFailure),
+	)
+}
+
+func TestRunAmbiguousCommandDefaultsPreserveIndependentConditionFailure(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Selector string
+		Gate     string
+	}
+	cause := errors.New("default condition computation failure")
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Values.Default(selector, "a")
+			gate := root.Values.Derive(
+				&root.Config.Gate,
+				cli.Value.ComputedBy(func(context.Context, *config, cli.Dependencies) (string, error) {
+					return "", cause
+				}).From(selector),
+			)
+			first := cli.Command[struct{}]{
+				Name: "first",
+			}
+			root.Subcommands.Command(first).DefaultWhen(root.When.Matches(selector, "a"))
+			second := cli.Command[struct{}]{
+				Name: "second",
+			}
+			root.Subcommands.Command(second).DefaultWhen(root.When.Matches(selector, ".*"))
+			third := cli.Command[struct{}]{
+				Name: "third",
+			}
+			root.Subcommands.Command(third).DefaultWhen(root.When.Resolved(gate))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.RunRequest{}
+
+	err := app.Run(t.Context(), request)
+	if err == nil || !errors.Is(err, cause) {
+		t.Fatalf("Run() error = %v, want condition computation cause", err)
+	}
+	clitest.Diagnostics(err).Require(t,
+		clitest.DiagnosticsExactly(clitest.DiagnosticAt(0), clitest.DiagnosticAt(1)),
+		clitest.Diagnostic(cli.DiagnosticAmbiguousCommandDefault).Present(),
+		clitest.Diagnostic(cli.DiagnosticValueComputationFailure).Present(),
+	)
+}

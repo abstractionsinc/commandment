@@ -372,7 +372,7 @@ func (values *Values[C]) Domain[T comparable](provide func(context.Context, *C, 
 
 func mutateValueDirective(session *declarationSession, ref valueDirectiveRef, mutate func(*valueDirectiveDraft)) {
 	if session == nil || !ref.issued() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, _ commandRef) {
@@ -486,7 +486,7 @@ func stageKeyValueLanguage[K comparable, V any](key ValueLanguage[K], value Valu
 	return language
 }
 
-// KeepFirst selects the first contributing source value when multiple resolution tiers contribute a value.
+// KeepFirst selects the first candidate when multiple candidates contribute at the same resolution tier.
 func (valueConstructors) KeepFirst() ResolutionPolicy {
 	policy := ResolutionPolicy{
 		kind:  resolutionPolicyKeepFirst,
@@ -495,7 +495,7 @@ func (valueConstructors) KeepFirst() ResolutionPolicy {
 	return policy
 }
 
-// KeepLast selects the last contributing source value when multiple resolution tiers contribute a value.
+// KeepLast selects the last candidate when multiple candidates contribute at the same resolution tier.
 func (valueConstructors) KeepLast() ResolutionPolicy {
 	policy := ResolutionPolicy{
 		kind:  resolutionPolicyKeepLast,
@@ -764,7 +764,10 @@ const (
 )
 
 func stageValueDirective(session *declarationSession, profile grammarProfileCaseRef, directive valueDirectiveDraft, destination *destinationHandle) valueDirectiveRef {
-	if session == nil || destination == nil {
+	if session == nil {
+		panicBuilderMisuse()
+	}
+	if destination == nil {
 		return valueDirectiveRef{}
 	}
 

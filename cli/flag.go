@@ -116,7 +116,7 @@ func (input declarationPlan) flagInput(source *declarationDraft, record declarat
 
 func mutateFlag(session *declarationSession, ref flagRef, mutate func(*flagDraft)) {
 	if session == nil || !ref.issued() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, _ commandRef) {
@@ -809,7 +809,7 @@ func stageFlagOnDraft(draft *declarationDraft, command commandRef, profile gramm
 
 func stageAttachedFlag(session *declarationSession, profile grammarProfileCaseRef, helpGroup helpGroupRef, flag flagDraft, destination *destinationHandle) (flagRef, *destinationHandle) {
 	if session == nil {
-		return flagRef{}, destination
+		panicBuilderMisuse()
 	}
 
 	var ref flagRef
@@ -834,7 +834,7 @@ func stageAttachedFlag(session *declarationSession, profile grammarProfileCaseRe
 
 func stageEmbeddedFlag(session *declarationSession, profile grammarProfileCaseRef, helpGroup helpGroupRef, flag flagDraft, destination destinationDraft) (flagRef, *destinationHandle) {
 	if session == nil {
-		return flagRef{}, nil
+		panicBuilderMisuse()
 	}
 
 	var ref flagRef
@@ -859,7 +859,7 @@ func stageEmbeddedFlag(session *declarationSession, profile grammarProfileCaseRe
 
 func stageFlagSpelling(session *declarationSession, flag flagRef, spellingValue flagSpellingDraft) flagSpellingRef {
 	if session == nil || !flag.valid() {
-		return flagSpellingRef{}
+		panicBuilderMisuse()
 	}
 
 	var ref flagSpellingRef
@@ -879,7 +879,7 @@ func stageFlagSpelling(session *declarationSession, flag flagRef, spellingValue 
 
 func stageFlagSpellingDirective(session *declarationSession, spelling flagSpellingRef, directive flagSpellingDirectiveDraft) {
 	if session == nil || !spelling.valid() {
-		return
+		panicBuilderMisuse()
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
