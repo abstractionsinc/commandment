@@ -52,10 +52,10 @@ Examples:
 ```text
 feat(cli): add command replacement inspection
 fix(clitest): preserve ambiguous locator results
-refactor(shelltest): simplify bridge request ownership
+refactor(shelltest): simplify bridge ownership
 perf(cli): reduce completion candidate allocations
 test(cli): cover conditional command defaults
-docs(examples): add dynamic command provider scenario
+docs(examples): add dynamic provider example
 build: require Go 1.28
 chore(repo): upgrade golangci-lint
 ```
@@ -68,7 +68,7 @@ Use exactly one normal type.
 | --- | --- | --- |
 | `feat` | adds or materially extends supported product behavior or a public capability | `feat(clitest): add command default expectations` |
 | `fix` | corrects supported product or consumer build behavior that does not match its intended contract | `fix(cli): preserve provider command ordering` |
-| `refactor` | changes production representation, structure, ownership, or supported product contract shape without adding a capability or correcting incorrect behavior; this includes public lifecycle changes, and incompatibility requires `!` | `refactor(shelltest): simplify bridge request ownership` |
+| `refactor` | changes production representation, structure, ownership, or supported product contract shape without adding a capability or correcting incorrect behavior; this includes public lifecycle changes, and incompatibility requires `!` | `refactor(shelltest): simplify bridge ownership` |
 | `perf` | improves product performance as the primary reason while otherwise preserving supported behavior; any necessary incompatibility requires `!` | `perf(cli): reduce schema projection allocations` |
 | `test` | changes verification artifacts, required coverage, or the claims they encode, including tests, conformance suites, benchmarks, or fixtures, without changing product behavior | `test(cli): cover provider command ordering` |
 | `docs` | changes documentation surfaces only while describing or projecting existing product behavior, implementation, public contract, or repository policy without changing the underlying behavior, contract, or policy; this includes README/guides, GoDoc and source comments, contributor documentation, and the executable examples corpus | `docs(examples): correct command provider scenario` |
@@ -231,14 +231,16 @@ Write the subject as a concise imperative description of the resulting change.
 | Terminology | Use canonical Commandment terminology where applicable. |
 | Punctuation | Do not end with a period. |
 | Tracking metadata | Keep issue numbers, pull-request or task identifiers, and other tracking metadata out of the subject. Versions may appear when they are part of the durable change. |
-| Length | Keep a normal commit header at or below 100 characters. Reverts have the narrow exact-preservation exception defined below. |
+| Length | Keep the complete normal commit header at or below 50 characters. Count the type, scope, `!`, colon, spaces, and subject text. Reverts have the narrow exact-preservation exception defined below. |
 | Proper names | Preserve normal spelling for proper nouns and Go identifiers such as `PowerShell`, `Go`, and exported names. |
+
+The 50-character limit applies to the complete header, not only the text after the colon. Keep the truthful type and scope, then compress the subject to the shortest wording that still names the durable change. Do not omit a truthful scope or split one coherent commit solely to gain subject width. If the change cannot be named clearly within the limit, first challenge vague wording, redundant repository identity, and the commit boundary.
 
 | Prefer | Avoid |
 | --- | --- |
-| `fix(cli): preserve command identity during replacement` | `fix(cli): fixed command identity` |
+| `fix(cli): preserve replacement command identity` | `fix(cli): fixed command identity` |
 | `feat(clitest): add provenance expectations` | `feat(clitest): adds provenance expectations` |
-| `refactor(shelltest): simplify bridge request ownership` | `refactor(shelltest): refactoring bridge code` |
+| `refactor(shelltest): simplify bridge ownership` | `refactor(shelltest): refactoring bridge code` |
 | `fix(cli): preserve value resolution ordering` | `fix(cli): change value_resolution.go` |
 
 Permanent history should describe the durable source or product change, not the engineering campaign that discovered or authorized it. A subject should remain useful to a maintainer who knows nothing about the issue, audit, milestone, or release program that produced the commit.
@@ -255,10 +257,10 @@ Use the diff-independence test: the subject should identify a meaningful changed
 
 | Prefer | Avoid |
 | --- | --- |
-| `refactor(cli): preserve completion request and result types` | `refactor(cli): improve completion callbacks` |
+| `refactor(cli): preserve completion result types` | `refactor(cli): improve completion callbacks` |
 | `docs(examples): use direct declaration callbacks` | `docs(examples): update example structure` |
 | `chore(repo): remove obsolete lint exceptions` | `chore(repo): clean up linting` |
-| `perf(cli): avoid repeated reference projection scans` | `perf(cli): improve reference performance` |
+| `perf(cli): avoid repeated reference scans` | `perf(cli): improve reference performance` |
 
 ### Body
 
@@ -282,16 +284,16 @@ A Commandment commit normally has a body. Breaking changes, newly introduced dep
 
 The body has a different job from the diff. The header says **what changed**. The body preserves **why the change exists, which invariant matters, or which non-obvious consequence a future maintainer must understand**. Write that rationale in durable product or repository terms; audit names, task identifiers, phases, and release-campaign context do not substitute for the reason. Do not enumerate files or narrate implementation steps that are already obvious from the patch.
 
-Wrap body and footer prose to at most 100 characters per line when practical. Do not break URLs, identifiers, or other indivisible tokens merely to satisfy the width.
+Wrap body and footer prose to at most 72 characters per line when practical. Do not break URLs, identifiers, or other indivisible tokens merely to satisfy the width.
 
 Before omitting the body, ask whether a future maintainer can understand why the change was made from the header and diff alone without reconstructing issue history, review discussion, or project context. If adding a body would only restate the header or patch, omit it.
 
 ```text
 fix(cli): preserve provider completion ordering
 
-Provider-produced candidates were reordered after normalization, which made
-provider declaration order differ from static declaration order. Preserve the
-accepted declaration order through candidate projection.
+Provider-produced candidates were reordered after normalization, which
+made provider declaration order differ from static declaration order.
+Preserve the accepted declaration order through candidate projection.
 ```
 
 ### Breaking changes
@@ -303,7 +305,8 @@ feat(cli)!: expose reusable resolution policies
 
 Resolution policies need to be nameable and reusable in ordinary typed
 application code. Replace the legacy construction carrier with concrete
-ResolutionPolicy values so one policy model can be stored and passed directly.
+ResolutionPolicy values so one policy model can be stored and passed
+directly.
 
 BREAKING CHANGE: Remove the legacy resolution policy constructors.
 Consumers must construct ResolutionPolicy using the supported policy
@@ -316,8 +319,8 @@ Choose the type independently from compatibility impact:
 | --- | --- |
 | New capability with an incompatible contract | `feat(cli)!: expose reusable resolution policies` |
 | Correctness fix that necessarily breaks a contract promised for the current major version | `fix(cli)!: correct invalid replacement semantics` |
-| API simplification without new behavior | `refactor(cli)!: remove obsolete declaration carrier` |
-| Performance work that necessarily breaks a protected public contract | `perf(cli)!: replace legacy completion callback contract` |
+| API simplification without new behavior | `refactor(cli)!: remove legacy declaration carrier` |
+| Performance work that necessarily breaks a protected public contract | `perf(cli)!: replace completion callback contract` |
 | A consumer build contract explicitly promised for the current major version is broken | `build!: remove supported legacy build mode` |
 
 Do not use `!` because a change is large, invasive, or difficult to implement. It denotes a compatibility break. `perf` may take `!` when performance is genuinely the primary reason and an incompatible protected contract change is necessary to achieve it. Because `test`, `docs`, and `chore` are defined here as not changing the supported product contract, they do not take `!`; if one appears to need it, reclassify the commit by the actual product, build, or contract reason for the incompatibility.
@@ -338,24 +341,25 @@ Separate the footer block from the body, or directly from the subject when the b
 `DEPRECATED:` is reserved for a deprecation introduced by the commit; do not repeat it merely because changed documentation mentions a surface that was already deprecated. Any commit that newly deprecates consumer-facing public API or supported product usage requires a `DEPRECATED:` footer. That footer gives the commit at least minor release significance because it changes the supported public lifecycle even when the ordinary type would otherwise carry no higher release level. It must name the deprecated surface and the supported migration clearly enough that a future maintainer does not need the originating issue or pull request to understand what consumers should do. If there is no direct replacement, say so and state how consumers should stop relying on the deprecated surface.
 
 ```text
-feat(cli): add direct resolution policy construction
+feat(cli): add direct policy construction
 
-Expose ResolutionPolicy values so policies can be named, stored, and reused
-in ordinary typed application code.
+Expose ResolutionPolicy values so policies can be named, stored, and
+reused in ordinary typed application code.
 
 DEPRECATED: legacy resolution policy constructors
-Use the ResolutionPolicy constructors instead. The legacy constructors remain
-supported for the current major version.
+Use the ResolutionPolicy constructors instead. The legacy constructors
+remain supported for the current major version.
 ```
 
 A pure deprecation of product API or supported product usage uses `refactor` when the public lifecycle changes without adding a capability or correcting behavior. If the deprecated surface is specifically part of the consumer build contract, use `build` instead because that type describes the changed contract more precisely:
 
 ```text
-refactor(cli): deprecate legacy policy constructors
+refactor(cli): deprecate legacy policy API
 
-Legacy resolution policy construction remains supported, but ResolutionPolicy is now the
-canonical reusable representation. Mark the legacy constructors deprecated so
-consumers can migrate before any future removal.
+Legacy resolution policy construction remains supported, but
+ResolutionPolicy is now the canonical reusable representation. Mark the
+legacy constructors deprecated so consumers can migrate before any
+future removal.
 
 DEPRECATED: legacy resolution policy constructors
 Use the ResolutionPolicy constructors instead.
@@ -366,9 +370,9 @@ Issue metadata follows the same footer model:
 ```text
 fix(cli): reject conflicting command defaults
 
-A command declaration may establish only one default relationship. Reject
-repeated conditional or unconditional declarations instead of allowing the
-later declaration to replace the first.
+A command declaration may establish only one default relationship.
+Reject repeated conditional or unconditional declarations instead of
+allowing the later declaration to replace the first.
 
 Fixes #123
 ```
@@ -377,16 +381,16 @@ Fixes #123
 
 `revert` is reserved for reversing one complete prior commit. If only part of a prior commit is being undone, classify the new causal change under the normal type and scope rules instead of using the revert grammar.
 
-A revert preserves the complete header of the reverted commit, identifies it by its full commit object ID, and always states why the revert is necessary. Because the `revert: ` or `revert!: ` prefix is added to that preserved header, a revert may exceed the normal 100-character header limit only by the amount required for exact preservation:
+A revert preserves the complete header of the reverted commit, identifies it by its full commit object ID, and always states why the revert is necessary. Because the `revert: ` or `revert!: ` prefix is added to that preserved header, a revert may exceed the normal 50-character header limit only by the amount required for exact preservation:
 
 ```text
 revert: feat(cli): add command replacement inspection
 
 This reverts commit 0123456789abcdef0123456789abcdef01234567.
 
-The replacement inspection path retains state beyond the operation that owns
-it, so restore the previous behavior until the lifecycle can be corrected
-without extending application-wide retention.
+The replacement inspection path retains state beyond the operation that
+owns it, so restore the previous behavior until the lifecycle can be
+corrected without extending application-wide retention.
 ```
 
 A revert derives release significance from the consumer-visible released state it changes, not from the `revert` operation itself. Reverting work that never appeared in a release has no release significance by itself. Reverting an already-released non-breaking product correction or optimization normally carries patch release significance; reverting repository-only, test-only, or documentation-projection work normally has no release significance. If reverting already-released behavior breaks a compatibility contract that Commandment promises to preserve within the current major version, use `revert!:` and the normal breaking footer:
@@ -404,9 +408,10 @@ revert!: feat(cli): add command replacement inspection
 
 This reverts commit 0123456789abcdef0123456789abcdef01234567.
 
-The replacement inspection implementation retains application-wide state beyond
-the operation that owns it, and that lifetime cannot be corrected compatibly.
-Remove the capability rather than preserve an observation with unsound custody.
+The replacement inspection implementation retains application-wide
+state beyond the operation that owns it, and that lifetime cannot be
+corrected compatibly. Remove the capability rather than preserve an
+observation with unsound custody.
 
 BREAKING CHANGE: Remove command replacement inspection introduced by the
 reverted commit. Consumers using replacement inspection must remove that
