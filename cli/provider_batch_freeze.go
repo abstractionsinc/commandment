@@ -279,6 +279,7 @@ func freezeProviderFlag(draft *providerBatchDraft, value flagDraft) batchFlag {
 		completion:          completion,
 		completionSet:       value.completionSet,
 		tokenLanguage:       value.tokenLanguage,
+		keyedEntriesParser:  value.keyedEntriesParser,
 		tokenCount:          value.tokenCount,
 		occurrences:         value.occurrences,
 		occurrencesSet:      value.occurrencesSet,

@@ -505,6 +505,9 @@ func resolveKeyedDestination(state *analysisState, record destinationRecord, def
 			Order:        plan.order,
 			Sensitive:    plan.sensitive,
 			Origins:      append([]InputOriginID(nil), plan.origins...),
+			Present:      plan.keyedBatchPresent,
+			FailureInput: plan.keyedBatchFailureInput,
+			Err:          plan.keyedBatchErr,
 		}
 		switch {
 		case plan.keyedReplacement:
@@ -937,12 +940,18 @@ func projectKeyedBatchValueCandidates(plans []valueCandidatePlan, candidates []k
 			continue
 		}
 		plan := plans[candidate.BatchIndex]
+		input := plan.input
+		hasInput := plan.hasInput
+		if candidate.Input.present {
+			input = candidate.Input.text
+			hasInput = true
+		}
 		observation := valueCandidateObservation{
 			Meta:          candidate.Meta,
 			ProducerIndex: plan.producerIndex,
 			Declaration:   plan.declaration,
-			Input:         plan.input,
-			HasInput:      plan.hasInput,
+			Input:         input,
+			HasInput:      hasInput,
 			InputSource:   plan.inputSource,
 		}
 		if candidate.EntryIndex >= 0 {

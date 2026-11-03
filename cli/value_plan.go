@@ -44,13 +44,16 @@ type valueCandidatePlan struct {
 	tokenLanguage       tokenLanguage
 	tokenRepresentation func() ([]string, bool, error)
 
-	elementInputs    []valueCandidateComponentInput
-	sequenceWhole    bool
-	keyInput         valueCandidateComponentInput
-	valueInput       valueCandidateComponentInput
-	keyedBatch       bool
-	keyedEntries     []keyedEntryPlan
-	keyedReplacement bool
+	elementInputs          []valueCandidateComponentInput
+	sequenceWhole          bool
+	keyInput               valueCandidateComponentInput
+	valueInput             valueCandidateComponentInput
+	keyedBatch             bool
+	keyedBatchPresent      bool
+	keyedBatchErr          error
+	keyedBatchFailureInput valueCandidateComponentInput
+	keyedEntries           []keyedEntryPlan
+	keyedReplacement       bool
 
 	whole    func() (any, error)
 	sequence func() ([]any, error)
@@ -409,6 +412,15 @@ func flagValueCandidatePlan(ctx context.Context, operation *invocation, state *a
 			return valueCandidatePlan{}, false
 		}
 		inputs := flagComponentInputs(state, occurrence, texts)
+		if parser, custom := flag.KeyedEntriesParser(); custom {
+			entries, failureInput, err := parseKeyedEntryBatch(language, parser, inputs)
+			plan.keyedBatch = true
+			plan.keyedBatchPresent = true
+			plan.keyedBatchErr = err
+			plan.keyedBatchFailureInput = failureInput
+			plan.keyedEntries = entries
+			return plan, true
+		}
 		delimiter, _ := flag.Delimiter()
 		inputs = splitComponentInputs(inputs, delimiter)
 		entries, ok := keyedEntryPlans(language, inputs)
@@ -731,6 +743,46 @@ func splitComponentInputs(inputs []valueCandidateComponentInput, delimiter strin
 		}
 	}
 	return result
+}
+
+var errKeyedEntryValueRequired = errors.New("keyed entry value required")
+
+func parseKeyedEntryBatch(language keyedValueLanguage, parser KeyedEntriesParser, inputs []valueCandidateComponentInput) ([]keyedEntryPlan, valueCandidateComponentInput, error) {
+	var result []keyedEntryPlan
+	for _, input := range inputs {
+		entries, err := parser(input.text)
+		if err != nil {
+			return nil, input, err
+		}
+		for _, raw := range entries {
+			entry := keyedEntryPlan{
+				keyInput: valueCandidateComponentInput{
+					text:    raw.Key,
+					present: true,
+					origins: append([]InputOriginID(nil), input.origins...),
+				},
+			}
+			keyText := raw.Key
+			entry.key = func() (any, error) { return language.Key().Parse(keyText) }
+			if !raw.HasValue {
+				keyOnly, ok := language.KeyOnly()
+				if !ok {
+					return nil, input, errKeyedEntryValueRequired
+				}
+				entry.value = func() (any, error) { return snapshotMutableValue(keyOnly), nil }
+			} else {
+				valueText := raw.Value
+				entry.valueInput = valueCandidateComponentInput{
+					text:    valueText,
+					present: true,
+					origins: append([]InputOriginID(nil), input.origins...),
+				}
+				entry.value = func() (any, error) { return language.Value().Parse(valueText) }
+			}
+			result = append(result, entry)
+		}
+	}
+	return result, valueCandidateComponentInput{}, nil
 }
 
 func keyedEntryPlans(language keyedValueLanguage, inputs []valueCandidateComponentInput) ([]keyedEntryPlan, bool) {

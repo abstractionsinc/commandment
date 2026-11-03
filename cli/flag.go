@@ -13,6 +13,7 @@ type flagAcceptanceInput struct {
 	completion          authoringCompletion
 	completionSet       bool
 	tokenLanguage       any
+	keyedEntriesParser  KeyedEntriesParser
 	tokenCount          CountRange
 	occurrences         CountRange
 	occurrencesSet      bool
@@ -78,6 +79,7 @@ func (input declarationPlan) flagInput(source *declarationDraft, record declarat
 		completion:          snapshotAuthoringCompletion(value.completion),
 		completionSet:       value.completionSet,
 		tokenLanguage:       value.tokenLanguage,
+		keyedEntriesParser:  value.keyedEntriesParser,
 		tokenCount:          value.tokenCount,
 		occurrences:         value.occurrences,
 		occurrencesSet:      value.occurrencesSet,
@@ -371,6 +373,19 @@ const (
 	FlagValueModeOptional
 )
 
+// KeyedEntryText is one raw entry emitted by KeyedEntriesParser before the destination's
+// KeyValueLanguage converts the key and value. HasValue distinguishes a key-only entry from an
+// explicit empty value.
+type KeyedEntryText struct {
+	Key      string
+	Value    string
+	HasValue bool
+}
+
+// KeyedEntriesParser decomposes one owned flag value into an ordered keyed-entry batch. Key and
+// value conversion remains owned by the destination's KeyValueLanguage.
+type KeyedEntriesParser func(string) ([]KeyedEntryText, error)
+
 // Flags declares typed flag destinations and spellings for one command. Each declaration returns a
 // FlagDeclaration for spelling-specific configuration. The surface is callback-scoped; its zero
 // value and retained, concurrent, or post-callback use are invalid.
@@ -435,6 +450,17 @@ func (flags *Flags[C]) Tokens[T any](destination destinationLike[C, T], language
 // Keyed declares a flag that contributes keyed values to an existing map destination.
 func (flags *Flags[C]) Keyed[K comparable, V any](destination destinationLike[C, map[K]V]) FlagDeclaration[C, map[K]V] {
 	return declareAttachedFlag(flags, destination, flagProducerKeyed, nil, CountRange{})
+}
+
+// KeyedEntries declares a flag whose owned value text is decomposed by parser into one atomic
+// batch of raw keyed entries for the destination's existing KeyValueLanguage.
+func (flags *Flags[C]) KeyedEntries[K comparable, V any](destination destinationLike[C, map[K]V], parser KeyedEntriesParser) FlagDeclaration[C, map[K]V] {
+	declaration := declareAttachedFlag(flags, destination, flagProducerKeyedEntries, nil, CountRange{})
+	mutateFlag(declaration.state, declaration.flag, func(flag *flagDraft) {
+		flag.keyedEntriesParser = parser
+		flag.valid = flag.valid && parser != nil
+	})
+	return declaration
 }
 
 // HelpGroup declares a titled group of flags through the callback; group membership follows
@@ -767,6 +793,7 @@ const (
 	flagProducerSequence
 	flagProducerTokens
 	flagProducerKeyed
+	flagProducerKeyedEntries
 )
 
 type flagSpellingKind uint8
@@ -1102,6 +1129,7 @@ type flagGrammar struct {
 	hyphenValues        HyphenValueMode
 	tokenLanguageName   string
 	tokenLanguage       tokenLanguage
+	keyedEntriesParser  KeyedEntriesParser
 	spellings           []flagSpellingGrammar
 	position            declarationPosition
 }
@@ -1118,6 +1146,7 @@ type flagGrammarInput struct {
 	HyphenValues        HyphenValueMode
 	TokenLanguageName   string
 	TokenLanguage       tokenLanguage
+	KeyedEntriesParser  KeyedEntriesParser
 	Spellings           []flagSpellingGrammar
 	Position            declarationPosition
 }
@@ -1136,6 +1165,9 @@ func validFlagGrammarInput(input flagGrammarInput) bool {
 		return false
 	}
 	if input.Delimiter != "" && input.ValuesPerOccurrence.Minimum() < 1 {
+		return false
+	}
+	if input.KeyedEntriesParser != nil && input.TokenLanguage.Valid() {
 		return false
 	}
 	for _, spelling := range input.Spellings {
@@ -1168,6 +1200,7 @@ func acceptFlagGrammar(input flagGrammarInput) flagGrammar {
 		hyphenValues:        hyphen,
 		tokenLanguageName:   input.TokenLanguageName,
 		tokenLanguage:       input.TokenLanguage,
+		keyedEntriesParser:  input.KeyedEntriesParser,
 		spellings:           spellings,
 		position:            input.Position,
 	}
@@ -1183,6 +1216,10 @@ func (flag flagGrammar) Terminator() (string, bool) { return flag.terminator, fl
 
 func (flag flagGrammar) TokenLanguage() (tokenLanguage, bool) {
 	return flag.tokenLanguage, flag.tokenLanguage.Valid()
+}
+
+func (flag flagGrammar) KeyedEntriesParser() (KeyedEntriesParser, bool) {
+	return flag.keyedEntriesParser, flag.keyedEntriesParser != nil
 }
 
 func (flag flagGrammar) Spellings() []flagSpellingGrammar {

@@ -57,6 +57,36 @@ Use a codec for one semantic scalar text value. Use a `TokenLanguage[T]` when a 
 
 See [values/custom-types](../examples/values/custom-types/) for a complete `netip.Addr` application.
 
+## Keep keyed meaning separate from occurrence syntax
+
+A keyed destination has one language for every key and one language for every value.
+
+```go
+labels := cb.Values.Keyed(
+	&cb.Config.Labels,
+	cli.Value.Keyed(
+		cli.Value.String(),
+		cli.Value.String(),
+	),
+)
+```
+
+The two `String()` calls describe the `K` and `V` roles of `map[K]V`; they are not repeated once per entry. The keyed language also owns keyed refinements such as separators and key-only values.
+
+When one flag occurrence has an application-defined syntax that expands into several keyed entries, keep that syntax at the producer boundary:
+
+```go
+cb.Flags.
+	KeyedEntries(labels, parseLabels).
+	Long("labels")
+```
+
+The parser returns ordered raw `KeyedEntryText` values. Commandment then sends every raw key and value through the existing `Value.Keyed` language before ordinary keyed resolution. This keeps one authority for typed key/value meaning while still supporting occurrence languages such as `app=web,tier=frontend`.
+
+`HasValue` distinguishes a key-only entry from an explicit empty value; `foo` and `foo=` are not the same input. `KeyedEntries` and `DelimitedBy` are alternative decomposition owners and cannot be combined.
+
+See [values/keyed](../examples/values/keyed/) for the complete application.
+
 ## Make legal choices part of the value
 
 A finite domain records the accepted values in the value model itself.

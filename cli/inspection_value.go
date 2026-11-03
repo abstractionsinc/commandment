@@ -253,6 +253,9 @@ func projectValueCandidate(record destinationRecord, definition destinationDefin
 			candidate.Elements = append(candidate.Elements, component)
 		}
 	case destinationKindKeyed:
+		if observed.HasInput && len(observed.Entries) == 0 {
+			candidate.Input = projectValueInput(observed.Input, sensitive)
+		}
 		language, ok := definition.KeyedLanguage()
 		if !ok {
 			return ValueCandidateInspection{}, false

@@ -102,6 +102,7 @@ func batchFlagAcceptanceInput(state *providerPublicationState, value batchFlag) 
 		destinationIndex:    state.mustRecordIndex(declarationRecordDestination, value.destination.sliceIndex()),
 		producer:            value.producer,
 		tokenLanguage:       value.tokenLanguage,
+		keyedEntriesParser:  value.keyedEntriesParser,
 		tokenCount:          value.tokenCount,
 		occurrences:         value.occurrences,
 		occurrencesSet:      value.occurrencesSet,

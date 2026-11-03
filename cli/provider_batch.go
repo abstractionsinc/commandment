@@ -199,6 +199,7 @@ type batchFlag struct {
 	completion          batchCompletion
 	completionSet       bool
 	tokenLanguage       any
+	keyedEntriesParser  KeyedEntriesParser
 	tokenCount          CountRange
 	occurrences         CountRange
 	occurrencesSet      bool

@@ -6,14 +6,15 @@ import (
 )
 
 type flagGrammarSemantics struct {
-	placement         FlagPlacement
-	occurrences       semanticCountRange
-	values            semanticCountRange
-	delimiter         string
-	terminator        string
-	hyphenValues      HyphenValueMode
-	tokenLanguageName string
-	tokenLanguage     tokenLanguage
+	placement          FlagPlacement
+	occurrences        semanticCountRange
+	values             semanticCountRange
+	delimiter          string
+	terminator         string
+	hyphenValues       HyphenValueMode
+	tokenLanguageName  string
+	tokenLanguage      tokenLanguage
+	keyedEntriesParser KeyedEntriesParser
 }
 
 func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAcceptanceInput, dialect dialectInput) (flagGrammarSemantics, bool) {
@@ -25,7 +26,7 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	switch value.producer {
 	case flagProducerBool, flagProducerCount:
 		values = Count.Exactly(0)
-	case flagProducerScalar, flagProducerSequence, flagProducerKeyed:
+	case flagProducerScalar, flagProducerSequence, flagProducerKeyed, flagProducerKeyedEntries:
 		values = Count.Exactly(1)
 	case flagProducerTokens:
 		values = value.tokenCount
@@ -33,7 +34,7 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 		return flagGrammarSemantics{}, false
 	}
 	if value.valuesSet {
-		if value.producer != flagProducerSequence && value.producer != flagProducerKeyed {
+		if value.producer != flagProducerSequence && value.producer != flagProducerKeyed && value.producer != flagProducerKeyedEntries {
 			return flagGrammarSemantics{}, false
 		}
 		values = value.valuesPerOccurrence
@@ -94,10 +95,17 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	if value.producer == flagProducerTokens && values.minimum < 1 {
 		return flagGrammarSemantics{}, false
 	}
-	if (value.producer == flagProducerSequence || value.producer == flagProducerKeyed) && values.minimum < 1 {
+	if (value.producer == flagProducerSequence || value.producer == flagProducerKeyed || value.producer == flagProducerKeyedEntries) && values.minimum < 1 {
 		return flagGrammarSemantics{}, false
 	}
 	if delimiter != "" && semanticValues.Minimum() < 1 {
+		return flagGrammarSemantics{}, false
+	}
+	if value.producer == flagProducerKeyedEntries {
+		if value.keyedEntriesParser == nil || value.delimiterSet {
+			return flagGrammarSemantics{}, false
+		}
+	} else if value.keyedEntriesParser != nil {
 		return flagGrammarSemantics{}, false
 	}
 	var tokenLanguageName string
@@ -110,14 +118,15 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 		tokenLanguageName = tokenLanguage.Name()
 	}
 	grammar := flagGrammarSemantics{
-		placement:         placement,
-		occurrences:       semanticOccurrences,
-		values:            semanticValues,
-		delimiter:         delimiter,
-		terminator:        terminator,
-		hyphenValues:      hyphenValues,
-		tokenLanguageName: tokenLanguageName,
-		tokenLanguage:     tokenLanguage,
+		placement:          placement,
+		occurrences:        semanticOccurrences,
+		values:             semanticValues,
+		delimiter:          delimiter,
+		terminator:         terminator,
+		hyphenValues:       hyphenValues,
+		tokenLanguageName:  tokenLanguageName,
+		tokenLanguage:      tokenLanguage,
+		keyedEntriesParser: value.keyedEntriesParser,
 	}
 	return grammar, true
 }
@@ -546,16 +555,17 @@ func prepareDashlessFlagMode(value DashlessFlagMode) (DashlessFlagMode, bool) {
 }
 
 type grammarFlagDraft struct {
-	ref               acceptanceFlagRef
-	placement         FlagPlacement
-	occurrences       semanticCountRange
-	values            semanticCountRange
-	delimiter         string
-	terminator        string
-	hyphenValues      HyphenValueMode
-	tokenLanguageName string
-	tokenLanguage     tokenLanguage
-	position          declarationPosition
+	ref                acceptanceFlagRef
+	placement          FlagPlacement
+	occurrences        semanticCountRange
+	values             semanticCountRange
+	delimiter          string
+	terminator         string
+	hyphenValues       HyphenValueMode
+	tokenLanguageName  string
+	tokenLanguage      tokenLanguage
+	keyedEntriesParser KeyedEntriesParser
+	position           declarationPosition
 }
 
 type formDraft struct {
@@ -730,16 +740,17 @@ func (draft *declarationCandidate) FlagGrammar(flag acceptanceFlagRef, grammar f
 		return
 	}
 	state.flags[flag.ID()] = grammarFlagDraft{
-		ref:               flag,
-		placement:         grammar.placement,
-		occurrences:       grammar.occurrences,
-		values:            grammar.values,
-		delimiter:         grammar.delimiter,
-		terminator:        grammar.terminator,
-		hyphenValues:      grammar.hyphenValues,
-		tokenLanguageName: grammar.tokenLanguageName,
-		tokenLanguage:     grammar.tokenLanguage,
-		position:          record.meta.position,
+		ref:                flag,
+		placement:          grammar.placement,
+		occurrences:        grammar.occurrences,
+		values:             grammar.values,
+		delimiter:          grammar.delimiter,
+		terminator:         grammar.terminator,
+		hyphenValues:       grammar.hyphenValues,
+		tokenLanguageName:  grammar.tokenLanguageName,
+		tokenLanguage:      grammar.tokenLanguage,
+		keyedEntriesParser: grammar.keyedEntriesParser,
+		position:           record.meta.position,
 	}
 }
 
@@ -964,6 +975,7 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 			HyphenValues:        draft.hyphenValues,
 			TokenLanguageName:   draft.tokenLanguageName,
 			TokenLanguage:       draft.tokenLanguage,
+			KeyedEntriesParser:  draft.keyedEntriesParser,
 			Spellings:           spellings,
 			Position:            draft.position,
 		}
@@ -1044,15 +1056,17 @@ func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *gra
 	}
 	for _, flag := range model.AllFlags() {
 		tokenLanguage, _ := flag.TokenLanguage()
+		keyedEntriesParser, _ := flag.KeyedEntriesParser()
 		state.flags[flag.id] = grammarFlagDraft{
-			ref:               issueStagingRef(draft.owner, flag.id),
-			placement:         flag.placement,
-			occurrences:       flag.occurrences,
-			values:            flag.valuesPerOccurrence,
-			hyphenValues:      flag.hyphenValues,
-			tokenLanguageName: flag.tokenLanguageName,
-			tokenLanguage:     tokenLanguage,
-			position:          flag.position,
+			ref:                issueStagingRef(draft.owner, flag.id),
+			placement:          flag.placement,
+			occurrences:        flag.occurrences,
+			values:             flag.valuesPerOccurrence,
+			hyphenValues:       flag.hyphenValues,
+			tokenLanguageName:  flag.tokenLanguageName,
+			tokenLanguage:      tokenLanguage,
+			keyedEntriesParser: keyedEntriesParser,
+			position:           flag.position,
 		}
 		if delimiter, ok := flag.Delimiter(); ok {
 			flagGrammar := state.flags[flag.id]

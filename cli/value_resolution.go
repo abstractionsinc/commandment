@@ -625,6 +625,9 @@ type keyedBatchInput struct {
 	Kind         keyedBatchKind
 	Entries      []keyedBatchEntryInput
 	Whole        func() ([]keyedValueEntry, error)
+	Present      bool
+	FailureInput valueCandidateComponentInput
+	Err          error
 }
 
 type keyedBatchValueCandidateResult struct {
@@ -636,6 +639,7 @@ type keyedBatchValueCandidateResult struct {
 	Value      any
 	HasValue   bool
 	Entries    []keyedValueEntry
+	Input      valueCandidateComponentInput
 }
 
 type keyedBatchEntryReference struct {
@@ -681,6 +685,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 
 	batches := make([]keyedResolutionBatch, 0, len(inputs))
 	var candidates []keyedBatchValueCandidateResult
+	presentEntryBatch := false
 	for _, inputIndex := range order {
 		input := inputsCopy[inputIndex]
 		input2 := valueCandidateInput{
@@ -691,6 +696,39 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			Origins:      input.Origins,
 		}
 		validateValueCandidateInput(input2)
+		if input.Err != nil {
+			origins := input.Origins
+			if input.FailureInput.present {
+				origins = input.FailureInput.origins
+			}
+			candidate := keyedBatchValueCandidateResult{
+				Meta: valueCandidateMeta{
+					ID:           analysis.allocateValueCandidateRef(),
+					Destination:  destination,
+					ProducerKind: input.ProducerKind,
+					Tier:         input.Tier,
+					Order:        keyedValueCandidateOrder(input.Order, 0),
+					Shape:        contributionShapeKeyedEntry,
+					Sensitive:    input.Sensitive,
+					Origins:      append([]InputOriginID(nil), origins...),
+					Disposition:  ValueCandidateDispositionRejected,
+				},
+				BatchIndex: inputIndex,
+				EntryIndex: -1,
+				Input:      input.FailureInput,
+			}
+			candidates = append(candidates, candidate)
+			result := keyedBatchResolution{
+				State:      destinationStateFailed,
+				Candidates: cloneKeyedBatchValueCandidates(candidates),
+				Err:        input.Err,
+			}
+
+			return result
+		}
+		if input.Kind == keyedBatchEntries && input.Present {
+			presentEntryBatch = true
+		}
 		batch := keyedResolutionBatch{
 			input:      input,
 			inputIndex: inputIndex,
@@ -1053,7 +1091,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	}
 
 	state := destinationStateAbsent
-	if boundaryBatch >= 0 || len(selected) != 0 {
+	if boundaryBatch >= 0 || len(selected) != 0 || presentEntryBatch {
 		state = destinationStateResolved
 	}
 	sensitive := false

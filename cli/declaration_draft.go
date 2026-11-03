@@ -333,6 +333,7 @@ type flagDraft struct {
 	completion          authoringCompletion
 	completionSet       bool
 	tokenLanguage       any
+	keyedEntriesParser  KeyedEntriesParser
 	tokenCount          CountRange
 	occurrences         CountRange
 	occurrencesSet      bool
