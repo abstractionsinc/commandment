@@ -69,6 +69,20 @@ The handler can assume admitted configuration satisfied the declared rule instea
 
 Use ordinary handler validation for business rules that belong to the application rather than the CLI model. A database constraint, remote authorization decision, or domain transaction failure should remain ordinary application behavior unless the CLI itself owns the rule.
 
+## Narrow an ancestor Rule to selection of its own command
+
+Rules normally participate along the selected command path, so a Rule declared on a parent also participates when a child is selected. When the invariant belongs only to direct selection of that parent, use the selected-command Rule condition.
+
+```go
+cb.Rule.
+	When(cb.Rule.CommandSelected()).
+	AtLeastOne(file, inline)
+```
+
+For `alienctl config`, the `config` Rule applies. For `alienctl config get`, `get` is the selected command, so that activation condition is false. Existing ancestor Rule behavior is otherwise unchanged.
+
+`CommandSelected()` is an ordinary Rule condition, so it composes with `Rule.All`, `Rule.Any`, `Rule.Not`, `When`, and `Unless`. It intentionally does not belong to structural `cb.When`: those conditions can help determine selection, while this predicate observes the already-settled selection.
+
 ## Let `WriteError` own normal Commandment error presentation
 
 A process entry point normally reports a Commandment failure with `cli.WriteError` and exits with the error's policy.

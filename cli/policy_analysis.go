@@ -176,7 +176,7 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 			if !analysisGrammarProfileApplies(selectedProfiles, record.command, record.meta.profile) {
 				continue
 			}
-			evaluation := evaluateRuleRecord(ctx, operation, record, values, projector)
+			evaluation := evaluateRuleRecord(ctx, operation, record, selection.Selected, values, projector)
 			if result.Rules == nil {
 				result.Rules = make(map[RuleID]ruleEvaluation)
 			}
@@ -309,14 +309,14 @@ func valueAnalysisHasBlockingIssue(values valueAnalysis) bool {
 	return false
 }
 
-func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleRecord, values valueAnalysis, projector analysisPolicyContextProjector) ruleEvaluation {
+func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleRecord, selected CommandID, values valueAnalysis, projector analysisPolicyContextProjector) ruleEvaluation {
 	definition := record.definition
 	evaluation := ruleEvaluation{
 		ID:         record.meta.id,
 		Activation: conditionOutcomeSatisfied,
 	}
 	if activation, ok := definition.Activation(); ok {
-		evaluation.Activation = evaluatePolicyCondition(activation, values)
+		evaluation.Activation = evaluatePolicyCondition(activation, values, record.command == selected)
 		switch evaluation.Activation {
 		case conditionOutcomeUnsatisfied:
 			evaluation.Skipped = true

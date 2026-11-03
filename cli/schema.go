@@ -923,6 +923,8 @@ const (
 	ConditionExpressionAtMost
 	// ConditionExpressionMatch tests Destination against Pattern.
 	ConditionExpressionMatch
+	// ConditionExpressionCommandSelected tests whether the Rule's owning command is selected.
+	ConditionExpressionCommandSelected
 	// ConditionExpressionContributedBy tests Destination provenance against Sources.
 	ConditionExpressionContributedBy
 	// ConditionExpressionAll requires every child condition to hold.

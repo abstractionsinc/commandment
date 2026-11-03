@@ -165,6 +165,9 @@ func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(
 	case policyConditionMatches:
 		result.Kind = ConditionExpressionMatch
 		result.Pattern = value.Pattern()
+	case policyConditionCommandSelected:
+		result.Kind = ConditionExpressionCommandSelected
+		result.Destination = 0
 	case policyConditionContributedBy:
 		result.Kind = ConditionExpressionContributedBy
 		for _, producerKind := range value.ProducerKinds() {

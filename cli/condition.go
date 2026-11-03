@@ -100,13 +100,18 @@ func evaluateCondition(condition condition, values valueAnalysis) conditionOutco
 	}
 }
 
-func evaluatePolicyCondition(condition policyCondition, values valueAnalysis) conditionOutcome {
+func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, commandSelected bool) conditionOutcome {
 	if !condition.Valid() || !condition.CanEvaluate() {
 		return conditionOutcomeUnsupported
 	}
 	switch condition.Kind() {
 	case policyConditionResolved:
 		return destinationConditionState(condition.Destination(), values, nil)
+	case policyConditionCommandSelected:
+		if commandSelected {
+			return conditionOutcomeSatisfied
+		}
+		return conditionOutcomeUnsatisfied
 	case policyConditionContributedBy:
 		resolution, ok := values.Destinations[condition.Destination()]
 		if !ok {
@@ -148,7 +153,7 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis) co
 	case policyConditionAll:
 		blocked := false
 		for _, child := range condition.Children() {
-			outcome := evaluatePolicyCondition(child, values)
+			outcome := evaluatePolicyCondition(child, values, commandSelected)
 			switch outcome {
 			case conditionOutcomeUnsatisfied:
 				return conditionOutcomeUnsatisfied
@@ -168,7 +173,7 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis) co
 	case policyConditionAny:
 		blocked := false
 		for _, child := range condition.Children() {
-			outcome := evaluatePolicyCondition(child, values)
+			outcome := evaluatePolicyCondition(child, values, commandSelected)
 			switch outcome {
 			case conditionOutcomeSatisfied:
 				return conditionOutcomeSatisfied
@@ -190,7 +195,7 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis) co
 		if len(children) != 1 {
 			return conditionOutcomeUnsupported
 		}
-		switch evaluatePolicyCondition(children[0], values) {
+		switch evaluatePolicyCondition(children[0], values, commandSelected) {
 		case conditionOutcomeSatisfied:
 			return conditionOutcomeUnsatisfied
 		case conditionOutcomeUnsatisfied:

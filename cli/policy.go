@@ -168,6 +168,11 @@ func prepareRuleCondition(condition RuleCondition, resolver destinationAcceptanc
 			return policyCondition{}, false
 		}
 		return policyConditionFromStructural(structural), true
+	case ruleConditionCommandSelected:
+		prepared := policyCondition{
+			kind: policyConditionCommandSelected,
+		}
+		return mustPolicyCondition(prepared), true
 	case ruleConditionContributedBy:
 		id, ok := resolver.ValueID(state.destination)
 		if !ok {
@@ -768,8 +773,8 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 	return rejections
 }
 
-// policyConditionKind extends the common structural Condition vocabulary with the
-// validation-only ContributedBy predicate. It is immutable model data; callback
+// policyConditionKind extends the common structural Condition vocabulary with
+// Rule-specific validation predicates. It is immutable model data; callback
 // execution and evaluation state remain operation-local.
 type policyConditionKind uint8
 
@@ -785,6 +790,7 @@ const (
 	policyConditionLessThan
 	policyConditionAtMost
 	policyConditionMatches
+	policyConditionCommandSelected
 	policyConditionContributedBy
 	policyConditionAll
 	policyConditionAny
@@ -951,6 +957,9 @@ func (condition policyCondition) Valid() bool {
 	case policyConditionMatches:
 		return condition.destination.present() && len(condition.operands) == 0 && len(condition.producerKinds) == 0 &&
 			len(condition.children) == 0
+	case policyConditionCommandSelected:
+		return !condition.destination.present() && len(condition.operands) == 0 && condition.pattern == "" &&
+			len(condition.producerKinds) == 0 && len(condition.children) == 0
 	case policyConditionContributedBy:
 		if !condition.destination.present() || len(condition.operands) != 0 || condition.pattern != "" ||
 			len(condition.producerKinds) == 0 ||
@@ -1011,7 +1020,7 @@ func (condition policyCondition) CanEvaluate() bool {
 		return false
 	}
 	switch condition.kind {
-	case policyConditionResolved, policyConditionContributedBy:
+	case policyConditionResolved, policyConditionCommandSelected, policyConditionContributedBy:
 		return true
 	case policyConditionEqual, policyConditionNotEqual, policyConditionIn, policyConditionNotIn,
 		policyConditionGreaterThan, policyConditionAtLeast, policyConditionLessThan, policyConditionAtMost, policyConditionMatches:

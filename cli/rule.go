@@ -65,6 +65,12 @@ type ruleComparisons[C any] struct {
 	activation RuleCondition
 }
 
+// CommandSelected returns a Rule activation condition that is satisfied only when the Rule's
+// owning command is the selected command for the invocation.
+func (rule ruleCapability[C]) CommandSelected() RuleCondition {
+	return commandSelectedRuleCondition(rule.session)
+}
+
 // ContributedBy returns a Rule activation condition matching destination provenance against the
 // listed producer kinds.
 func (rule ruleCapability[C]) ContributedBy[D, T any](destination destinationLike[D, T], first ValueProducerKind, rest ...ValueProducerKind) RuleCondition {
@@ -709,6 +715,7 @@ type ruleConditionKind uint8
 const (
 	ruleConditionInvalid ruleConditionKind = iota
 	ruleConditionStructural
+	ruleConditionCommandSelected
 	ruleConditionContributedBy
 	ruleConditionAll
 	ruleConditionAny
@@ -742,6 +749,23 @@ func ruleConditionStateOf(condition RuleCondition) *ruleConditionState {
 	default:
 		return nil
 	}
+}
+
+func commandSelectedRuleCondition(state *declarationSession) RuleCondition {
+	result := &ruleConditionState{
+		kind: ruleConditionCommandSelected,
+	}
+	if state == nil {
+		panicBuilderMisuse()
+	}
+	state.use(func(draft *declarationDraft, _ commandRef) {
+		result.owner = draft.identity
+		result.valid = result.owner != nil
+	})
+	condition := validationRuleCondition{
+		state: result,
+	}
+	return condition
 }
 
 func contributedByRuleCondition[D, T any](state *declarationSession, destination destinationLike[D, T], first ValueProducerKind, rest ...ValueProducerKind) RuleCondition {

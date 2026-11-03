@@ -289,6 +289,7 @@ func proofPolicyCondition(condition policyCondition) (proofCondition, bool) {
 		case policyConditionUnknown,
 			policyConditionResolved,
 			policyConditionMatches,
+			policyConditionCommandSelected,
 			policyConditionContributedBy,
 			policyConditionAll,
 			policyConditionAny,
@@ -296,6 +297,9 @@ func proofPolicyCondition(condition policyCondition) (proofCondition, bool) {
 		}
 	case policyConditionMatches:
 		return matches(condition.Destination(), condition.Pattern())
+	case policyConditionCommandSelected:
+		// Final command selection is invocation state, not static theorem input.
+		return proofCondition{}, false
 	case policyConditionContributedBy:
 		// Source provenance is invocation state, not static theorem input.
 		return proofCondition{}, false

@@ -105,7 +105,7 @@ A documentation generator may use Reference. A source-mapping or architecture to
 
 ## Read command, Rule, and Advisory projections directly
 
-The same declarations remain visible in detached artifacts rather than disappearing after authoring. `CommandSchema`, `CommandReference`, and `CommandInspection` expose `RequiresSubcommand`. Application Advisory Notices expose ordered `AdvisorySubjects`, each containing the declared destination identity and detached `ValueState`.
+The same declarations remain visible in detached artifacts rather than disappearing after authoring. `CommandSchema`, `CommandReference`, and `CommandInspection` expose `RequiresSubcommand`. Rule condition trees expose `ConditionExpressionCommandSelected`. Application Advisory Notices expose ordered `AdvisorySubjects`, each containing the declared destination identity and detached `ValueState`.
 
 When a tool needs safe presentation text for one Advisory subject, use:
 
