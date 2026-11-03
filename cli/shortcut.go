@@ -123,16 +123,7 @@ func settleNextCommittedShortcut(ctx context.Context, operation *invocation, exp
 		}
 		prepend := selection.definition.Args()
 		appendArgs := selection.definition.AppendArgs()
-		_, err := operation.ApplyShortcut(
-			selection.selectorIndex,
-			residualEnd,
-			selection.entry,
-			selection.target,
-			prepend,
-			appendArgs,
-			selection.definition.Defaults(),
-			selection.definition.Source().Sensitive(),
-		)
+		_, err := operation.ApplyShortcut(selection, residualEnd)
 		if err != nil {
 			return false, trailingAppend, err
 		}
@@ -248,7 +239,9 @@ func argumentIndexForOrigin(operation *invocation, origin InputOriginID) int {
 // ApplyShortcut commits one selected shortcut as a single operation transition:
 // generated argv/provenance and its fallback defaults cannot be published
 // independently.
-func (operation *invocation) ApplyShortcut(selectorIndex, residualEnd int, entry CommandEntryID, target CommandID, prepend, appendArgs []string, defaults []shortcutDefault, sensitive bool) (int, error) {
+func (operation *invocation) ApplyShortcut(selection selectedShortcut, residualEnd int) (int, error) {
+	entry := selection.entry
+	target := selection.target
 	if operation == nil || !entry.present() || !target.present() {
 		return 0, errInvalidShortcut
 	}
@@ -258,18 +251,19 @@ func (operation *invocation) ApplyShortcut(selectorIndex, residualEnd int, entry
 	if _, ok := operation.analysis.effectiveModel.Command(target); !ok {
 		return 0, errUnknownShortcutTarget
 	}
+	defaults := selection.definition.Defaults()
 	for _, value := range defaults {
 		if !value.Valid() {
 			return 0, errInvalidShortcutDefault
 		}
 	}
 	inserted, err := operation.spliceShortcutArguments(
-		selectorIndex,
+		selection.selectorIndex,
 		residualEnd,
 		entry,
-		prepend,
-		appendArgs,
-		sensitive,
+		selection.definition.Args(),
+		selection.definition.AppendArgs(),
+		selection.definition.Source().Sensitive(),
 	)
 	if err != nil {
 		return 0, err

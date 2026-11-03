@@ -33,6 +33,9 @@ func WriteError(writer io.Writer, err error) error {
 	if writer == nil {
 		return errNilErrorWriter
 	}
+	if errorAlreadyPresented(err) {
+		return nil
+	}
 
 	commandment, owner := errorPresentationOwner(err)
 	if commandment {
@@ -43,6 +46,20 @@ func WriteError(writer io.Writer, err error) error {
 		return writeErr //nolint:wrapcheck // WriteError preserves the exact destination failure identity.
 	}
 	return nil
+}
+
+func errorAlreadyPresented(err error) bool {
+	switch value := err.(type) { //nolint:errorlint // Presentation ownership follows only the exact highest-precedence private branch.
+	case *presentedFailureError:
+		return true
+	case *orderedError:
+		if len(value.errors) == 0 || value.errors[0] == nil {
+			return false
+		}
+		return errorAlreadyPresented(value.errors[0])
+	default:
+		return false
+	}
 }
 
 func errorPresentationOwner(err error) (bool, error) {
@@ -339,6 +356,8 @@ func grammarDiagnosticProblem(report report, diagnostic diagnostic) (string, boo
 		return lifecycleDiagnosticProblem(report, "argument", input, subject, "was removed"), true
 	case DiagnosticUnavailableArgument:
 		return lifecycleDiagnosticProblem(report, "argument", input, subject, "is unavailable"), true
+	case DiagnosticSubcommandRequired:
+		return report.ResolveFrameworkText("subcommand required"), true
 	case DiagnosticNotRunnableCommand:
 		return report.ResolveFrameworkText("selected command is not runnable"), true
 	default:
@@ -583,6 +602,7 @@ func diagnosticShowsCode(diagnostic diagnostic) bool {
 		DiagnosticUnavailableFlag,
 		DiagnosticUnavailableArgument,
 		DiagnosticRuleViolation,
+		DiagnosticSubcommandRequired,
 		DiagnosticNotRunnableCommand:
 		return false
 	default:

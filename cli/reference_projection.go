@@ -844,6 +844,7 @@ func (p *referenceProjectionState) projectCommand(localizationForCommand func(Co
 		Examples:           referenceExamples(localization, p.locale, presentation.Examples()),
 		Hidden:             presentation.hidden,
 		Runnable:           record.execution.Runnable(),
+		RequiresSubcommand: record.RequiresSubcommand(),
 		Access:             projectExecutionAccessRecord(record.access),
 		LifecycleState:     state,
 		Dialect:            &publicDialect,

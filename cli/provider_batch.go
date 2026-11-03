@@ -145,9 +145,10 @@ type batchCommand struct {
 	defaults    commandDefaultDraft
 	release     ReleaseLifecycle
 
-	makeConfig func() any
-	middleware []commandMiddleware
-	handler    commandHandler
+	makeConfig        func() any
+	middleware        []commandMiddleware
+	requireSubcommand bool
+	handler           commandHandler
 }
 
 type batchDestinationDependency struct {

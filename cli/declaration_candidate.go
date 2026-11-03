@@ -584,7 +584,7 @@ func (draft *declarationCandidate) existingDestinationDefinitionForRef(destinati
 	return record.Definition()
 }
 
-func (draft *declarationCandidate) RootCommand(position declarationPosition, configuration semanticCommandConfiguration) acceptanceCommandRef {
+func (draft *declarationCandidate) RootCommand(position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool) acceptanceCommandRef {
 	draft.mustOpen()
 	id := draft.ids.AllocateCommandID()
 	result := issueIndexedStagingRef(draft.owner, id, len(draft.input.Commands))
@@ -592,11 +592,11 @@ func (draft *declarationCandidate) RootCommand(position declarationPosition, con
 		draft.reject(position)
 		return result
 	}
-	draft.input.Commands = append(draft.input.Commands, acceptRootCommandRecord(id, position, configuration))
+	draft.input.Commands = append(draft.input.Commands, acceptRootCommandRecord(id, position, configuration, requireSubcommand))
 	return result
 }
 
-func (draft *declarationCandidate) Command(parent acceptanceCommandRef, position declarationPosition, configuration semanticCommandConfiguration, origin DeclarationOrigin) acceptanceCommandRef {
+func (draft *declarationCandidate) Command(parent acceptanceCommandRef, position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool, origin DeclarationOrigin) acceptanceCommandRef {
 	draft.mustOpen()
 	id := draft.ids.AllocateCommandID()
 	result := issueIndexedStagingRef(draft.owner, id, len(draft.input.Commands))
@@ -606,7 +606,7 @@ func (draft *declarationCandidate) Command(parent acceptanceCommandRef, position
 	}
 	draft.input.Commands = append(
 		draft.input.Commands,
-		acceptCommandRecord(id, parent.ID(), position, configuration, origin),
+		acceptCommandRecord(id, parent.ID(), position, configuration, requireSubcommand, origin),
 	)
 	return result
 }
@@ -1612,7 +1612,7 @@ func (draft *declarationCandidate) ValueDomainUse(domain valueDomainRef, destina
 	draft.input.ValueDomains[domain.Index()] = record
 }
 
-func (draft *declarationCandidate) EnvironmentInputWithSyntax(command acceptanceCommandRef, destination acceptanceDestinationRef, position declarationPosition, selector string, prefix bool, contribution environmentContribution, delimiter string, sensitive bool) environmentInputRef {
+func (draft *declarationCandidate) EnvironmentInputWithSyntax(command acceptanceCommandRef, destination acceptanceDestinationRef, position declarationPosition, syntax environmentInputSyntax) environmentInputRef {
 	draft.mustOpen()
 	id := draft.ids.AllocateEnvironmentInputID()
 	result := issueIndexedStagingRef(draft.owner, id, len(draft.input.EnvironmentInputs))
@@ -1625,11 +1625,11 @@ func (draft *declarationCandidate) EnvironmentInputWithSyntax(command acceptance
 		Command:      command.ID(),
 		Destination:  destination.ID(),
 		Position:     position,
-		Selector:     selector,
-		Prefix:       prefix,
-		Contribution: contribution,
-		Delimiter:    delimiter,
-		Sensitive:    sensitive,
+		Selector:     syntax.selector,
+		Prefix:       syntax.prefix,
+		Contribution: syntax.contribution,
+		Delimiter:    syntax.delimiter,
+		Sensitive:    syntax.sensitive,
 	}
 	draft.input.EnvironmentInputs = append(
 		draft.input.EnvironmentInputs,

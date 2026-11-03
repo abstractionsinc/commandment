@@ -177,11 +177,8 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 			operation,
 			state,
 			record,
-			pp.producer,
-			pp.order,
-			pp.dependencies,
+			pp,
 			analysis.Destinations,
-			producerResolutionOrderBase+checkedUint64FromInt(pp.order),
 		)
 		producerIndex := len(producerObservations)
 		producerObservations = append(producerObservations, observation)
@@ -223,9 +220,9 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 	case destinationKindScalar, destinationKindOpaque:
 		resolveScalarDestination(state, record, policy, allPlans, producerObservations, analysis)
 	case destinationKindSequence:
-		resolveSequenceDestination(state, record, definition, policy, allPlans, producerObservations, analysis)
+		resolveSequenceDestination(state, record, definition, allPlans, producerObservations, analysis)
 	case destinationKindKeyed:
-		resolveKeyedDestination(state, record, definition, policy, allPlans, producerObservations, analysis)
+		resolveKeyedDestination(state, record, definition, allPlans, producerObservations, analysis)
 	case destinationKindDerived,
 		destinationKindOptionalDerived,
 		destinationKindFactRequired,
@@ -241,7 +238,11 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 	}
 }
 
-func producerValueCandidatePlan(ctx context.Context, operation *invocation, state *analysisState, record destinationRecord, producer valueProducerRecord, producerOrdinal int, dependencies []dependencyRequirement, settled map[ValueID]destinationResolution, order uint64) (producerObservation, valueCandidatePlan, bool) {
+func producerValueCandidatePlan(ctx context.Context, operation *invocation, state *analysisState, record destinationRecord, settlement valueSettlementProducer, settled map[ValueID]destinationResolution) (producerObservation, valueCandidatePlan, bool) {
+	producer := settlement.producer
+	producerOrdinal := settlement.order
+	dependencies := settlement.dependencies
+	order := producerResolutionOrderBase + checkedUint64FromInt(settlement.order)
 	observation := producerObservation{
 		Kind:    producer.kind,
 		Outcome: producerOutcomeSkipped,
@@ -410,7 +411,8 @@ func resolveScalarDestination(state *analysisState, record destinationRecord, po
 	analysis.Destinations[record.meta.id] = result
 }
 
-func resolveSequenceDestination(state *analysisState, record destinationRecord, definition destinationDefinition, policy semanticResolutionPolicy, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
+func resolveSequenceDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
+	policy := definition.Resolution()
 	inputs := make([]sequenceValueCandidateInput[any], 0, len(plans))
 	keptPlans := make([]valueCandidatePlan, 0, len(plans))
 	keptMemos := make([]*memoSequence, 0, len(plans))
@@ -495,7 +497,8 @@ func resolveSequenceDestination(state *analysisState, record destinationRecord, 
 	analysis.Destinations[record.meta.id] = result
 }
 
-func resolveKeyedDestination(state *analysisState, record destinationRecord, definition destinationDefinition, policy semanticResolutionPolicy, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
+func resolveKeyedDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
+	policy := definition.Resolution()
 	inputs := make([]keyedBatchInput, 0, len(plans))
 	keptPlans := make([]valueCandidatePlan, 0, len(plans))
 	for _, plan := range plans {

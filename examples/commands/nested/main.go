@@ -16,7 +16,8 @@ var definition = cli.Definition[struct{}]{
 	Name: "alienctl",
 	Declare: func(cb *cli.CommandBuilder[struct{}]) {
 		fleetCmd := cli.Command[struct{}]{
-			Name: "fleet",
+			Name:              "fleet",
+			RequireSubcommand: true,
 			Declare: func(cb *cli.CommandBuilder[struct{}]) {
 				statusCmd := cli.Command[struct{}]{
 					Name: "status",

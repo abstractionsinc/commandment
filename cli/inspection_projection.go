@@ -166,6 +166,7 @@ func inspectionFromReference(reference referenceProjection) Inspection {
 			Available:             available,
 			Visible:               available && !value.Hidden,
 			Runnable:              value.Runnable,
+			RequiresSubcommand:    value.RequiresSubcommand,
 			Access:                cloneExecutionAccess(value.Access),
 			LifecycleState:        value.LifecycleState,
 			Dialect:               cloneCommandDialect(value.Dialect),
@@ -1246,10 +1247,11 @@ func advisoryEvaluationOutcome(status analysisAdvisoryEvaluationOutcome) Advisor
 // source description is used only to resolve concrete selector membership and
 // compatibility; Inspection never subscribes, binds endpoints, starts timers,
 // or executes application Signal callbacks.
-func applySignalInspection(result *Inspection, operation *inspectionOperation, sources []compiledSignalSource, model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) ([]Diagnostic, bool, error) {
+func applySignalInspection(result *Inspection, operation *inspectionOperation, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) ([]Diagnostic, bool, error) {
 	if result == nil {
 		return nil, false, nil
 	}
+	model := operation.invocation.analysis.effectiveModel
 	plan, ok := buildSignalPlan(model, selection, selectedProfiles, values)
 	if !ok {
 		return nil, false, nil
@@ -1277,7 +1279,7 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 		result.SignalSource.Status = SignalIntegrationStatusNotRequired
 		return nil, true, nil
 	}
-	if len(sources) == 0 {
+	if len(operation.signalSources) == 0 {
 		result.SignalSource.Status = SignalIntegrationStatusMissing
 		result.SignalSource.MissingSignals = projectSemanticSignals(plan.requiredSignals)
 		result.SignalSource.MissingSourceCapabilities = plan.requiredSource

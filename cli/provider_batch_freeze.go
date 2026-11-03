@@ -201,16 +201,17 @@ func freezeProviderCommand(draft *providerBatchDraft, value commandDraft) batchC
 		defaults.condition = freezeProviderCondition(draft, defaults.condition)
 	}
 	command := batchCommand{
-		name:        value.name,
-		aliases:     slices.Clone(value.aliases),
-		description: value.description,
-		examples:    slices.Clone(value.examples),
-		hidden:      value.hidden,
-		defaults:    defaults,
-		release:     value.release,
-		makeConfig:  value.makeConfig,
-		middleware:  slices.Clone(value.middleware),
-		handler:     value.handler,
+		name:              value.name,
+		aliases:           slices.Clone(value.aliases),
+		description:       value.description,
+		examples:          slices.Clone(value.examples),
+		hidden:            value.hidden,
+		defaults:          defaults,
+		release:           value.release,
+		makeConfig:        value.makeConfig,
+		middleware:        slices.Clone(value.middleware),
+		requireSubcommand: value.requireSubcommand,
+		handler:           value.handler,
 	}
 
 	return command

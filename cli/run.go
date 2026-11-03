@@ -12,6 +12,12 @@ type frontendActionError struct {
 	cause     error
 }
 
+type presentedFailureError struct{ err error }
+
+func (err *presentedFailureError) Error() string { return err.err.Error() }
+
+func (err *presentedFailureError) Unwrap() error { return err.err }
+
 func (err *frontendActionError) Error() string { return err.operation + ": " + err.cause.Error() }
 
 func (err *frontendActionError) Unwrap() error { return err.cause }
@@ -35,18 +41,33 @@ func writeFrameworkOutput(operation *invocation, writer io.Writer, text, subject
 // executeSelectedFrontendAction dispatches frontend-owned actions before
 // value, policy, and execution preparation so they do not demand unrelated
 // application runtime machinery.
-func executeSelectedFrontendAction(ctx context.Context, snapshot *runState, invocation *invocation, model *effectiveModel, grammar grammarResult) error {
+func executeSelectedFrontendAction(ctx context.Context, snapshot *runState, grammar grammarResult) error {
+	invocation := snapshot.invocation
+	model := invocation.analysis.effectiveModel
 	switch grammar.Selection.ActionKind {
 	case intrinsicActionHelp:
-		return executeHelpAction(ctx, snapshot, invocation, model, grammar)
+		err := executeHelpAction(ctx, snapshot, grammar)
+		if err != nil || grammar.Selection.ActionTrigger != actionTriggerStructural {
+			return err
+		}
+		selected, ok := model.Command(grammar.Selection.Selected)
+		if !ok || !selected.RequiresSubcommand() {
+			return nil
+		}
+		failure := subcommandRequiredDiagnosticFailure(invocation, grammar.Selection.Selected)
+		presented := &presentedFailureError{
+			err: failure,
+		}
+		return presented
 	case intrinsicActionVersion:
-		return executeVersionAction(ctx, snapshot, model)
+		return executeVersionAction(ctx, snapshot)
 	default:
 		panic("cli: selected frontend action has invalid intrinsic kind")
 	}
 }
 
-func executeVersionAction(ctx context.Context, snapshot *runState, model *effectiveModel) error {
+func executeVersionAction(ctx context.Context, snapshot *runState) error {
+	model := snapshot.invocation.analysis.effectiveModel
 	actions, ok := model.IntrinsicActions()
 	if !ok {
 		panic("cli: selected Version action has no accepted intrinsic actions")
@@ -77,7 +98,8 @@ func executeVersionAction(ctx context.Context, snapshot *runState, model *effect
 	return writeFrameworkOutput(snapshot.invocation, snapshot.stdout, text, "version")
 }
 
-func executeShellCompletionExport(snapshot *runState, model *effectiveModel, grammar grammarResult, catalog shellCompletionCatalog) error {
+func executeShellCompletionExport(snapshot *runState, grammar grammarResult, catalog shellCompletionCatalog) error {
+	model := snapshot.invocation.analysis.effectiveModel
 	if snapshot.stdout == nil {
 		panic("cli: shell completion export selected without an output writer")
 	}
@@ -224,14 +246,15 @@ func policyFailureDetails(model *effectiveModel, analysis policyAnalysis) ([]Dia
 	return diagnostics, errors.Join(causes...)
 }
 
-func runApplication(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, shellCompletion shellCompletionCatalog, signalSources []compiledSignalSource, request RunRequest) (returned error) {
+func runApplication(ctx context.Context, app Application, signalSources []compiledSignalSource, request RunRequest) (returned error) {
 	defer func() {
 		returned = preserveIndependentCallerCancellation(ctx, returned)
 	}()
-	run, err := beginRun(model, callbacks, identity, signalSources, request)
+	run, err := beginRun(app, signalSources, request)
 	if err != nil {
 		return projectDiagnosticFailure(DiagnosticInvalidValue, "invalid invocation", err)
 	}
+	shellCompletion := app.shellCompletion
 	run.invocation.beginAnalysis()
 	defer func() {
 		// A nonempty request locale is already the highest-precedence locale and
@@ -240,7 +263,7 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 		// the application locale selector may still participate later; do not
 		// guess a fallback locale for failures that prevent that selection.
 		if run.invocation.input.locale != "" {
-			finalizeOperationFrameworkPresentation(run.invocation, run.invocation.input.locale, run.invocation.analysis.effectiveModel)
+			finalizeOperationFrameworkPresentation(run.invocation)
 		}
 	}()
 	// Shell-completion export is a frontend intrinsic over wholly static grammar.
@@ -253,7 +276,7 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 		!staticGrammar.Selection.ActionSelected() && shellDestinationPresent &&
 		len(staticGrammar.Issues) == 0 && len(staticGrammar.IncompleteNamespaces) == 0 {
 		return executeShellCompletionExport(
-			run, run.invocation.analysis.effectiveModel, staticGrammar, shellCompletion,
+			run, staticGrammar, shellCompletion,
 		)
 	}
 	grammar, err := analyzeCommittedGrammar(ctx, run.invocation)
@@ -291,12 +314,11 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 	if len(grammar.Issues) != 0 {
 		return runGrammarDiagnosticFailure(run.invocation, grammar)
 	}
-	effectiveModel := run.invocation.analysis.effectiveModel
 	if grammar.Selection.ActionSelected() {
-		return executeSelectedFrontendAction(ctx, run, run.invocation, effectiveModel, grammar)
+		return executeSelectedFrontendAction(ctx, run, grammar)
 	}
 	if shellCompletion.Selected(grammar.Selection.Selected) {
-		return executeShellCompletionExport(run, effectiveModel, grammar, shellCompletion)
+		return executeShellCompletionExport(run, grammar, shellCompletion)
 	}
 	if code, err := run.invocation.finalizeSupplies(ctx, grammar.Selection); err != nil {
 		return operationDiagnosticFailure(run.invocation, code, "invocation value supply failed", err)
@@ -328,7 +350,7 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 			demandedDomains,
 		)
 	}
-	effectiveModel = run.invocation.analysis.effectiveModel
+	effectiveModel := run.invocation.analysis.effectiveModel
 	values := analyzeValues(ctx, run.invocation, grammar)
 	enforceEffectiveDomainMembership(effectiveModel, &values)
 	diagnostics, valueTruncated := runValueDiagnostics(run.invocation, effectiveModel, values)
@@ -353,8 +375,6 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 	signalPreparation, primaryCtx, signalCallbackCtx, signalErr := prepareRunSignals(
 		ctx,
 		run,
-		run.signalSources,
-		effectiveModel,
 		grammar.Selection,
 		grammar.SelectedProfiles,
 		values,
@@ -426,11 +446,15 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 	}
 	handler, ok := selected.execution.Handler()
 	if !ok {
+		failure := notRunnableCommandDiagnosticFailure(run.invocation, grammar.Selection.Selected)
+		if selected.RequiresSubcommand() {
+			failure = subcommandRequiredDiagnosticFailure(run.invocation, grammar.Selection.Selected)
+		}
 		return finalizeRunFailures(
 			ctx,
 			signalState,
 			run.invocation,
-			notRunnableCommandDiagnosticFailure(run.invocation, grammar.Selection.Selected),
+			failure,
 			nil,
 		)
 	}
@@ -677,6 +701,19 @@ func runValueDiagnostics(operation *invocation, model *effectiveModel, analysis 
 	return diagnostics, false
 }
 
+func subcommandRequiredDiagnosticFailure(operation *invocation, command CommandID) error {
+	failurePayload := payload{
+		Diagnostics: []diagnostic{{
+			Code:             string(DiagnosticSubcommandRequired),
+			Message:          "subcommand required",
+			FrameworkMessage: true,
+			Command:          command,
+		}},
+		Presentation: operation.FrameworkPresentation(),
+	}
+	return retainDiagnosticFailure(failurePayload, nil)
+}
+
 func notRunnableCommandDiagnosticFailure(operation *invocation, command CommandID) error {
 	failurePayload := payload{
 		Diagnostics: []diagnostic{{
@@ -868,7 +905,8 @@ type runState struct {
 	notify NoticeHandler
 }
 
-func beginRun(model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request RunRequest) (*runState, error) {
+func beginRun(app Application, signalSources []compiledSignalSource, request RunRequest) (*runState, error) {
+	model := app.program
 	input, err := snapshotInvocationInput(request.Args, request.Env, request.WorkingDirectory, request.ResponseFiles, request.Defaults, request.Facts, request.Locale, request.Limits)
 	if err != nil {
 		return nil, err
@@ -877,7 +915,7 @@ func beginRun(model staticProgram, callbacks declarationCallbacks, identity *app
 	if err != nil {
 		return nil, err
 	}
-	invocation, err := beginInvocation(model, callbacks, identity, description, input)
+	invocation, err := beginInvocation(model, app.callbacks, app.identity, description, input)
 	if err != nil {
 		return nil, err
 	}

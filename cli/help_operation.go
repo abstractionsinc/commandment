@@ -67,10 +67,12 @@ func (set *helpRequirementSet) add(dependency dependencyRequirement) {
 	set.items = append(set.items, dependency)
 }
 
-func executeHelpAction(ctx context.Context, snapshot *runState, operation *invocation, model *effectiveModel, grammar grammarResult) error {
-	if snapshot == nil || operation == nil || operation != snapshot.invocation {
+func executeHelpAction(ctx context.Context, snapshot *runState, grammar grammarResult) error {
+	if snapshot == nil || snapshot.invocation == nil {
 		panic("cli: selected Help action has invalid invocation custody")
 	}
+	operation := snapshot.invocation
+	model := operation.analysis.effectiveModel
 	actions, ok := model.IntrinsicActions()
 	if !ok {
 		panic("cli: selected Help action has no accepted intrinsic actions")

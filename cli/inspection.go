@@ -488,10 +488,11 @@ type CommandInspection struct {
 	Description Description
 	Examples    []Example
 
-	Hidden    bool
-	Available bool
-	Visible   bool
-	Runnable  bool
+	Hidden             bool
+	Available          bool
+	Visible            bool
+	Runnable           bool
+	RequiresSubcommand bool
 
 	LifecycleState LifecycleState
 

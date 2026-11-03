@@ -702,10 +702,12 @@ func inputReplacement(replacement replacement) InputReplacement {
 	return result
 }
 
-func finalizeOperationFrameworkPresentation(operation *invocation, requested Locale, model *effectiveModel) {
-	if operation == nil || !model.Valid() {
+func finalizeOperationFrameworkPresentation(operation *invocation) {
+	if operation == nil || !operation.analysis.effectiveModel.Valid() {
 		return
 	}
+	requested := operation.input.locale
+	model := operation.analysis.effectiveModel
 	if _, finalized := operation.FrameworkPresentation().Locale(); finalized {
 		return
 	}

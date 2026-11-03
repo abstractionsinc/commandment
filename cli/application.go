@@ -48,15 +48,14 @@ func (app Application) RunFromProcess(ctx context.Context) error {
 // Run executes one invocation using the explicit host state in request.
 func (app Application) Run(ctx context.Context, request RunRequest) error {
 	ctx = requireContext(ctx)
-	model := app.mustStaticProgram()
-	return runApplication(ctx, model, app.callbacks, app.identity, app.shellCompletion, app.signalCatalog().available(false), request)
+	app.mustStaticProgram()
+	return runApplication(ctx, app, app.signalCatalog().available(false), request)
 }
 
 // Complete analyzes one completion request against app and returns its detached completion result.
 func (app Application) Complete(ctx context.Context, request CompletionRequest) (Completion, error) {
 	ctx = requireContext(ctx)
-	model := app.mustStaticProgram()
-	result, err := completeApplicationWithSignals(ctx, model, app.callbacks, app.identity, app.signalCatalog().available(false), request)
+	result, err := completeApplication(ctx, app, request)
 	canonicalizeCompletionResult(&result)
 	return result, err
 }
@@ -89,8 +88,7 @@ func (app Application) ShellCompletionScriptForVersion(shell ShellCompletionProv
 // Inspect analyzes one explicit invocation request without executing application handlers.
 func (app Application) Inspect(ctx context.Context, request InspectionRequest) (Inspection, error) {
 	ctx = requireContext(ctx)
-	model := app.mustStaticProgram()
-	return inspectApplicationWithSignals(ctx, model, app.callbacks, app.identity, app.signalCatalog().available(false), request)
+	return inspectApplication(ctx, app, request)
 }
 
 // Schema returns the detached static schema of app.

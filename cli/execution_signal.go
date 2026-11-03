@@ -362,7 +362,9 @@ func (state *runSignals) enterExecutionPhase() {
 	state.phase = SignalPhaseExecution
 }
 
-func prepareRunSignals(ctx context.Context, snapshot *runState, sources []compiledSignalSource, model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (runSignalPreparation, context.Context, context.Context, error) {
+func prepareRunSignals(ctx context.Context, snapshot *runState, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (runSignalPreparation, context.Context, context.Context, error) {
+	model := snapshot.invocation.analysis.effectiveModel
+	sources := snapshot.signalSources
 	base, ok := buildSignalPlan(model, selection, selectedProfiles, values)
 	if !ok {
 		return runSignalPreparation{}, nil, nil, nil

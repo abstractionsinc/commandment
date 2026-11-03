@@ -297,10 +297,11 @@ type commandDraft struct {
 	defaults    commandDefaultDraft
 	release     ReleaseLifecycle
 
-	makeConfig func() any
-	middleware []commandMiddleware
-	handler    commandHandler
-	intrinsic  bool
+	makeConfig        func() any
+	middleware        []commandMiddleware
+	requireSubcommand bool
+	handler           commandHandler
+	intrinsic         bool
 }
 
 type destinationDraft struct {
@@ -403,15 +404,16 @@ func compileHandler[C any](handler Handler[C]) commandHandler {
 	}
 }
 
-func stageRoot[C any](draft *applicationDraft, run Handler[C]) commandRef {
+func stageRoot[C any](draft *applicationDraft, requireSubcommand bool, run Handler[C]) commandRef {
 	if draft == nil {
 		panic("cli: nil application draft")
 	}
 	handler := compileHandler(run)
 	position := draft.declarations.nextPosition()
 	root := commandDraft{
-		position: position,
-		name:     draft.name,
+		position:          position,
+		name:              draft.name,
+		requireSubcommand: requireSubcommand,
 		makeConfig: func() any {
 			return new(C)
 		},
@@ -420,6 +422,9 @@ func stageRoot[C any](draft *applicationDraft, run Handler[C]) commandRef {
 	}
 	ref := draft.declarations.commands.append(&draft.declarations, root)
 	draft.declarations.root = ref
+	if requireSubcommand && handler != nil {
+		draft.declarations.reject(position, errInvalidAuthoringTransaction)
+	}
 	return ref
 }
 
@@ -434,14 +439,15 @@ func stageCommand[C any](draft *declarationDraft, parent commandParent, command 
 	}
 	handler := compileHandler(command.Run)
 	staged := commandDraft{
-		position:    position,
-		parent:      parent,
-		name:        command.Name,
-		aliases:     slices.Clone(command.Aliases),
-		description: command.Description,
-		examples:    slices.Clone(command.Examples),
-		hidden:      command.Hidden,
-		release:     command.Release,
+		position:          position,
+		parent:            parent,
+		name:              command.Name,
+		aliases:           slices.Clone(command.Aliases),
+		description:       command.Description,
+		examples:          slices.Clone(command.Examples),
+		hidden:            command.Hidden,
+		release:           command.Release,
+		requireSubcommand: command.RequireSubcommand,
 		makeConfig: func() any {
 			return new(C)
 		},
@@ -450,6 +456,9 @@ func stageCommand[C any](draft *declarationDraft, parent commandParent, command 
 	}
 	ref := draft.commands.append(draft, staged)
 	if command.Name == "" {
+		draft.reject(position, errInvalidAuthoringTransaction)
+	}
+	if command.RequireSubcommand && handler != nil {
 		draft.reject(position, errInvalidAuthoringTransaction)
 	}
 	return ref

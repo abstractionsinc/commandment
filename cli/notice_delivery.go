@@ -86,27 +86,22 @@ func deliverNotices(ctx context.Context, operation *invocation, handler NoticeHa
 
 	result := make([]error, len(failures))
 	for i, failure := range failures {
-		result[i] = wrapNoticeDeliveryFailure(
-			operation,
-			failure.Index,
-			failure.Notice.phase,
-			failure.Notice.notice,
-			failure.Err,
-		)
+		result[i] = wrapNoticeDeliveryFailure(operation, failure)
 	}
 	return result
 }
 
-func wrapNoticeDeliveryFailure(operation *invocation, index int, phase NoticePhase, notice Notice, cause error) error {
+func wrapNoticeDeliveryFailure(operation *invocation, failure noticeDeliveryFailure[noticeDeliveryPayload]) error {
 	wrapped := &integrationFailureError{
-		message: noticeDeliveryErrorText(index),
-		err:     cause,
+		message: noticeDeliveryErrorText(failure.Index),
+		err:     failure.Err,
 		policy:  integrationExitPolicyGenericFailure,
 	}
 
+	notice := failure.Notice.notice
 	detail := diagnosticNoticeDeliveryFailure{
-		Index:       index,
-		Phase:       diagnosticNoticePhase(phase),
+		Index:       failure.Index,
+		Phase:       diagnosticNoticePhase(failure.Notice.phase),
 		Code:        string(notice.Code),
 		CommandPath: append([]string(nil), notice.CommandPath...),
 	}

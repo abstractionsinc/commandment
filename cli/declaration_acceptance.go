@@ -447,16 +447,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				environment := draft.EnvironmentInputWithSyntax(
-					owner,
-					destination,
-					position,
-					syntax.selector,
-					syntax.prefix,
-					syntax.contribution,
-					syntax.delimiter,
-					syntax.sensitive,
-				)
+				environment := draft.EnvironmentInputWithSyntax(owner, destination, position, syntax)
 				state.slots[index].environment = environment
 				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 					draft.EnvironmentInputProfile(environment, profile, position)
@@ -713,17 +704,23 @@ func (acceptance *staticCommitPreparation) publishDestinations() {
 	}
 }
 
-func prepareStaticCommit(input declarationPlan, source *declarationDraft, metadata applicationMetadata, configuration semanticCommandConfiguration, execution commandExecution) (staticCommitPreparation, error) {
+func prepareStaticCommit(input declarationPlan, source *declarationDraft, metadata applicationMetadata) (staticCommitPreparation, error) {
+	rootDraft, ok := source.commands.resolve(source, source.root)
+	if !ok {
+		return staticCommitPreparation{}, errInvalidAuthoringTransaction
+	}
+	configuration := acceptCommandConfiguration(rootDraft.makeConfig)
 	if !configuration.Valid() {
 		panic("cli: accepted root command has invalid configuration")
 	}
+	execution := acceptCommandExecution(rootDraft.middleware, rootDraft.handler)
 	rootInitial := rootCommandDialectInitial()
 	if !validSemanticDialectInput(rootInitial) {
 		panic("cli: root command dialect is invalid")
 	}
 	candidate, identities := prepareStaticCandidate()
 	candidate.Application(metadata)
-	root := candidate.RootCommand(0, configuration)
+	root := candidate.RootCommand(0, configuration, rootDraft.requireSubcommand)
 	candidate.CommandPresentation(root, snapshotPresentation(metadata.description, metadata.Examples(), false), 0)
 	state := prepareStaticAcceptanceState(input, root)
 	if err := collectStaticSpellingConfigs(input, source, state); err != nil {

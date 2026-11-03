@@ -550,9 +550,10 @@ type CommandSchema struct {
 	Description Description
 	Examples    []Example
 
-	Hidden         bool
-	Runnable       bool
-	LifecycleState LifecycleState
+	Hidden             bool
+	Runnable           bool
+	RequiresSubcommand bool
+	LifecycleState     LifecycleState
 
 	Dialect  *CommandDialect
 	Profiles *GrammarProfileSet

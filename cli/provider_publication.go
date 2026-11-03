@@ -453,16 +453,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 				if !valid {
 					return providerDestinationConstraintFailure(recordValue.destination)
 				}
-				environment := draft.EnvironmentInputWithSyntax(
-					owner,
-					destination,
-					position,
-					syntax.selector,
-					syntax.prefix,
-					syntax.contribution,
-					syntax.delimiter,
-					syntax.sensitive,
-				)
+				environment := draft.EnvironmentInputWithSyntax(owner, destination, position, syntax)
 				state.slots[index].environment = environment
 				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 					draft.EnvironmentInputProfile(environment, profile, position)
@@ -671,7 +662,7 @@ func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declar
 		position := state.position
 		value := declarations.commands[record.familyIndex]
 		configuration := acceptCommandConfiguration(value.makeConfig)
-		command := draft.Command(parent, position, configuration, DeclarationOriginProvider)
+		command := draft.Command(parent, position, configuration, value.requireSubcommand, DeclarationOriginProvider)
 		state.slots[index].command = command
 		commandPresentation := semanticPresentation(value.description, value.examples, value.hidden)
 		draft.CommandPresentation(command, commandPresentation, position)

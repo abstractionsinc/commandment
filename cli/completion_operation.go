@@ -22,7 +22,9 @@ type completionOperation struct {
 	input      completionInput
 }
 
-func beginCompletion(model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request CompletionRequest) (*completionOperation, error) {
+func beginCompletion(app Application, request CompletionRequest) (*completionOperation, error) {
+	model := app.mustStaticProgram()
+	signalSources := app.signalCatalog().available(false)
 	args, cursor, err := completionAnalysisInput(request)
 	if err != nil {
 		return nil, err
@@ -49,7 +51,7 @@ func beginCompletion(model staticProgram, callbacks declarationCallbacks, identi
 	if err != nil {
 		return nil, err
 	}
-	invocation, err := beginInvocation(model, callbacks, identity, description, input)
+	invocation, err := beginInvocation(model, app.callbacks, app.identity, description, input)
 	if err != nil {
 		return nil, err
 	}
@@ -257,19 +259,19 @@ func (operation *completionOperation) completePendingFlagCompletion(ctx context.
 	return completed, reconcileCompletionFailures(invocation, nil, establishedFailures...)
 }
 
-func completeApplicationWithSignals(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request CompletionRequest) (Completion, error) {
-	completion, err := completeApplicationWithSignalsUnpreserved(ctx, model, callbacks, identity, signalSources, request)
+func completeApplication(ctx context.Context, app Application, request CompletionRequest) (Completion, error) {
+	completion, err := completeApplicationUnpreserved(ctx, app, request)
 	return completion, preserveIndependentCallerCancellation(ctx, err)
 }
 
-func completeApplicationWithSignalsUnpreserved(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request CompletionRequest) (Completion, error) {
-	operation, err := beginCompletion(model, callbacks, identity, signalSources, request)
+func completeApplicationUnpreserved(ctx context.Context, app Application, request CompletionRequest) (Completion, error) {
+	operation, err := beginCompletion(app, request)
 	if err != nil {
 		return Completion{}, projectDiagnosticFailure(DiagnosticInvalidCompletionRequest, "invalid completion request", err)
 	}
 	defer func() {
 		if operation.invocation.analysis != nil {
-			finalizeOperationFrameworkPresentation(operation.invocation, operation.invocation.input.locale, operation.invocation.analysis.effectiveModel)
+			finalizeOperationFrameworkPresentation(operation.invocation)
 		}
 	}()
 	snapshot := operation
@@ -281,7 +283,7 @@ func completeApplicationWithSignalsUnpreserved(ctx context.Context, model static
 	invocation := snapshot.invocation
 	completionOp := snapshot
 	snapshot.invocation.beginAnalysis()
-	shortcutState, err := settleCompletionShortcutPrefix(ctx, completionOp, completionOp.invocation)
+	shortcutState, err := settleCompletionShortcutPrefix(ctx, completionOp)
 	shortcutAppendCount := shortcutState.trailingAppend
 	if err != nil {
 		if failedArgument, ok := responseExpansionFailureArgument(err); ok {

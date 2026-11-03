@@ -423,7 +423,7 @@ func stageStaticCommandIdentity(input declarationPlan, source *declarationDraft,
 		if value.intrinsic {
 			origin = DeclarationOriginFrontend
 		}
-		command := draft.Command(parent, position, configuration, origin)
+		command := draft.Command(parent, position, configuration, value.requireSubcommand, origin)
 		state.slots[index].command = command
 		commandPresentation := semanticPresentation(
 			value.description,
@@ -522,28 +522,30 @@ type staticCommandParent struct {
 // command. Product-specific grammar, policy, presentation, and execution facts
 // attach to the same command identity in later semantic partitions.
 type commandRecord struct {
-	meta          recordMeta[CommandID]
-	parent        staticCommandParent
-	origin        DeclarationOrigin
-	configuration semanticCommandConfiguration
-	presentation  presentation
-	execution     commandExecution
-	access        executionAccess
+	meta              recordMeta[CommandID]
+	parent            staticCommandParent
+	origin            DeclarationOrigin
+	configuration     semanticCommandConfiguration
+	requireSubcommand bool
+	presentation      presentation
+	execution         commandExecution
+	access            executionAccess
 }
 
-func acceptRootCommandRecord(id CommandID, position declarationPosition, configuration semanticCommandConfiguration) commandRecord {
+func acceptRootCommandRecord(id CommandID, position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool) commandRecord {
 	if !configuration.Valid() {
 		panic("semantic: invalid command configuration")
 	}
 	record := commandRecord{
-		meta:          acceptRecordMeta(id, position),
-		origin:        DeclarationOriginApplication,
-		configuration: configuration,
+		meta:              acceptRecordMeta(id, position),
+		origin:            DeclarationOriginApplication,
+		configuration:     configuration,
+		requireSubcommand: requireSubcommand,
 	}
 	return record
 }
 
-func acceptCommandRecord(id, parent CommandID, position declarationPosition, configuration semanticCommandConfiguration, origin DeclarationOrigin) commandRecord {
+func acceptCommandRecord(id, parent CommandID, position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool, origin DeclarationOrigin) commandRecord {
 	if !parent.present() || !origin.valid() {
 		panic("semantic: invalid parent command identity")
 	}
@@ -552,10 +554,11 @@ func acceptCommandRecord(id, parent CommandID, position declarationPosition, con
 		present: true,
 	}
 	record := commandRecord{
-		meta:          acceptRecordMeta(id, position),
-		parent:        commandParent,
-		origin:        origin,
-		configuration: configuration,
+		meta:              acceptRecordMeta(id, position),
+		parent:            commandParent,
+		origin:            origin,
+		configuration:     configuration,
+		requireSubcommand: requireSubcommand,
 	}
 	return record
 }
@@ -567,6 +570,8 @@ func (record commandRecord) Parent() (CommandID, bool) {
 func (record commandRecord) Configuration() (semanticCommandConfiguration, bool) {
 	return record.configuration, record.configuration.Valid()
 }
+
+func (record commandRecord) RequiresSubcommand() bool { return record.requireSubcommand }
 
 type commandEntryRecord struct {
 	meta         recordMeta[CommandEntryID]
@@ -608,8 +613,9 @@ func (record commandEntryRecord) Replacement() (CommandEntryID, bool) {
 
 // Command describes one child command before compilation. During compilation, Declare receives a
 // fresh callback-scoped CommandBuilder whose Config belongs to that command. Name, aliases,
-// presentation, release state, middleware, and Run belong to the reusable command declaration; an
-// empty Name is invalid. Parent-relative default selection is authored on CommandDeclaration.
+// presentation, release state, middleware, required-subcommand requirement, and Run belong to the
+// reusable command declaration; an empty Name is invalid. Parent-relative default selection is
+// authored on CommandDeclaration.
 type Command[C any] struct {
 	Name    string
 	Aliases CommandAliases
@@ -622,6 +628,7 @@ type Command[C any] struct {
 
 	Declare func(*CommandBuilder[C])
 
-	Middleware []Middleware[C]
-	Run        Handler[C]
+	Middleware        []Middleware[C]
+	RequireSubcommand bool
+	Run               Handler[C]
 }

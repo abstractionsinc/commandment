@@ -84,24 +84,6 @@ func lookupReachability[I comparable](values map[I]Reachability, id I) Reachabil
 	return values[id]
 }
 
-// analyzeRecordReachability reuses the accepted proof vocabulary over
-// an immutable accepted model. It executes no application callback. The same
-// function therefore applies to the static application model and to an
-// operation-local model after an accepted provider batch has committed.
-func analyzeRecordReachability(records staticRecords) staticAnalysis {
-	return analyzeReachability(
-		proofUniverseFromSlices(records.domainEntries, records.valueDomains),
-		records.grammarProfiles,
-		records.conditionPolicies,
-		records.argumentForms,
-		records.defaults,
-		records.rules,
-		records.advisories,
-		records.signalPolicies,
-		records.noticeSuppressions,
-	)
-}
-
 func emptyStaticAnalysis() staticAnalysis {
 	result := staticAnalysis{
 		profiles:     make(map[GrammarProfileID]Reachability),
@@ -116,7 +98,20 @@ func emptyStaticAnalysis() staticAnalysis {
 	return result
 }
 
-func analyzeReachability(universe universe, profiles []grammarProfileRecord, conditionPolicies []conditionPolicyRecord, forms []argumentFormRecord, defaults []defaultRecord, rules []ruleRecord, advisories []advisoryRecord, signals []signalPolicyRecord, suppressions []noticeSuppressionRecord) staticAnalysis {
+// analyzeRecordReachability reuses the accepted proof vocabulary over
+// an immutable accepted model. It executes no application callback. The same
+// function therefore applies to the static application model and to an
+// operation-local model after an accepted provider batch has committed.
+func analyzeRecordReachability(records staticRecords) staticAnalysis {
+	universe := proofUniverseFromSlices(records.domainEntries, records.valueDomains)
+	profiles := records.grammarProfiles
+	conditionPolicies := records.conditionPolicies
+	forms := records.argumentForms
+	defaults := records.defaults
+	rules := records.rules
+	advisories := records.advisories
+	signals := records.signalPolicies
+	suppressions := records.noticeSuppressions
 	result := emptyStaticAnalysis()
 
 	profilesByCommand := make(map[CommandID][]grammarProfileRecord)

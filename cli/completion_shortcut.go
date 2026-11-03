@@ -62,10 +62,11 @@ func cloneCompletionResponseFileSnapshot(snapshot responseFileSnapshot) response
 // ordinary/prepended input and in the final fixed append suffix share one
 // operation-local expansion session; the cursor itself remains unowned while
 // the suffix is expanded and later analyzed under canonical target grammar.
-func settleCompletionShortcutPrefix(ctx context.Context, snapshot *completionOperation, invocation *invocation) (completionShortcutState, error) {
+func settleCompletionShortcutPrefix(ctx context.Context, snapshot *completionOperation) (completionShortcutState, error) {
 	if !completionPrefixNeedsShortcutSettlement(snapshot) {
 		return completionShortcutState{}, nil
 	}
+	invocation := snapshot.invocation
 	expanded := make(map[InputOriginID]struct{})
 	trailingAppend := 0
 	for processed := 0; processed < snapshot.input.analysisCursorArgument; {
@@ -106,13 +107,13 @@ func settleCompletionShortcutPrefix(ctx context.Context, snapshot *completionOpe
 		return state, nil
 	}
 
-	args := snapshot.invocation.Args()
+	args := invocation.Args()
 	tailStart := len(args) - trailingAppend
 	if !completionShortcutTailHasResponseFileSensitiveToken(args[tailStart:]) {
 		return state, nil
 	}
 
-	if completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx, snapshot, invocation, trailingAppend) {
+	if completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx, snapshot, trailingAppend) {
 		state.candidateSensitiveResponseFiles = true
 		return state, nil
 	}
@@ -137,12 +138,13 @@ func completionPrefixNeedsShortcutSettlement(snapshot *completionOperation) bool
 	return shortcutSettlementPossible(snapshot.invocation)
 }
 
-func completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx context.Context, snapshot *completionOperation, invocation *invocation, trailingAppend int) bool {
+func completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx context.Context, snapshot *completionOperation, trailingAppend int) bool {
 	if snapshot == nil || snapshot.invocation == nil || trailingAppend <= 0 ||
 		snapshot.input.analysisCursorArgument < 0 || snapshot.input.analysisCursorArgument >= len(snapshot.invocation.Args()) {
 		return false
 	}
-	args := snapshot.invocation.Args()
+	invocation := snapshot.invocation
+	args := invocation.Args()
 	tailStart := len(args) - trailingAppend
 	if tailStart < 0 || !completionShortcutTailHasResponseFileSensitiveToken(args[tailStart:]) {
 		return false
@@ -289,16 +291,7 @@ func settleNextCompletionShortcut(ctx context.Context, snapshot *completionOpera
 		residualEnd := len(snapshot.invocation.Args()) - trailingAppend
 		prepend := selection.definition.Args()
 		appendArgs := selection.definition.AppendArgs()
-		_, err := snapshot.invocation.ApplyShortcut(
-			selection.selectorIndex,
-			residualEnd,
-			selection.entry,
-			selection.target,
-			prepend,
-			appendArgs,
-			selection.definition.Defaults(),
-			selection.definition.Source().Sensitive(),
-		)
+		_, err := snapshot.invocation.ApplyShortcut(selection, residualEnd)
 		if err != nil {
 			panic("cli: accepted completion shortcut state is inconsistent")
 		}

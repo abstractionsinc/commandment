@@ -1177,7 +1177,7 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 	}
 	for _, record := range draft.input.Defaults {
 		if validProfileOwner(record.meta.profile, record.parent, record.meta.position) && draft.grammar != nil {
-			if !draft.profileDefaultTargetVisible(record, record.meta.profile) {
+			if !draft.profileDefaultTargetVisible(record) {
 				rejections = append(rejections, semanticRejection(record.meta.position))
 			}
 		}
@@ -1347,7 +1347,7 @@ func (draft *declarationCandidate) commandActivationProfiles(commands map[Comman
 	return result
 }
 
-func (draft *declarationCandidate) profileDefaultTargetVisible(record defaultRecord, profile GrammarProfileID) bool {
+func (draft *declarationCandidate) profileDefaultTargetVisible(record defaultRecord) bool {
 	if draft.grammar == nil {
 		return false
 	}
@@ -1360,7 +1360,7 @@ func (draft *declarationCandidate) profileDefaultTargetVisible(record defaultRec
 			entry.target != record.target {
 			continue
 		}
-		return grammarProfileCanSee(profile, entryProfiles[entry.id])
+		return grammarProfileCanSee(record.meta.profile, entryProfiles[entry.id])
 	}
 	return false
 }

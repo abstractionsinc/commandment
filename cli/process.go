@@ -87,7 +87,7 @@ func runApplicationFromProcess(ctx context.Context, app Application) error {
 		},
 	}
 
-	return runApplication(ctx, model, app.callbacks, app.identity, app.shellCompletion, availableSignals, request)
+	return runApplication(ctx, app, availableSignals, request)
 }
 
 func processResponseFileAccess() ResponseFileAccess {

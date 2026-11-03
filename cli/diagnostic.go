@@ -190,6 +190,9 @@ const (
 	// `output-write-failure`.
 	DiagnosticOutputWriteFailure DiagnosticCode = "output-write-failure"
 
+	// DiagnosticSubcommandRequired identifies the stable Commandment diagnostic class
+	// `subcommand-required`.
+	DiagnosticSubcommandRequired DiagnosticCode = "subcommand-required"
 	// DiagnosticNotRunnableCommand identifies the stable Commandment diagnostic class
 	// `not-runnable-command`.
 	DiagnosticNotRunnableCommand DiagnosticCode = "not-runnable-command"

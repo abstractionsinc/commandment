@@ -103,6 +103,18 @@ The distinction is practical.
 
 A documentation generator may use Reference. A source-mapping or architecture tool may need Schema. A configuration explainer needs Inspection. Using the narrowest operation avoids coupling the tool to details it does not need.
 
+## Read command, Rule, and Advisory projections directly
+
+The same declarations remain visible in detached artifacts rather than disappearing after authoring. `CommandSchema`, `CommandReference`, and `CommandInspection` expose `RequiresSubcommand`. Application Advisory Notices expose ordered `AdvisorySubjects`, each containing the declared destination identity and detached `ValueState`.
+
+When a tool needs safe presentation text for one Advisory subject, use:
+
+```go
+representation, ok := notice.AdvisorySubjects[0].State.Representation()
+```
+
+The representation is detached and redaction-aware. It is not arbitrary application configuration memory.
+
 ## Use structured Diagnostics instead of parsing error text
 
 A tooling client can call `cli.Diagnostics(err)` and inspect structured failures. The complete model for rules, rejections, diagnostics, and repairs belongs in [Conditions, Validation, and Diagnostics](05-conditions-validation-and-diagnostics.md).

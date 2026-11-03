@@ -119,7 +119,7 @@ func compileRoot[C any](draft *applicationDraft, definition Definition[C]) (comm
 	draft.declarations.scope = identityScope{
 		application: draft.identity,
 	}
-	root = stageRoot(draft, definition.Run)
+	root = stageRoot(draft, definition.RequireSubcommand, definition.Run)
 
 	return root, release, nil
 }
@@ -220,10 +220,6 @@ func (draft *applicationDraft) commit() (staticProgram, declarationCallbacks, []
 	if err != nil {
 		return staticProgram{}, declarationCallbacks{}, nil, err
 	}
-	root, ok := draft.declarations.commands.resolve(&draft.declarations, draft.declarations.root)
-	if !ok {
-		return staticProgram{}, declarationCallbacks{}, nil, errInvalidAuthoringTransaction
-	}
 	metadata := snapshotApplicationMetadata(
 		draft.name,
 		draft.description,
@@ -232,14 +228,10 @@ func (draft *applicationDraft) commit() (staticProgram, declarationCallbacks, []
 		draft.localization,
 		draft.frameworkLocalization,
 	)
-	configuration := acceptCommandConfiguration(root.makeConfig)
-	execution := acceptCommandExecution(root.middleware, root.handler)
 	prepared, err := prepareStaticCommit(
 		input,
 		&draft.declarations,
 		metadata,
-		configuration,
-		execution,
 	)
 	if err != nil {
 		return staticProgram{}, declarationCallbacks{}, nil, err

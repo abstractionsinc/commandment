@@ -6,22 +6,22 @@ import (
 	"slices"
 )
 
-// inspectApplicationWithSignals runs one Inspection over the canonical invocation and analysis owners.
+// inspectApplication runs one Inspection over the canonical invocation and analysis owners.
 // When a downstream semantic fact cannot be established authoritatively, Inspection reports
 // InspectionStatusIncomplete rather than treating a zero or Unknown projection as Ready.
-func inspectApplicationWithSignals(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request InspectionRequest) (Inspection, error) {
-	inspection, err := inspectApplicationWithSignalsUnpreserved(ctx, model, callbacks, identity, signalSources, request)
+func inspectApplication(ctx context.Context, app Application, request InspectionRequest) (Inspection, error) {
+	inspection, err := inspectApplicationUnpreserved(ctx, app, request)
 	return inspection, preserveIndependentCallerCancellation(ctx, err)
 }
 
-func inspectApplicationWithSignalsUnpreserved(ctx context.Context, model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request InspectionRequest) (Inspection, error) {
-	operation, err := beginInspection(model, callbacks, identity, signalSources, request)
+func inspectApplicationUnpreserved(ctx context.Context, app Application, request InspectionRequest) (Inspection, error) {
+	operation, err := beginInspection(app, request)
 	if err != nil {
 		return rejectedInspection(), projectDiagnosticFailure(DiagnosticInvalidValue, "invalid inspection request", err)
 	}
 	operation.invocation.beginAnalysis()
 	defer func() {
-		finalizeOperationFrameworkPresentation(operation.invocation, operation.invocation.input.locale, operation.invocation.analysis.effectiveModel)
+		finalizeOperationFrameworkPresentation(operation.invocation)
 	}()
 
 	grammar, err := analyzeCommittedGrammar(ctx, operation.invocation)
@@ -39,7 +39,7 @@ func inspectApplicationWithSignalsUnpreserved(ctx context.Context, model staticP
 	locale, err := selectEffectiveLocale(
 		string(operation.invocation.input.locale),
 		string(selector),
-		model.Application().localization.SourceLocale(),
+		operation.invocation.program.Application().localization.SourceLocale(),
 	)
 	if err != nil {
 		return rejectedInspection(), operationDiagnosticFailure(
@@ -195,8 +195,6 @@ func inspectApplicationWithSignalsUnpreserved(ctx context.Context, model staticP
 	signalDiagnostics, signalsComplete, signalCause := applySignalInspection(
 		result,
 		operation,
-		signalSources,
-		effectiveModel,
 		grammar.Selection,
 		grammar.SelectedProfiles,
 		valueAnalysis,
@@ -481,7 +479,8 @@ func cloneValueOperands(input []ValueOperand) []ValueOperand {
 }
 
 type inspectionOperation struct {
-	invocation *invocation
+	invocation    *invocation
+	signalSources []compiledSignalSource
 
 	signalCapabilities SignalHostCapabilities
 
@@ -492,7 +491,9 @@ type inspectionOperation struct {
 	blockingEnd   int
 }
 
-func beginInspection(model staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalSources []compiledSignalSource, request InspectionRequest) (*inspectionOperation, error) {
+func beginInspection(app Application, request InspectionRequest) (*inspectionOperation, error) {
+	model := app.mustStaticProgram()
+	signalSources := app.signalCatalog().available(false)
 	input, err := snapshotInvocationInput(request.Args, request.Env, request.WorkingDirectory, request.ResponseFiles, request.Defaults, request.Facts, request.Locale, request.Limits)
 	if err != nil {
 		return nil, err
@@ -501,12 +502,13 @@ func beginInspection(model staticProgram, callbacks declarationCallbacks, identi
 	if err != nil {
 		return nil, err
 	}
-	invocation, err := beginInvocation(model, callbacks, identity, description, input)
+	invocation, err := beginInvocation(model, app.callbacks, app.identity, description, input)
 	if err != nil {
 		return nil, err
 	}
 	operation := &inspectionOperation{
 		invocation:         invocation,
+		signalSources:      append([]compiledSignalSource(nil), signalSources...),
 		signalCapabilities: request.SignalHostCapabilities,
 	}
 	return operation, nil

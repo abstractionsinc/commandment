@@ -114,6 +114,23 @@ A default relationship is not an alias and it does not consume a hidden command 
 
 See [commands/default](../examples/commands/default/).
 
+## Require a child when the parent is only a namespace
+
+Some parent commands exist only to organize child operations. Declare that contract on the command instead of installing a fake handler whose only job is to print Help and fail.
+
+```go
+fleetCmd := cli.Command[struct{}]{
+	Name:              "fleet",
+	RequireSubcommand: true,
+}
+```
+
+`alienctl fleet status` satisfies the requirement because selection continues to `status`. `alienctl fleet` renders the ordinary `fleet` Help and returns an unsuccessful outcome. Explicit Help such as `alienctl fleet --help` remains a successful Help action.
+
+The same field exists on `cli.Definition` when the executable root itself requires a child. A command cannot both require a subcommand and declare `Run`; those declarations contradict each other.
+
+See [commands/nested](../examples/commands/nested/) for the complete application.
+
 ## Model positional input in the order users read it
 
 The simplest positional declaration binds one argument to one typed destination.
