@@ -185,6 +185,12 @@ func (state ValueState) Contributors() []ValueCandidate { return state.data.cand
 // Producers returns detached producer history in canonical producer order.
 func (state ValueState) Producers() []ValueProducer { return state.data.producers() }
 
+// Representation returns the destination's canonical detached value representation when
+// available. The representation is semantic text/tokens, never arbitrary application memory.
+func (state ValueState) Representation() (ValueRepresentation, bool) {
+	return state.data.representation()
+}
+
 // Sensitive reports whether the effective destination value is protected by the
 // frontend redaction contract. It does not imply encryption or restrict application
 // access to its own configuration.
@@ -439,6 +445,15 @@ func (data valueStateData) producers() []ValueProducer {
 	return result
 }
 
+func (data valueStateData) representation() (ValueRepresentation, bool) {
+	if data.snapshot == nil || data.snapshot.value.Representation == nil {
+		return ValueRepresentation{}, false
+	}
+	representation := *data.snapshot.value.Representation
+	representation.Tokens = append([]string(nil), representation.Tokens...)
+	return representation, true
+}
+
 func (data valueStateData) sensitive() bool {
 	return data.snapshot != nil && data.snapshot.value.Sensitive
 }
@@ -518,7 +533,9 @@ func (data valueCandidateData) representation() (ValueRepresentation, bool) {
 	if !ok || value.Representation == nil {
 		return ValueRepresentation{}, false
 	}
-	return *value.Representation, true
+	representation := *value.Representation
+	representation.Tokens = append([]string(nil), representation.Tokens...)
+	return representation, true
 }
 
 func (data valueCandidateData) domainEntry() ValueDomainEntryID {

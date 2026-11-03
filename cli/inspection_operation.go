@@ -170,8 +170,8 @@ func inspectApplicationWithSignalsUnpreserved(ctx context.Context, model staticP
 	policyDiagnostics, policyCause := applyPolicyAnalysis(
 		result,
 		operation.invocation,
-		effectiveModel,
 		Locale(locale),
+		valueAnalysis,
 		policyAnalysis,
 	)
 	result.Diagnostics = append(result.Diagnostics, policyDiagnostics...)

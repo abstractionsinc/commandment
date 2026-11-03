@@ -161,6 +161,8 @@ cb.Advisory.When(cb.When.Equal(reckless, true), advisory).Subject(reckless)
 
 The advisory is semantic truth. Notice delivery is how that truth reaches a caller or user.
 
+`Subject(...)` also authorizes the finalized detached state of that value to travel with the resulting application Advisory Notice. The host can read `notice.AdvisorySubjects` and `ValueState.Representation()` when presentation needs invocation-specific data. Stable `Message`, `Reason`, and `Hint` strings remain localization sources; Commandment does not turn them into templates. Sensitive subject representations remain redacted.
+
 See [policies/advisories](../examples/policies/advisories/).
 
 ## Suppress notice delivery without erasing the advisory

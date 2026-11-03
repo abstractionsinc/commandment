@@ -417,10 +417,17 @@ type NoticeMatch struct {
 	AdvisoryCode AdvisoryCode
 }
 
+// AdvisorySubject is one declared Advisory subject projected with its finalized detached
+// value state. Destination remains present even when State is unavailable.
+type AdvisorySubject struct {
+	Destination ValueID
+	State       ValueState
+}
+
 // Notice is structured nonfatal semantic information produced by analysis or runtime
 // lifecycle. Suppression affects delivery only: the Notice remains semantically
-// present for applicable artifacts. Sensitive marks presentation that must be
-// redacted by library-generated output.
+// present for applicable artifacts. AdvisorySubjects preserve declared Advisory subject
+// order. Sensitive marks presentation that must be redacted by library-generated output.
 type Notice struct {
 	Code         NoticeCode
 	AdvisoryCode AdvisoryCode
@@ -437,7 +444,8 @@ type Notice struct {
 	Declaration DeclarationIdentity
 	Replacement *DeclarationReplacement
 
-	Sensitive bool
+	AdvisorySubjects []AdvisorySubject
+	Sensitive        bool
 }
 
 // NoticePhase identifies the invocation phase in which Notice delivery was attempted.

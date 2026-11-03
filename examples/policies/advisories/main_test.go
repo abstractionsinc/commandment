@@ -24,7 +24,14 @@ func TestQuietSuppressesTheRecklessAdvisory(t *testing.T) {
 	)
 	var delivered []string
 	notify := func(_ context.Context, notice cli.Notice) error {
-		delivered = append(delivered, notice.Message)
+		if len(notice.AdvisorySubjects) != 1 {
+			t.Fatalf("AdvisorySubjects = %#v", notice.AdvisorySubjects)
+		}
+		target, ok := notice.AdvisorySubjects[0].State.Representation()
+		if !ok || target.Redacted {
+			t.Fatalf("target representation = %#v, %v", target, ok)
+		}
+		delivered = append(delivered, target.Text)
 		return nil
 	}
 	runRequest := cli.RunRequest{
@@ -34,7 +41,7 @@ func TestQuietSuppressesTheRecklessAdvisory(t *testing.T) {
 	if err := app.Run(t.Context(), runRequest); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	if len(delivered) != 1 || delivered[0] != "reckless approach enabled" {
+	if len(delivered) != 1 || delivered[0] != "earth" {
 		t.Fatalf("delivered notices = %v", delivered)
 	}
 

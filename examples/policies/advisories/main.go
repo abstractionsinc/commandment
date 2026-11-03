@@ -20,7 +20,7 @@ var definition = cli.Definition[struct{}]{
 		cmd := cli.Command[approachConfig]{
 			Name: "approach",
 			Declare: func(cb *cli.CommandBuilder[approachConfig]) {
-				cb.Arguments.String(&cb.Config.Target, "target")
+				target := cb.Arguments.String(&cb.Config.Target, "target")
 				reckless := cb.Flags.Bool(&cb.Config.Reckless).Occurrences(cli.Count.Optional())
 				reckless.Long("reckless")
 				quiet := cb.Flags.Bool(&cb.Config.Quiet).Occurrences(cli.Count.Optional())
@@ -31,7 +31,7 @@ var definition = cli.Definition[struct{}]{
 					Severity: cli.NoticeSeverityWarning,
 					Message:  "reckless approach enabled",
 				}
-				cb.Advisory.When(cb.When.Equal(reckless, true), advisory).Subject(reckless)
+				cb.Advisory.When(cb.When.Equal(reckless, true), advisory).Subject(target)
 				cb.Notice.SuppressWhen(cb.When.Equal(quiet, true), cli.NoticeMatch{
 					AdvisoryCode: advisory.Code,
 				})
@@ -52,7 +52,14 @@ func main() {
 		os.Exit(1)
 	}
 	notify := func(_ context.Context, notice cli.Notice) error {
-		if _, err := fmt.Fprintf(os.Stderr, "warning: %s\n", notice.Message); err != nil {
+		if notice.AdvisoryCode != "reckless-approach" || len(notice.AdvisorySubjects) != 1 {
+			return nil
+		}
+		target, ok := notice.AdvisorySubjects[0].State.Representation()
+		if !ok || target.Redacted {
+			return nil
+		}
+		if _, err := fmt.Fprintf(os.Stderr, "warning: reckless approach to %s\n", target.Text); err != nil {
 			return fmt.Errorf("write advisory: %w", err)
 		}
 		return nil

@@ -407,7 +407,7 @@ func runApplication(ctx context.Context, model staticProgram, callbacks declarat
 	if signalState != nil && primaryCtx.Err() != nil {
 		return finalizeRunFailures(ctx, signalState, run.invocation, context.Cause(primaryCtx), nil)
 	}
-	attempts, err := buildAdvisoryNoticeDeliveryAttempts(run.invocation, effectiveModel, locale, policy)
+	attempts, err := buildAdvisoryNoticeDeliveryAttempts(run.invocation, locale, values, policy)
 	if err != nil {
 		panic("cli: finalized advisory Notice projection is inconsistent")
 	}

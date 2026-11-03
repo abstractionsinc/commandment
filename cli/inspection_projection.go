@@ -1012,7 +1012,8 @@ func cloneTokenLanguageSyntax(input *TokenLanguageSyntax) *TokenLanguageSyntax {
 	return &out
 }
 
-func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effectiveModel, locale Locale, analysis policyAnalysis) ([]Diagnostic, error) {
+func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Locale, values valueAnalysis, analysis policyAnalysis) ([]Diagnostic, error) {
+	model := operation.analysis.effectiveModel
 	if result == nil {
 		return nil, nil
 	}
@@ -1161,7 +1162,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, model *effec
 		command := record.command
 		path := append([]string(nil), result.Commands[command].Path...)
 		public := NoticeInspection{
-			Notice: projectAdvisoryNotice(operation, locale, record.command, notice, command, path),
+			Notice: projectAdvisoryNotice(operation, locale, values, record, notice, path),
 		}
 		if len(notice.SuppressedBy) == 0 {
 			public.Suppression = NoticeSuppressionNotSuppressed

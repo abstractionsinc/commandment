@@ -146,6 +146,7 @@ func validNoticePhase(phase NoticePhase) bool {
 func cloneNotice(notice Notice) Notice {
 	cloned := notice
 	cloned.CommandPath = append([]string(nil), notice.CommandPath...)
+	cloned.AdvisorySubjects = append([]AdvisorySubject(nil), notice.AdvisorySubjects...)
 	if notice.Replacement != nil {
 		replacement := *notice.Replacement
 		cloned.Replacement = &replacement
@@ -153,7 +154,8 @@ func cloneNotice(notice Notice) Notice {
 	return cloned
 }
 
-func buildAdvisoryNoticeDeliveryAttempts(operation *invocation, model *effectiveModel, locale Locale, analysis policyAnalysis) ([]noticeDeliveryAttempt, error) {
+func buildAdvisoryNoticeDeliveryAttempts(operation *invocation, locale Locale, values valueAnalysis, analysis policyAnalysis) ([]noticeDeliveryAttempt, error) {
+	model := operation.analysis.effectiveModel
 	if len(analysis.Notices) == 0 {
 		return nil, nil
 	}
@@ -166,21 +168,21 @@ func buildAdvisoryNoticeDeliveryAttempts(operation *invocation, model *effective
 		if !ok {
 			return nil, errInvalidModelTopology
 		}
-		command := record.command
-		path := commandPathNames(model, command)
+		path := commandPathNames(model, record.command)
 		noticeDeliveryAttemptValue := noticeDeliveryAttempt{
 			Index:  index,
 			Phase:  NoticePhaseAnalysis,
-			Notice: projectAdvisoryNotice(operation, locale, record.command, notice, command, path),
+			Notice: projectAdvisoryNotice(operation, locale, values, record, notice, path),
 		}
 		attempts = append(attempts, noticeDeliveryAttemptValue)
 	}
 	return attempts, nil
 }
 
-func projectAdvisoryNotice(operation *invocation, locale Locale, owner CommandID, notice advisoryNotice, command CommandID, path []string) Notice {
+func projectAdvisoryNotice(operation *invocation, locale Locale, values valueAnalysis, record advisoryRecord, notice advisoryNotice, path []string) Notice {
+	model := operation.analysis.effectiveModel
 	severity, _ := projectNoticeSeverity(notice.Severity)
-	localization := operation.LocalizationForCommand(owner)
+	localization := operation.LocalizationForCommand(record.command)
 	result := Notice{
 		Code:         NoticeAdvisory,
 		AdvisoryCode: AdvisoryCode(notice.AdvisoryCode),
@@ -188,8 +190,17 @@ func projectAdvisoryNotice(operation *invocation, locale Locale, owner CommandID
 		Message:      referenceText(localization, string(locale), notice.Message),
 		Reason:       referenceText(localization, string(locale), notice.Reason),
 		Hint:         referenceText(localization, string(locale), notice.Hint),
-		Command:      command,
+		Command:      record.command,
 		CommandPath:  append([]string(nil), path...),
+	}
+	for _, destination := range record.definition.Subjects() {
+		subject := AdvisorySubject{
+			Destination: destination,
+		}
+		if state, ok := prepareValueState(model, values, destination); ok {
+			subject.State = state
+		}
+		result.AdvisorySubjects = append(result.AdvisorySubjects, subject)
 	}
 
 	return result
