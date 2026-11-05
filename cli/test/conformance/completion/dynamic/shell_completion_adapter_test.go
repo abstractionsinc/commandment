@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -304,4 +305,164 @@ func TestRunFromProcessShellAdapterUsesSameNonProcessSignalCatalogAsDirectComple
 
 	t.Parallel()
 	runProcessAdapterChild(t, testName)
+}
+
+// The adapter's committed contract is its process-level wire response. Test a
+// real completion callback and the actual public process entry rather than
+// internal encoder representations or impossible intermediate response states.
+func TestShellCompletionAdapterPublishedResponseAndWriterError(t *testing.T) {
+	t.Parallel()
+	const recordsRequest = "records\n" +
+		"response-encoding\trecords\n" +
+		"shell\tprobe\t1\n" +
+		"input\texact\t1\t1\t0\targument-bytes\n" +
+		"word\t0\t--value\texact\n" +
+		"word\t1\t\texact\n" +
+		"matching\tclient\nend\n"
+	const jsonRequest = "json\n" +
+		`{"response_encoding":"json","shell":{"family":"probe","version":"1"},` +
+		`"input":{"topology":"exact","exact_argv_prefix":1,"words":[` +
+		`{"value":"--value","fidelity":"exact"},{"value":"","fidelity":"exact"}],` +
+		`"cursor":{"word":1,"byte":0,"space":"argument-bytes"}},"matching":"client"}`
+
+	for _, test := range []struct {
+		name    string
+		request string
+	}{
+		{name: "records", request: recordsRequest},
+		{name: "json", request: jsonRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			wire, result := runAdapterFuzzChild(t, "candidate", test.request)
+			if result.DiagnosticCode != "" || len(wire) == 0 {
+				t.Fatalf("completion publication: result=%#v wire=%q", result, wire)
+			}
+			if test.name == "records" {
+				records := parseAdapterFuzzRecords(t, wire)
+				if !adapterFuzzRecordExists(records, "item", "0", "candidate", "false", "default") {
+					t.Fatalf("valid Records candidate missing: %#v", records)
+				}
+			} else {
+				var response struct {
+					Failed bool `json:"failed"`
+					Items  []struct {
+						Value string `json:"value"`
+					} `json:"items"`
+				}
+				if err := json.Unmarshal(wire, &response); err != nil || response.Failed || len(response.Items) != 1 || response.Items[0].Value != "candidate" {
+					t.Fatalf("valid JSON candidate: result=%#v response=%#v err=%v wire=%q", result, response, err, wire)
+				}
+			}
+
+			// An actual *os.File that returns a write error must retain
+			// that error through the entire public completion process.
+			unpublished, failed := runAdapterFuzzChildWithSink(t, "candidate", test.request, true)
+			if !failed.SinkErrorRetained || len(unpublished) != 0 {
+				t.Fatalf("conforming writer error identity lost: result=%#v bytes=%q", failed, unpublished)
+			}
+		})
+	}
+}
+
+func TestShellCompletionAdapterInvalidRequestDoesNotPublish(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		request string
+	}{
+		{"records late invalid field", "records\nshell\tprobe\t1\ninput\tuncertain\t0\t0\t0\tobserved-word-bytes\nword\t0\tx\tlexical\nunknown\tlate\nend\n"},
+		{"json late invalid field", "json\n" + `{"shell":{"family":"probe","version":"1"},"input":{"words":[{"value":"x"}],"cursor":{"word":0,"byte":0}},"unknown":"late"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			wire, result := runAdapterFuzzChild(t, "candidate", test.request)
+			if result.DiagnosticCode == "" || len(wire) != 0 {
+				t.Fatalf("invalid completion request published: result=%#v wire=%q", result, wire)
+			}
+		})
+	}
+}
+
+// The strict JSON decoder owns UTF-8 and duplicate-name rejection; the adapter
+// additionally requires its full document and canonical protocol grammar.
+// Verify those requirements through the public process protocol, not a parser seam.
+func TestShellCompletionAdapterJSONRequestStrictness(t *testing.T) {
+	t.Parallel()
+	const shell = `"shell":{"family":"probe","version":"1"}`
+	const input = `"input":{"words":[{"value":"x"}],"cursor":{"word":0,"byte":0}}`
+	for _, test := range []struct {
+		name    string
+		request string
+		valid   bool
+	}{
+		{"valid canonical request", "json\n{" + shell + "," + input + "}", true},
+		{"malformed UTF-8", "json\n{" + shell + `,"input":{"words":[{"value":"` + string([]byte{0xff}) + `"}],"cursor":{"word":0,"byte":0}}}`, false},
+		{"duplicate decoded object name", "json\n{" + shell + "," + shell + "," + input + "}", false},
+		{"Unicode-escape-equivalent decoded name", "json\n{" + shell + `,"s\u0068ell":{"family":"probe","version":"1"},` + input + "}", false},
+		{"nested duplicate object name", "json\n{" + shell + `,"input":{"words":[{"value":"x","value":"y"}],"cursor":{"word":0,"byte":0}}}`, false},
+		{"trailing JSON object", "json\n{" + shell + "," + input + `}{}`, false},
+		{"null document", "json\nnull", false},
+		{"null typed field", "json\n{" + shell + `,"input":null}`, false},
+		{"noncanonical decimal fraction", "json\n{" + shell + `,"input":{"words":[{"value":"x"}],"cursor":{"word":0.0,"byte":0}}}`, false},
+		{"noncanonical decimal exponent", "json\n{" + shell + `,"input":{"words":[{"value":"x"}],"cursor":{"word":0e0,"byte":0}}}`, false},
+		{"noncanonical negative zero", "json\n{" + shell + `,"input":{"words":[{"value":"x"}],"cursor":{"word":-0,"byte":0}}}`, false},
+		{"uppercase root shell", "json\n" + `{"SHELL":{"family":"probe","version":"1"},` + input + "}", false},
+		{"mixed-case root input", "json\n{" + shell + `,"Input":{"words":[{"value":"x"}],"cursor":{"word":0,"byte":0}}}`, false},
+		{"uppercase nested family", "json\n" + `{"shell":{"FAMILY":"probe","version":"1"},` + input + "}", false},
+		{"mixed-case nested version", "json\n" + `{"shell":{"family":"probe","Version":"1"},` + input + "}", false},
+		{"uppercase nested words", "json\n{" + shell + `,"input":{"WORDS":[{"value":"x"}],"cursor":{"word":0,"byte":0}}}`, false},
+		{"root shadow shell", "json\n{" + shell + `,"SHELL":{"family":"probe","version":"1"},` + input + "}", false},
+		{"cursor byte shadow", "json\n{" + shell + `,"input":{"words":[{"value":"x"}],"cursor":{"word":0,"byte":0,"BYTE":0}}}`, false},
+		{"unknown core field", "json\n{" + shell + "," + input + `,"unknown":true}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			wire, result := runAdapterFuzzChild(t, "candidate", test.request)
+			if test.valid {
+				if result.DiagnosticCode != "" || len(wire) == 0 {
+					t.Fatalf("valid JSON request rejected: result=%#v wire=%q", result, wire)
+				}
+				return
+			}
+			if result.DiagnosticCode != string(cli.DiagnosticCompletionProtocolMismatch) || len(wire) != 0 {
+				t.Fatalf("invalid JSON request not rejected as protocol mismatch: result=%#v wire=%q", result, wire)
+			}
+		})
+	}
+}
+
+// Completion input has no invented transport-size cap. These large fields
+// exercise both incremental readers through the real process protocol.
+func TestShellCompletionAdapterLargeRequestFields(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("x", 1<<17)
+	jsonWords, err := json.Marshal([]map[string]string{
+		{"value": "--value", "fidelity": "exact"},
+		{"value": long, "fidelity": "exact"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		request string
+	}{
+		{
+			name:    "JSON",
+			request: "json\n" + `{"shell":{"family":"probe","version":"1"},"matching":"client","input":{"topology":"exact","exact_argv_prefix":1,"words":` + string(jsonWords) + `,"cursor":{"word":1,"byte":0,"space":"argument-bytes"}}}`,
+		},
+		{
+			name:    "Records",
+			request: "records\nshell\tprobe\t1\ninput\texact\t1\t1\t0\targument-bytes\nword\t0\t--value\texact\nword\t1\t" + long + "\texact\nmatching\tclient\nend\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			wire, result := runAdapterFuzzChild(t, "candidate", test.request)
+			if result.DiagnosticCode != "" || len(wire) == 0 {
+				t.Fatalf("valid large %s request rejected: result=%#v wire length=%d", test.name, result, len(wire))
+			}
+		})
+	}
 }

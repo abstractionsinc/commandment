@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"strconv"
@@ -11,6 +12,10 @@ import (
 const (
 	shellCompletionActivationStemLimit = 32
 	shellCompletionActivationValue     = "1"
+	shellTemplateIDMarker              = "@@ID@@"
+	shellTemplateAppMarker             = "@@APP@@"
+	shellTemplateActivationMarker      = "@@ACTIVATION@@"
+	shellTemplateActivationValueMarker = "@@ACTIVATION_VALUE@@"
 )
 
 var (
@@ -120,6 +125,24 @@ func generateBuiltInShellCompletionScript(family ShellFamily, generation ShellCo
 	}
 }
 
+// parseShellCompletionVersion reads the major and minor generation selectors.
+// Shell-specific version bands and error descriptions stay with each generator.
+func parseShellCompletionVersion(target string) (int, int, bool) {
+	parts := strings.Split(target, ".")
+	if len(parts) < shellVersionComponentMinimum {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil || major < 0 {
+		return 0, 0, false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil || minor < 0 {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
 type shellCompletionScriptRequest struct {
 	ApplicationName       string
 	Family                ShellFamily
@@ -179,7 +202,7 @@ func shellCompletionIdentifier(applicationName string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-func renderShellCompletionScript(template string, replacements ...string) string {
+func renderShellCompletionScript(template string, replacements []string) string {
 	return strings.NewReplacer(replacements...).Replace(template)
 }
 
@@ -203,3 +226,47 @@ func nushellDoubleQuoted(value string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`)
 	return `"` + replacer.Replace(value) + `"`
 }
+
+// Native shell programs are maintained as embedded source files.
+
+//go:embed shell_completion_templates/bashCompletionScript.bash
+var bashCompletionScript string
+
+//go:embed shell_completion_templates/elvish011CompletionScript.elv
+var elvish011CompletionScript string
+
+//go:embed shell_completion_templates/elvish012CompletionScript.elv
+var elvish012CompletionScript string
+
+//go:embed shell_completion_templates/elvishCompletionScript.elv
+var elvishCompletionScript string
+
+//go:embed shell_completion_templates/fishCompletionScript.fish
+var fishCompletionScript string
+
+//go:embed shell_completion_templates/nushell0102OwnerRegistration.nu
+var nushell0102OwnerRegistration string
+
+//go:embed shell_completion_templates/nushell072OwnerRegistration.nu
+var nushell072OwnerRegistration string
+
+//go:embed shell_completion_templates/nushell072RecordEscapeBody.nu
+var nushell072RecordEscapeBody string
+
+//go:embed shell_completion_templates/nushellCompletionScript.nu
+var nushellCompletionScript string
+
+//go:embed shell_completion_templates/nushellLegacyCompletionScript.nu
+var nushellLegacyCompletionScript string
+
+//go:embed shell_completion_templates/nushellLegacyOwnerRegistration.nu
+var nushellLegacyOwnerRegistration string
+
+//go:embed shell_completion_templates/nushellLegacyRecordEscapeBody.nu
+var nushellLegacyRecordEscapeBody string
+
+//go:embed shell_completion_templates/powerShellCompletionScript.ps1
+var powerShellCompletionScript string
+
+//go:embed shell_completion_templates/zshCompletionScript.zsh
+var zshCompletionScript string

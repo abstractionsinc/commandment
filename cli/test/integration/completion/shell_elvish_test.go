@@ -11,6 +11,7 @@ import (
 )
 
 func testElvish(t *testing.T, matrix []completionMatrixRow) {
+	t.Helper()
 	t.Run("0.11.0", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "elvish", "0.11.0")

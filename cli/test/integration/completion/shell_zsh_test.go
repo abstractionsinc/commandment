@@ -15,6 +15,7 @@ import (
 )
 
 func testZsh(t *testing.T, matrix []completionMatrixRow) {
+	t.Helper()
 	t.Run("4.0.1", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "zsh", "4.0.1")

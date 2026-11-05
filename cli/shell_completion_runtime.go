@@ -21,37 +21,21 @@ func stripCompletionActivation(environment Env, name string) Env {
 
 func serveCompletionProcess(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer, captureHost func() (Env, string, ResponseFileAccess, error)) error {
 	if activationValue != shellCompletionActivationValue {
-		return projectDiagnosticFailure(
-			DiagnosticCompletionProtocolMismatch,
-			"invalid completion process activation",
-			errInvalidShellCompletionAdapter,
-		)
+		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid completion process activation", errInvalidShellCompletionAdapter)
 	}
 	if len(args) != 0 {
-		return projectDiagnosticFailure(
-			DiagnosticCompletionProtocolMismatch,
-			"completion process arguments are not permitted",
-			errInvalidShellCompletionAdapter,
-		)
+		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "completion process arguments are not permitted", errInvalidShellCompletionAdapter)
 	}
 
 	reader := bufio.NewReader(stdin)
 	codec, err := readShellCompletionAdapterPrelude(reader)
 	if err != nil {
-		return projectDiagnosticFailure(
-			DiagnosticCompletionProtocolMismatch,
-			"invalid completion request codec prelude",
-			err,
-		)
+		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid completion request codec prelude", err)
 	}
 
 	request, err := decodeShellCompletionAdapterRequest(reader, codec)
 	if err != nil {
-		return projectDiagnosticFailure(
-			DiagnosticCompletionProtocolMismatch,
-			"invalid shell completion adapter request",
-			err,
-		)
+		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid shell completion adapter request", err)
 	}
 
 	environment, workingDirectory, responseFiles, err := captureHost()

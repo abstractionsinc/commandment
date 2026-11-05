@@ -294,6 +294,39 @@ func TestNushellCompletionGenerationBandsRemainDistinct(t *testing.T) {
 	}
 }
 
+// Modern Nushell version labels do not imply separate generation semantics.
+// All supported modern versions must produce identical scripts while the
+// meaningful legacy dialects remain distinct.
+func TestNushellModernVersionsShareOneGeneration(t *testing.T) {
+	t.Parallel()
+	app, err := cli.Compile(cli.Definition[struct{}]{Name: "alienctl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := app.ShellCompletionScript(cli.Shell.Nushell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"0.108.0", "0.112.9", "0.113.0", "0.114.2", "0.115.1", "1.0.0"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			got, err := app.ShellCompletionScriptForVersion(cli.Shell.Nushell, version)
+			if err != nil || got != current {
+				t.Fatalf("modern Nushell %s changed script: err=%v equal=%t", version, err, got == current)
+			}
+		})
+	}
+	legacy, err := app.ShellCompletionScriptForVersion(cli.Shell.Nushell, "0.107.0")
+	if err != nil || legacy == current {
+		t.Fatalf("legacy Nushell 0.107 lost its distinct source: err=%v same=%t", err, legacy == current)
+	}
+	for _, version := range []string{"0.71.0", "not-a-version"} {
+		if _, err := app.ShellCompletionScriptForVersion(cli.Shell.Nushell, version); err == nil {
+			t.Fatalf("invalid or unsupported Nushell version %q accepted", version)
+		}
+	}
+}
+
 func TestNushellLegacyCompletionMatchingProfilesRemainBandSpecific(t *testing.T) {
 	t.Parallel()
 	app, err := cli.Compile(cli.Definition[struct{}]{

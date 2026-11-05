@@ -11,6 +11,7 @@ import (
 )
 
 func testFish(t *testing.T, matrix []completionMatrixRow) {
+	t.Helper()
 	t.Run("3.0.0", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "fish", "3.0.0")

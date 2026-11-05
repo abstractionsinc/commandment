@@ -38,6 +38,18 @@ func (*shellCompletionAdapterError) Is(target error) bool {
 
 func (err *shellCompletionAdapterError) Unwrap() error { return err.cause }
 
+// shellCompletionAdapterReadError preserves the transport context and the
+// underlying I/O cause until the protocol owner classifies the failure.
+type shellCompletionAdapterReadError struct {
+	subject string
+	cause   error
+}
+
+func (err *shellCompletionAdapterReadError) Error() string {
+	return err.subject + ": " + err.cause.Error()
+}
+func (err *shellCompletionAdapterReadError) Unwrap() error { return err.cause }
+
 type shellCompletionAdapterCodec string
 
 const (

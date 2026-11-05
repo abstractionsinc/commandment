@@ -1,13 +1,15 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"strconv"
 	"unicode/utf8"
 )
+
+const shellCompletionAdapterJSONReadSubject = "read JSON request"
 
 type shellCompletionAdapterJSONRequest struct {
 	ResponseEncoding   string                           `json:"response_encoding,omitempty"`
@@ -41,25 +43,242 @@ type shellCompletionAdapterJSONCursor struct {
 	Space string `json:"space,omitempty"`
 }
 
+// Requests are acquired in schema order without first retaining the entire
+// transport. jsontext owns UTF-8 validation, duplicate member detection, and
+// JSON nesting; the private request schema owns exact member spelling.
 func decodeShellCompletionAdapterJSONRequest(reader io.Reader) (shellCompletionAdapterRequest, error) {
-	data, err := io.ReadAll(reader)
+	decoder := jsontext.NewDecoder(reader)
+	wire, err := readShellCompletionAdapterJSONRequest(decoder)
 	if err != nil {
-		failure := &shellCompletionAdapterError{
-			detail: "read request",
-			cause:  err,
-		}
-		return shellCompletionAdapterRequest{}, failure
+		return shellCompletionAdapterRequest{}, shellCompletionAdapterJSONRequestError(err)
 	}
-	if !utf8.Valid(data) || validateShellCompletionAdapterJSON(data) != nil {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	var wire shellCompletionAdapterJSONRequest
-	if err := decoder.Decode(&wire); err != nil {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+	if _, err := decoder.ReadToken(); !errors.Is(err, io.EOF) {
+		return shellCompletionAdapterRequest{}, shellCompletionAdapterJSONRequestError(err)
 	}
 	return shellCompletionAdapterRequestFromJSON(wire)
+}
+
+// Preserve reader errors as causes while rejecting malformed JSON as a protocol
+// mismatch. jsontext exposes lexical failures as SyntacticError, and returns
+// transport errors separately.
+func shellCompletionAdapterJSONRequestError(err error) error {
+	var syntax *jsontext.SyntacticError
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, errInvalidShellCompletionAdapter) || errors.As(err, &syntax) {
+		return errInvalidShellCompletionAdapter
+	}
+	return &shellCompletionAdapterError{detail: "read request", cause: err}
+}
+
+func readShellCompletionAdapterJSONRequest(decoder *jsontext.Decoder) (shellCompletionAdapterJSONRequest, error) {
+	var wire shellCompletionAdapterJSONRequest
+	err := readShellCompletionAdapterJSONObject(decoder, func(name string) error {
+		switch name {
+		case "response_encoding":
+			value, err := readShellCompletionAdapterJSONString(decoder)
+			wire.ResponseEncoding = value
+			return err
+		case "shell":
+			value, err := readShellCompletionAdapterJSONShellObject(decoder)
+			wire.Shell = value
+			return err
+		case "input":
+			value, err := readShellCompletionAdapterJSONInputObject(decoder)
+			wire.Input = value
+			return err
+		case "matching":
+			value, err := readShellCompletionAdapterJSONString(decoder)
+			wire.Matching = value
+			return err
+		case "capabilities":
+			value, err := readShellCompletionAdapterJSONStrings(decoder)
+			wire.Capabilities = value
+			return err
+		case "native_capabilities":
+			value, err := readShellCompletionAdapterJSONStrings(decoder)
+			wire.NativeCapabilities = value
+			return err
+		default:
+			return errInvalidShellCompletionAdapter
+		}
+	})
+	return wire, err
+}
+
+func readShellCompletionAdapterJSONShellObject(decoder *jsontext.Decoder) (*shellCompletionAdapterJSONShell, error) {
+	wire := &shellCompletionAdapterJSONShell{}
+	err := readShellCompletionAdapterJSONObject(decoder, func(name string) error {
+		value, err := readShellCompletionAdapterJSONString(decoder)
+		if err != nil {
+			return err
+		}
+		switch name {
+		case "family":
+			wire.Family = &value
+		case "version":
+			wire.Version = &value
+		default:
+			return errInvalidShellCompletionAdapter
+		}
+		return nil
+	})
+	return wire, err
+}
+
+func readShellCompletionAdapterJSONInputObject(decoder *jsontext.Decoder) (*shellCompletionAdapterJSONInput, error) {
+	wire := &shellCompletionAdapterJSONInput{}
+	err := readShellCompletionAdapterJSONObject(decoder, func(name string) error {
+		switch name {
+		case "topology":
+			value, err := readShellCompletionAdapterJSONString(decoder)
+			wire.Topology = value
+			return err
+		case "exact_argv_prefix":
+			value, err := readShellCompletionAdapterJSONInt(decoder)
+			wire.ExactArgvPrefix = value
+			return err
+		case "words":
+			return readShellCompletionAdapterJSONArray(decoder, func() error {
+				word, err := readShellCompletionAdapterJSONWordObject(decoder)
+				if err == nil {
+					wire.Words = append(wire.Words, word)
+				}
+				return err
+			})
+		case "cursor":
+			value, err := readShellCompletionAdapterJSONCursorObject(decoder)
+			wire.Cursor = value
+			return err
+		default:
+			return errInvalidShellCompletionAdapter
+		}
+	})
+	return wire, err
+}
+
+func readShellCompletionAdapterJSONWordObject(decoder *jsontext.Decoder) (shellCompletionAdapterJSONWord, error) {
+	var wire shellCompletionAdapterJSONWord
+	err := readShellCompletionAdapterJSONObject(decoder, func(name string) error {
+		value, err := readShellCompletionAdapterJSONString(decoder)
+		if err != nil {
+			return err
+		}
+		switch name {
+		case "value":
+			wire.Value = &value
+		case "fidelity":
+			wire.Fidelity = value
+		default:
+			return errInvalidShellCompletionAdapter
+		}
+		return nil
+	})
+	return wire, err
+}
+
+func readShellCompletionAdapterJSONCursorObject(decoder *jsontext.Decoder) (*shellCompletionAdapterJSONCursor, error) {
+	wire := &shellCompletionAdapterJSONCursor{}
+	err := readShellCompletionAdapterJSONObject(decoder, func(name string) error {
+		switch name {
+		case "word":
+			value, err := readShellCompletionAdapterJSONInt(decoder)
+			wire.Word = &value
+			return err
+		case "byte":
+			value, err := readShellCompletionAdapterJSONInt(decoder)
+			wire.Byte = &value
+			return err
+		case "space":
+			value, err := readShellCompletionAdapterJSONString(decoder)
+			wire.Space = value
+			return err
+		default:
+			return errInvalidShellCompletionAdapter
+		}
+	})
+	return wire, err
+}
+
+func readShellCompletionAdapterJSONStrings(decoder *jsontext.Decoder) ([]string, error) {
+	var values []string
+	err := readShellCompletionAdapterJSONArray(decoder, func() error {
+		value, err := readShellCompletionAdapterJSONString(decoder)
+		if err == nil {
+			values = append(values, value)
+		}
+		return err
+	})
+	return values, err
+}
+
+func readShellCompletionAdapterJSONObject(decoder *jsontext.Decoder, field func(string) error) error {
+	token, err := decoder.ReadToken()
+	if err != nil {
+		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	if token.Kind() != jsontext.KindBeginObject {
+		return errInvalidShellCompletionAdapter
+	}
+	for decoder.PeekKind() != jsontext.KindEndObject {
+		name, err := decoder.ReadToken()
+		if err != nil {
+			return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		}
+		if name.Kind() != jsontext.KindString {
+			return errInvalidShellCompletionAdapter
+		}
+		if err := field(name.String()); err != nil {
+			return err
+		}
+	}
+	if _, err := decoder.ReadToken(); err != nil {
+		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	return nil
+}
+
+func readShellCompletionAdapterJSONArray(decoder *jsontext.Decoder, element func() error) error {
+	token, err := decoder.ReadToken()
+	if err != nil {
+		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	if token.Kind() != jsontext.KindBeginArray {
+		return errInvalidShellCompletionAdapter
+	}
+	for decoder.PeekKind() != jsontext.KindEndArray {
+		if err := element(); err != nil {
+			return err
+		}
+	}
+	if _, err := decoder.ReadToken(); err != nil {
+		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	return nil
+}
+
+func readShellCompletionAdapterJSONString(decoder *jsontext.Decoder) (string, error) {
+	token, err := decoder.ReadToken()
+	if err != nil {
+		return "", &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	if token.Kind() != jsontext.KindString {
+		return "", errInvalidShellCompletionAdapter
+	}
+	return token.String(), nil
+}
+
+func readShellCompletionAdapterJSONInt(decoder *jsontext.Decoder) (int, error) {
+	token, err := decoder.ReadToken()
+	if err != nil {
+		return 0, &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+	}
+	if token.Kind() != jsontext.KindNumber || !canonicalShellCompletionAdapterDecimal(token.String()) {
+		return 0, errInvalidShellCompletionAdapter
+	}
+	value, err := strconv.Atoi(token.String())
+	if err != nil {
+		return 0, errInvalidShellCompletionAdapter
+	}
+	return value, nil
 }
 
 func shellCompletionAdapterRequestFromJSON(wire shellCompletionAdapterJSONRequest) (shellCompletionAdapterRequest, error) {
@@ -178,11 +397,11 @@ type shellCompletionAdapterJSONMessage struct {
 }
 
 type shellCompletionAdapterJSONDelegation struct {
-	Args   []string                          `json:"args"`
-	Cursor shellCompletionAdapterJSONCursor2 `json:"cursor"`
+	Args   []string                                   `json:"args"`
+	Cursor shellCompletionAdapterJSONDelegationCursor `json:"cursor"`
 }
 
-type shellCompletionAdapterJSONCursor2 struct {
+type shellCompletionAdapterJSONDelegationCursor struct {
 	Argument int `json:"argument"`
 	Byte     int `json:"byte"`
 }
@@ -261,71 +480,13 @@ func encodeShellCompletionAdapterJSONResponse(writer io.Writer, response shellCo
 	if response.Delegation != nil {
 		wire.Delegation = &shellCompletionAdapterJSONDelegation{
 			Args: append([]string(nil), response.Delegation.Args...),
-			Cursor: shellCompletionAdapterJSONCursor2{
+			Cursor: shellCompletionAdapterJSONDelegationCursor{
 				Argument: response.Delegation.Cursor.Argument,
 				Byte:     response.Delegation.Cursor.Byte,
 			},
 		}
 	}
 	return encodeShellCompletionAdapterJSONResponseValue(writer, wire)
-}
-
-func validateShellCompletionAdapterJSON(data []byte) error {
-	decoder := jsontext.NewDecoder(bytes.NewReader(data))
-	if err := walkShellCompletionAdapterJSON(decoder); err != nil {
-		return err
-	}
-	if _, err := decoder.ReadToken(); !errors.Is(err, io.EOF) {
-		return errInvalidShellCompletionAdapter
-	}
-	return nil
-}
-
-func walkShellCompletionAdapterJSON(decoder *jsontext.Decoder) error {
-	token, err := decoder.ReadToken()
-	if err != nil {
-		return errInvalidShellCompletionAdapter
-	}
-	switch token.Kind() {
-	case jsontext.KindNull:
-		return errInvalidShellCompletionAdapter
-	case jsontext.KindNumber:
-		if !canonicalShellCompletionAdapterDecimal(token.String()) {
-			return errInvalidShellCompletionAdapter
-		}
-	case jsontext.KindBeginObject:
-		seen := make(map[string]struct{})
-		for decoder.PeekKind() != jsontext.KindEndObject {
-			name, err := decoder.ReadToken()
-			if err != nil || name.Kind() != jsontext.KindString {
-				return errInvalidShellCompletionAdapter
-			}
-			if _, duplicate := seen[name.String()]; duplicate {
-				return errInvalidShellCompletionAdapter
-			}
-			seen[name.String()] = struct{}{}
-			if err := walkShellCompletionAdapterJSON(decoder); err != nil {
-				return err
-			}
-		}
-		if _, err := decoder.ReadToken(); err != nil {
-			return errInvalidShellCompletionAdapter
-		}
-	case jsontext.KindBeginArray:
-		for decoder.PeekKind() != jsontext.KindEndArray {
-			if err := walkShellCompletionAdapterJSON(decoder); err != nil {
-				return err
-			}
-		}
-		if _, err := decoder.ReadToken(); err != nil {
-			return errInvalidShellCompletionAdapter
-		}
-	case jsontext.KindString, jsontext.KindTrue, jsontext.KindFalse:
-		return nil
-	default:
-		return errInvalidShellCompletionAdapter
-	}
-	return nil
 }
 
 func canonicalShellCompletionAdapterDecimal(value string) bool {
@@ -365,7 +526,11 @@ func encodeShellCompletionAdapterJSONResponseValue(writer io.Writer, response sh
 		}
 		return failure
 	}
-	if _, err := writer.Write(data); err != nil {
+	n, err := writer.Write(data)
+	if err == nil && n < len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		failure := &shellCompletionAdapterError{
 			detail: "write JSON response",
 			cause:  err,
@@ -391,7 +556,7 @@ func validateShellCompletionAdapterJSONResponseStrings(response shellCompletionA
 			}
 		}
 		for _, value := range item.CommitCharacters {
-			if !utf8.ValidString(value) {
+			if !utf8.ValidString(value) || utf8.RuneCountInString(value) != 1 {
 				return errInvalidShellCompletionAdapter
 			}
 		}

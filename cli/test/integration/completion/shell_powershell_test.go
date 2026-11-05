@@ -10,6 +10,7 @@ import (
 )
 
 func testPowerShell(t *testing.T, matrix []completionMatrixRow) {
+	t.Helper()
 	t.Run("5.1", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "powershell", "5.1")

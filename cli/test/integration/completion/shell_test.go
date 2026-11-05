@@ -16,29 +16,10 @@ import (
 	"github.com/abstractionsinc/commandment/shelltest"
 )
 
-var (
-	shellCompletionEnabled = flag.Bool("integration", false, "run real-shell completion integration tests")
-	shellCompletionCase    = flag.String("case", "", "run one shell completion case as family/version")
-)
-
-var shellCompletionCases = [...]string{
-	"bash/3.2.57",
-	"bash/4.0.38",
-	"bash/4.4.0",
-	"bash/5.3.0",
-	"elvish/0.11.0",
-	"elvish/0.12.0",
-	"fish/3.0.0",
-	"fish/4.0.0",
-	"nushell/0.72.0",
-	"nushell/0.102.0",
-	"nushell/0.108.0",
-	"nushell/0.113.0",
-	"nushell/0.115.1",
-	"powershell/5.1",
-	"powershell/7.6.6",
-	"zsh/4.0.1",
-	"zsh/5.9.2",
+func TestMain(m *testing.M) {
+	flag.Bool("integration", false, "run real-shell completion integration tests")
+	flag.String("case", "", "run one shell completion case as family/version")
+	m.Run()
 }
 
 type shellObservation struct {
@@ -64,15 +45,16 @@ func TestCompletionMatrix(t *testing.T) {
 
 func TestShellCompletion(t *testing.T) {
 	t.Parallel()
-	if !*shellCompletionEnabled {
+	if flag.Lookup("integration").Value.String() != "true" {
 		t.Skip("real-shell completion tests require make test-shell-completion")
 	}
 
 	matrix := completionMatrix(t)
-	if *shellCompletionCase != "" {
-		row := completionMatrixCaseID(t, matrix, *shellCompletionCase)
+	selectedCase := selectedCompletionCase()
+	if selectedCase != "" {
+		row := completionMatrixCaseID(t, matrix, selectedCase)
 		if row.host != runtime.GOOS {
-			t.Fatalf("shell completion case %s requires %s; current host is %s", *shellCompletionCase, row.host, runtime.GOOS)
+			t.Fatalf("shell completion case %s requires %s; current host is %s", selectedCase, row.host, runtime.GOOS)
 		}
 	} else if !completionMatrixSupportsHost(matrix, runtime.GOOS) {
 		t.Fatalf("shell completion compatibility has no proof cases for %s", runtime.GOOS)
@@ -104,11 +86,15 @@ func TestShellCompletion(t *testing.T) {
 	})
 }
 
+func selectedCompletionCase() string {
+	return flag.Lookup("case").Value.String()
+}
+
 func completionRuntime(t *testing.T, matrix []completionMatrixRow, family, version string) string {
 	t.Helper()
 	caseID := family + "/" + version
 	row := completionMatrixCase(t, matrix, family, version)
-	if *shellCompletionCase != "" && *shellCompletionCase != caseID {
+	if selectedCase := selectedCompletionCase(); selectedCase != "" && selectedCase != caseID {
 		t.SkipNow()
 	}
 
@@ -168,8 +154,7 @@ func completionMatrixSupportsHost(matrix []completionMatrixRow, host string) boo
 
 func completionMatrix(t *testing.T) []completionMatrixRow {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "..", "scripts", "shells", "completion-matrix.tsv")
-	file, err := os.Open(path)
+	file, err := os.Open("../../../../scripts/shells/completion-matrix.tsv")
 	if err != nil {
 		t.Fatalf("open shell completion matrix: %v", err)
 	}
@@ -179,8 +164,27 @@ func completionMatrix(t *testing.T) []completionMatrixRow {
 		}
 	}()
 
-	required := make(map[string]bool, len(shellCompletionCases))
-	for _, caseID := range shellCompletionCases {
+	cases := [...]string{
+		"bash/3.2.57",
+		"bash/4.0.38",
+		"bash/4.4.0",
+		"bash/5.3.0",
+		"elvish/0.11.0",
+		"elvish/0.12.0",
+		"fish/3.0.0",
+		"fish/4.0.0",
+		"nushell/0.72.0",
+		"nushell/0.102.0",
+		"nushell/0.108.0",
+		"nushell/0.113.0",
+		"nushell/0.115.1",
+		"powershell/5.1",
+		"powershell/7.6.6",
+		"zsh/4.0.1",
+		"zsh/5.9.2",
+	}
+	required := make(map[string]bool, len(cases))
+	for _, caseID := range cases {
 		required[caseID] = true
 	}
 
@@ -222,7 +226,7 @@ func completionMatrix(t *testing.T) []completionMatrixRow {
 		t.Fatalf("read shell completion matrix: %v", err)
 	}
 	var missing []string
-	for _, caseID := range shellCompletionCases {
+	for _, caseID := range cases {
 		if required[caseID] {
 			missing = append(missing, caseID)
 		}

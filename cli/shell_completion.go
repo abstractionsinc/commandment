@@ -16,19 +16,6 @@ type shellCompletionProvider struct {
 	family    ShellFamily
 }
 
-// acceptShellCompletionProvider validates and freezes one compiled provider.
-func acceptShellCompletionProvider(descriptor shellCompletionDescriptor) shellCompletionProvider {
-	if !descriptor.valid() {
-		panic("application: invalid shell completion provider")
-	}
-	provider := shellCompletionProvider{
-		name:      descriptor.name,
-		generator: descriptor.generator,
-		family:    descriptor.family,
-	}
-	return provider
-}
-
 // Name returns the provider catalog name.
 func (provider shellCompletionProvider) Name() string { return provider.name }
 
@@ -61,15 +48,6 @@ type shellCompletionCatalog struct {
 
 	identity *shellCompletionIdentity
 	accepted shellCompletionIdentity
-}
-
-// freezeDisabledShellCompletionCatalog freezes a valid disabled catalog.
-func freezeDisabledShellCompletionCatalog() shellCompletionCatalog {
-	catalog := shellCompletionCatalog{
-		valid:    true,
-		disabled: true,
-	}
-	return catalog
 }
 
 // freezeShellCompletionCatalog snapshots a non-empty provider catalog.
@@ -467,17 +445,6 @@ func builtInShellCompletionDescriptor(family ShellFamily, versionSensitive bool)
 	return descriptor
 }
 
-func defaultShellCompletionProviders() []ShellCompletionProvider {
-	return []ShellCompletionProvider{
-		Shell.Bash,
-		Shell.Zsh,
-		Shell.Fish,
-		Shell.PowerShell,
-		Shell.Elvish,
-		Shell.Nushell,
-	}
-}
-
 func validShellCompletionProviderName(name string) bool {
 	if name == "" || !utf8.ValidString(name) || name[0] == '-' {
 		return false
@@ -495,11 +462,23 @@ func snapshotShellCompletion(config ShellCompletion) (shellCompletionCatalog, er
 		if config.Shells != nil {
 			return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 		}
-		return freezeDisabledShellCompletionCatalog(), nil
+		disabledCatalog := shellCompletionCatalog{
+			valid:    true,
+			disabled: true,
+		}
+		return disabledCatalog, nil
 	}
 	providers := config.Shells
 	if providers == nil {
-		providers = defaultShellCompletionProviders()
+		// Each catalog owns a fresh provider collection, not a shared mutable slice.
+		providers = []ShellCompletionProvider{
+			Shell.Bash,
+			Shell.Zsh,
+			Shell.Fish,
+			Shell.PowerShell,
+			Shell.Elvish,
+			Shell.Nushell,
+		}
 	} else if len(providers) == 0 {
 		return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 	}
@@ -517,7 +496,11 @@ func snapshotShellCompletion(config ShellCompletion) (shellCompletionCatalog, er
 			return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 		}
 		seen[descriptor.name] = struct{}{}
-		compiled = append(compiled, acceptShellCompletionProvider(descriptor))
+		compiled = append(compiled, shellCompletionProvider{
+			name:      descriptor.name,
+			generator: descriptor.generator,
+			family:    descriptor.family,
+		})
 	}
 	return freezeShellCompletionCatalog(compiled), nil
 }

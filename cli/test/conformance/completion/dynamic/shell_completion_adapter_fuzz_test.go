@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -22,10 +23,12 @@ const (
 	adapterFuzzCandidatePath = "COMMANDMENT_ADAPTER_FUZZ_CANDIDATE"
 	adapterFuzzOutputPath    = "COMMANDMENT_ADAPTER_FUZZ_OUTPUT"
 	adapterFuzzResultPath    = "COMMANDMENT_ADAPTER_FUZZ_RESULT"
+	adapterFuzzClosedSinkEnv = "COMMANDMENT_ADAPTER_CLOSED_SINK"
 )
 
 type adapterFuzzChildResult struct {
-	DiagnosticCode string `json:"diagnostic_code,omitempty"`
+	DiagnosticCode    string `json:"diagnostic_code,omitempty"`
+	SinkErrorRetained bool   `json:"sink_error_retained,omitempty"`
 }
 
 func adapterFuzzApp(t testing.TB, candidate string) cli.Application {
@@ -65,6 +68,13 @@ func adapterFuzzCaptureGeneration(t testing.TB, app cli.Application) cli.ShellCo
 
 func runAdapterFuzzChild(t *testing.T, candidate, request string) ([]byte, adapterFuzzChildResult) {
 	t.Helper()
+	return runAdapterFuzzChildWithSink(t, candidate, request, false)
+}
+
+// This observes Application.RunFromProcess in an isolated process; the failing
+// sink is a closed *os.File, not a private encoder or test-only production seam.
+func runAdapterFuzzChildWithSink(t *testing.T, candidate, request string, closedSink bool) ([]byte, adapterFuzzChildResult) {
+	t.Helper()
 	dir := t.TempDir()
 	requestPath := filepath.Join(dir, "request")
 	candidatePath := filepath.Join(dir, "candidate")
@@ -84,6 +94,9 @@ func runAdapterFuzzChild(t *testing.T, candidate, request string) ([]byte, adapt
 		adapterFuzzOutputPath+"="+outputPath,
 		adapterFuzzResultPath+"="+resultPath,
 	)
+	if closedSink {
+		command.Env = append(command.Env, adapterFuzzClosedSinkEnv+"=1")
+	}
 	childOutput, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("adapter child: %v\n%s", err, childOutput)
@@ -291,6 +304,12 @@ func runAdapterFuzzChildMode(t *testing.T) bool {
 	os.Stdin = stdin
 	os.Stdout = output
 	os.Args = []string{"tool"}
+	closedSink := os.Getenv(adapterFuzzClosedSinkEnv) == "1"
+	if closedSink {
+		if err := output.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	defer func() {
 		os.Stdin = previousIn
 		os.Stdout = previousOut
@@ -303,10 +322,12 @@ func runAdapterFuzzChildMode(t *testing.T) bool {
 		t.Fatal(err)
 	}
 	runErr := app.RunFromProcess(t.Context())
-	if err := output.Close(); err != nil {
-		t.Fatal(err)
+	if !closedSink {
+		if err := output.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	result := adapterFuzzChildResult{}
+	result := adapterFuzzChildResult{SinkErrorRetained: errors.Is(runErr, os.ErrClosed)}
 	if runErr != nil {
 		report := cli.Diagnostics(runErr)
 		if len(report.Diagnostics) > 0 {

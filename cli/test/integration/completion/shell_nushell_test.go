@@ -11,6 +11,7 @@ import (
 )
 
 func testNushell(t *testing.T, matrix []completionMatrixRow) {
+	t.Helper()
 	t.Run("0.72.0", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "nushell", "0.72.0")
