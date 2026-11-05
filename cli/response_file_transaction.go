@@ -161,6 +161,7 @@ func cloneResponseFileSessionForResponse(parent *responseFileSession) *responseF
 	child := &responseFileSession{
 		limits:       parent.limits,
 		sourceByKey:  make(map[string]responseFileSnapshot, len(parent.sourceByKey)),
+		lexemesByKey: make(map[string][]responseLexeme, len(parent.lexemesByKey)),
 		uniqueBytes:  parent.uniqueBytes,
 		tokenCount:   parent.tokenCount,
 		includeCount: parent.includeCount,
@@ -168,6 +169,8 @@ func cloneResponseFileSessionForResponse(parent *responseFileSession) *responseF
 	for key, snapshot := range parent.sourceByKey {
 		child.sourceByKey[key] = cloneResponseSnapshot(snapshot)
 	}
+	// Decoded lexemes carry immutable text and may share backing slices.
+	maps.Copy(child.lexemesByKey, parent.lexemesByKey)
 
 	return child
 }

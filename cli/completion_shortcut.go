@@ -27,8 +27,8 @@ type completionResponseFileLoadCache struct {
 	values map[completionResponseFileLoadKey]completionResponseFileLoadResult
 }
 
-func (cache *completionResponseFileLoadCache) load(access ResponseFileAccess) analysisResponseFileLoad {
-	baseLoad := responseFileLoad(access)
+func (cache *completionResponseFileLoadCache) load(access ResponseFileAccess, sourceBytes int) analysisResponseFileLoad {
+	baseLoad := responseFileLoad(access, sourceBytes)
 	if baseLoad == nil {
 		return nil
 	}

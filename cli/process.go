@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,51 +36,18 @@ func runApplicationFromProcess(ctx context.Context, app Application) error {
 	model := app.mustStaticProgram()
 	activationName := shellCompletionActivationName(model.Application().name)
 	if activationValue, present := os.LookupEnv(activationName); present {
-		return serveCompletionProcess(
-			ctx, app, activationName, activationValue, append([]string(nil), os.Args[1:]...), os.Stdin, os.Stdout,
-			func() (Env, string, ResponseFileAccess, error) {
-				environment, err := EnvFromEnviron(os.Environ())
-				if err != nil {
-					failure := &processAdapterError{
-						operation: "capture process environment",
-						cause:     err,
-					}
-					return nil, "", ResponseFileAccess{}, failure
-				}
-				workingDirectory, err := os.Getwd()
-				if err != nil {
-					failure := &processAdapterError{
-						operation: "capture process working directory",
-						cause:     err,
-					}
-					return nil, "", ResponseFileAccess{}, failure
-				}
-				return environment, workingDirectory, processResponseFileAccess(), nil
-			},
-		)
+		return serveCompletionProcess(ctx, app, activationName, activationValue, append([]string(nil), os.Args[1:]...), os.Stdin, os.Stdout, captureProcessHost)
 	}
-	environment, err := EnvFromEnviron(os.Environ())
+	environment, workingDirectory, responseFiles, err := captureProcessHost()
 	if err != nil {
-		failure := &processAdapterError{
-			operation: "capture process environment",
-			cause:     err,
-		}
-		return failure
-	}
-	workingDirectory, err := os.Getwd()
-	if err != nil {
-		failure := &processAdapterError{
-			operation: "capture process working directory",
-			cause:     err,
-		}
-		return failure
+		return err
 	}
 	availableSignals := app.signalCatalog().available(true)
 	request := RunRequest{
 		Args:             os.Args[1:],
 		Env:              environment,
 		WorkingDirectory: workingDirectory,
-		ResponseFiles:    processResponseFileAccess(),
+		ResponseFiles:    responseFiles,
 		Stdin:            os.Stdin,
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
@@ -90,53 +59,114 @@ func runApplicationFromProcess(ctx context.Context, app Application) error {
 	return runApplication(ctx, app, availableSignals, request)
 }
 
-func processResponseFileAccess() ResponseFileAccess {
-	access := ResponseFileAccess{
-		Load: func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
-			if err := ctx.Err(); err != nil {
-				failure := &processAdapterError{
-					operation: "check response-file context",
-					cause:     err,
-				}
-				return ResponseFile{}, failure
-			}
-			path := request.Path
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(request.Base, path)
-			}
-			path, err := filepath.Abs(path)
-			if err != nil {
-				result := &processAdapterError{
-					operation: "resolve response file",
-					subject:   strconv.Quote(request.Path),
-					cause:     err,
-				}
-				return ResponseFile{}, result
-			}
-			content, err := os.ReadFile(path)
-			if err != nil {
-				result := &processAdapterError{
-					operation: "read response file",
-					subject:   strconv.Quote(path),
-					cause:     err,
-				}
-				return ResponseFile{}, result
-			}
-			if err := ctx.Err(); err != nil {
-				failure := &processAdapterError{
-					operation: "check response-file context",
-					cause:     err,
-				}
-				return ResponseFile{}, failure
-			}
-			responseFile := ResponseFile{
-				Key:         path,
-				Location:    path,
-				IncludeBase: filepath.Dir(path),
-				Content:     content,
-			}
-			return responseFile, nil
-		},
+// captureProcessHost snapshots the process host inputs after activation validation.
+// Ordinary Run captures immediately; shell completion invokes it only after the
+// protocol prelude has been validated.
+func captureProcessHost() (Env, string, ResponseFileAccess, error) {
+	environment, err := EnvFromEnviron(os.Environ())
+	if err != nil {
+		failure := &processAdapterError{
+			operation: "capture process environment",
+			cause:     err,
+		}
+		return nil, "", ResponseFileAccess{}, failure
 	}
-	return access
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		failure := &processAdapterError{
+			operation: "capture process working directory",
+			cause:     err,
+		}
+		return nil, "", ResponseFileAccess{}, failure
+	}
+	responseFiles := ResponseFileAccess{
+		Load: processResponseFileLoad,
+	}
+	return environment, workingDirectory, responseFiles, nil
+}
+
+func processResponseFileLoad(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+	if err := ctx.Err(); err != nil {
+		failure := &processAdapterError{
+			operation: "check response-file context",
+			cause:     err,
+		}
+		return ResponseFile{}, failure
+	}
+	path := request.Path
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(request.Base, path)
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		result := &processAdapterError{
+			operation: "resolve response file",
+			subject:   strconv.Quote(request.Path),
+			cause:     err,
+		}
+		return ResponseFile{}, result
+	}
+	// #nosec G304 -- response-file path is the requested host source, resolved above.
+	file, err := os.Open(path)
+	if err != nil {
+		result := &processAdapterError{
+			operation: "read response file",
+			subject:   strconv.Quote(path),
+			cause:     err,
+		}
+		return ResponseFile{}, result
+	}
+	defer func() { _ = file.Close() }()
+	var content []byte
+	if limit, ok := ctx.Value(responseFileSourceBudget{}).(int); ok && limit > 0 {
+		content, err = readResponseFileContent(file, limit)
+	} else {
+		content, err = io.ReadAll(file)
+	}
+	if err != nil {
+		result := &processAdapterError{
+			operation: "read response file",
+			subject:   strconv.Quote(path),
+			cause:     err,
+		}
+		return ResponseFile{}, result
+	}
+	if err := ctx.Err(); err != nil {
+		failure := &processAdapterError{
+			operation: "check response-file context",
+			cause:     err,
+		}
+		return ResponseFile{}, failure
+	}
+	responseFile := ResponseFile{
+		Key:         path,
+		Location:    path,
+		IncludeBase: filepath.Dir(path),
+		Content:     content,
+	}
+	return responseFile, nil
+}
+
+// errResponseFileSourceBytesExceeded is private to first-party acquisition.
+// The response expansion owner maps it to the existing source-bytes diagnostic.
+var errResponseFileSourceBytesExceeded = errors.New("response file exceeds source-byte limit")
+
+// readResponseFileContent acquires at most limit bytes, then probes one more.
+// Separating the probe avoids int64(limit)+1 overflow at math.MaxInt.
+// An exact-limit EOF is valid; a read/probe fault retains its original cause.
+func readResponseFileContent(reader io.Reader, limit int) ([]byte, error) {
+	content, err := io.ReadAll(io.LimitReader(reader, int64(limit)))
+	if err != nil || len(content) < limit {
+		return content, err //nolint:wrapcheck // The process adapter wraps the I/O cause without changing its identity.
+	}
+	var extra [1]byte
+	_, err = io.ReadFull(reader, extra[:])
+	switch {
+	case err == nil:
+		return nil, errResponseFileSourceBytesExceeded
+	case errors.Is(err, io.EOF):
+		return content, nil
+	default:
+		return nil, err //nolint:wrapcheck // The process adapter owns the outward I/O error wrapper.
+	}
 }

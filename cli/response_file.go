@@ -15,8 +15,8 @@ type ResponseFileAccess struct {
 }
 
 // ResponseFileLoader acquires one logical response source for request. It runs with the
-// Commandment operation context; returned mutable Content is copied before later analysis can
-// observe host mutation.
+// Commandment operation context; accepted Content is snapshotted by expansion
+// before later analysis can observe host mutation.
 type ResponseFileLoader func(context.Context, ResponseFileRequest) (ResponseFile, error)
 
 // ResponseFileRequest identifies one decoded include path and its resolution base.
@@ -56,9 +56,9 @@ type ResponseFileCompletionRequest struct {
 	Limit   int
 }
 
-// ResponseFileLimits bounds response-source expansion. For every field, zero selects
-// the package default, a positive value is an exact override, and a negative value
-// makes invocation input invalid. There is no unlimited mode.
+// ResponseFileLimits bounds response-source expansion when an application selects
+// a positive ceiling. Zero imposes no limit for that dimension; negative values
+// make invocation input invalid. Unrestricted input may exhaust host resources.
 type ResponseFileLimits struct {
 	Depth             int
 	SourceBytes       int
@@ -68,24 +68,53 @@ type ResponseFileLimits struct {
 	IncludeReferences int
 }
 
-func responseFileLoad(access ResponseFileAccess) analysisResponseFileLoad {
+// responseFileSourceBudget is private acquisition metadata for the first-party
+// process loader. It does not change the public ResponseFileRequest contract.
+// Only an application-selected positive source-acquisition bound is transported.
+// Zero never imposes a hidden library acquisition ceiling.
+type responseFileSourceBudget struct{}
+
+// responseFileAcquisitionLimit selects only application-positive acquisition
+// ceilings. TotalSourceBytes contributes its full value because an already
+// accepted logical source cannot be identified until after its callback returns.
+func responseFileAcquisitionLimit(limits ResponseFileLimits) int {
+	selected := limits.SourceBytes
+	if limits.TotalSourceBytes > 0 && (selected == 0 || limits.TotalSourceBytes < selected) {
+		selected = limits.TotalSourceBytes
+	}
+	return selected
+}
+
+func responseFileLoad(access ResponseFileAccess, sourceBytes int) analysisResponseFileLoad {
 	if access.Load == nil {
 		return nil
 	}
 	return func(ctx context.Context, path, base string) (responseFileSnapshot, error) {
-		file, err := access.Load(ctx, ResponseFileRequest{
+		loadCtx := ctx
+		if sourceBytes > 0 {
+			loadCtx = context.WithValue(ctx, responseFileSourceBudget{}, sourceBytes)
+		}
+		file, err := access.Load(loadCtx, ResponseFileRequest{
 			Path: path,
 			Base: base,
 		})
 		if err != nil {
 			return responseFileSnapshot{}, err
 		}
+		// The host owns acquisition. Check the full callback result before
+		// expansion snapshots a newly accepted logical source.
+		if err := ctx.Err(); err != nil {
+			return responseFileSnapshot{}, err //nolint:wrapcheck // Expansion translates context cancellation into its diagnostic.
+		}
+		if sourceBytes > 0 && len(file.Content) > sourceBytes {
+			return responseFileSnapshot{}, errResponseFileSourceBytesExceeded
+		}
 		snapshot := responseFileSnapshot{
 			Key:         file.Key,
 			Revision:    file.Revision.value,
 			Location:    file.Location,
 			IncludeBase: file.IncludeBase,
-			Content:     append([]byte(nil), file.Content...),
+			Content:     file.Content,
 			Sensitive:   file.Sensitive,
 		}
 		return snapshot, nil

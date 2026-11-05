@@ -1369,15 +1369,12 @@ func (operation *completionOperation) expandCompletionShortcutCandidateTail(ctx 
 			continue
 		}
 		recognition := grammarResponseStreamRecognition(grammarCursor)
-		expansion, err := operation.invocation.analysis.responses.StageWithStreamRecognition(
-			ctx,
-			responseFileLoads.load(snapshot.invocation.input.responseFiles),
-			responseReference{
-				Path: path,
-				Base: snapshot.invocation.input.workingDirectory,
-			},
-			recognition,
-		)
+		load := responseFileLoads.load(operation.invocation.input.responseFiles, responseFileAcquisitionLimit(operation.invocation.input.limits.ResponseFiles))
+		ref := responseReference{
+			Path: path,
+			Base: operation.invocation.input.workingDirectory,
+		}
+		expansion, err := operation.invocation.analysis.responses.StageWithStreamRecognition(ctx, load, ref, recognition)
 		if err != nil {
 			failure := &responseArgumentExpansionError{
 				argument: index,

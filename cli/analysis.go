@@ -357,38 +357,25 @@ func (ids operationIDs) CommitDeclarations(fork operationIDs) {
 
 var errInvalidAnalysisLimits = errors.New("cli: invalid analysis limits")
 
-// normalizeAnalysisLimits resolves the one operation-wide public limit set.
-// Zero chooses the package default, positive values are exact overrides, and
-// any negative field rejects the operation before analysis begins.
+// normalizeAnalysisLimits validates the operation-wide public limit set.
+// Diagnostics retain their default; response-file zeros impose no ceiling.
+// Negative values reject the operation before analysis begins.
 func normalizeAnalysisLimits(input AnalysisLimits) (AnalysisLimits, error) {
-	if input.Diagnostics < 0 ||
-		input.ResponseFiles.Depth < 0 ||
-		input.ResponseFiles.SourceBytes < 0 ||
-		input.ResponseFiles.TotalSourceBytes < 0 ||
-		input.ResponseFiles.TotalTokens < 0 ||
-		input.ResponseFiles.TokenBytes < 0 ||
-		input.ResponseFiles.IncludeReferences < 0 {
+	if input.Diagnostics < 0 {
 		return AnalysisLimits{}, errInvalidAnalysisLimits
 	}
 	if input.Diagnostics == 0 {
 		input.Diagnostics = DefaultDiagnosticLimit
 	}
-	limits := analysisResponseFileLimits{
-		Depth:             input.ResponseFiles.Depth,
-		SourceBytes:       input.ResponseFiles.SourceBytes,
-		TotalSourceBytes:  input.ResponseFiles.TotalSourceBytes,
-		TotalTokens:       input.ResponseFiles.TotalTokens,
-		TokenBytes:        input.ResponseFiles.TokenBytes,
-		IncludeReferences: input.ResponseFiles.IncludeReferences,
+	if err := validateResponseFileLimits(input.ResponseFiles); err != nil {
+		return AnalysisLimits{}, errInvalidAnalysisLimits
 	}
-	response, _ := normalizeResponseFileLimits(limits)
-	input.ResponseFiles = ResponseFileLimits(response)
 	return input, nil
 }
 
-// AnalysisLimits bounds invocation analysis work. A zero field selects the
-// package default, a positive field is an exact override, and any negative
-// field makes the operation invalid before analysis begins.
+// AnalysisLimits bounds invocation analysis work. Diagnostics zero uses its
+// package default; each response-file zero imposes no ceiling. Negative
+// fields invalidate the invocation.
 type AnalysisLimits struct {
 	Diagnostics   int
 	ResponseFiles ResponseFileLimits
@@ -449,7 +436,7 @@ func (operation *invocation) beginAnalysis() {
 		panic("invocation: analysis already started")
 	}
 
-	responses, err := prepareResponseFileSession(analysisResponseFileLimits(operation.input.limits.ResponseFiles))
+	responses, err := prepareResponseFileSession(operation.input.limits.ResponseFiles)
 	if err != nil {
 		panic("cli: normalized response-file limits rejected")
 	}

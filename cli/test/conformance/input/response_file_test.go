@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
@@ -1466,4 +1467,41 @@ func TestSensitiveResponseSourceRedactsFailureAndRetainsSourceIdentity(t *testin
 	if !ok || source.Key != "secret-key" || source.Location != "vault:secret" {
 		t.Fatalf("response source = %#v, ok=%v", source, ok)
 	}
+}
+
+func TestResponseFileDefaultAcceptsDeepSourceThroughPublicInspection(t *testing.T) {
+	t.Parallel()
+	app := responseFileApp(t)
+	const depth = 24 // previously rejected by the implicit depth-16 quota
+	var loads int
+	access := cli.ResponseFileAccess{Load: func(_ context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
+		loads++
+		n, err := strconv.Atoi(request.Path)
+		if err != nil {
+			return cli.ResponseFile{}, err
+		}
+		content := "--name accepted"
+		if n+1 < depth {
+			content = "@" + strconv.Itoa(n+1)
+		}
+		return cli.ResponseFile{Key: request.Path, Content: []byte(content)}, nil
+	}}
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"@0"}, ResponseFiles: access})
+	if err != nil || inspection.Status != cli.InspectionStatusReady || loads != depth {
+		t.Fatalf("default unrestricted response files: status=%v loads=%d error=%v", inspection.Status, loads, err)
+	}
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		Args: []string{"@0"},
+		ResponseFiles: cli.ResponseFileAccess{Load: func(_ context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
+			n, err := strconv.Atoi(request.Path)
+			if err != nil {
+				return cli.ResponseFile{}, err
+			}
+			content := "--name accepted"
+			if n+1 < depth {
+				content = "@" + strconv.Itoa(n+1)
+			}
+			return cli.ResponseFile{Key: request.Path, Content: []byte(content)}, nil
+		}},
+	}).Require(t, clitest.TokenAt(depth+1).Text("accepted"))
 }

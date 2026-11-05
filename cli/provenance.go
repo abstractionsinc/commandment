@@ -122,19 +122,19 @@ func (operation *invocation) addShortcutSource(entry CommandEntryID, tokens []st
 	return operation.analysis.addShortcutSource(operation, entry, tokens, sensitive)
 }
 
-func (analysis *analysisState) addResponseSource(operation *invocation, key, revision, location, includeBase string, content []byte, sensitive bool) sourceRef {
+func (analysis *analysisState) addResponseSource(operation *invocation, source responseExpansionSource) sourceRef {
 	if analysis == nil || operation == nil {
 		panic("invocation: invalid response source owner")
 	}
 	id := analysis.ids.AllocateInputSourceID()
 	input := responseInputSourceInput{
 		ID:          id,
-		Key:         key,
-		Revision:    revision,
-		Location:    location,
-		IncludeBase: includeBase,
-		Content:     append([]byte(nil), content...),
-		Sensitive:   sensitive,
+		Key:         source.snapshot.Key,
+		Revision:    source.revision,
+		Location:    source.snapshot.Location,
+		IncludeBase: source.snapshot.IncludeBase,
+		Content:     append([]byte(nil), source.snapshot.Content...),
+		Sensitive:   source.snapshot.Sensitive,
 	}
 	analysis.provenance.sources = append(analysis.provenance.sources, acceptResponseInputSourceRecord(input))
 	ref := sourceRef{
