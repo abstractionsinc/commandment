@@ -1,5 +1,7 @@
 package cli
 
+import "cmp"
+
 // Release attaches lifecycle to this exact flag-spelling declaration and returns the declaration
 // for continued fluent authoring; lifecycle belongs to the declaration rather than the destination
 // or replacement relation.
@@ -241,7 +243,7 @@ func (scheme ReleaseScheme) compare(left, right string) (int, error) {
 
 	switch scheme.state.kind {
 	case releaseSchemeOrdered:
-		return compareInt(scheme.state.index[left], scheme.state.index[right]), nil
+		return cmp.Compare(scheme.state.index[left], scheme.state.index[right]), nil
 
 	case releaseSchemeSemVer:
 		l, _ := parseSemVer(left)

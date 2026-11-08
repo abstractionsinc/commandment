@@ -15,9 +15,13 @@ func inspectApplication(ctx context.Context, app Application, request Inspection
 }
 
 func inspectApplicationUnpreserved(ctx context.Context, app Application, request InspectionRequest) (Inspection, error) {
+	// Every rejected analysis path reports the same terminal inspection status.
+	rejected := Inspection{
+		Status: InspectionStatusRejected,
+	}
 	operation, err := beginInspection(app, request)
 	if err != nil {
-		return rejectedInspection(), projectDiagnosticFailure(DiagnosticInvalidValue, "invalid inspection request", err)
+		return rejected, projectDiagnosticFailure(DiagnosticInvalidValue, "invalid inspection request", err)
 	}
 	operation.invocation.beginAnalysis()
 	defer func() {
@@ -26,28 +30,19 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 
 	grammar, err := analyzeCommittedGrammar(ctx, operation.invocation)
 	if err != nil {
-		return rejectedInspection(), responseFileDiagnosticFailure(operation.invocation, err)
+		return rejected, responseFileDiagnosticFailure(operation.invocation, err)
 	}
 	if code, supplyErr := operation.invocation.supplyFailure(); supplyErr != nil {
-		return rejectedInspection(), operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
+		return rejected, operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
 	}
 
 	selector, err := settleInvocationLocaleSelector(ctx, operation.invocation, grammar)
 	if err != nil {
-		return rejectedInspection(), err
+		return rejected, err
 	}
-	locale, err := selectEffectiveLocale(
-		string(operation.invocation.input.locale),
-		string(selector),
-		operation.invocation.program.Application().localization.SourceLocale(),
-	)
+	locale, err := selectEffectiveLocale(string(operation.invocation.input.locale), string(selector), operation.invocation.program.Application().localization.SourceLocale())
 	if err != nil {
-		return rejectedInspection(), operationDiagnosticFailure(
-			operation.invocation,
-			DiagnosticInvalidValue,
-			"invalid invocation locale",
-			err,
-		)
+		return rejected, operationDiagnosticFailure(operation.invocation, DiagnosticInvalidValue, "invalid invocation locale", err)
 	}
 	operation.invocation.FinalizeFrameworkPresentationLocale(locale)
 
@@ -56,7 +51,7 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 		Visibility: ReferenceVisibilityAll,
 		Order:      ReferenceOrderDeclaration,
 	}
-	reference, err := projectOperationReferenceProjection(operation.invocation, referenceOptionsValue)
+	reference, err := projectOperationReference(operation.invocation, referenceOptionsValue)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -110,12 +105,7 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 	}
 
 	if code, supplyErr := operation.invocation.finalizeSupplies(ctx, grammar.Selection); supplyErr != nil {
-		return operation.finish(false), operationDiagnosticFailure(
-			operation.invocation,
-			code,
-			"invocation value supply failed",
-			supplyErr,
-		)
+		return operation.finish(false), operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
 	}
 
 	demandedDomains := demandedDynamicDomainsForValueAnalysis(operation.invocation, grammar)
@@ -141,13 +131,7 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 	result.Truncated = result.Truncated || valueProjectionTruncated
 	if len(valueDiagnostics) != 0 {
 		operation.block(valueStart, len(result.Diagnostics))
-		return operation.finish(false), valueDiagnosticFailure(
-			operation.invocation,
-			effectiveModel,
-			valueAnalysis,
-			valueDiagnostics,
-			result.Truncated,
-		)
+		return operation.finish(false), valueDiagnosticFailure(operation.invocation, effectiveModel, valueAnalysis, valueDiagnostics, result.Truncated)
 	}
 	if !valuesComplete {
 		return operation.finish(false), nil
@@ -158,22 +142,9 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 		return operation.finish(false), nil
 	}
 
-	policyAnalysis := analyzePolicy(
-		ctx,
-		operation.invocation,
-		grammar.Selection,
-		grammar.SelectedProfiles,
-		valueAnalysis,
-		policyContextProjector(effectiveModel, valueAnalysis),
-	)
+	policyAnalysis := analyzePolicy(ctx, operation.invocation, grammar.Selection, grammar.SelectedProfiles, valueAnalysis)
 	policyStart := len(result.Diagnostics)
-	policyDiagnostics, policyCause := applyPolicyAnalysis(
-		result,
-		operation.invocation,
-		Locale(locale),
-		valueAnalysis,
-		policyAnalysis,
-	)
+	policyDiagnostics, policyCause := applyPolicyAnalysis(result, operation.invocation, Locale(locale), valueAnalysis, policyAnalysis)
 	result.Diagnostics = append(result.Diagnostics, policyDiagnostics...)
 	result.Notices = append(result.Notices, projectLifecycleNoticeInspections(effectiveModel, grammar, valueAnalysis, policyAnalysis)...)
 	result.Truncated = result.Truncated || policyAnalysis.Truncated
@@ -182,23 +153,11 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 	}
 	if policyAnalysis.Blocked || len(policyDiagnostics) != 0 {
 		operation.block(policyStart, len(result.Diagnostics))
-		return operation.finish(false), policyDiagnosticFailure(
-			operation.invocation,
-			effectiveModel,
-			policyDiagnostics,
-			policyAnalysis.Truncated,
-			policyCause,
-		)
+		return operation.finish(false), policyDiagnosticFailure(operation.invocation, effectiveModel, policyDiagnostics, policyAnalysis.Truncated, policyCause)
 	}
 
 	signalStart := len(result.Diagnostics)
-	signalDiagnostics, signalsComplete, signalCause := applySignalInspection(
-		result,
-		operation,
-		grammar.Selection,
-		grammar.SelectedProfiles,
-		valueAnalysis,
-	)
+	signalDiagnostics, signalsComplete, signalCause := applySignalInspection(result, operation, grammar.Selection, grammar.SelectedProfiles, valueAnalysis)
 	result.Diagnostics = append(result.Diagnostics, signalDiagnostics...)
 	if len(signalDiagnostics) != 0 {
 		operation.block(signalStart, len(result.Diagnostics))
@@ -240,13 +199,6 @@ func (operation *inspectionOperation) finish(ready bool) Inspection {
 	}
 	operation.result.Status = InspectionStatusIncomplete
 	return operation.result
-}
-
-func rejectedInspection() Inspection {
-	inspection := Inspection{
-		Status: InspectionStatusRejected,
-	}
-	return inspection
 }
 
 func dynamicDomainOutcomesComplete(outcomes map[int]dynamicDomainOutcome, demanded []int) bool {
@@ -494,7 +446,16 @@ type inspectionOperation struct {
 func beginInspection(app Application, request InspectionRequest) (*inspectionOperation, error) {
 	model := app.mustStaticProgram()
 	signalSources := app.signalCatalog().available(false)
-	input, err := snapshotInvocationInput(request.Args, request.Env, request.WorkingDirectory, request.ResponseFiles, request.Defaults, request.Facts, request.Locale, request.Limits)
+	input, err := snapshotInvocationInput(invocationInput{
+		args:             request.Args,
+		environment:      request.Env,
+		workingDirectory: request.WorkingDirectory,
+		responseFiles:    request.ResponseFiles,
+		defaults:         request.Defaults,
+		facts:            request.Facts,
+		locale:           request.Locale,
+		limits:           request.Limits,
+	})
 	if err != nil {
 		return nil, err
 	}

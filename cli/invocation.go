@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"io"
 	"slices"
@@ -105,39 +104,6 @@ type InspectionRequest struct {
 	Limits AnalysisLimits
 }
 
-// EffectiveLocale returns the locale carried by a phase-authorized Commandment
-// context. It does not establish execution access or another semantic dependency.
-func EffectiveLocale(ctx context.Context) Locale { return currentLocale(ctx) }
-
-type invocationContextKey struct{}
-
-type invocationContextState struct {
-	locale       Locale
-	selection    CommandSelection
-	hasSelection bool
-}
-
-// withInvocationObservationContext installs already-resolved operation state.
-// Callers must resolve and canonicalize locale and command selection before
-// installing them; this context carrier is not a second selection authority.
-func withInvocationObservationContext(ctx context.Context, locale Locale, selection CommandSelection, hasSelection bool) context.Context {
-	ctx = requireContext(ctx)
-	state := invocationContextState{
-		locale:       locale,
-		selection:    cloneCommandSelection(selection),
-		hasSelection: hasSelection,
-	}
-	return context.WithValue(ctx, invocationContextKey{}, state)
-}
-
-func invocationObservationContext(ctx context.Context) (invocationContextState, bool) {
-	if ctx == nil {
-		return invocationContextState{}, false
-	}
-	state, ok := ctx.Value(invocationContextKey{}).(invocationContextState)
-	return state, ok
-}
-
 func cloneCommandSelection(selection CommandSelection) CommandSelection {
 	selection.Path = append([]CommandID(nil), selection.Path...)
 	selection.Steps = append([]CommandSelectionStep(nil), selection.Steps...)
@@ -145,14 +111,6 @@ func cloneCommandSelection(selection CommandSelection) CommandSelection {
 		selection.Steps[index].Commands = append([]CommandID(nil), selection.Steps[index].Commands...)
 	}
 	return selection
-}
-
-func currentLocale(ctx context.Context) Locale {
-	state, ok := invocationObservationContext(ctx)
-	if !ok {
-		return ""
-	}
-	return state.locale
 }
 
 var errInvalidInvocationProvider = errors.New("cli: invalid invocation provider")
@@ -176,27 +134,21 @@ func (provider typedDefaultProvider[C]) validDefaultProvider() bool { return pro
 
 func (provider typedFactProvider[C]) validFactProvider() bool { return provider.provide != nil }
 
-func snapshotInvocationInput(args []string, env Env, workingDirectory string, responseFiles ResponseFileAccess, defaults []DefaultProvider, facts []FactProvider, locale Locale, limits AnalysisLimits) (invocationInput, error) {
-	normalized, err := normalizeAnalysisLimits(limits)
+func snapshotInvocationInput(input invocationInput) (invocationInput, error) {
+	normalized, err := normalizeAnalysisLimits(input.limits)
 	if err != nil {
 		return invocationInput{}, err
 	}
-	defaultSnapshot := append([]DefaultProvider(nil), defaults...)
-	factSnapshot := append([]FactProvider(nil), facts...)
+	defaultSnapshot := append([]DefaultProvider(nil), input.defaults...)
+	factSnapshot := append([]FactProvider(nil), input.facts...)
 	if !validDefaultProviderList(defaultSnapshot) || !validFactProviderList(factSnapshot) {
 		return invocationInput{}, errInvalidInvocationProvider
 	}
-	environment := append([]EnvEntry(nil), env...)
-	input := invocationInput{
-		args:             append([]string(nil), args...),
-		environment:      environment,
-		workingDirectory: workingDirectory,
-		responseFiles:    responseFiles,
-		defaults:         defaultSnapshot,
-		facts:            factSnapshot,
-		locale:           locale,
-		limits:           normalized,
-	}
+	input.args = append([]string(nil), input.args...)
+	input.environment = append([]EnvEntry(nil), input.environment...)
+	input.defaults = defaultSnapshot
+	input.facts = factSnapshot
+	input.limits = normalized
 	return input, nil
 }
 

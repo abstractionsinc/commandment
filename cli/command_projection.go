@@ -12,7 +12,7 @@ type commandPathProjectionState struct {
 }
 
 func projectCommandEntryState(scheme ReleaseScheme, release string, visibility ReferenceVisibility, record commandEntryRecord, parent commandPathProjectionState, target *commandPathProjectionState) (commandEntryProjectionState, error) {
-	parentState, err := referenceLifecycleState(scheme, releaseLifecycle(parent.lifecycle), release)
+	parentState, err := referenceLifecycleState(scheme, parent.lifecycle, release)
 	if err != nil {
 		return commandEntryProjectionState{}, err
 	}
@@ -23,7 +23,7 @@ func projectCommandEntryState(scheme ReleaseScheme, release string, visibility R
 		lifecycle = intersectEffectiveReleaseLifecycles(scheme, lifecycle, target.lifecycle)
 		targetVisible = target.visible
 	}
-	state, err := referenceLifecycleState(scheme, releaseLifecycle(lifecycle), release)
+	state, err := referenceLifecycleState(scheme, lifecycle, release)
 	if err != nil {
 		return commandEntryProjectionState{}, err
 	}

@@ -165,15 +165,7 @@ func (access accessCapability[C]) OptionalValue[O, T any](source destinationLike
 		}
 		return value, true
 	}
-	stageTypedAccess(
-		access.config,
-		access.session,
-		access.profile,
-		accessDeclarationOptionalValue,
-		destinationHandleOf(source),
-		target,
-		prepare,
-	)
+	stageTypedAccess(access.config, access.session, access.profile, accessDeclarationOptionalValue, destinationHandleOf(source), target, prepare)
 }
 
 // ValueState declares observational access to the finalized state of source without creating a
@@ -193,15 +185,7 @@ func (access accessCapability[C]) ValueState[O, T any](source destinationLike[O,
 		}
 		return value, true
 	}
-	stageTypedAccess(
-		access.config,
-		access.session,
-		access.profile,
-		accessDeclarationValueState,
-		destinationHandleOf(source),
-		target,
-		prepare,
-	)
+	stageTypedAccess(access.config, access.session, access.profile, accessDeclarationValueState, destinationHandleOf(source), target, prepare)
 }
 
 // Locale populates target with the finalized effective invocation locale before application
@@ -518,33 +502,28 @@ type executionAccessWrite struct {
 // from finalized invocation truth before mutating application-visible
 // configuration storage. Only after the complete selected-path plan is
 // prepared successfully are the staged writes committed.
-func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar grammarResult, values valueAnalysis) (Locale, CommandSelection, map[uint32]ValueState, error) {
+func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar grammarResult, values valueAnalysis) (Locale, error) {
 	selection := projectGrammarSelection(grammar.Selection)
 	selector, err := resolvedLocaleSelector(model, grammar, values)
 	if err != nil {
-		return "", CommandSelection{}, nil, errExecutionAccessPreparation
+		return "", errExecutionAccessPreparation
 	}
-	locale, err := selectEffectiveLocale(
-		string(snapshot.invocation.input.locale),
-		string(selector),
-		model.Application().localization.SourceLocale(),
-	)
+	locale, err := selectEffectiveLocale(string(snapshot.invocation.input.locale), string(selector), model.Application().localization.SourceLocale())
 	if err != nil {
-		return "", CommandSelection{}, nil, errExecutionAccessPreparation
+		return "", errExecutionAccessPreparation
 	}
 
 	workingDirectory := snapshot.invocation.input.workingDirectory
 
-	states := make(map[uint32]ValueState)
 	writes := make([]executionAccessWrite, 0)
 	for _, command := range grammar.Selection.Path {
 		record, ok := model.Command(command)
 		if !ok {
-			return "", CommandSelection{}, nil, errExecutionAccessPreparation
+			return "", errExecutionAccessPreparation
 		}
 		configuration, ok := snapshot.configurations.configuration(command)
 		if !ok {
-			return "", CommandSelection{}, nil, errExecutionAccessPreparation
+			return "", errExecutionAccessPreparation
 		}
 
 		for _, destination := range model.DestinationsForCommand(command) {
@@ -554,15 +533,15 @@ func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar g
 			}
 			binding, ok := destination.Binding()
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			definition, ok := destination.Definition()
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			value, ok := definition.Snapshot(resolution.Value)
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			writes = append(writes, executionAccessWrite{
 				configuration: configuration,
@@ -579,24 +558,19 @@ func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar g
 		for _, item := range access.Values() {
 			resolution, ok := values.Destinations[item.Source()]
 			if !ok || resolution.State != destinationStateResolved {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			value, ok := item.Prepare(resolution.Value, true)
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
-			executionAccessWriteValue := executionAccessWrite{
-				configuration: configuration,
-				binding:       item.Target(),
-				value:         value,
-			}
-			writes = append(writes, executionAccessWriteValue)
+			writes = appendExecutionFacilityWrite(writes, configuration, item.Target(), value)
 		}
 
 		for _, item := range access.OptionalValues() {
 			resolution, ok := values.Destinations[item.Source()]
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			var raw any
 			present := false
@@ -608,38 +582,27 @@ func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar g
 			case destinationStateFailed,
 				destinationStateBlocked,
 				destinationStateInvalid:
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			default:
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			value, ok := item.Prepare(raw, present)
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
-			executionAccessWriteValue2 := executionAccessWrite{
-				configuration: configuration,
-				binding:       item.Target(),
-				value:         value,
-			}
-			writes = append(writes, executionAccessWriteValue2)
+			writes = appendExecutionFacilityWrite(writes, configuration, item.Target(), value)
 		}
 
 		for _, item := range access.ValueStates() {
 			state, ok := prepareValueState(model, values, item.Source())
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
 			value, ok := item.Prepare(state, true)
 			if !ok {
-				return "", CommandSelection{}, nil, errExecutionAccessPreparation
+				return "", errExecutionAccessPreparation
 			}
-			executionAccessWriteValue3 := executionAccessWrite{
-				configuration: configuration,
-				binding:       item.Target(),
-				value:         value,
-			}
-			writes = append(writes, executionAccessWriteValue3)
-			states[item.Source().uint32()] = state
+			writes = appendExecutionFacilityWrite(writes, configuration, item.Target(), value)
 		}
 
 		if binding, ok := access.Locale(); ok {
@@ -664,7 +627,7 @@ func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar g
 
 	for _, write := range writes {
 		if !write.binding.Accepts(write.configuration, write.value) {
-			return "", CommandSelection{}, nil, errExecutionAccessPreparation
+			return "", errExecutionAccessPreparation
 		}
 	}
 	for _, write := range writes {
@@ -672,7 +635,7 @@ func realizeExecutionAccess(snapshot *runState, model *effectiveModel, grammar g
 			panic("cli: validated execution access write failed")
 		}
 	}
-	return Locale(locale), selection, states, nil
+	return Locale(locale), nil
 }
 
 func appendExecutionFacilityWrite(writes []executionAccessWrite, configuration any, binding configurationBinding, value any) []executionAccessWrite {

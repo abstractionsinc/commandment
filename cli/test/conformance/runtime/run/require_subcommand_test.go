@@ -17,7 +17,7 @@ func TestRequireSubcommandRendersIntrinsicHelpAndFailsWithoutDuplicateError(t *t
 		Name:              "tool",
 		RequireSubcommand: true,
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) { return "root help\n", nil },
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) { return "root help\n", nil },
 		},
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			status := cli.Command[struct{}]{
@@ -89,7 +89,7 @@ func TestRequireSubcommandPreservesPresentedHelpThroughCallerCancellation(t *tes
 		Name:              "tool",
 		RequireSubcommand: true,
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) { return "root help\n", nil },
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) { return "root help\n", nil },
 		},
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			status := cli.Command[struct{}]{
@@ -133,7 +133,9 @@ func TestRequireSubcommandAppliesToNestedCommandsAndRejectsRunContradiction(t *t
 	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) { return "command help\n", nil },
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
+				return "command help\n", nil
+			},
 		},
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			config := cli.Command[struct{}]{
@@ -213,7 +215,7 @@ func TestRequireSubcommandIsSatisfiedByDefaultChildAndDoesNotChangeWhenEmptyHelp
 		RequireSubcommand: true,
 		Help: cli.HelpConfig{
 			WhenEmpty: true,
-			Renderer: func(context.Context, cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
 				return "empty help\n", nil
 			},
 		},
@@ -277,7 +279,7 @@ func TestRequireSubcommandPreservesHelpRenderingFailure(t *testing.T) {
 		Name:              "tool",
 		RequireSubcommand: true,
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
 				return "", renderFailure
 			},
 		},

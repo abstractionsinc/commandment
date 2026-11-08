@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"io"
 	"os"
 
@@ -48,14 +47,6 @@ const (
 	maximumTerminalWidth = 120
 )
 
-type presentationDestination uint8
-
-const (
-	destinationUnknown presentationDestination = iota
-	destinationStdoutInformational
-	destinationStderrDiagnostic
-)
-
 type spanRole uint8
 
 const (
@@ -64,26 +55,12 @@ const (
 	spanError
 	spanWarning
 	spanLiteral
-	spanPlaceholder
 )
 
 type presentationSpan struct {
 	Text string
 	Role spanRole
 }
-
-type blockKind uint8
-
-const (
-	blockParagraph blockKind = iota + 1
-	blockSection
-	blockUsageLines
-	blockEntryList
-	blockBulletList
-	blockDiagnosticGroup
-	blockHint
-	blockLiteralLine
-)
 
 type presentationEntry struct {
 	Label       string
@@ -96,80 +73,68 @@ type presentationList struct {
 	Items []string
 }
 
-type block struct {
-	Kind    blockKind
-	Title   string
-	Spans   []presentationSpan
-	Lines   []string
-	Entries []presentationEntry
-	Items   []string
-}
+// Each rendered block has one shape-specific payload; only renderer operations
+// interpret the private IR. The same ordered document is preserved.
+type (
+	blockPayload         interface{ isBlockPayload() }
+	paragraphBlock       struct{ Spans []presentationSpan }
+	sectionBlock         struct{ Title string }
+	usageLinesBlock      struct{ Lines []string }
+	entryListBlock       struct{ Entries []presentationEntry }
+	diagnosticGroupBlock struct {
+		Title string
+		Items []string
+	}
+	hintBlock        struct{ Spans []presentationSpan }
+	literalLineBlock struct{ Lines []string }
+)
+
+func (paragraphBlock) isBlockPayload()       {}
+func (sectionBlock) isBlockPayload()         {}
+func (usageLinesBlock) isBlockPayload()      {}
+func (entryListBlock) isBlockPayload()       {}
+func (diagnosticGroupBlock) isBlockPayload() {}
+func (hintBlock) isBlockPayload()            {}
+func (literalLineBlock) isBlockPayload()     {}
+
+type block struct{ payload blockPayload }
 
 type document struct {
-	Destination presentationDestination
-	Blocks      []block
+	Blocks []block
 }
 
-type profile struct {
-	Width       int
-	TTY         bool
-	Styled      bool
-	Destination presentationDestination
+// TextFormat is the effective, writer-independent layout and styling input
+// for one Help rendering invocation. Direct positive widths are not terminal-capped.
+type TextFormat struct {
+	Width int
+	ANSI  bool
 }
 
-type renderProfileKey struct{}
-
-func defaultProfile(destination presentationDestination) profile {
-	defaultProfile := profile{
-		Width:       fallbackWidth,
-		Destination: destination,
+// A plain, nonterminal publication uses the same stable fallback width.
+func textFormatForWriter(writer io.Writer) TextFormat {
+	format := TextFormat{
+		Width: fallbackWidth,
 	}
-	return defaultProfile
-}
-
-func withProfile(ctx context.Context, profile profile) context.Context {
-	return context.WithValue(ctx, renderProfileKey{}, normalizeProfile(profile))
-}
-
-func profileFromContext(ctx context.Context, destination presentationDestination) profile {
-	if ctx != nil {
-		if profile, ok := ctx.Value(renderProfileKey{}).(profile); ok {
-			if profile.Destination == destinationUnknown {
-				profile.Destination = destination
-			}
-			return normalizeProfile(profile)
-		}
-	}
-	return defaultProfile(destination)
-}
-
-func profileForWriter(writer io.Writer, destination presentationDestination) profile {
-	profile := defaultProfile(destination)
 	fdw, ok := writer.(interface{ Fd() uintptr })
 	if !ok {
-		return profile
+		return format
 	}
 	fd := int(fdw.Fd())
 	if !term.IsTerminal(fd) {
-		return profile
+		return format
 	}
-	profile.TTY = true
-	if width, _, err := term.GetSize(fd); err == nil && width > 0 {
-		profile.Width = width
+	width, _, err := term.GetSize(fd)
+	if err != nil || width <= 0 {
+		return format
 	}
-	profile.Styled = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
-	return profile
+	format.Width = min(width, maximumTerminalWidth)
+	format.ANSI = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	return format
 }
 
-func normalizeProfile(profile profile) profile {
-	if profile.Width <= 0 {
-		profile.Width = fallbackWidth
+func effectiveTextFormat(format TextFormat) TextFormat {
+	if format.Width <= 0 {
+		format.Width = fallbackWidth
 	}
-	if !profile.TTY {
-		profile.Styled = false
-		profile.Width = fallbackWidth
-	} else if profile.Width > maximumTerminalWidth {
-		profile.Width = maximumTerminalWidth
-	}
-	return profile
+	return format
 }

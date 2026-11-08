@@ -10,34 +10,22 @@ const completionHeapBranchingFactor = 2
 
 var errInvalidCompletionContribution = errors.New("cli: invalid completion contribution")
 
-func (operation *completionOperation) completionCallbackContext(ctx context.Context, model *effectiveModel, reference Reference, prefix grammarPrefixResult, selection CommandSelection, dependencies []dependencyRequirement) (context.Context, valueAnalysis, bool) {
-	snapshot := operation
-	ctx = withInvocationObservationContext(ctx, reference.Locale, selection, true)
-	values := analyzeValues(ctx, snapshot.invocation, prefix.Grammar)
+func (operation *completionOperation) completionCallbackDependencies(ctx context.Context, model *effectiveModel, prefix grammarPrefixResult, requirements []dependencyRequirement) (Dependencies, valueAnalysis, bool) {
+	values := analyzeValues(ctx, operation.invocation, prefix.Grammar)
 	if values.Unsupported || len(values.Issues) != 0 {
-		return ctx, values, false
+		return Dependencies{}, values, false
 	}
-	states := make(map[uint32]ValueState, len(dependencies))
-	for _, dependency := range dependencies {
-		resolution, ok := values.Destinations[dependency.Destination()]
-		if !dependencyRequirementReady(dependency, resolution, ok) {
-			return ctx, values, false
-		}
-		state, ok := prepareValueState(model, values, dependency.Destination())
-		if ok {
-			states[dependency.Destination().uint32()] = state
+	for _, requirement := range requirements {
+		resolution, ok := values.Destinations[requirement.Destination()]
+		if !dependencyRequirementReady(requirement, resolution, ok) {
+			return Dependencies{}, values, false
 		}
 	}
-	return contextWithValueStates(ctx, states), values, true
+	return stateOnlyDependencies(operation.invocation.scope, model, requirements, values), values, true
 }
 
 func completionDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, dependencies []dependencyRequirement) error {
-	return completionBlockedDependencyFailure(
-		operation,
-		model,
-		values,
-		blockedDependencyIDs(dependencies, values),
-	)
+	return completionBlockedDependencyFailure(operation, model, values, blockedDependencyIDs(dependencies, values))
 }
 
 func completionBlockedDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, blocked []ValueID) error {
@@ -51,10 +39,10 @@ func completionBlockedDependencyFailure(operation *invocation, model *effectiveM
 	return blockedDependencyFailure(operation, model, values, blocked)
 }
 
-func applyValueCompletionContribution(result Completion, snapshot *completionOperation, contribution CompletionContribution, declaration completionDeclaration) (Completion, error) {
+func applyValueCompletionContribution(result Completion, operation *completionOperation, contribution CompletionContribution, declaration completionDeclaration) (Completion, error) {
 	staged := stageCompletion(result)
 	if contribution.Replace != nil {
-		current := snapshot.invocation.Args()[snapshot.input.analysisCursorArgument]
+		current := operation.invocation.Args()[operation.input.analysisCursorArgument]
 		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start ||
 			contribution.Replace.End > len(current) {
 			return result, errInvalidCompletionContribution
@@ -66,30 +54,9 @@ func applyValueCompletionContribution(result Completion, snapshot *completionOpe
 		return result, errInvalidCompletionContribution
 	}
 
-	groups, groupIDs, ok := normalizeCompletionGroups(contribution.Groups, snapshot.input.client.Capabilities.Groups)
+	groups, ordinary, fallback, ok := completionContributionCandidates(operation.input, contribution, completionMatchQuery(operation))
 	if !ok {
 		return result, errInvalidCompletionContribution
-	}
-	ordinary := make([]CompletionItem, 0, len(contribution.Candidates))
-	fallback := make([]CompletionItem, 0, len(contribution.Candidates))
-	matcher := prepareCompletionMatcher(snapshot.input, completionMatchQuery(snapshot))
-	scratch := completionMatchScratch{}
-	for _, candidate := range contribution.Candidates {
-		match, matched := matcher.matchCandidate(candidate, &scratch)
-		if !matched {
-			continue
-		}
-		item, ok := normalizeValueCompletionCandidate(candidate, snapshot.input.client, groupIDs)
-		if !ok {
-			return result, errInvalidCompletionContribution
-		}
-		item.TargetIndexes = []int{0}
-		item.Match = match
-		if item.FallbackOnly {
-			fallback = append(fallback, item)
-		} else {
-			ordinary = append(ordinary, item)
-		}
 	}
 	selected := ordinary
 	if len(selected) == 0 && len(staged.Items) == 0 {
@@ -99,14 +66,14 @@ func applyValueCompletionContribution(result Completion, snapshot *completionOpe
 	staged.Groups = groups
 	staged.Spacing = contribution.Spacing
 	staged.Truncated = result.Truncated || contribution.Truncated
-	if snapshot.input.client.Capabilities.Messages {
+	if operation.input.client.Capabilities.Messages {
 		messages, ok := normalizeCompletionMessages(contribution.Messages)
 		if !ok {
 			return result, errInvalidCompletionContribution
 		}
 		staged.Messages = messages
 	}
-	if contribution.RefreshOnInput && snapshot.input.client.Capabilities.RefreshOnInput {
+	if contribution.RefreshOnInput && operation.input.client.Capabilities.RefreshOnInput {
 		staged.RefreshOnInput = true
 	}
 
@@ -122,7 +89,7 @@ func applyValueCompletionContribution(result Completion, snapshot *completionOpe
 		if !kind.valid() || !mode.valid() {
 			return result, errInvalidCompletionContribution
 		}
-		if completionNativeSupported(snapshot.input.client.Capabilities.Native, kind) &&
+		if completionNativeSupported(operation.input.client.Capabilities.Native, kind) &&
 			nativeCompletionTierActive(mode, len(staged.Items)+len(ordinary), len(fallback)) {
 			request := CompletionNativeRequest{
 				Kind:        contribution.Native.Kind,
@@ -131,7 +98,7 @@ func applyValueCompletionContribution(result Completion, snapshot *completionOpe
 			}
 			staged.NativeRequests = append(staged.NativeRequests, request)
 		}
-	} else if hasDeclaredNative && completionNativeSupported(snapshot.input.client.Capabilities.Native, declaredKind) && nativeCompletionTierActive(declaredMode, len(staged.Items)+len(ordinary), len(fallback)) {
+	} else if hasDeclaredNative && completionNativeSupported(operation.input.client.Capabilities.Native, declaredKind) && nativeCompletionTierActive(declaredMode, len(staged.Items)+len(ordinary), len(fallback)) {
 		request2 := CompletionNativeRequest{
 			Kind:        declaredKind,
 			Mode:        declaredMode,
@@ -141,6 +108,38 @@ func applyValueCompletionContribution(result Completion, snapshot *completionOpe
 	}
 
 	return staged, nil
+}
+
+// completionContributionCandidates owns candidate normalization for both value
+// and response-file completion. Their replacement and native-request policies
+// remain separate because they belong to different input contexts.
+func completionContributionCandidates(input completionInput, contribution CompletionContribution, query string) ([]CompletionGroup, []CompletionItem, []CompletionItem, bool) {
+	groups, groupIDs, ok := normalizeCompletionGroups(contribution.Groups, input.client.Capabilities.Groups)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	ordinary := make([]CompletionItem, 0, len(contribution.Candidates))
+	fallback := make([]CompletionItem, 0, len(contribution.Candidates))
+	matcher := prepareCompletionMatcher(input, query)
+	scratch := completionMatchScratch{}
+	for _, candidate := range contribution.Candidates {
+		match, matched := matcher.matchCandidate(candidate, &scratch)
+		if !matched {
+			continue
+		}
+		item, valid := normalizeValueCompletionCandidate(candidate, input.client, groupIDs)
+		if !valid {
+			return nil, nil, nil, false
+		}
+		item.TargetIndexes = []int{0}
+		item.Match = match
+		if item.FallbackOnly {
+			fallback = append(fallback, item)
+		} else {
+			ordinary = append(ordinary, item)
+		}
+	}
+	return groups, ordinary, fallback, true
 }
 
 func stageCompletion(result Completion) Completion {
@@ -231,7 +230,7 @@ func completionTopKSiftDown(items []CompletionItem, mode CompletionRankingMode, 
 	}
 }
 
-func applyResponseFileCompletionContribution(result Completion, snapshot *completionOperation, contribution CompletionContribution, path string) (Completion, error) {
+func applyResponseFileCompletionContribution(result Completion, operation *completionOperation, contribution CompletionContribution, path string) (Completion, error) {
 	staged := stageCompletion(result)
 	if contribution.Replace != nil {
 		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start ||
@@ -245,30 +244,9 @@ func applyResponseFileCompletionContribution(result Completion, snapshot *comple
 		return result, errInvalidCompletionContribution
 	}
 
-	groups, groupIDs, ok := normalizeCompletionGroups(contribution.Groups, snapshot.input.client.Capabilities.Groups)
+	groups, ordinary, fallback, ok := completionContributionCandidates(operation.input, contribution, path)
 	if !ok {
 		return result, errInvalidCompletionContribution
-	}
-	ordinary := make([]CompletionItem, 0, len(contribution.Candidates))
-	fallback := make([]CompletionItem, 0, len(contribution.Candidates))
-	matcher := prepareCompletionMatcher(snapshot.input, path)
-	scratch := completionMatchScratch{}
-	for _, candidate := range contribution.Candidates {
-		match, matched := matcher.matchCandidate(candidate, &scratch)
-		if !matched {
-			continue
-		}
-		item, ok := normalizeValueCompletionCandidate(candidate, snapshot.input.client, groupIDs)
-		if !ok {
-			return result, errInvalidCompletionContribution
-		}
-		item.TargetIndexes = []int{0}
-		item.Match = match
-		if item.FallbackOnly {
-			fallback = append(fallback, item)
-		} else {
-			ordinary = append(ordinary, item)
-		}
 	}
 	selected := ordinary
 	if len(selected) == 0 {
@@ -278,14 +256,14 @@ func applyResponseFileCompletionContribution(result Completion, snapshot *comple
 	staged.Groups = groups
 	staged.Spacing = contribution.Spacing
 	staged.Truncated = result.Truncated || contribution.Truncated
-	if snapshot.input.client.Capabilities.Messages {
+	if operation.input.client.Capabilities.Messages {
 		messages, ok := normalizeCompletionMessages(contribution.Messages)
 		if !ok {
 			return result, errInvalidCompletionContribution
 		}
 		staged.Messages = messages
 	}
-	if contribution.RefreshOnInput && snapshot.input.client.Capabilities.RefreshOnInput {
+	if contribution.RefreshOnInput && operation.input.client.Capabilities.RefreshOnInput {
 		staged.RefreshOnInput = true
 	}
 	if contribution.Native != nil {
@@ -294,7 +272,7 @@ func applyResponseFileCompletionContribution(result Completion, snapshot *comple
 		if !kind.valid() || !mode.valid() {
 			return result, errInvalidCompletionContribution
 		}
-		if completionNativeSupported(snapshot.input.client.Capabilities.Native, kind) &&
+		if completionNativeSupported(operation.input.client.Capabilities.Native, kind) &&
 			nativeCompletionTierActive(mode, len(ordinary), len(fallback)) {
 			request := CompletionNativeRequest{
 				Kind:        contribution.Native.Kind,

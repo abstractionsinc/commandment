@@ -49,12 +49,22 @@ func (analysis *analysisState) allocateValueCandidateRef() valueCandidateRef {
 	return ref
 }
 
-type valueCandidateDeclaration struct {
-	Flag             FlagID
-	FlagSpelling     FlagSpellingID
-	ArgumentTerm     ArgumentTermID
-	EnvironmentInput EnvironmentInputID
+// Only a flag and its optional spelling can identify the same declaration.
+// Other producer declaration identities are mutually exclusive.
+type valueCandidateDeclaration interface{ isValueCandidateDeclaration() }
+
+type candidateFlagDeclaration struct {
+	flag     FlagID
+	spelling FlagSpellingID
 }
+
+type candidateArgumentDeclaration struct{ term ArgumentTermID }
+
+type candidateEnvironmentDeclaration struct{ input EnvironmentInputID }
+
+func (candidateFlagDeclaration) isValueCandidateDeclaration()        {}
+func (candidateArgumentDeclaration) isValueCandidateDeclaration()    {}
+func (candidateEnvironmentDeclaration) isValueCandidateDeclaration() {}
 
 type valueCandidateComponentObservation struct {
 	Input     string
@@ -133,10 +143,9 @@ type valueCandidateComponentReference struct {
 }
 
 type destinationResolution struct {
-	Destination ValueID
-	State       analysisDestinationState
-	Value       any
-	Sensitive   bool
+	State     analysisDestinationState
+	Value     any
+	Sensitive bool
 
 	Candidates   []valueCandidateRef
 	Contributors []valueCandidateRef
@@ -208,7 +217,7 @@ func analyzeValuesAt(ctx context.Context, operation *invocation, state *analysis
 	records := view.destinationsForCommandsOrdered(grammar.Selection.Path)
 	nodes := make([]valueSettlementNode, 0, len(records))
 	for _, record := range records {
-		if !analysisGrammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
+		if !grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
 			continue
 		}
 		nodes = append(nodes, prepareValueSettlementNode(record, grammar.SelectedProfiles))
@@ -309,18 +318,9 @@ func cloneDestinationResolution(resolution destinationResolution) destinationRes
 	copyResolution.Entries = append([]valueCandidateComponentReference(nil), resolution.Entries...)
 	copyResolution.Producers = append([]producerObservation(nil), resolution.Producers...)
 	for index := range copyResolution.Producers {
-		copyResolution.Producers[index].Dependencies = append(
-			[]ValueID(nil),
-			resolution.Producers[index].Dependencies...,
-		)
-		copyResolution.Producers[index].BlockedBy = append(
-			[]ValueID(nil),
-			resolution.Producers[index].BlockedBy...,
-		)
-		copyResolution.Producers[index].Origins = append(
-			[]InputOriginID(nil),
-			resolution.Producers[index].Origins...,
-		)
+		copyResolution.Producers[index].Dependencies = append([]ValueID(nil), resolution.Producers[index].Dependencies...)
+		copyResolution.Producers[index].BlockedBy = append([]ValueID(nil), resolution.Producers[index].BlockedBy...)
+		copyResolution.Producers[index].Origins = append([]InputOriginID(nil), resolution.Producers[index].Origins...)
 	}
 	copyResolution.BlockedBy = append([]ValueID(nil), resolution.BlockedBy...)
 	return copyResolution
@@ -334,25 +334,14 @@ func cloneValueCandidateObservation(candidate valueCandidateObservation) valueCa
 	copyCandidate.Elements = append([]valueCandidateComponentObservation(nil), candidate.Elements...)
 	for index := range copyCandidate.Elements {
 		copyCandidate.Elements[index].Value = snapshotMutableValue(candidate.Elements[index].Value)
-		copyCandidate.Elements[index].Origins = append(
-			[]InputOriginID(nil),
-			candidate.Elements[index].Origins...,
-		)
+		copyCandidate.Elements[index].Origins = append([]InputOriginID(nil), candidate.Elements[index].Origins...)
 	}
 	copyCandidate.Entries = append([]valueCandidateEntryObservation(nil), candidate.Entries...)
 	for index := range copyCandidate.Entries {
 		copyCandidate.Entries[index].Key.Value = snapshotMutableValue(candidate.Entries[index].Key.Value)
-		copyCandidate.Entries[index].Key.Origins = append(
-			[]InputOriginID(nil),
-			candidate.Entries[index].Key.Origins...,
-		)
-		copyCandidate.Entries[index].Value.Value = snapshotMutableValue(
-			candidate.Entries[index].Value.Value,
-		)
-		copyCandidate.Entries[index].Value.Origins = append(
-			[]InputOriginID(nil),
-			candidate.Entries[index].Value.Origins...,
-		)
+		copyCandidate.Entries[index].Key.Origins = append([]InputOriginID(nil), candidate.Entries[index].Key.Origins...)
+		copyCandidate.Entries[index].Value.Value = snapshotMutableValue(candidate.Entries[index].Value.Value)
+		copyCandidate.Entries[index].Value.Origins = append([]InputOriginID(nil), candidate.Entries[index].Value.Origins...)
 	}
 	return copyCandidate
 }

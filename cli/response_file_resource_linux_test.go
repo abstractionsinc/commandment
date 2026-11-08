@@ -32,7 +32,9 @@ func TestProcessResponseFileBoundedNonregularStream(t *testing.T) {
 		}
 		writer <- err
 	}()
-	load := responseFileLoad(ResponseFileAccess{Load: processResponseFileLoad}, 4)
+	load := responseFileLoad(ResponseFileAccess{Load: func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+		return processResponseFileLoadBounded(ctx, request, 4)
+	}}, 4)
 	_, err := load(context.Background(), pipe, "")
 	if !errors.Is(err, errResponseFileSourceBytesExceeded) {
 		t.Fatalf("nonregular stream read=%v, want bounded overrun", err)
@@ -67,7 +69,9 @@ func TestProcessResponseFileTotalSourcePositiveBoundedNonregularStream(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	load := responseFileLoad(ResponseFileAccess{Load: processResponseFileLoad}, responseFileAcquisitionLimit(limits))
+	load := responseFileLoad(ResponseFileAccess{Load: func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+		return processResponseFileLoadBounded(ctx, request, responseFileAcquisitionLimit(limits))
+	}}, responseFileAcquisitionLimit(limits))
 	_, err = session.StageWithStreamRecognition(context.Background(), load, responseReference{Path: pipe}, nil)
 	var failure *responseFileError
 	if !errors.As(err, &failure) || failure.Kind != responseFileErrorLimit || failure.Limit != "total-source-bytes" || session.includeCount != 0 {

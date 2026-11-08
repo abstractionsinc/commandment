@@ -574,11 +574,7 @@ func (facts *Facts[C]) Require[T any](storage *T) Destination[C, T] {
 		definitionComplete: true,
 		valid:              storage != nil && bindingOK,
 	}
-	state := stageDestination(
-		facts.session,
-		facts.profile,
-		destinationValue,
-	)
+	state := stageDestination(facts.session, facts.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
@@ -601,11 +597,7 @@ func (facts *Facts[C]) Resolve[T any](storage *T, resolver FactResolver[C, T], o
 		definitionComplete: computationOK,
 		valid:              storage != nil && bindingOK && resolver != nil && computationOK,
 	}
-	state := stageDestination(
-		facts.session,
-		facts.profile,
-		destinationValue,
-	)
+	state := stageDestination(facts.session, facts.profile, destinationValue)
 	result := resolvedFactDeclaration[C, T]{
 		state: facts.session,
 		destination: Destination[C, T]{

@@ -95,16 +95,7 @@ func (draft *declarationDraft) declarationPlan() (declarationPlan, error) {
 		return input, errInvalidAuthoringTransaction
 	}
 
-	records := make([]declarationPlanRecord, 0,
-		len(draft.commands.entries)+len(draft.destinations.entries)+len(draft.flags.entries)+len(draft.flagSpellings.entries)+
-			len(draft.valueDirectives.entries)+len(draft.dialectDirectives.entries)+len(draft.flagSpellingDirectives.entries)+
-			len(draft.argumentForms.entries)+len(draft.argumentTerms.entries)+len(draft.argumentFormSelections.entries)+
-			len(draft.conditionPolicies.entries)+len(draft.lifecycleDirectives.entries)+len(draft.grammarProfileSwitches.entries)+
-			len(draft.grammarProfileCases.entries)+len(draft.rules.entries)+len(draft.ruleDirectives.entries)+
-			len(draft.advisories.entries)+len(draft.advisoryDirectives.entries)+len(draft.noticeSuppressions.entries)+
-			len(draft.shortcuts.entries)+len(draft.shortcutDirectives.entries)+len(draft.providers.entries)+
-			len(draft.signalClears.entries)+len(draft.signalPolicies.entries)+len(draft.helpGroups.entries)+
-			len(draft.replacements.entries)+len(draft.accesses.entries))
+	var records []declarationPlanRecord
 
 	for index, entry := range draft.commands.entries {
 		ref := declarationRefAt(draft, &draft.commands, index)
@@ -829,11 +820,8 @@ func plannedDestinationIndex(input declarationPlan, ref destinationRef) (int, bo
 }
 
 func validSignalPolicyDraft(draft *declarationDraft, value signalPolicyDraft) bool {
-	return validSignalPolicy(draft, value.match, value.plan, value.valid)
-}
-
-func validSignalPolicy(draft *declarationDraft, match *authoringSignalMatch, plan *signalActionPlanState, valid bool) bool {
-	if !valid || match == nil || plan == nil || !match.valid ||
+	match, plan := value.match, value.plan
+	if !value.valid || match == nil || plan == nil || !match.valid ||
 		!plan.valid || plan.pendingDelay || len(plan.actions) == 0 {
 		return false
 	}

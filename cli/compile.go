@@ -220,19 +220,15 @@ func (draft *applicationDraft) commit() (staticProgram, declarationCallbacks, []
 	if err != nil {
 		return staticProgram{}, declarationCallbacks{}, nil, err
 	}
-	metadata := snapshotApplicationMetadata(
-		draft.name,
-		draft.description,
-		draft.examples,
-		draft.release,
-		draft.localization,
-		draft.frameworkLocalization,
-	)
-	prepared, err := prepareStaticCommit(
-		input,
-		&draft.declarations,
-		metadata,
-	)
+	metadata := applicationMetadata{
+		name:                  draft.name,
+		description:           draft.description,
+		examples:              draft.examples,
+		release:               draft.release,
+		localization:          draft.localization,
+		frameworkLocalization: draft.frameworkLocalization,
+	}
+	prepared, err := prepareStaticCommit(input, &draft.declarations, metadata)
 	if err != nil {
 		return staticProgram{}, declarationCallbacks{}, nil, err
 	}
@@ -250,8 +246,7 @@ func (draft *applicationDraft) commit() (staticProgram, declarationCallbacks, []
 	// No-failure publication region: every fallible acceptance/projection check is complete.
 	prepared.publishDestinations()
 	prepared.shellCompletion.publishIdentity()
-	draft.signalSources = slices.Clone(catalog.sources)
 	draft.closed = true
 
-	return accepted, callbacks, slices.Clone(draft.signalSources), nil
+	return accepted, callbacks, catalog.sources, nil
 }

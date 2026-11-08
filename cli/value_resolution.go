@@ -57,6 +57,25 @@ type valueCandidateInput struct {
 	Origins      []InputOriginID
 }
 
+// candidateMeta publishes one validated candidate with a detached origin slice.
+// Keyed entries may use a derived order and a failing child may own narrower origins.
+func (input valueCandidateInput) candidateMeta(analysis *analysisState, destination ValueID, shape contributionShape, order uint64, origins []InputOriginID) valueCandidateMeta {
+	id := analysis.allocateValueCandidateRef()
+	detachedOrigins := append([]InputOriginID(nil), origins...)
+	meta := valueCandidateMeta{
+		ID:           id,
+		Destination:  destination,
+		ProducerKind: input.ProducerKind,
+		Tier:         input.Tier,
+		Order:        order,
+		Shape:        shape,
+		Sensitive:    input.Sensitive,
+		Origins:      detachedOrigins,
+		Disposition:  ValueCandidateDispositionUnresolved,
+	}
+	return meta
+}
+
 func validateValueCandidateInput(input valueCandidateInput) {
 	if input.ProducerKind == ValueProducerKindUnknown || input.Tier == ResolutionTierUnknown {
 		panic("invocation: invalid candidate producer kind/tier")
@@ -94,12 +113,9 @@ func (lazy *lazyValue[T]) get() (T, error) {
 }
 
 type scalarValueCandidateInput[T any] struct {
-	ProducerKind ValueProducerKind
-	Tier         ResolutionTier
-	Order        uint64
-	Sensitive    bool
-	Origins      []InputOriginID
-	Evaluate     func() (T, error)
+	valueCandidateInput
+
+	Evaluate func() (T, error)
 }
 
 type scalarValueCandidate[T any] struct {
@@ -134,10 +150,7 @@ func prepareScalarResolver[T any](analysis *analysisState, destination ValueID, 
 	}
 	prepared := append([]scalarValueCandidateInput[T](nil), inputs...)
 	slices.SortStableFunc(prepared, func(left, right scalarValueCandidateInput[T]) int {
-		return cmp.Or(
-			cmp.Compare(left.Tier, right.Tier),
-			cmp.Compare(left.Order, right.Order),
-		)
+		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
 	})
 	resolver := &scalarResolver[T]{
 		analysis:    analysis,
@@ -148,30 +161,13 @@ func prepareScalarResolver[T any](analysis *analysisState, destination ValueID, 
 	var previousTier ResolutionTier
 	var previousOrder uint64
 	for index, input := range prepared {
-		input2 := valueCandidateInput{
-			ProducerKind: input.ProducerKind,
-			Tier:         input.Tier,
-			Order:        input.Order,
-			Sensitive:    input.Sensitive,
-			Origins:      input.Origins,
-		}
-		validateValueCandidateInput(input2)
+		validateValueCandidateInput(input.valueCandidateInput)
 		if index > 0 && input.Tier == previousTier && input.Order == previousOrder {
 			panic("invocation: duplicate candidate order")
 		}
 		previousTier, previousOrder = input.Tier, input.Order
 		resolver.candidates = append(resolver.candidates, scalarValueCandidate[T]{
-			meta: valueCandidateMeta{
-				ID:           analysis.allocateValueCandidateRef(),
-				Destination:  destination,
-				ProducerKind: input.ProducerKind,
-				Tier:         input.Tier,
-				Order:        input.Order,
-				Shape:        contributionShapeWhole,
-				Sensitive:    input.Sensitive,
-				Origins:      append([]InputOriginID(nil), input.Origins...),
-				Disposition:  ValueCandidateDispositionUnresolved,
-			},
+			meta:  input.candidateMeta(analysis, destination, contributionShapeWhole, input.Order, input.Origins),
 			value: prepareLazyValue(input.Evaluate),
 		})
 	}
@@ -265,12 +261,7 @@ func (resolver *scalarResolver[T]) resolve() {
 		if err != nil {
 			resolver.candidates[start+selected].meta.Disposition = ValueCandidateDispositionRejected
 			for i := end; i < len(resolver.candidates); i++ {
-				markScalarSuppressed(
-					resolver.candidates,
-					i,
-					ValueCandidateSuppressionPrecedence,
-					resolver.candidates[start+selected].meta.ID,
-				)
+				markScalarSuppressed(resolver.candidates, i, ValueCandidateSuppressionPrecedence, resolver.candidates[start+selected].meta.ID)
 			}
 			resolver.result = scalarResolution[T]{
 				State:      destinationStateFailed,
@@ -281,12 +272,7 @@ func (resolver *scalarResolver[T]) resolve() {
 		}
 		resolver.candidates[start+selected].meta.Disposition = ValueCandidateDispositionEffective
 		for i := end; i < len(resolver.candidates); i++ {
-			markScalarSuppressed(
-				resolver.candidates,
-				i,
-				ValueCandidateSuppressionPrecedence,
-				resolver.candidates[start+selected].meta.ID,
-			)
+			markScalarSuppressed(resolver.candidates, i, ValueCandidateSuppressionPrecedence, resolver.candidates[start+selected].meta.ID)
 		}
 		resolver.result = scalarResolution[T]{
 			State:      destinationStateResolved,
@@ -316,10 +302,7 @@ func markScalarConflicts[T any](candidates []scalarValueCandidate[T], indices []
 		candidates[index].meta.Disposition = ValueCandidateDispositionConflicting
 		for _, other := range indices {
 			if other != index {
-				candidates[index].meta.ConflictsWith = append(
-					candidates[index].meta.ConflictsWith,
-					candidates[other].meta.ID,
-				)
+				candidates[index].meta.ConflictsWith = append(candidates[index].meta.ConflictsWith, candidates[other].meta.ID)
 			}
 		}
 	}
@@ -349,13 +332,10 @@ const (
 )
 
 type sequenceValueCandidateInput[T any] struct {
-	ProducerKind ValueProducerKind
-	Tier         ResolutionTier
-	Order        uint64
-	Sensitive    bool
-	Origins      []InputOriginID
-	Kind         sequenceContributionKind
-	Evaluate     func() ([]T, error)
+	valueCandidateInput
+
+	Kind     sequenceContributionKind
+	Evaluate func() ([]T, error)
 }
 
 type sequenceValueCandidate[T any] struct {
@@ -391,10 +371,7 @@ func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID
 	}
 	prepared := append([]sequenceValueCandidateInput[T](nil), inputs...)
 	slices.SortStableFunc(prepared, func(left, right sequenceValueCandidateInput[T]) int {
-		return cmp.Or(
-			cmp.Compare(left.Tier, right.Tier),
-			cmp.Compare(left.Order, right.Order),
-		)
+		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
 	})
 	resolver := &sequenceResolver[T]{
 		analysis:    analysis,
@@ -402,14 +379,7 @@ func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID
 		combine:     combine,
 	}
 	for _, input := range prepared {
-		input2 := valueCandidateInput{
-			ProducerKind: input.ProducerKind,
-			Tier:         input.Tier,
-			Order:        input.Order,
-			Sensitive:    input.Sensitive,
-			Origins:      input.Origins,
-		}
-		validateValueCandidateInput(input2)
+		validateValueCandidateInput(input.valueCandidateInput)
 		if input.Kind != sequenceContributionSegment && input.Kind != sequenceContributionWhole {
 			panic("invocation: invalid sequence contribution")
 		}
@@ -418,17 +388,7 @@ func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID
 			shape = contributionShapeWhole
 		}
 		composite := sequenceValueCandidate[T]{
-			meta: valueCandidateMeta{
-				ID:           analysis.allocateValueCandidateRef(),
-				Destination:  destination,
-				ProducerKind: input.ProducerKind,
-				Tier:         input.Tier,
-				Order:        input.Order,
-				Shape:        shape,
-				Sensitive:    input.Sensitive,
-				Origins:      append([]InputOriginID(nil), input.Origins...),
-				Disposition:  ValueCandidateDispositionUnresolved,
-			},
+			meta:  input.candidateMeta(analysis, destination, shape, input.Order, input.Origins),
 			kind:  input.Kind,
 			value: prepareLazyValue(input.Evaluate),
 		}
@@ -535,7 +495,10 @@ func (resolver *sequenceResolver[T]) resolveCombined() {
 		for end < len(resolver.candidates) && resolver.candidates[end].meta.Tier == resolver.candidates[start].meta.Tier {
 			end++
 		}
-		groups = append(groups, group{start, end})
+		groups = append(groups, group{
+			start: start,
+			end:   end,
+		})
 		start = end
 	}
 	if resolver.combine == ResolutionTierLowerFirst {
@@ -600,34 +563,34 @@ func sequenceMetas[T any](candidates []sequenceValueCandidate[T]) []valueCandida
 	return result
 }
 
-// keyedBatchKind preserves the producer contribution boundary required by
-// keyed resolution. Entry batches resolve per typed key but commit atomically;
-// replacements are one destination-level contribution that may suppress all
-// lower-precedence keyed input without forcing lower key conversion.
-type keyedBatchKind uint8
-
-const (
-	keyedBatchEntries keyedBatchKind = iota + 1
-	keyedBatchReplacement
-)
+// A keyed contribution is either an atomic batch of entries or a whole-value
+// replacement. Their conversion and failure semantics do not share nil slots.
+type keyedBatchPayload interface{ isKeyedBatchPayload() }
 
 type keyedBatchEntryInput struct {
 	Key   func() (any, error)
 	Value func() (any, error)
 }
 
-type keyedBatchInput struct {
-	ProducerKind ValueProducerKind
-	Tier         ResolutionTier
-	Order        uint64
-	Sensitive    bool
-	Origins      []InputOriginID
-	Kind         keyedBatchKind
+type keyedEntryBatch struct {
 	Entries      []keyedBatchEntryInput
-	Whole        func() ([]keyedValueEntry, error)
 	Present      bool
 	FailureInput valueCandidateComponentInput
 	Err          error
+}
+
+func (keyedEntryBatch) isKeyedBatchPayload() {}
+
+type keyedReplacementBatch struct {
+	Whole func() ([]keyedValueEntry, error)
+}
+
+func (keyedReplacementBatch) isKeyedBatchPayload() {}
+
+type keyedBatchInput struct {
+	valueCandidateInput
+
+	Payload keyedBatchPayload
 }
 
 type keyedBatchValueCandidateResult struct {
@@ -658,7 +621,6 @@ type keyedBatchResolution struct {
 
 type keyedResolutionBatch struct {
 	input      keyedBatchInput
-	inputIndex int
 	candidates []int
 	whole      *lazyValue[[]keyedValueEntry]
 }
@@ -677,10 +639,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	}
 	slices.SortStableFunc(order, func(leftIndex, rightIndex int) int {
 		left, right := inputsCopy[leftIndex], inputsCopy[rightIndex]
-		return cmp.Or(
-			cmp.Compare(left.Tier, right.Tier),
-			cmp.Compare(left.Order, right.Order),
-		)
+		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
 	})
 
 	batches := make([]keyedResolutionBatch, 0, len(inputs))
@@ -688,99 +647,64 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	presentEntryBatch := false
 	for _, inputIndex := range order {
 		input := inputsCopy[inputIndex]
-		input2 := valueCandidateInput{
-			ProducerKind: input.ProducerKind,
-			Tier:         input.Tier,
-			Order:        input.Order,
-			Sensitive:    input.Sensitive,
-			Origins:      input.Origins,
-		}
-		validateValueCandidateInput(input2)
-		if input.Err != nil {
-			origins := input.Origins
-			if input.FailureInput.present {
-				origins = input.FailureInput.origins
+		validateValueCandidateInput(input.valueCandidateInput)
+		if entries, ok := input.Payload.(keyedEntryBatch); ok {
+			if entries.Err != nil {
+				origins := input.Origins
+				if entries.FailureInput.present {
+					origins = entries.FailureInput.origins
+				}
+				meta := input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, keyedValueCandidateOrder(input.Order, 0), origins)
+				meta.Disposition = ValueCandidateDispositionRejected
+				candidate := keyedBatchValueCandidateResult{
+					Meta:       meta,
+					BatchIndex: inputIndex,
+					EntryIndex: -1,
+					Input:      entries.FailureInput,
+				}
+				candidates = append(candidates, candidate)
+				result := keyedBatchResolution{
+					State:      destinationStateFailed,
+					Candidates: cloneKeyedBatchValueCandidates(candidates),
+					Err:        entries.Err,
+				}
+				return result
 			}
-			candidate := keyedBatchValueCandidateResult{
-				Meta: valueCandidateMeta{
-					ID:           analysis.allocateValueCandidateRef(),
-					Destination:  destination,
-					ProducerKind: input.ProducerKind,
-					Tier:         input.Tier,
-					Order:        keyedValueCandidateOrder(input.Order, 0),
-					Shape:        contributionShapeKeyedEntry,
-					Sensitive:    input.Sensitive,
-					Origins:      append([]InputOriginID(nil), origins...),
-					Disposition:  ValueCandidateDispositionRejected,
-				},
-				BatchIndex: inputIndex,
-				EntryIndex: -1,
-				Input:      input.FailureInput,
+			if entries.Present {
+				presentEntryBatch = true
 			}
-			candidates = append(candidates, candidate)
-			result := keyedBatchResolution{
-				State:      destinationStateFailed,
-				Candidates: cloneKeyedBatchValueCandidates(candidates),
-				Err:        input.Err,
-			}
-
-			return result
-		}
-		if input.Kind == keyedBatchEntries && input.Present {
-			presentEntryBatch = true
 		}
 		batch := keyedResolutionBatch{
-			input:      input,
-			inputIndex: inputIndex,
+			input: input,
 		}
-		switch input.Kind {
-		case keyedBatchEntries:
-			for entryIndex, entry := range input.Entries {
+		switch payload := input.Payload.(type) {
+		case keyedEntryBatch:
+			for entryIndex, entry := range payload.Entries {
 				if entry.Key == nil || entry.Value == nil {
 					panic("invocation: invalid keyed entry batch")
 				}
 				candidateIndex := len(candidates)
 				batch.candidates = append(batch.candidates, candidateIndex)
-				keyedBatchValueCandidateResultValue := keyedBatchValueCandidateResult{
-					Meta: valueCandidateMeta{
-						ID:           analysis.allocateValueCandidateRef(),
-						Destination:  destination,
-						ProducerKind: input.ProducerKind,
-						Tier:         input.Tier,
-						Order:        keyedValueCandidateOrder(input.Order, entryIndex),
-						Shape:        contributionShapeKeyedEntry,
-						Sensitive:    input.Sensitive,
-						Origins:      append([]InputOriginID(nil), input.Origins...),
-						Disposition:  ValueCandidateDispositionUnresolved,
-					},
+				candidate := keyedBatchValueCandidateResult{
+					Meta:       input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, keyedValueCandidateOrder(input.Order, entryIndex), input.Origins),
 					BatchIndex: inputIndex,
 					EntryIndex: entryIndex,
 				}
-				candidates = append(candidates, keyedBatchValueCandidateResultValue)
+				candidates = append(candidates, candidate)
 			}
-		case keyedBatchReplacement:
-			if input.Whole == nil {
+		case keyedReplacementBatch:
+			if payload.Whole == nil {
 				panic("invocation: invalid keyed replacement batch")
 			}
 			candidateIndex := len(candidates)
 			batch.candidates = []int{candidateIndex}
-			batch.whole = prepareLazyValue(input.Whole)
-			keyedBatchValueCandidateResultValue2 := keyedBatchValueCandidateResult{
-				Meta: valueCandidateMeta{
-					ID:           analysis.allocateValueCandidateRef(),
-					Destination:  destination,
-					ProducerKind: input.ProducerKind,
-					Tier:         input.Tier,
-					Order:        keyedValueCandidateOrder(input.Order, 0),
-					Shape:        contributionShapeKeyedReplacement,
-					Sensitive:    input.Sensitive,
-					Origins:      append([]InputOriginID(nil), input.Origins...),
-					Disposition:  ValueCandidateDispositionUnresolved,
-				},
+			batch.whole = prepareLazyValue(payload.Whole)
+			candidate := keyedBatchValueCandidateResult{
+				Meta:       input.candidateMeta(analysis, destination, contributionShapeKeyedReplacement, keyedValueCandidateOrder(input.Order, 0), input.Origins),
 				BatchIndex: inputIndex,
 				EntryIndex: -1,
 			}
-			candidates = append(candidates, keyedBatchValueCandidateResultValue2)
+			candidates = append(candidates, candidate)
 		default:
 			panic("invocation: invalid keyed batch kind")
 		}
@@ -801,8 +725,8 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 		entryCount := 0
 		for i := start; i < end; i++ {
 			batch := &batches[i]
-			if batch.input.Kind == keyedBatchEntries {
-				entryCount += len(batch.input.Entries)
+			if payload, ok := batch.input.Payload.(keyedEntryBatch); ok {
+				entryCount += len(payload.Entries)
 				continue
 			}
 			values, err := batch.whole.get()
@@ -903,18 +827,18 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 		entryLimit = boundaryBatch
 	}
 	type entryRef struct {
-		batchIndex     int
 		candidateIndex int
-		entryIndex     int
 		key            any
+		value          func() (any, error)
 	}
 	var entries []entryRef
 	for batchIndex := range entryLimit {
 		batch := &batches[batchIndex]
-		if batch.input.Kind != keyedBatchEntries {
+		payload, ok := batch.input.Payload.(keyedEntryBatch)
+		if !ok {
 			continue
 		}
-		for entryIndex, entry := range batch.input.Entries {
+		for entryIndex, entry := range payload.Entries {
 			key, err := entry.Key()
 			candidateIndex := batch.candidates[entryIndex]
 			candidate := &candidates[candidateIndex]
@@ -939,13 +863,11 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 				return result
 			}
 			candidate.Key, candidate.HasKey = snapshotMutableValue(key), true
-			entryRefValue := entryRef{
-				batchIndex:     batchIndex,
+			entries = append(entries, entryRef{
 				candidateIndex: candidateIndex,
-				entryIndex:     entryIndex,
 				key:            key,
-			}
-			entries = append(entries, entryRefValue)
+				value:          entry.Value,
+			})
 		}
 	}
 
@@ -1038,7 +960,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	// Stage all selected values before marking any candidate Effective.
 	selectedValues := make([]keyedValueEntry, len(selected))
 	for i, entry := range selected {
-		value, err := batches[entry.batchIndex].input.Entries[entry.entryIndex].Value()
+		value, err := entry.value()
 		candidate := &candidates[entry.candidateIndex]
 		if err != nil {
 			candidate.Meta.Disposition = ValueCandidateDispositionRejected

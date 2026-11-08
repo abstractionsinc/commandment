@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"slices"
 )
 
 type noticeCapability[C any] struct {
@@ -22,18 +21,13 @@ func stageNoticeSuppression(session *declarationSession, profile grammarProfileC
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
-		suppression := noticeSuppressionDraft{
-			condition: condition,
-			match:     match,
-			valid:     condition.state != nil && condition.state.valid && condition.state.owner == draft.identity && validNoticeMatch(match),
-		}
 		record := noticeSuppressionDraft{
 			position:  draft.nextPosition(),
 			command:   command,
 			profile:   profile,
-			condition: suppression.condition,
-			match:     suppression.match,
-			valid:     suppression.valid,
+			condition: condition,
+			match:     match,
+			valid:     condition.state != nil && condition.state.valid && condition.state.owner == draft.identity && validNoticeMatch(match),
 		}
 		draft.noticeSuppressions.append(draft, record)
 	})
@@ -127,7 +121,7 @@ func buildLifecycleNoticeDeliveryAttempts(model *effectiveModel, grammar grammar
 		noticeDeliveryAttemptValue := noticeDeliveryAttempt{
 			Index:  index,
 			Phase:  NoticePhaseAnalysis,
-			Notice: cloneNotice(item.Notice),
+			Notice: item.Notice,
 		}
 		result = append(result, noticeDeliveryAttemptValue)
 	}
@@ -139,13 +133,7 @@ func collectLifecycleNoticeCandidates(model *effectiveModel, grammar grammarResu
 	if !available {
 		panic("cli: lifecycle Notice projection unavailable")
 	}
-	source, err := prepareStaticArtifactSource(
-		model.Valid(),
-		model.Application(),
-		records,
-		effectiveGrammar,
-		analyzeRecordReachability(records),
-	)
+	source, err := prepareStaticArtifactSource(model.Valid(), model.Application(), records, effectiveGrammar, analyzeRecordReachability(records))
 	if err != nil {
 		panic("cli: lifecycle Notice projection invalid")
 	}
@@ -278,9 +266,13 @@ func acceptedDeprecatedDomainEntries(model *effectiveModel, destination ValueID,
 			if len(inputs) == 0 {
 				continue
 			}
+			inputNames := make(map[string]struct{}, len(inputs))
+			for _, input := range inputs {
+				inputNames[input] = struct{}{}
+			}
 			for _, id := range domain.Entries() {
 				entry, _ := model.DomainEntry(id)
-				if !slices.Contains(inputs, entry.name) {
+				if _, matched := inputNames[entry.name]; !matched {
 					continue
 				}
 				state, _ := evaluateLifecycle(model.Application().release, entry.lifecycle, "")

@@ -195,7 +195,7 @@ func validProviderBatchDeclarations(draft *providerBatchDraft, input declaration
 
 		case declarationRecordRule:
 			value := draft.declarations.rules.entries[record.familyIndex].value
-			if !validRuleDraft(value, record.commandIndex, record.profileIndex) || !validProviderRuleDestinations(input, draft.scope, record.commandIndex, value) || !validProviderRuleCondition(input, draft.scope, record.commandIndex, value.activation) {
+			if !validRuleDraft(value) || !validProviderRuleDestinations(input, draft.scope, record.commandIndex, value) || !validProviderRuleCondition(input, draft.scope, record.commandIndex, value.activation) {
 				return false
 			}
 
@@ -207,7 +207,7 @@ func validProviderBatchDeclarations(draft *providerBatchDraft, input declaration
 
 		case declarationRecordAdvisory:
 			value := draft.declarations.advisories.entries[record.familyIndex].value
-			if !validAdvisoryDraft(value, record.commandIndex, record.profileIndex) || !validProviderCondition(input, draft.scope, record.commandIndex, value.condition.state) {
+			if !validAdvisoryDraft(value) || !validProviderCondition(input, draft.scope, record.commandIndex, value.condition.state) {
 				return false
 			}
 
@@ -305,10 +305,16 @@ func validProviderBatchDeclarations(draft *providerBatchDraft, input declaration
 		}
 	}
 
-	return validProviderGrammarProfileCases(draft, profileCases) &&
-		validProviderHelpGroups(&draft.declarations, input) &&
-		validProviderShortcutDeclarations(&draft.declarations, input) &&
-		validProviderReplacementGraph(&draft.declarations, input)
+	if !validProviderGrammarProfileCases(draft, profileCases) {
+		return false
+	}
+	if !validProviderHelpGroups(&draft.declarations, input) {
+		return false
+	}
+	if !validProviderShortcutDeclarations(&draft.declarations, input) {
+		return false
+	}
+	return validProviderReplacementGraph(&draft.declarations, input)
 }
 
 func validProviderValueDomainState(state *valueDomainState, release ReleaseScheme) bool {

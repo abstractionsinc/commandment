@@ -36,7 +36,7 @@ func runApplicationFromProcess(ctx context.Context, app Application) error {
 	model := app.mustStaticProgram()
 	activationName := shellCompletionActivationName(model.Application().name)
 	if activationValue, present := os.LookupEnv(activationName); present {
-		return serveCompletionProcess(ctx, app, activationName, activationValue, append([]string(nil), os.Args[1:]...), os.Stdin, os.Stdout, captureProcessHost)
+		return serveCompletionProcessWithNativeLoader(ctx, app, activationName, activationValue, append([]string(nil), os.Args[1:]...), os.Stdin, os.Stdout, captureProcessHost, processResponseFileLoadBounded)
 	}
 	environment, workingDirectory, responseFiles, err := captureProcessHost()
 	if err != nil {
@@ -86,10 +86,16 @@ func captureProcessHost() (Env, string, ResponseFileAccess, error) {
 }
 
 func processResponseFileLoad(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
-	if err := ctx.Err(); err != nil {
+	return processResponseFileLoadBounded(ctx, request, 0)
+}
+
+// processResponseFileLoadBounded owns filesystem acquisition; an exact positive
+// limit is supplied by the response expansion owner, not via context values.
+func processResponseFileLoadBounded(ctx context.Context, request ResponseFileRequest, limit int) (ResponseFile, error) {
+	if ctx.Err() != nil {
 		failure := &processAdapterError{
 			operation: "check response-file context",
-			cause:     err,
+			cause:     context.Cause(ctx),
 		}
 		return ResponseFile{}, failure
 	}
@@ -116,14 +122,15 @@ func processResponseFileLoad(ctx context.Context, request ResponseFileRequest) (
 		}
 		return ResponseFile{}, result
 	}
-	defer func() { _ = file.Close() }()
 	var content []byte
-	if limit, ok := ctx.Value(responseFileSourceBudget{}).(int); ok && limit > 0 {
+	if limit > 0 {
 		content, err = readResponseFileContent(file, limit)
 	} else {
 		content, err = io.ReadAll(file)
 	}
-	if err != nil {
+	// A close failure belongs to this acquisition even when reading fails.
+	closeErr := file.Close()
+	if err = errors.Join(err, closeErr); err != nil {
 		result := &processAdapterError{
 			operation: "read response file",
 			subject:   strconv.Quote(path),
@@ -131,10 +138,10 @@ func processResponseFileLoad(ctx context.Context, request ResponseFileRequest) (
 		}
 		return ResponseFile{}, result
 	}
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil {
 		failure := &processAdapterError{
 			operation: "check response-file context",
-			cause:     err,
+			cause:     context.Cause(ctx),
 		}
 		return ResponseFile{}, failure
 	}

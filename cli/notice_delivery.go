@@ -2,106 +2,54 @@ package cli
 
 import "context"
 
-// runNoticeDeliveryAttempt is one already-admitted Notice delivery operation.
-// Notice construction and suppression remain upstream; Index is the canonical
-// delivery index supplied by the owning invocation pipeline.
-type runNoticeDeliveryAttempt[T any] struct {
-	Index  int
-	Notice T
-}
-
-// noticeDeliveryFailure preserves one failed fallible Notice attempt without
-// preventing later delivery attempts.
-type noticeDeliveryFailure[T any] struct {
-	Index  int
-	Notice T
-	Err    error
-}
-
-// runDeliverNotices performs already-admitted Notice delivery synchronously in
-// caller order. A nil handler means that no delivery attempt exists. Failed
-// fallible attempts are preserved in deterministic attempt order and do not
-// stop later attempts.
-func runDeliverNotices[T any](ctx context.Context, attempts []runNoticeDeliveryAttempt[T], handler func(context.Context, T) error) []noticeDeliveryFailure[T] {
-	if handler == nil || len(attempts) == 0 {
-		return nil
-	}
-
-	var failures []noticeDeliveryFailure[T]
-	for _, attempt := range attempts {
-		if err := handler(ctx, attempt.Notice); err != nil {
-			composite := noticeDeliveryFailure[T]{
-				Index:  attempt.Index,
-				Notice: attempt.Notice,
-				Err:    err,
-			}
-			failures = append(failures, composite)
-		}
-	}
-	return failures
-}
-
-// noticeDeliveryAttempt is an already-unsuppressed Notice delivery operation.
-// Its Index and Phase are finalized by the owning invocation pipeline before
-// application execution or cleanup delivery begins.
+// noticeDeliveryAttempt is one already-admitted Notice delivery operation.
+// The owning invocation fixes its index and phase before execution.
 type noticeDeliveryAttempt struct {
 	Index  int
 	Phase  NoticePhase
 	Notice Notice
 }
 
-type noticeDeliveryPayload struct {
-	phase  NoticePhase
-	notice Notice
-}
-
-// deliverNotices adapts the frozen public NoticeHandler onto the private
-// synchronous delivery engine. Suppression is intentionally absent here:
-// callers supply only already-admitted delivery attempts.
+// deliverNotices snapshots all accepted attempts before invoking any handler.
+// A failed attempt does not prevent subsequent delivery, and handlers receive
+// their own detached Notice values.
 func deliverNotices(ctx context.Context, operation *invocation, handler NoticeHandler, attempts []noticeDeliveryAttempt) []error {
 	if handler == nil || len(attempts) == 0 {
 		return nil
 	}
 
-	prepared := make([]runNoticeDeliveryAttempt[noticeDeliveryPayload], len(attempts))
+	prepared := make([]noticeDeliveryAttempt, len(attempts))
 	for i, attempt := range attempts {
 		if attempt.Index < 0 || !validNoticePhase(attempt.Phase) || attempt.Notice.Code == "" {
 			panic("cli: invalid accepted Notice delivery attempt")
 		}
-		prepared[i] = runNoticeDeliveryAttempt[noticeDeliveryPayload]{
-			Index: attempt.Index,
-			Notice: noticeDeliveryPayload{
-				phase:  attempt.Phase,
-				notice: cloneNotice(attempt.Notice),
-			},
+		prepared[i] = noticeDeliveryAttempt{
+			Index:  attempt.Index,
+			Phase:  attempt.Phase,
+			Notice: cloneNotice(attempt.Notice),
 		}
 	}
 
-	failures := runDeliverNotices(ctx, prepared, func(callCtx context.Context, state noticeDeliveryPayload) error {
-		return handler(callCtx, cloneNotice(state.notice))
-	})
-	if len(failures) == 0 {
-		return nil
+	var failures []error
+	for _, attempt := range prepared {
+		if err := handler(ctx, cloneNotice(attempt.Notice)); err != nil {
+			failures = append(failures, wrapNoticeDeliveryFailure(operation, attempt, err))
+		}
 	}
-
-	result := make([]error, len(failures))
-	for i, failure := range failures {
-		result[i] = wrapNoticeDeliveryFailure(operation, failure)
-	}
-	return result
+	return failures
 }
 
-func wrapNoticeDeliveryFailure(operation *invocation, failure noticeDeliveryFailure[noticeDeliveryPayload]) error {
+func wrapNoticeDeliveryFailure(operation *invocation, attempt noticeDeliveryAttempt, err error) error {
 	wrapped := &integrationFailureError{
-		message: noticeDeliveryErrorText(failure.Index),
-		err:     failure.Err,
+		message: noticeDeliveryErrorText(attempt.Index),
+		err:     err,
 		policy:  integrationExitPolicyGenericFailure,
 	}
 
-	notice := failure.Notice.notice
+	notice := attempt.Notice
 	detail := diagnosticNoticeDeliveryFailure{
-		Index:       failure.Index,
-		Phase:       diagnosticNoticePhase(failure.Notice.phase),
+		Index:       attempt.Index,
+		Phase:       diagnosticNoticePhase(attempt.Phase),
 		Code:        string(notice.Code),
 		CommandPath: append([]string(nil), notice.CommandPath...),
 	}

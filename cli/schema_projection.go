@@ -66,28 +66,11 @@ func projectApplicationSchema(model staticProgram) (*Schema, error) {
 		return nil, errInvalidModelTopology
 	}
 	records := model.Records()
-	projector, err := prepareSchemaProjector(
-		model.Valid(),
-		model.Application(),
-		records,
-		grammar,
-		analyzeRecordReachability(records),
-	)
+	projector, err := prepareSchemaProjector(model.Valid(), model.Application(), records, grammar, analyzeRecordReachability(records))
 	if err != nil {
 		return nil, err
 	}
 	return projector.project()
-}
-
-func releaseLifecycle(v ReleaseLifecycle) ReleaseLifecycle {
-	releaseLifecycle := ReleaseLifecycle{
-		IntroducedIn: v.IntroducedIn,
-		DeprecatedIn: v.DeprecatedIn,
-		RemovedIn:    v.RemovedIn,
-		Reason:       v.Reason,
-	}
-
-	return releaseLifecycle
 }
 
 func countRange(v semanticCountRange) CountRange {
@@ -222,7 +205,6 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 		}
 		type formattedEntry struct {
 			keyText   string
-			key       any
 			valueText string
 		}
 		formatted := make([]formattedEntry, 0, len(entries))
@@ -242,7 +224,6 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 			}
 			entry2 := formattedEntry{
 				keyText:   keyText,
-				key:       entry.Key,
 				valueText: valueText,
 			}
 			formatted = append(formatted, entry2)

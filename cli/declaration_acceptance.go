@@ -34,7 +34,6 @@ type staticAcceptanceState struct {
 	domains         map[*valueDomainState]valueDomainRef
 	destinationRefs map[int]destinationRef
 	destinations    map[destinationRef]acceptanceDestinationRef
-	actionEntries   []ActionEntryID
 }
 
 func prepareStaticAcceptanceState(input declarationPlan, root acceptanceCommandRef) *staticAcceptanceState {
@@ -198,16 +197,16 @@ func (state *staticAcceptanceState) dialectForIndexes(commandIndex, profileIndex
 		if !ok {
 			return dialectInput{}, false
 		}
-		return slot.dialect, validSemanticDialectInput(slot.dialect)
+		return slot.dialect, validDialectInput(slot.dialect)
 	}
 	if commandIndex == -1 {
-		return state.rootDialect, validSemanticDialectInput(state.rootDialect)
+		return state.rootDialect, validDialectInput(state.rootDialect)
 	}
 	slot, ok := state.slot(commandIndex)
 	if !ok {
 		return dialectInput{}, false
 	}
-	return slot.dialect, validSemanticDialectInput(slot.dialect)
+	return slot.dialect, validDialectInput(slot.dialect)
 }
 
 func (state *staticAcceptanceState) profileForIndex(profileIndex int) (grammarProfileRef, bool) {
@@ -268,7 +267,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 				draft.FlagProfile(flag, profile, position)
 			}
-			draft.FlagLifecycle(flag, flagReleaseLifecycle(flagValue), position)
+			draft.FlagLifecycle(flag, flagValue.release, position)
 			flagPresentation, valueName, required, localeSelector := flagPresentation(flagValue)
 			draft.FlagPresentation(flag, flagPresentation, valueName, required, localeSelector, position)
 			if flagValue.completionSet {
@@ -304,11 +303,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 				return errStaticDeclarationRejected
 			}
 			producer := flagValue.producer
-			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(
-				spellingValue.kind,
-				producer,
-				state.slots[index].spellingConfig,
-			)
+			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(spellingValue.kind, producer, state.slots[index].spellingConfig)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
@@ -316,14 +311,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			draft.FlagSpellingGrammarWithKind(
-				spelling,
-				kind,
-				spellingValue.text,
-				mode,
-				forms,
-				sensitive,
-			)
+			draft.FlagSpellingGrammarWithKind(spelling, kind, spellingValue.text, mode, forms, sensitive)
 			definitionRef := state.mustDestination(flagValue.destinationIndex)
 			definition, definitionOK := draft.existingDestinationDefinitionForRef(definitionRef)
 			if !definitionOK || !definition.Valid() {
@@ -333,11 +321,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.fixedValue) {
 					return errStaticDeclarationRejected
 				}
-				draft.FlagSpellingFixedValue(
-					spelling,
-					state.slots[index].spellingConfig.fixedValue,
-					state.slots[index].spellingConfig.fixedSensitive,
-				)
+				draft.FlagSpellingFixedValue(spelling, state.slots[index].spellingConfig.fixedValue, state.slots[index].spellingConfig.fixedSensitive)
 			} else if producer == flagProducerBool {
 				draft.FlagSpellingFixedValue(spelling, true, false)
 			}
@@ -345,21 +329,13 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.implicitVal) {
 					return errStaticDeclarationRejected
 				}
-				draft.FlagSpellingImplicitValue(
-					spelling,
-					state.slots[index].spellingConfig.implicitVal,
-					state.slots[index].spellingConfig.implicitSensitive,
-				)
+				draft.FlagSpellingImplicitValue(spelling, state.slots[index].spellingConfig.implicitVal, state.slots[index].spellingConfig.implicitSensitive)
 			}
 			if state.slots[index].spellingConfig.hidden {
 				draft.FlagSpellingHidden(spelling, position)
 			}
 			if state.slots[index].spellingConfig.hasRelease {
-				draft.FlagSpellingLifecycle(
-					spelling,
-					state.slots[index].spellingConfig.lifecycle,
-					position,
-				)
+				draft.FlagSpellingLifecycle(spelling, state.slots[index].spellingConfig.lifecycle, position)
 			}
 		case declarationRecordFlagSpellingDirective:
 			directive := source.flagSpellingDirectives.entries[record.familyIndex].value
@@ -401,11 +377,11 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 				term = draft.ArgumentValueTerm(form, destination, position)
 			}
 			state.slots[index].argumentTerm = term
-			lifecycle, present := argumentReleaseLifecycle(termValue)
+			lifecycle, present := termValue.release, termValue.releaseSet
 			if present {
 				draft.ArgumentTermLifecycle(term, lifecycle, position)
 			}
-			draft.ArgumentTermPresentation(term, argumentPresentation(termValue), termValue.name, argumentSourceSensitive(termValue), position)
+			draft.ArgumentTermPresentation(term, argumentPresentation(termValue), termValue.name, termValue.sourceSensitive, position)
 			if termValue.completionSet {
 				completion, callback, valid := prepareAuthoringCompletion(termValue.completion, state)
 				if !valid {
@@ -467,11 +443,7 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 					return errStaticDeclarationRejected
 				}
 				source := snapshotProducerSource(nil, directive.sensitive)
-				producer := acceptStaticValueProducer(
-					declaredProducerKindDefault,
-					directive.value,
-					source,
-				)
+				producer := acceptStaticValueProducer(declaredProducerKindDefault, directive.value, source)
 				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 					producer.profile = profile.ID()
 				}
@@ -545,27 +517,13 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 		selector := state.mustAcceptanceDestinationRef(draft, switchDraft.selector)
 		profile := state.mustProfile(index)
 		dialect := state.mustSlot(index).dialect
-		if !validSemanticDialectInput(dialect) {
+		if !validDialectInput(dialect) {
 			panic("cli: accepted grammar profile has invalid dialect")
 		}
 		if profileCase.defaultCase {
-			draft.GrammarProfileDefaultCase(
-				profile,
-				selector,
-				profileCase.value,
-				switchDraft.equal,
-				dialect,
-				input.positionFor(index),
-			)
+			draft.GrammarProfileDefaultCase(profile, selector, profileCase.value, switchDraft.equal, dialect, input.positionFor(index))
 		} else {
-			draft.GrammarProfileCase(
-				profile,
-				selector,
-				profileCase.value,
-				switchDraft.equal,
-				dialect,
-				input.positionFor(index),
-			)
+			draft.GrammarProfileCase(profile, selector, profileCase.value, switchDraft.equal, dialect, input.positionFor(index))
 		}
 	}
 
@@ -635,16 +593,9 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 		return errStaticDeclarationRejected
 	}
 	draft.IntrinsicActions(actionDefinition)
-	actionIDs, err := prepareIntrinsicActions(
-		draft,
-		state.root,
-		rootDialect,
-		actions,
-	)
-	if err != nil {
+	if err := prepareIntrinsicActions(draft, state.root, rootDialect, actions); err != nil {
 		return err
 	}
-	state.actionEntries = actionIDs
 
 	return nil
 }
@@ -715,7 +666,7 @@ func prepareStaticCommit(input declarationPlan, source *declarationDraft, metada
 	}
 	execution := acceptCommandExecution(rootDraft.middleware, rootDraft.handler)
 	rootInitial := rootCommandDialectInitial()
-	if !validSemanticDialectInput(rootInitial) {
+	if !validDialectInput(rootInitial) {
 		panic("cli: root command dialect is invalid")
 	}
 	candidate, identities := prepareStaticCandidate()

@@ -152,122 +152,56 @@ func (model *effectiveModel) schemaSnapshot() (staticRecords, grammarView, bool)
 func (model *effectiveModel) recordsSnapshotLocked() staticRecords {
 	intrinsicActions, _ := model.base.IntrinsicActions()
 	input := declarationRecordInput{
-		IntrinsicActions: intrinsicActions,
-		Commands: appendProviderFamily(
-			model.base.Commands(),
-			model.providers,
-			func(delta declarationDelta) []commandRecord { return delta.Commands() },
-		),
-		Destinations: appendProviderFamily(
-			model.base.Destinations(),
-			model.providers,
-			func(delta declarationDelta) []destinationRecord { return delta.Destinations() },
-		),
-		Flags: appendProviderFamily(
-			model.base.Flags(),
-			model.providers,
-			func(delta declarationDelta) []flagRecord { return delta.Flags() },
-		),
-		FlagSpellings: appendProviderFamily(
-			model.base.FlagSpellings(),
-			model.providers,
-			func(delta declarationDelta) []flagSpellingRecord { return delta.FlagSpellings() },
-		),
-		ArgumentForms: appendProviderFamily(
-			model.base.ArgumentForms(),
-			model.providers,
-			func(delta declarationDelta) []argumentFormRecord { return delta.ArgumentForms() },
-		),
-		ArgumentTerms: appendProviderFamily(
-			model.base.ArgumentTerms(),
-			model.providers,
-			func(delta declarationDelta) []argumentTermRecord { return delta.ArgumentTerms() },
-		),
-		CommandEntries: appendProviderFamily(
-			model.base.CommandEntries(),
-			model.providers,
-			func(delta declarationDelta) []commandEntryRecord { return delta.CommandEntries() },
-		),
-		ActionEntries: appendProviderFamily(
-			model.base.ActionEntries(),
-			model.providers,
-			func(delta declarationDelta) []actionEntryRecord { return delta.ActionEntries() },
-		),
-		Defaults: appendProviderFamily(
-			model.base.Defaults(),
-			model.providers,
-			func(delta declarationDelta) []defaultRecord { return delta.Defaults() },
-		),
-		Providers: appendProviderFamily(
-			model.base.Providers(),
-			model.providers,
-			func(delta declarationDelta) []providerRecord { return delta.Providers() },
-		),
-		Rules: appendProviderFamily(
-			model.base.Rules(),
-			model.providers,
-			func(delta declarationDelta) []ruleRecord { return delta.Rules() },
-		),
-		Advisories: appendProviderFamily(
-			model.base.Advisories(),
-			model.providers,
-			func(delta declarationDelta) []advisoryRecord { return delta.Advisories() },
-		),
-		SignalPolicies: appendProviderFamily(
-			model.base.SignalPolicies(),
-			model.providers,
-			func(delta declarationDelta) []signalPolicyRecord { return delta.SignalPolicies() },
-		),
-		DomainEntries: appendProviderFamily(
-			model.base.DomainEntries(),
-			model.providers,
-			func(delta declarationDelta) []domainEntryRecord { return delta.DomainEntries() },
-		),
-		EnvironmentInputs: appendProviderFamily(
-			model.base.EnvironmentInputs(),
-			model.providers,
-			func(delta declarationDelta) []environmentInputRecord { return delta.EnvironmentInputs() },
-		),
-		GrammarProfiles: appendProviderFamily(
-			model.base.GrammarProfiles(),
-			model.providers,
-			func(delta declarationDelta) []grammarProfileRecord { return delta.GrammarProfiles() },
-		),
-		SignalEndpoints: appendProviderFamily(
-			model.base.SignalEndpoints(),
-			model.providers,
-			func(delta declarationDelta) []signalEndpointRecord { return delta.SignalEndpoints() },
-		),
-		SignalCounters: appendProviderFamily(
-			model.base.SignalCounters(),
-			model.providers,
-			func(delta declarationDelta) []signalCounterRecord { return delta.SignalCounters() },
-		),
-		ConditionPolicies: appendProviderFamily(
-			model.base.ConditionPolicies(),
-			model.providers,
-			func(delta declarationDelta) []conditionPolicyRecord { return delta.ConditionPolicies() },
-		),
-		NoticeSuppressions: appendProviderFamily(
-			model.base.NoticeSuppressions(),
-			model.providers,
-			func(delta declarationDelta) []noticeSuppressionRecord { return delta.NoticeSuppressions() },
-		),
-		SignalPolicyScopes: appendProviderFamily(
-			model.base.SignalPolicyScopes(),
-			model.providers,
-			func(delta declarationDelta) []signalPolicyScope { return delta.SignalPolicyScopes() },
-		),
-		HelpGroups: appendProviderFamily(
-			model.base.HelpGroups(),
-			model.providers,
-			func(delta declarationDelta) []helpGroupRecord { return delta.HelpGroups() },
-		),
-		Replacements: appendProviderFamily(
-			model.base.Replacements(),
-			model.providers,
-			func(delta declarationDelta) []declarationReplacementRecord { return delta.Replacements() },
-		),
+		IntrinsicActions:   intrinsicActions,
+		Commands:           model.base.Commands(),
+		Destinations:       model.base.Destinations(),
+		Flags:              model.base.Flags(),
+		FlagSpellings:      model.base.FlagSpellings(),
+		ArgumentForms:      model.base.ArgumentForms(),
+		ArgumentTerms:      model.base.ArgumentTerms(),
+		CommandEntries:     model.base.CommandEntries(),
+		ActionEntries:      model.base.ActionEntries(),
+		Defaults:           model.base.Defaults(),
+		Providers:          model.base.Providers(),
+		Rules:              model.base.Rules(),
+		Advisories:         model.base.Advisories(),
+		SignalPolicies:     model.base.SignalPolicies(),
+		DomainEntries:      model.base.DomainEntries(),
+		EnvironmentInputs:  model.base.EnvironmentInputs(),
+		GrammarProfiles:    model.base.GrammarProfiles(),
+		SignalEndpoints:    model.base.SignalEndpoints(),
+		SignalCounters:     model.base.SignalCounters(),
+		ConditionPolicies:  model.base.ConditionPolicies(),
+		NoticeSuppressions: model.base.NoticeSuppressions(),
+		SignalPolicyScopes: model.base.SignalPolicyScopes(),
+		HelpGroups:         model.base.HelpGroups(),
+		Replacements:       model.base.Replacements(),
+	}
+	for _, publication := range model.providers {
+		delta := publication.Declarations()
+		input.Commands = append(input.Commands, delta.Commands()...)
+		input.Destinations = append(input.Destinations, delta.Destinations()...)
+		input.Flags = append(input.Flags, delta.Flags()...)
+		input.FlagSpellings = append(input.FlagSpellings, delta.FlagSpellings()...)
+		input.ArgumentForms = append(input.ArgumentForms, delta.ArgumentForms()...)
+		input.ArgumentTerms = append(input.ArgumentTerms, delta.ArgumentTerms()...)
+		input.CommandEntries = append(input.CommandEntries, delta.CommandEntries()...)
+		input.ActionEntries = append(input.ActionEntries, delta.ActionEntries()...)
+		input.Defaults = append(input.Defaults, delta.Defaults()...)
+		input.Providers = append(input.Providers, delta.Providers()...)
+		input.Rules = append(input.Rules, delta.Rules()...)
+		input.Advisories = append(input.Advisories, delta.Advisories()...)
+		input.SignalPolicies = append(input.SignalPolicies, delta.SignalPolicies()...)
+		input.DomainEntries = append(input.DomainEntries, delta.DomainEntries()...)
+		input.EnvironmentInputs = append(input.EnvironmentInputs, delta.EnvironmentInputs()...)
+		input.GrammarProfiles = append(input.GrammarProfiles, delta.GrammarProfiles()...)
+		input.SignalEndpoints = append(input.SignalEndpoints, delta.SignalEndpoints()...)
+		input.SignalCounters = append(input.SignalCounters, delta.SignalCounters()...)
+		input.ConditionPolicies = append(input.ConditionPolicies, delta.ConditionPolicies()...)
+		input.NoticeSuppressions = append(input.NoticeSuppressions, delta.NoticeSuppressions()...)
+		input.SignalPolicyScopes = append(input.SignalPolicyScopes, delta.SignalPolicyScopes()...)
+		input.HelpGroups = append(input.HelpGroups, delta.HelpGroups()...)
+		input.Replacements = append(input.Replacements, delta.Replacements()...)
 	}
 	for index, record := range input.Destinations {
 		if effective, ok := model.destinations[record.meta.id]; ok {
@@ -378,7 +312,7 @@ func (model *effectiveModel) applyDynamicDomainDerivedLocked(publication dynamic
 	if !ok {
 		panic("application: dynamic-domain publication missing canonical domain")
 	}
-	domain.entries = append([]ValueDomainEntryID(nil), entryIDs...)
+	domain = domain.WithEntries(entryIDs)
 	if model.valueDomainOverrides == nil {
 		model.valueDomainOverrides = make(map[int]valueDomainRecord)
 	}
@@ -524,21 +458,13 @@ func (model *effectiveModel) IntrinsicActions() (intrinsicActions, bool) {
 func (model *effectiveModel) Commands() []commandRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Commands(),
-		model.providers,
-		func(delta declarationDelta) []commandRecord { return delta.Commands() },
-	)
+	return appendProviderFamily(model.base.Commands(), model.providers, func(delta declarationDelta) []commandRecord { return delta.Commands() })
 }
 
 func (model *effectiveModel) Destinations() []destinationRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	result := appendProviderFamily(
-		model.base.Destinations(),
-		model.providers,
-		func(delta declarationDelta) []destinationRecord { return delta.Destinations() },
-	)
+	result := appendProviderFamily(model.base.Destinations(), model.providers, func(delta declarationDelta) []destinationRecord { return delta.Destinations() })
 	for i, record := range result {
 		if effective, ok := model.destinations[record.meta.id]; ok {
 			result[i] = effective
@@ -550,11 +476,7 @@ func (model *effectiveModel) Destinations() []destinationRecord {
 func (model *effectiveModel) Flags() []flagRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Flags(),
-		model.providers,
-		func(delta declarationDelta) []flagRecord { return delta.Flags() },
-	)
+	return appendProviderFamily(model.base.Flags(), model.providers, func(delta declarationDelta) []flagRecord { return delta.Flags() })
 }
 
 func (model *effectiveModel) FlagsForCommand(id CommandID) []flagRecord {
@@ -566,69 +488,37 @@ func (model *effectiveModel) FlagsForCommand(id CommandID) []flagRecord {
 func (model *effectiveModel) FlagSpellings() []flagSpellingRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.FlagSpellings(),
-		model.providers,
-		func(delta declarationDelta) []flagSpellingRecord {
-			return delta.FlagSpellings()
-		},
-	)
+	return appendProviderFamily(model.base.FlagSpellings(), model.providers, func(delta declarationDelta) []flagSpellingRecord { return delta.FlagSpellings() })
 }
 
 func (model *effectiveModel) ArgumentForms() []argumentFormRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.ArgumentForms(),
-		model.providers,
-		func(delta declarationDelta) []argumentFormRecord {
-			return delta.ArgumentForms()
-		},
-	)
+	return appendProviderFamily(model.base.ArgumentForms(), model.providers, func(delta declarationDelta) []argumentFormRecord { return delta.ArgumentForms() })
 }
 
 func (model *effectiveModel) ArgumentTerms() []argumentTermRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.ArgumentTerms(),
-		model.providers,
-		func(delta declarationDelta) []argumentTermRecord {
-			return delta.ArgumentTerms()
-		},
-	)
+	return appendProviderFamily(model.base.ArgumentTerms(), model.providers, func(delta declarationDelta) []argumentTermRecord { return delta.ArgumentTerms() })
 }
 
 func (model *effectiveModel) CommandEntries() []commandEntryRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.CommandEntries(),
-		model.providers,
-		func(delta declarationDelta) []commandEntryRecord {
-			return delta.CommandEntries()
-		},
-	)
+	return appendProviderFamily(model.base.CommandEntries(), model.providers, func(delta declarationDelta) []commandEntryRecord { return delta.CommandEntries() })
 }
 
 func (model *effectiveModel) ActionEntries() []actionEntryRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.ActionEntries(),
-		model.providers,
-		func(delta declarationDelta) []actionEntryRecord { return delta.ActionEntries() },
-	)
+	return appendProviderFamily(model.base.ActionEntries(), model.providers, func(delta declarationDelta) []actionEntryRecord { return delta.ActionEntries() })
 }
 
 func (model *effectiveModel) Defaults() []defaultRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Defaults(),
-		model.providers,
-		func(delta declarationDelta) []defaultRecord { return delta.Defaults() },
-	)
+	return appendProviderFamily(model.base.Defaults(), model.providers, func(delta declarationDelta) []defaultRecord { return delta.Defaults() })
 }
 
 func (model *effectiveModel) DefaultsForParent(id CommandID) []defaultRecord {
@@ -640,31 +530,19 @@ func (model *effectiveModel) DefaultsForParent(id CommandID) []defaultRecord {
 func (model *effectiveModel) Providers() []providerRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Providers(),
-		model.providers,
-		func(delta declarationDelta) []providerRecord { return delta.Providers() },
-	)
+	return appendProviderFamily(model.base.Providers(), model.providers, func(delta declarationDelta) []providerRecord { return delta.Providers() })
 }
 
 func (model *effectiveModel) Rules() []ruleRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Rules(),
-		model.providers,
-		func(delta declarationDelta) []ruleRecord { return delta.Rules() },
-	)
+	return appendProviderFamily(model.base.Rules(), model.providers, func(delta declarationDelta) []ruleRecord { return delta.Rules() })
 }
 
 func (model *effectiveModel) Advisories() []advisoryRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Advisories(),
-		model.providers,
-		func(delta declarationDelta) []advisoryRecord { return delta.Advisories() },
-	)
+	return appendProviderFamily(model.base.Advisories(), model.providers, func(delta declarationDelta) []advisoryRecord { return delta.Advisories() })
 }
 
 func (model *effectiveModel) RulesForCommand(id CommandID) []ruleRecord {
@@ -682,13 +560,7 @@ func (model *effectiveModel) AdvisoriesForCommand(id CommandID) []advisoryRecord
 func (model *effectiveModel) SignalPolicies() []signalPolicyRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.SignalPolicies(),
-		model.providers,
-		func(delta declarationDelta) []signalPolicyRecord {
-			return delta.SignalPolicies()
-		},
-	)
+	return appendProviderFamily(model.base.SignalPolicies(), model.providers, func(delta declarationDelta) []signalPolicyRecord { return delta.SignalPolicies() })
 }
 
 func (model *effectiveModel) SignalPoliciesForCommand(id CommandID) []signalPolicyRecord {
@@ -700,11 +572,7 @@ func (model *effectiveModel) SignalPoliciesForCommand(id CommandID) []signalPoli
 func (model *effectiveModel) DomainEntries() []domainEntryRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	result := appendProviderFamily(
-		model.base.DomainEntries(),
-		model.providers,
-		func(delta declarationDelta) []domainEntryRecord { return delta.DomainEntries() },
-	)
+	result := appendProviderFamily(model.base.DomainEntries(), model.providers, func(delta declarationDelta) []domainEntryRecord { return delta.DomainEntries() })
 	for _, publication := range model.domains {
 		result = append(result, publication.Entries()...)
 	}
@@ -728,25 +596,13 @@ func (model *effectiveModel) ValueDomains() []valueDomainRecord {
 func (model *effectiveModel) EnvironmentInputs() []environmentInputRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.EnvironmentInputs(),
-		model.providers,
-		func(delta declarationDelta) []environmentInputRecord {
-			return delta.EnvironmentInputs()
-		},
-	)
+	return appendProviderFamily(model.base.EnvironmentInputs(), model.providers, func(delta declarationDelta) []environmentInputRecord { return delta.EnvironmentInputs() })
 }
 
 func (model *effectiveModel) GrammarProfiles() []grammarProfileRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.GrammarProfiles(),
-		model.providers,
-		func(delta declarationDelta) []grammarProfileRecord {
-			return delta.GrammarProfiles()
-		},
-	)
+	return appendProviderFamily(model.base.GrammarProfiles(), model.providers, func(delta declarationDelta) []grammarProfileRecord { return delta.GrammarProfiles() })
 }
 
 func (model *effectiveModel) GrammarProfilesForCommand(id CommandID) []grammarProfileRecord {
@@ -764,37 +620,19 @@ func (model *effectiveModel) EnvironmentInputsForCommand(id CommandID) []environ
 func (model *effectiveModel) SignalEndpoints() []signalEndpointRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.SignalEndpoints(),
-		model.providers,
-		func(delta declarationDelta) []signalEndpointRecord {
-			return delta.SignalEndpoints()
-		},
-	)
+	return appendProviderFamily(model.base.SignalEndpoints(), model.providers, func(delta declarationDelta) []signalEndpointRecord { return delta.SignalEndpoints() })
 }
 
 func (model *effectiveModel) SignalCounters() []signalCounterRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.SignalCounters(),
-		model.providers,
-		func(delta declarationDelta) []signalCounterRecord {
-			return delta.SignalCounters()
-		},
-	)
+	return appendProviderFamily(model.base.SignalCounters(), model.providers, func(delta declarationDelta) []signalCounterRecord { return delta.SignalCounters() })
 }
 
 func (model *effectiveModel) ConditionPolicies() []conditionPolicyRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.ConditionPolicies(),
-		model.providers,
-		func(delta declarationDelta) []conditionPolicyRecord {
-			return delta.ConditionPolicies()
-		},
-	)
+	return appendProviderFamily(model.base.ConditionPolicies(), model.providers, func(delta declarationDelta) []conditionPolicyRecord { return delta.ConditionPolicies() })
 }
 
 func (model *effectiveModel) ConditionPoliciesForCommand(id CommandID) []conditionPolicyRecord {
@@ -826,10 +664,7 @@ func (model *effectiveModel) ConditionPoliciesForCommandsOrdered(ids []CommandID
 	}
 
 	slices.SortStableFunc(overlay, func(left, right providerConditionPolicyRecord) int {
-		return cmp.Or(
-			cmp.Compare(left.publication, right.publication),
-			cmp.Compare(left.declaration, right.declaration),
-		)
+		return cmp.Or(cmp.Compare(left.publication, right.publication), cmp.Compare(left.declaration, right.declaration))
 	})
 
 	result := base
@@ -854,13 +689,7 @@ func (model *effectiveModel) ReplacementsForCommand(id CommandID) []declarationR
 func (model *effectiveModel) NoticeSuppressions() []noticeSuppressionRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.NoticeSuppressions(),
-		model.providers,
-		func(delta declarationDelta) []noticeSuppressionRecord {
-			return delta.NoticeSuppressions()
-		},
-	)
+	return appendProviderFamily(model.base.NoticeSuppressions(), model.providers, func(delta declarationDelta) []noticeSuppressionRecord { return delta.NoticeSuppressions() })
 }
 
 func (model *effectiveModel) NoticeSuppressionsForCommand(id CommandID) []noticeSuppressionRecord {
@@ -889,10 +718,7 @@ func (model *effectiveModel) NoticeSuppressionsForCommandsOrdered(ids []CommandI
 	}
 	slices.SortStableFunc(result, func(left, right noticeSuppressionRecord) int { return cmp.Compare(left.position, right.position) })
 	slices.SortStableFunc(overlay, func(left, right providerNoticeSuppressionRecord) int {
-		return cmp.Or(
-			cmp.Compare(left.publication, right.publication),
-			cmp.Compare(left.declaration, right.declaration),
-		)
+		return cmp.Or(cmp.Compare(left.publication, right.publication), cmp.Compare(left.declaration, right.declaration))
 	})
 	for _, indexed := range overlay {
 		result = append(result, indexed.record)
@@ -903,13 +729,7 @@ func (model *effectiveModel) NoticeSuppressionsForCommandsOrdered(ids []CommandI
 func (model *effectiveModel) SignalPolicyScopes() []signalPolicyScope {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.SignalPolicyScopes(),
-		model.providers,
-		func(delta declarationDelta) []signalPolicyScope {
-			return delta.SignalPolicyScopes()
-		},
-	)
+	return appendProviderFamily(model.base.SignalPolicyScopes(), model.providers, func(delta declarationDelta) []signalPolicyScope { return delta.SignalPolicyScopes() })
 }
 
 func (model *effectiveModel) SignalPolicyScopesForCommand(id CommandID) []signalPolicyScope {
@@ -921,23 +741,13 @@ func (model *effectiveModel) SignalPolicyScopesForCommand(id CommandID) []signal
 func (model *effectiveModel) HelpGroups() []helpGroupRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.HelpGroups(),
-		model.providers,
-		func(delta declarationDelta) []helpGroupRecord { return delta.HelpGroups() },
-	)
+	return appendProviderFamily(model.base.HelpGroups(), model.providers, func(delta declarationDelta) []helpGroupRecord { return delta.HelpGroups() })
 }
 
 func (model *effectiveModel) Replacements() []declarationReplacementRecord {
 	model.mu.RLock()
 	defer model.mu.RUnlock()
-	return appendProviderFamily(
-		model.base.Replacements(),
-		model.providers,
-		func(delta declarationDelta) []declarationReplacementRecord {
-			return delta.Replacements()
-		},
-	)
+	return appendProviderFamily(model.base.Replacements(), model.providers, func(delta declarationDelta) []declarationReplacementRecord { return delta.Replacements() })
 }
 
 // GrammarSnapshot returns the operation-local bounded grammar read facet and
@@ -1289,10 +1099,7 @@ func (model *effectiveModel) indexDeclarationDeltaScopesLocked(delta declaration
 		if model.signalPoliciesByCommand == nil {
 			model.signalPoliciesByCommand = make(map[CommandID][]signalPolicyRecord)
 		}
-		model.signalPoliciesByCommand[record.command] = append(
-			model.signalPoliciesByCommand[record.command],
-			record,
-		)
+		model.signalPoliciesByCommand[record.command] = append(model.signalPoliciesByCommand[record.command], record)
 	}
 	for _, record := range delta.EnvironmentInputs() {
 		if model.environmentByCommand == nil {
@@ -1361,9 +1168,7 @@ func (model *effectiveModel) indexDeclarationDeltaScopesLocked(delta declaration
 			if command, ok := model.replacementIdentityCommandLocked(identity); ok {
 				if _, duplicate := seen[command]; !duplicate {
 					if model.replacementsByCommand == nil {
-						model.replacementsByCommand = make(
-							map[CommandID][]declarationReplacementRecord,
-						)
+						model.replacementsByCommand = make(map[CommandID][]declarationReplacementRecord)
 					}
 					model.replacementsByCommand[command] = append(model.replacementsByCommand[command], replacement)
 					seen[command] = struct{}{}
@@ -1373,12 +1178,8 @@ func (model *effectiveModel) indexDeclarationDeltaScopesLocked(delta declaration
 	}
 }
 
-func appendScoped[T any](base, delta []T) []T {
-	return append(base, delta...)
-}
-
 func (model *effectiveModel) childrenForCommandLocked(id CommandID) []CommandID {
-	return appendScoped(model.base.Children(id), model.childrenByCommand[id])
+	return append(model.base.Children(id), model.childrenByCommand[id]...)
 }
 
 func (model *effectiveModel) destinationsForCommandLocked(id CommandID) []destinationRecord {
@@ -1397,63 +1198,63 @@ func (model *effectiveModel) destinationsForCommandLocked(id CommandID) []destin
 }
 
 func (model *effectiveModel) flagsForCommandLocked(id CommandID) []flagRecord {
-	return appendScoped(model.base.FlagsForCommand(id), model.flagsByCommand[id])
+	return append(model.base.FlagsForCommand(id), model.flagsByCommand[id]...)
 }
 
 func (model *effectiveModel) flagSpellingsForFlagLocked(id FlagID) []flagSpellingRecord {
-	return appendScoped(model.base.FlagSpellingsForFlag(id), model.flagSpellingsByFlag[id])
+	return append(model.base.FlagSpellingsForFlag(id), model.flagSpellingsByFlag[id]...)
 }
 
 func (model *effectiveModel) formsForCommandLocked(id CommandID) []argumentFormRecord {
-	return appendScoped(model.base.ArgumentFormsForCommand(id), model.formsByCommand[id])
+	return append(model.base.ArgumentFormsForCommand(id), model.formsByCommand[id]...)
 }
 
 func (model *effectiveModel) termsForFormLocked(id ArgumentFormID) []argumentTermRecord {
-	return appendScoped(model.base.ArgumentTermsForForm(id), model.termsByForm[id])
+	return append(model.base.ArgumentTermsForForm(id), model.termsByForm[id]...)
 }
 
 func (model *effectiveModel) commandEntriesForParentLocked(id CommandID) []commandEntryRecord {
-	return appendScoped(model.base.CommandEntriesForParent(id), model.entriesByParent[id])
+	return append(model.base.CommandEntriesForParent(id), model.entriesByParent[id]...)
 }
 
 func (model *effectiveModel) actionEntriesForParentLocked(id CommandID) []actionEntryRecord {
-	return appendScoped(model.base.ActionEntriesForParent(id), model.actionsByParent[id])
+	return append(model.base.ActionEntriesForParent(id), model.actionsByParent[id]...)
 }
 
 func (model *effectiveModel) defaultsForParentLocked(id CommandID) []defaultRecord {
-	return appendScoped(model.base.DefaultsForParent(id), model.defaultsByParent[id])
+	return append(model.base.DefaultsForParent(id), model.defaultsByParent[id]...)
 }
 
 func (model *effectiveModel) providersForParentLocked(id CommandID) []providerRecord {
-	return appendScoped(model.base.ProvidersForParent(id), model.providersByOwner[id])
+	return append(model.base.ProvidersForParent(id), model.providersByOwner[id]...)
 }
 
 func (model *effectiveModel) rulesForCommandLocked(id CommandID) []ruleRecord {
-	return appendScoped(model.base.RulesForCommand(id), model.rulesByCommand[id])
+	return append(model.base.RulesForCommand(id), model.rulesByCommand[id]...)
 }
 
 func (model *effectiveModel) advisoriesForCommandLocked(id CommandID) []advisoryRecord {
-	return appendScoped(model.base.AdvisoriesForCommand(id), model.advisoriesByCommand[id])
+	return append(model.base.AdvisoriesForCommand(id), model.advisoriesByCommand[id]...)
 }
 
 func (model *effectiveModel) signalPoliciesForCommandLocked(id CommandID) []signalPolicyRecord {
-	return appendScoped(model.base.SignalPoliciesForCommand(id), model.signalPoliciesByCommand[id])
+	return append(model.base.SignalPoliciesForCommand(id), model.signalPoliciesByCommand[id]...)
 }
 
 func (model *effectiveModel) environmentForCommandLocked(id CommandID) []environmentInputRecord {
-	return appendScoped(model.base.EnvironmentInputsForCommand(id), model.environmentByCommand[id])
+	return append(model.base.EnvironmentInputsForCommand(id), model.environmentByCommand[id]...)
 }
 
 func (model *effectiveModel) profilesForCommandLocked(id CommandID) []grammarProfileRecord {
-	return appendScoped(model.base.GrammarProfilesForCommand(id), model.profilesByCommand[id])
+	return append(model.base.GrammarProfilesForCommand(id), model.profilesByCommand[id]...)
 }
 
 func (model *effectiveModel) endpointsForCommandLocked(id CommandID) []signalEndpointRecord {
-	return appendScoped(model.base.SignalEndpointsForCommand(id), model.endpointsByCommand[id])
+	return append(model.base.SignalEndpointsForCommand(id), model.endpointsByCommand[id]...)
 }
 
 func (model *effectiveModel) countersForPolicyLocked(id SignalPolicyID) []signalCounterRecord {
-	return appendScoped(model.base.SignalCountersForPolicy(id), model.countersByPolicy[id])
+	return append(model.base.SignalCountersForPolicy(id), model.countersByPolicy[id]...)
 }
 
 func (model *effectiveModel) conditionsForCommandLocked(id CommandID) []conditionPolicyRecord {
@@ -1475,19 +1276,19 @@ func (model *effectiveModel) noticeForCommandLocked(id CommandID) []noticeSuppre
 }
 
 func (model *effectiveModel) signalScopesForCommandLocked(id CommandID) []signalPolicyScope {
-	return appendScoped(model.base.SignalPolicyScopesForCommand(id), model.signalScopesByCommand[id])
+	return append(model.base.SignalPolicyScopesForCommand(id), model.signalScopesByCommand[id]...)
 }
 
 func (model *effectiveModel) helpGroupsForCommandLocked(id CommandID) []helpGroupRecord {
-	return appendScoped(model.base.HelpGroupsForCommand(id), model.helpGroupsByCommand[id])
+	return append(model.base.HelpGroupsForCommand(id), model.helpGroupsByCommand[id]...)
 }
 
 func (model *effectiveModel) valueDomainIndexesForDestinationLocked(id ValueID) []int {
-	return appendScoped(model.base.ValueDomainIndexesForDestination(id), model.domainsByDestination[id])
+	return append(model.base.ValueDomainIndexesForDestination(id), model.domainsByDestination[id]...)
 }
 
 func (model *effectiveModel) replacementsForCommandLocked(id CommandID) []declarationReplacementRecord {
-	return appendScoped(model.base.ReplacementsForCommand(id), model.replacementsByCommand[id])
+	return append(model.base.ReplacementsForCommand(id), model.replacementsByCommand[id]...)
 }
 
 func (model *effectiveModel) domainEntryLocked(id ValueDomainEntryID) (domainEntryRecord, bool) {
@@ -1594,96 +1395,24 @@ func (model *effectiveModel) conditionOwnerLocked(target conditionTarget) (Comma
 }
 
 func (model *effectiveModel) applyDeclarationDeltaLocked(delta declarationDelta) {
-	model.commands = putAll(
-		model.commands,
-		delta.Commands(),
-		func(r commandRecord) CommandID { return r.meta.id },
-	)
-	model.destinations = putAll(
-		model.destinations,
-		delta.Destinations(),
-		func(r destinationRecord) ValueID { return r.meta.id },
-	)
-	model.flags = putAll(
-		model.flags,
-		delta.Flags(),
-		func(r flagRecord) FlagID { return r.meta.id },
-	)
-	model.flagSpellings = putAll(
-		model.flagSpellings,
-		delta.FlagSpellings(),
-		func(r flagSpellingRecord) FlagSpellingID { return r.meta.id },
-	)
-	model.argumentForms = putAll(
-		model.argumentForms,
-		delta.ArgumentForms(),
-		func(r argumentFormRecord) ArgumentFormID { return r.meta.id },
-	)
-	model.argumentTerms = putAll(
-		model.argumentTerms,
-		delta.ArgumentTerms(),
-		func(r argumentTermRecord) ArgumentTermID { return r.meta.id },
-	)
-	model.commandEntries = putAll(
-		model.commandEntries,
-		delta.CommandEntries(),
-		func(r commandEntryRecord) CommandEntryID { return r.meta.id },
-	)
-	model.actionEntries = putAll(
-		model.actionEntries,
-		delta.ActionEntries(),
-		func(r actionEntryRecord) ActionEntryID { return r.meta.id },
-	)
-	model.defaults = putAll(
-		model.defaults,
-		delta.Defaults(),
-		func(r defaultRecord) CommandDefaultID { return r.meta.id },
-	)
-	model.providerRecords = putAll(
-		model.providerRecords,
-		delta.Providers(),
-		func(r providerRecord) CommandProviderID { return r.meta.id },
-	)
-	model.rules = putAll(
-		model.rules,
-		delta.Rules(),
-		func(r ruleRecord) RuleID { return r.meta.id },
-	)
-	model.advisories = putAll(
-		model.advisories,
-		delta.Advisories(),
-		func(r advisoryRecord) advisoryID { return r.meta.id },
-	)
-	model.signalPolicies = putAll(
-		model.signalPolicies,
-		delta.SignalPolicies(),
-		func(r signalPolicyRecord) SignalPolicyID { return r.meta.id },
-	)
-	model.domainEntries = putAll(
-		model.domainEntries,
-		delta.DomainEntries(),
-		func(r domainEntryRecord) ValueDomainEntryID { return r.meta.id },
-	)
-	model.environmentInputs = putAll(
-		model.environmentInputs,
-		delta.EnvironmentInputs(),
-		func(r environmentInputRecord) EnvironmentInputID { return r.meta.id },
-	)
-	model.grammarProfiles = putAll(
-		model.grammarProfiles,
-		delta.GrammarProfiles(),
-		func(r grammarProfileRecord) GrammarProfileID { return r.meta.id },
-	)
-	model.signalEndpoints = putAll(
-		model.signalEndpoints,
-		delta.SignalEndpoints(),
-		func(r signalEndpointRecord) SignalEndpointID { return r.meta.id },
-	)
-	model.signalCounters = putAll(
-		model.signalCounters,
-		delta.SignalCounters(),
-		func(r signalCounterRecord) SignalCounterID { return r.meta.id },
-	)
+	model.commands = putAll(model.commands, delta.Commands(), func(r commandRecord) CommandID { return r.meta.id })
+	model.destinations = putAll(model.destinations, delta.Destinations(), func(r destinationRecord) ValueID { return r.meta.id })
+	model.flags = putAll(model.flags, delta.Flags(), func(r flagRecord) FlagID { return r.meta.id })
+	model.flagSpellings = putAll(model.flagSpellings, delta.FlagSpellings(), func(r flagSpellingRecord) FlagSpellingID { return r.meta.id })
+	model.argumentForms = putAll(model.argumentForms, delta.ArgumentForms(), func(r argumentFormRecord) ArgumentFormID { return r.meta.id })
+	model.argumentTerms = putAll(model.argumentTerms, delta.ArgumentTerms(), func(r argumentTermRecord) ArgumentTermID { return r.meta.id })
+	model.commandEntries = putAll(model.commandEntries, delta.CommandEntries(), func(r commandEntryRecord) CommandEntryID { return r.meta.id })
+	model.actionEntries = putAll(model.actionEntries, delta.ActionEntries(), func(r actionEntryRecord) ActionEntryID { return r.meta.id })
+	model.defaults = putAll(model.defaults, delta.Defaults(), func(r defaultRecord) CommandDefaultID { return r.meta.id })
+	model.providerRecords = putAll(model.providerRecords, delta.Providers(), func(r providerRecord) CommandProviderID { return r.meta.id })
+	model.rules = putAll(model.rules, delta.Rules(), func(r ruleRecord) RuleID { return r.meta.id })
+	model.advisories = putAll(model.advisories, delta.Advisories(), func(r advisoryRecord) advisoryID { return r.meta.id })
+	model.signalPolicies = putAll(model.signalPolicies, delta.SignalPolicies(), func(r signalPolicyRecord) SignalPolicyID { return r.meta.id })
+	model.domainEntries = putAll(model.domainEntries, delta.DomainEntries(), func(r domainEntryRecord) ValueDomainEntryID { return r.meta.id })
+	model.environmentInputs = putAll(model.environmentInputs, delta.EnvironmentInputs(), func(r environmentInputRecord) EnvironmentInputID { return r.meta.id })
+	model.grammarProfiles = putAll(model.grammarProfiles, delta.GrammarProfiles(), func(r grammarProfileRecord) GrammarProfileID { return r.meta.id })
+	model.signalEndpoints = putAll(model.signalEndpoints, delta.SignalEndpoints(), func(r signalEndpointRecord) SignalEndpointID { return r.meta.id })
+	model.signalCounters = putAll(model.signalCounters, delta.SignalCounters(), func(r signalCounterRecord) SignalCounterID { return r.meta.id })
 }
 
 func (model *effectiveModel) valueDomainCountLocked() int {
@@ -1716,10 +1445,7 @@ func (model *effectiveModel) indexValueDomainsLocked(domains []valueDomainRecord
 			if model.domainsByDestination == nil {
 				model.domainsByDestination = make(map[ValueID][]int)
 			}
-			model.domainsByDestination[use.destination] = append(
-				model.domainsByDestination[use.destination],
-				base+offset,
-			)
+			model.domainsByDestination[use.destination] = append(model.domainsByDestination[use.destination], base+offset)
 		}
 	}
 }

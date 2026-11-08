@@ -460,13 +460,7 @@ func normalizeInputRejection(analysis *analysisState, rejection InputRejection, 
 	}
 	if firstToken >= 0 && firstToken < len(tokens) && firstToken < len(coordinates) {
 		coordinate := coordinates[firstToken]
-		span, ok := normalizedInputRejectionSpan(
-			analysis,
-			tokens[firstToken],
-			coordinate,
-			0,
-			len(tokens[firstToken]),
-		)
+		span, ok := normalizedInputRejectionSpan(analysis, tokens[firstToken], coordinate, 0, len(tokens[firstToken]))
 		if !ok {
 			return normalizedInputRejection{}, false
 		}

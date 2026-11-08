@@ -57,9 +57,10 @@ func (command *CommandBuilder[C]) AvailableWhen(condition Condition) *CommandBui
 	if command == nil || command.session == nil {
 		panicBuilderMisuse()
 	}
-	stageAvailabilityCondition(command.session, command.profile, authoringCommandConditionTarget{
+	target := authoringCommandConditionTarget{
 		reference: command.session.command,
-	}, condition)
+	}
+	stageAvailabilityCondition(command.session, command.profile, target, condition)
 	return command
 }
 
@@ -68,9 +69,10 @@ func (command *CommandBuilder[C]) VisibleWhen(condition Condition) *CommandBuild
 	if command == nil || command.session == nil {
 		panicBuilderMisuse()
 	}
-	stageVisibilityCondition(command.session, command.profile, authoringCommandConditionTarget{
+	target := authoringCommandConditionTarget{
 		reference: command.session.command,
-	}, condition)
+	}
+	stageVisibilityCondition(command.session, command.profile, target, condition)
 	return command
 }
 
@@ -199,11 +201,11 @@ func commandBuilder[C any](config *C, session *declarationSession, profile gramm
 		},
 		Rule: ruleCapability[C]{
 			ruleScope: ruleScope[C]{
-				session: session,
-				profile: profile,
 				Compare: ruleComparisons[C]{
-					session: session,
-					profile: profile,
+					ruleAuthoringState: &ruleAuthoringState{
+						session: session,
+						profile: profile,
+					},
 				},
 			},
 		},
@@ -350,9 +352,10 @@ func (declaration CommandDeclaration[C]) AvailableWhen(condition Condition) Comm
 	if !declaration.command.valid() {
 		panicBuilderMisuse()
 	}
-	stageAvailabilityCondition(declaration.session, grammarProfileCaseRef{}, authoringCommandConditionTarget{
+	target := authoringCommandConditionTarget{
 		reference: declaration.command,
-	}, condition)
+	}
+	stageAvailabilityCondition(declaration.session, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -361,9 +364,10 @@ func (declaration CommandDeclaration[C]) VisibleWhen(condition Condition) Comman
 	if !declaration.command.valid() {
 		panicBuilderMisuse()
 	}
-	stageVisibilityCondition(declaration.session, grammarProfileCaseRef{}, authoringCommandConditionTarget{
+	target := authoringCommandConditionTarget{
 		reference: declaration.command,
-	}, condition)
+	}
+	stageVisibilityCondition(declaration.session, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -382,31 +386,13 @@ func stageStaticCommandIdentity(input declarationPlan, source *declarationDraft,
 			parent := state.mustCommand(commandRecord.commandIndex)
 			position := input.positionFor(index)
 			entry := draft.CommandEntry(parent, target, position)
-			draft.CommandEntryGrammar(
-				entry,
-				CommandEntryShortcut,
-				source.shortcuts.entries[record.familyIndex].value.name,
-				true,
-			)
-			draft.CommandEntryPresentation(
-				entry,
-				semanticPresentation(
-					source.shortcuts.entries[record.familyIndex].value.description,
-					source.shortcuts.entries[record.familyIndex].value.examples,
-					source.shortcuts.entries[record.familyIndex].value.hidden,
-				),
-				position,
-			)
-			draft.CommandEntryLifecycle(
-				entry,
-				source.shortcuts.entries[record.familyIndex].value.release,
-				position,
-			)
+			draft.CommandEntryGrammar(entry, CommandEntryShortcut, source.shortcuts.entries[record.familyIndex].value.name, true)
+			shortcut := source.shortcuts.entries[record.familyIndex].value
+			presentation := snapshotPresentation(shortcut.description, shortcut.examples, shortcut.hidden)
+			draft.CommandEntryPresentation(entry, presentation, position)
+			draft.CommandEntryLifecycle(entry, source.shortcuts.entries[record.familyIndex].value.release, position)
 			state.slots[index].shortcutEntry = entry
-			state.slots[record.commandIndex].commandEntries = append(
-				state.slots[record.commandIndex].commandEntries,
-				entry,
-			)
+			state.slots[record.commandIndex].commandEntries = append(state.slots[record.commandIndex].commandEntries, entry)
 			continue
 		}
 		if record.kind != declarationRecordCommand {
@@ -425,34 +411,17 @@ func stageStaticCommandIdentity(input declarationPlan, source *declarationDraft,
 		}
 		command := draft.Command(parent, position, configuration, value.requireSubcommand, origin)
 		state.slots[index].command = command
-		commandPresentation := semanticPresentation(
-			value.description,
-			value.examples,
-			value.hidden,
-		)
+		commandPresentation := snapshotPresentation(value.description, value.examples, value.hidden)
 		draft.CommandPresentation(command, commandPresentation, position)
 		entry := draft.CommandEntry(parent, command, position)
-		draft.CommandEntryGrammar(
-			entry,
-			CommandEntryCanonical,
-			value.name,
-			true,
-		)
+		draft.CommandEntryGrammar(entry, CommandEntryCanonical, value.name, true)
 		draft.CommandEntryPresentation(entry, commandPresentation, position)
-		draft.CommandEntryLifecycle(
-			entry,
-			value.release,
-			position,
-		)
+		draft.CommandEntryLifecycle(entry, value.release, position)
 		state.slots[index].commandEntries = append(state.slots[index].commandEntries, entry)
 		for _, alias := range value.aliases {
 			aliasEntry := draft.CommandEntry(parent, command, position)
 			draft.CommandEntryGrammar(aliasEntry, CommandEntryAlias, alias.Name, true)
-			draft.CommandEntryPresentation(
-				aliasEntry,
-				semanticPresentation(alias.Description, nil, alias.Hidden),
-				position,
-			)
+			draft.CommandEntryPresentation(aliasEntry, snapshotPresentation(alias.Description, nil, alias.Hidden), position)
 			draft.CommandEntryLifecycle(aliasEntry, alias.Release, position)
 			state.slots[index].commandEntries = append(state.slots[index].commandEntries, aliasEntry)
 		}
@@ -599,12 +568,7 @@ func (record commandEntryRecord) Shortcut() (shortcutDefinition, bool) {
 	if record.shortcut == nil {
 		return shortcutDefinition{}, false
 	}
-	return acceptShortcutDefinition(
-		record.shortcut.Args(),
-		record.shortcut.AppendArgs(),
-		record.shortcut.Defaults(),
-		record.shortcut.Source(),
-	), true
+	return acceptShortcutDefinition(record.shortcut.Args(), record.shortcut.AppendArgs(), record.shortcut.Defaults(), record.shortcut.Source()), true
 }
 
 func (record commandEntryRecord) Replacement() (CommandEntryID, bool) {

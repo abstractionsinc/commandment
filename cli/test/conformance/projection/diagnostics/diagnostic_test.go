@@ -1102,9 +1102,9 @@ func TestDiagnosticViolationKindsPreservePublic(t *testing.T) {
 			right := root.Values.String(&root.Config.Right)
 			root.Flags.ValueFor(left).Long("left")
 			root.Flags.ValueFor(right).Long("right")
-			root.Rule.Validate("duplicate", func(ctx context.Context, _ *config, _ cli.Dependencies) ([]cli.Violation, error) {
-				leftState, leftOK := cli.ValueStateFromContext(ctx, left)
-				rightState, rightOK := cli.ValueStateFromContext(ctx, right)
+			root.Rule.Validate("duplicate", func(_ context.Context, _ *config, dependencies cli.Dependencies) ([]cli.Violation, error) {
+				leftState, leftOK := dependencies.State(left)
+				rightState, rightOK := dependencies.State(right)
 				if !leftOK || !rightOK || len(leftState.Candidates()) == 0 || len(rightState.Candidates()) == 0 {
 					return nil, errors.New("value state unavailable")
 				}

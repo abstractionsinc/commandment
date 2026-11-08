@@ -66,7 +66,13 @@ func bindConfigurationStorage[C, T any](configuration *C, storage *T) (configura
 		*field = typed
 		return true
 	}
-	binding := acceptLocatedConfigurationBinding(read, accept, write, offset, valueSize)
+	binding := configurationBinding{
+		read:   read,
+		accept: accept,
+		write:  write,
+		offset: offset,
+		size:   valueSize,
+	}
 	return binding, true
 }
 
@@ -81,21 +87,6 @@ type configurationBinding struct {
 	write  func(any, any) bool
 	offset uintptr
 	size   uintptr
-}
-
-func acceptLocatedConfigurationBinding(read func(any) (any, bool), accept, write func(any, any) bool, offset, size uintptr) configurationBinding {
-	if read == nil || write == nil {
-		panic("semantic: invalid configuration binding")
-	}
-	result := configurationBinding{
-		read:   read,
-		accept: accept,
-		write:  write,
-		offset: offset,
-		size:   size,
-	}
-
-	return result
 }
 
 func (binding configurationBinding) Valid() bool { return binding.read != nil && binding.write != nil }

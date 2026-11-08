@@ -9,7 +9,7 @@ import (
 	"github.com/abstractionsinc/commandment/cli"
 )
 
-func renderHelp(_ context.Context, page cli.HelpPage) (string, error) {
+func renderHelp(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 	text := fmt.Sprintf("%s %s\n%s\n", strings.ToUpper(page.ApplicationName), page.Name, page.Description.Short)
 	return text, nil
 }

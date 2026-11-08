@@ -100,7 +100,7 @@ func analyzeDependenciesAt(ctx context.Context, operation *invocation, state *an
 			continue
 		}
 		if _, ok := selected[record.command]; !ok ||
-			!analysisGrammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
+			!grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
 			continue
 		}
 		needed[id] = struct{}{}
@@ -420,15 +420,11 @@ func grammarProfileApplies(selected map[CommandID]GrammarProfileID, command Comm
 	return selected[command] == profile
 }
 
-func analysisGrammarProfileApplies(selected map[CommandID]GrammarProfileID, command CommandID, profile GrammarProfileID) bool {
-	return grammarProfileApplies(selected, command, profile)
-}
-
 func activeInputProducerDestinations(state *analysisState, model grammarView, grammar grammarResult) map[ValueID]struct{} {
 	var active map[ValueID]struct{}
 	for _, command := range grammar.Selection.Path {
 		for _, environment := range state.effectiveModel.EnvironmentInputsForCommand(command) {
-			if !analysisGrammarProfileApplies(grammar.SelectedProfiles, environment.command, environment.meta.profile) {
+			if !grammarProfileApplies(grammar.SelectedProfiles, environment.command, environment.meta.profile) {
 				continue
 			}
 			if active == nil {
@@ -437,7 +433,7 @@ func activeInputProducerDestinations(state *analysisState, model grammarView, gr
 			active[environment.destination] = struct{}{}
 		}
 		for _, flag := range model.Flags(command) {
-			if !analysisGrammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.profile) {
+			if !grammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.profile) {
 				continue
 			}
 			if active == nil {
@@ -487,7 +483,7 @@ func (builder *valuePlanBuilder) appendValueSupplyPlans(ctx context.Context) {
 			continue
 		}
 		if _, ok := selected[record.command]; !ok ||
-			!analysisGrammarProfileApplies(profiles, record.command, record.meta.profile) {
+			!grammarProfileApplies(profiles, record.command, record.meta.profile) {
 			continue
 		}
 		if include != nil {
@@ -513,7 +509,9 @@ func (builder *valuePlanBuilder) appendValueSupplyPlans(ctx context.Context) {
 			order:         contribution.Order,
 			sensitive:     contribution.Sensitive,
 			producerIndex: -1,
-			whole:         func() (any, error) { return evaluate(ctx) },
+			contribution: wholeValueContribution{
+				evaluate: func() (any, error) { return evaluate(ctx) },
+			},
 		}
 		destination := record.meta.id
 		plans[destination] = append(plans[destination], plan)
@@ -585,9 +583,9 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 				continue
 			}
 			plan.sensitive = plan.sensitive || match.spelling.sensitive
-			plan.declaration = valueCandidateDeclaration{
-				Flag:         match.flag.id,
-				FlagSpelling: match.spelling.id,
+			plan.declaration = candidateFlagDeclaration{
+				flag:     match.flag.id,
+				spelling: match.spelling.id,
 			}
 			texts := value.Values()
 			plan.input, plan.hasInput = strings.Join(texts, "\x00"), true
@@ -603,7 +601,9 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 					continue
 				}
 				text := texts[0]
-				plan.whole = func() (any, error) { return language.Parse(text) }
+				plan.contribution = wholeValueContribution{
+					evaluate: func() (any, error) { return language.Parse(text) },
+				}
 			case destinationKindSequence:
 				language, ok := definition.Language()
 				if !ok {
@@ -611,7 +611,9 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 					continue
 				}
 				copied := append([]string(nil), texts...)
-				plan.sequence = func() ([]any, error) { return parseSequence(language, copied) }
+				plan.contribution = sequenceValueContribution{
+					evaluate: func() ([]any, error) { return parseSequence(language, copied) },
+				}
 			case destinationKindKeyed:
 				language, ok := definition.KeyedLanguage()
 				if !ok {
@@ -630,8 +632,9 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 					analysis.Unsupported = true
 					continue
 				}
-				plan.keyedBatch = true
-				plan.keyedEntries = entries
+				plan.contribution = keyedEntryContribution{
+					entries: entries,
+				}
 			default:
 				analysis.Unsupported = true
 				continue
@@ -646,7 +649,7 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 
 func shortcutDefaultDestinationSelected(record destinationRecord, profiles map[CommandID]GrammarProfileID, selected map[CommandID]struct{}, include map[ValueID]struct{}) bool {
 	if _, ok := selected[record.command]; !ok ||
-		!analysisGrammarProfileApplies(profiles, record.command, record.meta.profile) {
+		!grammarProfileApplies(profiles, record.command, record.meta.profile) {
 		return false
 	}
 	if include != nil {
@@ -748,7 +751,9 @@ type Dependencies struct {
 
 type dependencyValues struct {
 	scope         identityScope
-	byDestination map[ValueID]any
+	byDestination map[ValueID]any            // resolved values authorized for Get
+	states        map[ValueID]ValueState     // independently authorized finalized observations
+	aliases       map[destinationRef]ValueID // exact accepted bindings for staged identities
 }
 
 // Get returns a detached value only when destination belongs to this dependency view's identity
@@ -782,6 +787,62 @@ func (dependencies Dependencies) Get[C, T any](destination destinationLike[C, T]
 		panic("cli: accepted dependency value has wrong Go type")
 	}
 	return typed, true
+}
+
+// State observes finalized history without resolving a value or scheduling a producer.
+// Its authorization is independent of Get. A staged handle must be bound to a
+// callback-authorized accepted destination; a shared numeric ID is never enough.
+func (dependencies Dependencies) State[C, T any](destination destinationLike[C, T]) (ValueState, bool) {
+	if dependencies.values == nil || destination == nil {
+		return ValueState{}, false
+	}
+	handle := destination.destinationHandle()
+	if handle == nil || !dependencies.values.scope.valid() || dependencies.values.scope.operation == nil {
+		return ValueState{}, false
+	}
+	var id ValueID
+	switch identity := handle.currentIdentity().(type) {
+	case acceptedDestinationIdentity:
+		if !dependencies.values.scope.includes(identity.scope) || !identity.id.present() {
+			return ValueState{}, false
+		}
+		id = identity.id
+	case stagedDestinationIdentity:
+		if !identity.ref.valid() {
+			return ValueState{}, false
+		}
+		var ok bool
+		id, ok = dependencies.values.aliases[identity.ref]
+		if !ok || !id.present() {
+			return ValueState{}, false
+		}
+	default:
+		return ValueState{}, false
+	}
+	state, ok := dependencies.values.states[id]
+	return state, ok
+}
+
+// withStateAliases binds exact accepted staged references only inside an
+// already-authorized callback view. No alias creates State or Get membership.
+func (dependencies Dependencies) withStateAliases(aliases map[destinationRef]ValueID) Dependencies {
+	if dependencies.values == nil || len(aliases) == 0 {
+		return dependencies
+	}
+	values := *dependencies.values
+	values.aliases = make(map[destinationRef]ValueID)
+	for ref, id := range aliases {
+		if !ref.valid() || !id.present() {
+			continue
+		}
+		if _, authorized := values.states[id]; authorized {
+			values.aliases[ref] = id
+		}
+	}
+	bound := Dependencies{
+		values: &values,
+	}
+	return bound
 }
 
 func dependencyDescriptors(input []Dependency) ([]destinationDependency, bool) {
@@ -894,6 +955,39 @@ func dependencyOrdinal(index int) uint64 {
 	return uint64(index) + 1
 }
 
+// finalizedDependencyStates contains only complete, detached finalized history
+// for the caller's explicitly authorized set, regardless of Get readiness.
+func finalizedDependencyStates(model *effectiveModel, values valueAnalysis, authorized []ValueID) map[ValueID]ValueState {
+	states := make(map[ValueID]ValueState, len(authorized))
+	for _, id := range authorized {
+		if state, ok := prepareValueState(model, values, id); ok {
+			states[id] = state
+		}
+	}
+	return states
+}
+
+// stateOnlyDependencies builds a completion-phase view that deliberately has no
+// resolved-value Get authority, including for finalized From dependencies.
+func stateOnlyDependencies(scope identityScope, model *effectiveModel, requirements []dependencyRequirement, values valueAnalysis) Dependencies {
+	if !scope.valid() || scope.operation == nil || !model.Valid() {
+		panic("cli: invalid completion dependency scope")
+	}
+	ids := make([]ValueID, 0, len(requirements))
+	for _, requirement := range requirements {
+		ids = append(ids, requirement.Destination())
+	}
+	states := finalizedDependencyStates(model, values, ids)
+	snapshot := &dependencyValues{
+		scope:  scope,
+		states: states,
+	}
+	view := Dependencies{
+		values: snapshot,
+	}
+	return view
+}
+
 // dependenciesFromValueAnalysis constructs the exact immutable callback view for one declared
 // dependency set. Producer-predecessor values resolved only to establish the requested
 // destinations remain unavailable unless they were themselves explicitly declared.
@@ -902,9 +996,11 @@ func dependenciesFromValueAnalysis(scope identityScope, model *effectiveModel, r
 		panic("cli: invalid dependency view scope")
 	}
 	ready := !values.Unsupported
+	ids := make([]ValueID, 0, len(requirements))
 	byDestination := make(map[ValueID]any, len(requirements))
 	for _, requirement := range requirements {
 		id := requirement.Destination()
+		ids = append(ids, id)
 		resolution, ok := values.Destinations[id]
 		if !dependencyRequirementReady(requirement, resolution, ok) {
 			ready = false
@@ -929,6 +1025,7 @@ func dependenciesFromValueAnalysis(scope identityScope, model *effectiveModel, r
 		values: &dependencyValues{
 			scope:         scope,
 			byDestination: byDestination,
+			states:        finalizedDependencyStates(model, values, ids),
 		},
 	}
 	return view, ready
@@ -964,6 +1061,7 @@ func dependenciesFromAuthorizedValueAnalysis(scope identityScope, model *effecti
 	snapshot := &dependencyValues{
 		scope:         scope,
 		byDestination: byDestination,
+		states:        finalizedDependencyStates(model, values, authorized),
 	}
 	dependencies := Dependencies{
 		values: snapshot,

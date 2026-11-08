@@ -133,23 +133,15 @@ func appendUniqueDestination(values []ValueID, value ValueID) []ValueID {
 }
 
 func appendUniqueDependency(values []dependencyRequirement, value dependencyRequirement) []dependencyRequirement {
-	for _, existing := range values {
-		if existing.Destination() == value.Destination() {
-			if existing.Optional() == value.Optional() {
-				return values
-			}
-			// Same dependency cannot be simultaneously required and optional in one
-			// exact declaration; retain the stricter required edge.
-			if !value.Optional() {
-				for i := range values {
-					if values[i].Destination() == value.Destination() {
-						values[i] = value
-						return values
-					}
-				}
-			}
-			return values
+	for index, existing := range values {
+		if existing.Destination() != value.Destination() {
+			continue
 		}
+		// A required contribution replaces an optional edge at its original position.
+		if existing.Optional() && !value.Optional() {
+			values[index] = value
+		}
+		return values
 	}
 	return append(values, value)
 }
@@ -385,16 +377,10 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 			case ruleDirectiveSubject:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
 			case ruleDirectiveDependency:
-				ruleDependencies[ruleIndex] = appendUniqueDependency(
-					ruleDependencies[ruleIndex],
-					acceptDependencyRequirement(id, directive.optional),
-				)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, directive.optional))
 			case ruleDirectiveGroupDependency:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
-				ruleDependencies[ruleIndex] = appendUniqueDependency(
-					ruleDependencies[ruleIndex],
-					acceptDependencyRequirement(id, directive.optional),
-				)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, directive.optional))
 			default:
 				return errStaticDeclarationRejected
 			}
@@ -412,10 +398,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 			case advisoryDirectiveSubject:
 				advisorySubjects[advisoryIndex] = appendUniqueDestination(advisorySubjects[advisoryIndex], id)
 			case advisoryDirectiveDependency:
-				advisoryDependencies[advisoryIndex] = appendUniqueDependency(
-					advisoryDependencies[advisoryIndex],
-					acceptDependencyRequirement(id, directive.optional),
-				)
+				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], acceptDependencyRequirement(id, directive.optional))
 			default:
 				return errStaticDeclarationRejected
 			}
@@ -435,7 +418,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				panic("cli: accepted rule identity is unavailable")
 			}
 			ruleValue := source.rules.entries[record.familyIndex].value
-			if !validRuleDraft(ruleValue, record.commandIndex, record.profileIndex) {
+			if !validRuleDraft(ruleValue) {
 				return errStaticDeclarationRejected
 			}
 			subjects := append([]ValueID(nil), ruleSubjects[index]...)
@@ -455,21 +438,17 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				}
 				activation = &condition
 			}
-			callbackKind := ruleCallbackNone
 			var callback ruleCallback
 			if ruleValue.callback != nil {
 				switch ruleValue.callbackKind {
-				case authoringRuleCallbackCheck:
-					callbackKind = ruleCallbackCheck
-				case authoringRuleCallbackValidate:
-					callbackKind = ruleCallbackValidate
+				case ruleCallbackCheck, ruleCallbackValidate:
 				default:
 					panic("cli: validated custom rule has invalid callback kind")
 				}
 				erased := ruleValue.callback
 				frozen := freezeResolvedDestinationDependencies(ruleLookups[index])
 				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (ruleCallbackResult, error) {
-					ctx = contextWithValueStateKeyAliases(ctx, frozen.keys)
+					dependencies = dependencies.withStateAliases(frozen.keys)
 					return erased(ctx, configuration, dependencies)
 				}
 			}
@@ -489,30 +468,18 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 			var definition ruleDefinition
 			if ruleValue.kind == RuleCustom {
 				input := customRuleDefinitionInput{
-					Code:         string(ruleValue.code),
 					Subjects:     subjects,
 					Dependencies: dependencies,
 					Activation:   activation,
-					Callback:     callback,
+					Payload:      prepareCustomRulePayload(string(ruleValue.code), ruleValue.callbackKind, callback),
 				}
-				switch callbackKind {
-				case ruleCallbackCheck:
-					definition = acceptCustomRuleCheckDefinition(input)
-				case ruleCallbackValidate:
-					definition = acceptCustomRuleValidateDefinition(input)
-				default:
-					panic("semantic: invalid Rule definition")
-				}
+				definition = acceptCustomRuleDefinition(input)
 			} else {
 				input := builtinRuleDefinitionInput{
-					Kind:         ruleValue.kind,
 					Subjects:     subjects,
 					Dependencies: dependencies,
-					Operands:     ruleValue.operands,
 					Activation:   activation,
-					Count:        count,
-					Pattern:      ruleValue.pattern,
-					Predicate:    builtinPredicate,
+					Payload:      prepareBuiltinRulePayload(ruleValue.kind, ruleValue.operands, count, ruleValue.pattern, builtinPredicate),
 				}
 				definition = acceptBuiltinRuleDefinition(input)
 			}
@@ -523,7 +490,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				panic("cli: accepted advisory identity is unavailable")
 			}
 			advisoryValue := source.advisories.entries[record.familyIndex].value
-			if !validAdvisoryDraft(advisoryValue, record.commandIndex, record.profileIndex) {
+			if !validAdvisoryDraft(advisoryValue) {
 				return errStaticDeclarationRejected
 			}
 			dependencies := append([]dependencyRequirement(nil), advisoryDependencies[index]...)
@@ -543,7 +510,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				erased := advisoryValue.callback
 				frozen := freezeResolvedDestinationDependencies(advisoryLookups[index])
 				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (bool, error) {
-					ctx = contextWithValueStateKeyAliases(ctx, frozen.keys)
+					dependencies = dependencies.withStateAliases(frozen.keys)
 					return erased(ctx, configuration, dependencies)
 				}
 			}
@@ -574,9 +541,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				if activation != nil {
 					panic("semantic: invalid Advisory definition")
 				}
-				definition = acceptDetectorAdvisoryDefinition(
-					content, advisorySubjects[index], dependencies, callback,
-				)
+				definition = acceptDetectorAdvisoryDefinition(content, advisorySubjects[index], dependencies, callback)
 			default:
 				panic("semantic: invalid Advisory definition")
 			}
@@ -682,7 +647,7 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 			continue
 		}
 		definition := record.definition
-		if definition.Kind() == RuleCustom && !validRuleCode(definition.Code()) {
+		if definition.Kind() == RuleCustom && !validPolicyCode(definition.Code()) {
 			rejections = append(rejections, semanticRejection(record.meta.position))
 		}
 		for _, subject := range definition.Subjects() {
@@ -773,9 +738,8 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 	return rejections
 }
 
-// policyConditionKind extends the common structural Condition vocabulary with
-// Rule-specific validation predicates. It is immutable model data; callback
-// execution and evaluation state remain operation-local.
+// policyConditionKind extends structural Condition kinds with the policy-only
+// command-selection and contribution-provenance alternatives.
 type policyConditionKind uint8
 
 const (
@@ -1086,10 +1050,6 @@ type noticeMatchDeclaration struct {
 	AdvisoryCode  string
 }
 
-func validRuleCode(code string) bool { return validPolicyCode(code) }
-
-func validAdvisoryCode(code string) bool { return validPolicyCode(code) }
-
 func validPolicyCode(code string) bool {
 	if len(code) == 0 || len(code) > 64 {
 		return false
@@ -1113,7 +1073,7 @@ func validPolicyCode(code string) bool {
 }
 
 func validateAdvisoryDeclaration(advisory advisoryDeclaration) bool {
-	return validAdvisoryCode(advisory.Code) &&
+	return validPolicyCode(advisory.Code) &&
 		(advisory.Severity == NoticeSeverityInformation || advisory.Severity == NoticeSeverityWarning) &&
 		strings.TrimSpace(advisory.Message) != ""
 }
@@ -1130,7 +1090,7 @@ func validateNoticeMatch(match noticeMatchDeclaration) bool {
 		match.Severity != NoticeSeverityWarning {
 		return false
 	}
-	if match.AdvisoryCode != "" && !validAdvisoryCode(match.AdvisoryCode) {
+	if match.AdvisoryCode != "" && !validPolicyCode(match.AdvisoryCode) {
 		return false
 	}
 	return true

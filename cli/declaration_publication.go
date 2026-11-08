@@ -82,7 +82,7 @@ func cloneValueDomainRecords(records []valueDomainRecord) []valueDomainRecord {
 func cloneValueDomainRecord(record valueDomainRecord) valueDomainRecord {
 	if dynamic, ok := record.DynamicDefinition(); ok {
 		result := acceptDynamicValueDomainRecord(dynamic, record.Uses())
-		result.entries = record.Entries()
+		result = result.WithEntries(record.Entries())
 		return result
 	}
 	return acceptValueDomainRecord(record.Entries(), record.Uses())
@@ -496,7 +496,7 @@ func snapshotPublicationInput(input declarationRecordInput) declarationRecordInp
 	for index, record := range input.ValueDomains {
 		if dynamic, ok := record.DynamicDefinition(); ok {
 			copyRecord := acceptDynamicValueDomainRecord(dynamic, record.Uses())
-			copyRecord.entries = record.Entries()
+			copyRecord = copyRecord.WithEntries(record.Entries())
 			result.ValueDomains[index] = copyRecord
 		} else {
 			result.ValueDomains[index] = acceptValueDomainRecord(record.Entries(), record.Uses())
@@ -552,7 +552,7 @@ func publicationTail[T any](values []T, offset int) []T {
 	if offset < 0 || offset > len(values) {
 		panic("application: invalid publication boundary")
 	}
-	return append([]T(nil), values[offset:]...)
+	return values[offset:]
 }
 
 func (workspace *publicationDraft) declarationDelta() declarationDelta {

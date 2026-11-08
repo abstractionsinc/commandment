@@ -1,10 +1,5 @@
 package cli
 
-import (
-	"context"
-	"maps"
-)
-
 // ValueProducerKind classifies the semantic producer that created a value candidate. A
 // resolved aggregate may have several contributing producer kinds, so producer-kind truth remains on
 // producer/candidate history rather than one aggregate ValueState classifier.
@@ -146,9 +141,7 @@ type ValueProducer struct {
 // identity, relationships, and redaction without exposing mutable configuration. Values
 // referring to the same candidate in the same detached ValueState snapshot compare equal;
 // comparison does not define semantic equality across distinct snapshots.
-type ValueCandidate struct{ data valueCandidateData }
-
-type valueCandidateData struct {
+type ValueCandidate struct {
 	id       valueCandidateRef
 	snapshot *valueStateSnapshot
 }
@@ -158,113 +151,193 @@ type valueCandidateData struct {
 // and candidate/provenance history remain valid even after application code mutates
 // handed-off configuration.
 type ValueState struct {
-	_    [0]func()
-	data valueStateData
-}
-
-type valueStateData struct{ snapshot *valueStateSnapshot }
-
-// ValueStateFromContext returns finalized state for destination when the owning
-// analysis callback is authorized to observe it. The lookup is observational only: it
-// does not create a dependency, alter scheduling, or authorize undeclared access.
-func ValueStateFromContext[C, T any](ctx context.Context, destination destinationLike[C, T]) (ValueState, bool) {
-	return valueStateFromContext(ctx, destinationHandleOf(destination))
+	_        [0]func()
+	snapshot *valueStateSnapshot
 }
 
 // State returns the destination's finalized ResolutionState, or Unknown for a zero
 // or unavailable ValueState.
-func (state ValueState) State() ResolutionState { return state.data.state() }
+func (state ValueState) State() ResolutionState {
+	if state.snapshot == nil {
+		return ResolutionStateUnknown
+	}
+	return state.snapshot.value.State
+}
 
 // Candidates returns retained candidates in canonical candidate order.
-func (state ValueState) Candidates() []ValueCandidate { return state.data.candidates(false) }
+func (state ValueState) Candidates() []ValueCandidate {
+	if state.snapshot == nil {
+		return nil
+	}
+	return state.snapshot.candidatesFor(state.snapshot.candidateOrder)
+}
 
 // Contributors returns, in canonical order, the candidates that compose the resolved
 // result. Aggregate values may have more than one contributor.
-func (state ValueState) Contributors() []ValueCandidate { return state.data.candidates(true) }
+func (state ValueState) Contributors() []ValueCandidate {
+	if state.snapshot == nil {
+		return nil
+	}
+	return state.snapshot.candidatesFor(state.snapshot.contributors)
+}
 
 // Producers returns detached producer history in canonical producer order.
-func (state ValueState) Producers() []ValueProducer { return state.data.producers() }
+func (state ValueState) Producers() []ValueProducer {
+	if state.snapshot == nil {
+		return nil
+	}
+	result := make([]ValueProducer, len(state.snapshot.value.Producers))
+	for i, producer := range state.snapshot.value.Producers {
+		result[i] = ValueProducer{
+			Kind:      producer.Kind,
+			Tier:      producer.Tier,
+			Outcome:   producer.Outcome,
+			Sensitive: producer.Sensitive,
+			Origins:   append([]InputOriginID(nil), producer.Origins...),
+		}
+	}
+	return result
+}
 
 // Representation returns the destination's canonical detached value representation when
 // available. The representation is semantic text/tokens, never arbitrary application memory.
 func (state ValueState) Representation() (ValueRepresentation, bool) {
-	return state.data.representation()
+	if state.snapshot == nil || state.snapshot.value.Representation == nil {
+		return ValueRepresentation{}, false
+	}
+	representation := *state.snapshot.value.Representation
+	representation.Tokens = append([]string(nil), representation.Tokens...)
+	return representation, true
 }
 
 // Sensitive reports whether the effective destination value is protected by the
 // frontend redaction contract. It does not imply encryption or restrict application
 // access to its own configuration.
-func (state ValueState) Sensitive() bool { return state.data.sensitive() }
+func (state ValueState) Sensitive() bool {
+	return state.snapshot != nil && state.snapshot.value.Sensitive
+}
 
 // ProducerKind returns the candidate producer kind, or ValueProducerKindUnknown when the
 // candidate is unavailable.
 func (candidate ValueCandidate) ProducerKind() ValueProducerKind {
-	return candidate.data.producerKind()
+	value, ok := candidate.inspection()
+	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(candidate.snapshot.value.Producers) {
+		return ValueProducerKindUnknown
+	}
+	return candidate.snapshot.value.Producers[value.ProducerIndex].Kind
 }
 
 // Tier returns the candidate producer's ResolutionTier, or ResolutionTierUnknown when
 // the candidate is unavailable.
-func (candidate ValueCandidate) Tier() ResolutionTier { return candidate.data.tier() }
+func (candidate ValueCandidate) Tier() ResolutionTier {
+	value, ok := candidate.inspection()
+	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(candidate.snapshot.value.Producers) {
+		return ResolutionTierUnknown
+	}
+	return candidate.snapshot.value.Producers[value.ProducerIndex].Tier
+}
 
 // Disposition returns the candidate's terminal resolution disposition.
 func (candidate ValueCandidate) Disposition() ValueCandidateDisposition {
-	return candidate.data.disposition()
+	value, _ := candidate.inspection()
+	return value.Disposition
 }
 
 // Contribution returns the explicit contribution granularity represented by the
 // candidate; it is not inferred from the Go container shape.
 func (candidate ValueCandidate) Contribution() ValueCandidateContribution {
-	return candidate.data.contribution()
+	value, _ := candidate.inspection()
+	return value.Contribution
 }
 
 // Declaration returns the producer declaration identity when one exists. It is
 // distinct from domain-entry match identity and candidate-local identity.
 func (candidate ValueCandidate) Declaration() DeclarationIdentity {
-	return candidate.data.declaration()
+	value, _ := candidate.inspection()
+	return value.Declaration
 }
 
 // Sensitive reports whether this candidate is protected by the frontend redaction
 // contract.
-func (candidate ValueCandidate) Sensitive() bool { return candidate.data.sensitive() }
+func (candidate ValueCandidate) Sensitive() bool {
+	value, _ := candidate.inspection()
+	return value.Sensitive
+}
 
 // InputSource returns the artifact-local source that directly produced this candidate,
 // when the candidate has one.
 func (candidate ValueCandidate) InputSource() (InputSourceID, bool) {
-	return candidate.data.inputSource()
+	if candidate.snapshot == nil {
+		return InputSourceID{}, false
+	}
+	value, ok := candidate.snapshot.candidateSources[candidate.id]
+	return value, ok
 }
 
 // Origins returns the candidate's provenance origins in canonical order.
-func (candidate ValueCandidate) Origins() []InputOriginID { return candidate.data.origins() }
+func (candidate ValueCandidate) Origins() []InputOriginID {
+	value, _ := candidate.inspection()
+	return append([]InputOriginID(nil), value.Origins...)
+}
 
 // Input returns retained source text only when it is present and not redacted. A
 // protected or absent representation returns ok=false rather than a placeholder secret.
-func (candidate ValueCandidate) Input() (string, bool) { return candidate.data.input() }
+func (candidate ValueCandidate) Input() (string, bool) {
+	value, ok := candidate.inspection()
+	if !ok || value.Input == nil || value.Input.Redacted {
+		return "", false
+	}
+	return value.Input.Text, true
+}
 
 // InputRedacted reports that source text exists but was intentionally withheld by the
 // redaction contract.
-func (candidate ValueCandidate) InputRedacted() bool { return candidate.data.inputRedacted() }
+func (candidate ValueCandidate) InputRedacted() bool {
+	value, _ := candidate.inspection()
+	return value.Input != nil && value.Input.Redacted
+}
 
 // Representation returns the candidate's canonical detached value representation when
 // available. The representation is semantic text/tokens, not replay argv or arbitrary
 // application memory.
 func (candidate ValueCandidate) Representation() (ValueRepresentation, bool) {
-	return candidate.data.representation()
+	value, ok := candidate.inspection()
+	if !ok || value.Representation == nil {
+		return ValueRepresentation{}, false
+	}
+	representation := *value.Representation
+	representation.Tokens = append([]string(nil), representation.Tokens...)
+	return representation, true
 }
 
 // DomainEntry returns the finite-domain entry matched by this candidate, if any.
-func (candidate ValueCandidate) DomainEntry() ValueDomainEntryID { return candidate.data.domainEntry() }
+func (candidate ValueCandidate) DomainEntry() ValueDomainEntryID {
+	value, _ := candidate.inspection()
+	return value.DomainEntry
+}
 
 // Suppression returns structured information explaining why a suppressed candidate
 // did not become effective.
 func (candidate ValueCandidate) Suppression() ValueCandidateSuppression {
-	return candidate.data.suppression()
+	value, _ := candidate.inspection()
+	return value.Suppression
 }
 
 // SuppressedBy returns suppressing candidates in their recorded deterministic order.
-func (candidate ValueCandidate) SuppressedBy() []ValueCandidate { return candidate.data.related(false) }
+func (candidate ValueCandidate) SuppressedBy() []ValueCandidate {
+	if _, ok := candidate.inspection(); !ok {
+		return nil
+	}
+	return candidate.snapshot.candidatesFor(candidate.snapshot.suppressedBy[candidate.id])
+}
 
 // ConflictsWith returns conflicting candidates in their recorded deterministic order.
-func (candidate ValueCandidate) ConflictsWith() []ValueCandidate { return candidate.data.related(true) }
+func (candidate ValueCandidate) ConflictsWith() []ValueCandidate {
+	if _, ok := candidate.inspection(); !ok {
+		return nil
+	}
+	return candidate.snapshot.candidatesFor(candidate.snapshot.conflictsWith[candidate.id])
+}
 
 type valueStateSnapshot struct {
 	value            ValueInspection
@@ -276,87 +349,12 @@ type valueStateSnapshot struct {
 	conflictsWith    map[valueCandidateRef][]valueCandidateRef
 }
 
-type valueStateContextKey struct{}
-
-type valueStateContext struct {
-	states  map[uint32]ValueState
-	aliases map[destinationRef]uint32
-}
-
-func contextWithValueStates(ctx context.Context, states map[uint32]ValueState) context.Context {
-	if ctx == nil || len(states) == 0 {
-		return ctx
-	}
-	copyStates := make(map[uint32]ValueState, len(states))
-	maps.Copy(copyStates, states)
-	stateContext := valueStateContext{
-		states: copyStates,
-	}
-	return context.WithValue(ctx, valueStateContextKey{}, stateContext)
-}
-
-func contextWithValueStateKeyAliases(ctx context.Context, aliases map[destinationRef]ValueID) context.Context {
-	if ctx == nil || len(aliases) == 0 {
-		return ctx
-	}
-	values, _ := ctx.Value(valueStateContextKey{}).(valueStateContext)
-	copyAliases := make(map[destinationRef]uint32, len(values.aliases)+len(aliases))
-	maps.Copy(copyAliases, values.aliases)
-	for key, id := range aliases {
-		if key.valid() && id.present() {
-			copyAliases[key] = id.uint32()
-		}
-	}
-	values.aliases = copyAliases
-	return context.WithValue(ctx, valueStateContextKey{}, values)
-}
-
-func valueStateFromContext(ctx context.Context, destination *destinationHandle) (ValueState, bool) {
-	if ctx == nil || destination == nil {
-		return ValueState{}, false
-	}
-	values, ok := ctx.Value(valueStateContextKey{}).(valueStateContext)
-	if !ok {
-		return ValueState{}, false
-	}
-	id := uint32(0)
-	if values.aliases != nil {
-		if identity, ok := destination.currentIdentity().(stagedDestinationIdentity); ok {
-			id = values.aliases[identity.ref]
-		}
-	}
-	if id == 0 {
-		if identity, ok := acceptedDestinationHandleIdentity(destination); ok {
-			id = identity.id.uint32()
-		}
-	}
-	if id == 0 {
-		return ValueState{}, false
-	}
-	state, ok := values.states[id]
-	return state, ok
-}
-
-func policyContextProjector(model *effectiveModel, analysis valueAnalysis) analysisPolicyContextProjector {
-	return func(ctx context.Context, destinations []ValueID) context.Context {
-		states := make(map[uint32]ValueState, len(destinations))
-		for _, destination := range destinations {
-			state, ok := prepareValueState(model, analysis, destination)
-			if !ok {
-				continue
-			}
-			states[destination.uint32()] = state
-		}
-		return contextWithValueStates(ctx, states)
-	}
-}
-
 func prepareValueState(model *effectiveModel, analysis valueAnalysis, destination ValueID) (ValueState, bool) {
 	resolved, ok := analysis.Destinations[destination]
 	if !ok {
 		return ValueState{}, false
 	}
-	value, present, complete := projectDestinationValue(model, destination, resolved, nil)
+	value, present, complete := projectDestinationValue(model, destination, resolved)
 	if !present || !complete {
 		return ValueState{}, false
 	}
@@ -390,182 +388,29 @@ func prepareValueState(model *effectiveModel, analysis valueAnalysis, destinatio
 		suppressedBy:     suppressedBy,
 		conflictsWith:    conflictsWith,
 	}
-	data := valueStateData{
-		snapshot: snapshot,
-	}
 	state := ValueState{
-		data: data,
+		snapshot: snapshot,
 	}
 	return state, true
 }
 
-func (data valueStateData) state() ResolutionState {
-	if data.snapshot == nil {
-		return ResolutionStateUnknown
-	}
-	return data.snapshot.value.State
-}
-
-func (data valueStateData) candidates(contributors bool) []ValueCandidate {
-	if data.snapshot == nil {
-		return nil
-	}
-	refs := data.snapshot.candidateOrder
-	if contributors {
-		refs = data.snapshot.contributors
-	}
+func (snapshot *valueStateSnapshot) candidatesFor(refs []valueCandidateRef) []ValueCandidate {
 	result := make([]ValueCandidate, 0, len(refs))
 	for _, ref := range refs {
-		if _, ok := data.snapshot.candidates[ref]; ok {
+		if _, ok := snapshot.candidates[ref]; ok {
 			result = append(result, ValueCandidate{
-				data: valueCandidateData{
-					id:       ref,
-					snapshot: data.snapshot,
-				},
+				id:       ref,
+				snapshot: snapshot,
 			})
 		}
 	}
 	return result
 }
 
-func (data valueStateData) producers() []ValueProducer {
-	if data.snapshot == nil {
-		return nil
-	}
-	result := make([]ValueProducer, len(data.snapshot.value.Producers))
-	for i, producer := range data.snapshot.value.Producers {
-		result[i] = ValueProducer{
-			Kind:      producer.Kind,
-			Tier:      producer.Tier,
-			Outcome:   producer.Outcome,
-			Sensitive: producer.Sensitive,
-			Origins:   append([]InputOriginID(nil), producer.Origins...),
-		}
-	}
-	return result
-}
-
-func (data valueStateData) representation() (ValueRepresentation, bool) {
-	if data.snapshot == nil || data.snapshot.value.Representation == nil {
-		return ValueRepresentation{}, false
-	}
-	representation := *data.snapshot.value.Representation
-	representation.Tokens = append([]string(nil), representation.Tokens...)
-	return representation, true
-}
-
-func (data valueStateData) sensitive() bool {
-	return data.snapshot != nil && data.snapshot.value.Sensitive
-}
-
-func (data valueCandidateData) inspection() (ValueCandidateInspection, bool) {
-	if data.snapshot == nil {
+func (candidate ValueCandidate) inspection() (ValueCandidateInspection, bool) {
+	if candidate.snapshot == nil {
 		return ValueCandidateInspection{}, false
 	}
-	value, ok := data.snapshot.candidates[data.id]
+	value, ok := candidate.snapshot.candidates[candidate.id]
 	return value, ok
-}
-
-func (data valueCandidateData) producerKind() ValueProducerKind {
-	value, ok := data.inspection()
-	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(data.snapshot.value.Producers) {
-		return ValueProducerKindUnknown
-	}
-	return data.snapshot.value.Producers[value.ProducerIndex].Kind
-}
-
-func (data valueCandidateData) tier() ResolutionTier {
-	value, ok := data.inspection()
-	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(data.snapshot.value.Producers) {
-		return ResolutionTierUnknown
-	}
-	return data.snapshot.value.Producers[value.ProducerIndex].Tier
-}
-
-func (data valueCandidateData) disposition() ValueCandidateDisposition {
-	value, _ := data.inspection()
-	return value.Disposition
-}
-
-func (data valueCandidateData) contribution() ValueCandidateContribution {
-	value, _ := data.inspection()
-	return value.Contribution
-}
-
-func (data valueCandidateData) declaration() DeclarationIdentity {
-	value, _ := data.inspection()
-	return value.Declaration
-}
-
-func (data valueCandidateData) sensitive() bool {
-	value, _ := data.inspection()
-	return value.Sensitive
-}
-
-func (data valueCandidateData) inputSource() (InputSourceID, bool) {
-	if data.snapshot == nil {
-		return InputSourceID{}, false
-	}
-	value, ok := data.snapshot.candidateSources[data.id]
-	return value, ok
-}
-
-func (data valueCandidateData) origins() []InputOriginID {
-	value, _ := data.inspection()
-	return append([]InputOriginID(nil), value.Origins...)
-}
-
-func (data valueCandidateData) input() (string, bool) {
-	value, ok := data.inspection()
-	if !ok || value.Input == nil || value.Input.Redacted {
-		return "", false
-	}
-	return value.Input.Text, true
-}
-
-func (data valueCandidateData) inputRedacted() bool {
-	value, _ := data.inspection()
-	return value.Input != nil && value.Input.Redacted
-}
-
-func (data valueCandidateData) representation() (ValueRepresentation, bool) {
-	value, ok := data.inspection()
-	if !ok || value.Representation == nil {
-		return ValueRepresentation{}, false
-	}
-	representation := *value.Representation
-	representation.Tokens = append([]string(nil), representation.Tokens...)
-	return representation, true
-}
-
-func (data valueCandidateData) domainEntry() ValueDomainEntryID {
-	value, _ := data.inspection()
-	return value.DomainEntry
-}
-
-func (data valueCandidateData) suppression() ValueCandidateSuppression {
-	value, _ := data.inspection()
-	return value.Suppression
-}
-
-func (data valueCandidateData) related(conflicts bool) []ValueCandidate {
-	if _, ok := data.inspection(); !ok {
-		return nil
-	}
-	refs := data.snapshot.suppressedBy[data.id]
-	if conflicts {
-		refs = data.snapshot.conflictsWith[data.id]
-	}
-	result := make([]ValueCandidate, 0, len(refs))
-	for _, ref := range refs {
-		if _, ok := data.snapshot.candidates[ref]; ok {
-			result = append(result, ValueCandidate{
-				data: valueCandidateData{
-					id:       ref,
-					snapshot: data.snapshot,
-				},
-			})
-		}
-	}
-	return result
 }

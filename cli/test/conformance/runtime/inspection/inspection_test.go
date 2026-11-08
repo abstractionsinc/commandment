@@ -838,10 +838,10 @@ func TestContextualValueStateAuthorizationDoesNotCreateDependency(t *testing.T) 
 				if got, ok := dependencies.Get(declared); !ok || got != "declared" {
 					t.Fatalf("declared Rule dependency = %q, %v", got, ok)
 				}
-				if _, ok := cli.ValueStateFromContext(ctx, declared); !ok {
+				if _, ok := dependencies.State(declared); !ok {
 					t.Fatal("declared Rule contextual value state unavailable")
 				}
-				if _, ok := cli.ValueStateFromContext(ctx, undeclared); ok {
+				if _, ok := dependencies.State(undeclared); ok {
 					t.Fatal("undeclared Rule contextual value state became available")
 				}
 				return true, nil
@@ -854,10 +854,10 @@ func TestContextualValueStateAuthorizationDoesNotCreateDependency(t *testing.T) 
 				if got, ok := dependencies.Get(declared); !ok || got != "declared" {
 					t.Fatalf("declared Advisory dependency = %q, %v", got, ok)
 				}
-				if _, ok := cli.ValueStateFromContext(ctx, declared); !ok {
+				if _, ok := dependencies.State(declared); !ok {
 					t.Fatal("declared Advisory contextual value state unavailable")
 				}
-				if _, ok := cli.ValueStateFromContext(ctx, undeclared); ok {
+				if _, ok := dependencies.State(undeclared); ok {
 					t.Fatal("undeclared Advisory contextual value state became available")
 				}
 				return true, nil
@@ -1247,12 +1247,22 @@ func TestInspectionRedactsSensitiveValueAndCandidateInput(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	value := clitest.RootCommand().Flag("--secret").Value()
 	candidate := value.CandidateAt(0)
-	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"--secret", "classified"},
-	}).Require(t,
+	})
+	proof.Require(t,
 		clitest.InspectionReady(), value.Sensitive(), value.Redacted(), value.CandidatesExactly(candidate),
-		candidate.Sensitive(), candidate.InputRedacted(), candidate.InputText(""), candidate.Redacted(),
+		candidate.Sensitive(), candidate.InputRedacted(), candidate.Redacted(),
 	)
+	inspection, err := proof.Inspection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, observed := range inspection.ValueCandidates {
+		if observed.Sensitive && observed.Input != nil && observed.Input.Redacted && observed.Input.Text != "" {
+			t.Fatal("sensitive candidate input was published")
+		}
+	}
 }
 
 func TestInspectionReturnsPartialValueGraphWithInvalidInputDiagnostic(t *testing.T) {
@@ -1960,10 +1970,14 @@ func TestInspectionSignalPolicyFollowsCanonicalCommandThroughAliasAndDefault(t *
 			t,
 			clitest.InspectionRejected(),
 			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present()),
-			clitest.ExecutionAdmission().SignalPoliciesExactly(),
 			root.Command("rejected").ObservedDoesNotExist(),
 		)
-		_, err := proof.Inspection()
+		inspection, err := proof.Inspection()
+		// Provider failure aborts signal planning. The observed output must
+		// remain inert, but its empty plan cannot prove semantic absence.
+		if len(inspection.ExecutionAdmission.SignalPolicies) != 0 || len(inspection.SignalPolicies) != 0 {
+			t.Fatal("rejected provider published signal policies")
+		}
 		if err == nil || !errors.Is(err, wantErr) {
 			t.Fatalf("rejected provider error = %v", err)
 		}

@@ -349,7 +349,7 @@ func TestHelpHonorsApplicationLocaleSelectorPrecedence(t *testing.T) {
 			Short: "short",
 		},
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help\n", nil
 			},

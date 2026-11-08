@@ -64,7 +64,7 @@ func processSignalSubscribe(ctx context.Context, revision SignalWatchRevision, w
 	if err := ctx.Err(); err != nil {
 		failure := &processSignalError{
 			operation: "process signal subscription context",
-			cause:     err,
+			cause:     context.Cause(ctx),
 		}
 		return SignalSubscription[os.Signal]{}, failure
 	}
@@ -113,7 +113,7 @@ func (subscription *processSignalSubscription) SetWatch(ctx context.Context, rev
 	if err := ctx.Err(); err != nil {
 		failure := &processSignalError{
 			operation: "set process signal watch context",
-			cause:     err,
+			cause:     context.Cause(ctx),
 		}
 		return failure
 	}
@@ -146,7 +146,7 @@ func (subscription *processSignalSubscription) run() {
 				return
 			}
 			revision := subscription.revision
-			watched := processSignalIsWatched(subscription.watched, signal)
+			watched := slices.Contains(subscription.watched, signal)
 			subscription.mu.Unlock()
 			if !watched {
 				continue
@@ -167,10 +167,6 @@ func (subscription *processSignalSubscription) run() {
 			}
 		}
 	}
-}
-
-func processSignalIsWatched(watched []os.Signal, signal os.Signal) bool {
-	return slices.Contains(watched, signal)
 }
 
 // Close ends the process adapter subscription according to SignalSubscription.Close.

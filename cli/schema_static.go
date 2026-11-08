@@ -74,10 +74,6 @@ type staticArtifactSource struct {
 	analysis    staticAnalysis
 }
 
-type schemaProjector struct {
-	*staticArtifactSource
-}
-
 func (p *staticArtifactSource) declarationOrigin(command CommandID) DeclarationOrigin {
 	record, ok := p.command(command)
 	if !ok {
@@ -166,17 +162,6 @@ func prepareStaticArtifactSource(valid bool, application applicationMetadata, re
 		analysis:       analysis,
 	}
 	return source, nil
-}
-
-func prepareSchemaProjector(valid bool, application applicationMetadata, records staticRecords, grammar grammarView, analysis staticAnalysis) (*schemaProjector, error) {
-	source, err := prepareStaticArtifactSource(valid, application, records, grammar, analysis)
-	if err != nil {
-		return nil, err
-	}
-	projector := &schemaProjector{
-		staticArtifactSource: source,
-	}
-	return projector, nil
 }
 
 func putRecordIndex[I comparable](index map[I]int, id I, position int) bool {
@@ -517,7 +502,7 @@ func (p *staticTopology) indexAndValidate() error {
 				return errInvalidModelTopology
 			}
 		}
-		switch group.family {
+		switch group.Family() {
 		case helpGroupFamilyUnknown:
 			return errInvalidModelTopology
 		case helpGroupFamilyCommand:
@@ -755,6 +740,21 @@ func (p *staticTopology) environmentInput(id EnvironmentInputID) (environmentInp
 	return p.records.environmentInputs[index], true
 }
 
+type schemaProjector struct {
+	*staticArtifactSource
+}
+
+func prepareSchemaProjector(valid bool, application applicationMetadata, records staticRecords, grammar grammarView, analysis staticAnalysis) (*schemaProjector, error) {
+	source, err := prepareStaticArtifactSource(valid, application, records, grammar, analysis)
+	if err != nil {
+		return nil, err
+	}
+	projector := &schemaProjector{
+		staticArtifactSource: source,
+	}
+	return projector, nil
+}
+
 func (p *schemaProjector) newSchema() *Schema {
 	result := &Schema{
 		Localization:       publicLocalization(p.application.localization),
@@ -856,12 +856,7 @@ func projectPublicDialectRecord(value dialect) (CommandDialect, error) {
 
 func (p *schemaProjector) projectCommands(result *Schema) error {
 	for _, id := range p.commandOrder {
-		if err := p.projectCommand(
-			result,
-			id,
-			slices.Clone(p.flagsByCommand[id]),
-			slices.Clone(p.entriesByParent[id]),
-		); err != nil {
+		if err := p.projectCommand(result, id, slices.Clone(p.flagsByCommand[id]), slices.Clone(p.entriesByParent[id])); err != nil {
 			return err
 		}
 	}
@@ -952,7 +947,7 @@ func (p *schemaProjector) projectCommandEntries(result *Schema) error {
 			Description:      record.presentation.description,
 			Examples:         record.presentation.Examples(),
 			Hidden:           record.presentation.hidden,
-			Release:          releaseLifecycle(record.lifecycle),
+			Release:          record.lifecycle,
 			LifecycleState:   state,
 		}
 		if shortcut, ok := record.Shortcut(); ok {
@@ -1006,11 +1001,7 @@ func projectShortcutDefaults(shortcut shortcutDefinition, destination func(Value
 			if !ok {
 				return nil, errInvalidModelTopology
 			}
-			projectedValue, err := projectValueDefaultRecord(
-				record,
-				value.Value(),
-				record.sensitive || value.Source().Sensitive(),
-			)
+			projectedValue, err := projectValueDefaultRecord(record, value.Value(), record.sensitive || value.Source().Sensitive())
 			if err != nil {
 				return nil, err
 			}
@@ -1140,7 +1131,7 @@ func (p *staticArtifactSource) projectHelp(command CommandID) HelpSchema {
 	var result HelpSchema
 	for _, position := range p.helpGroupsByCommand[command] {
 		group := p.records.helpGroups[position]
-		switch group.family {
+		switch group.Family() {
 		case helpGroupFamilyUnknown:
 			panic("cli: accepted help group has unknown family")
 		case helpGroupFamilyCommand:
@@ -1194,7 +1185,7 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			DeclarationIndex: int(record.meta.position),
 			Description:      record.presentation.description,
 			Hidden:           record.presentation.hidden,
-			Release:          releaseLifecycle(record.lifecycle),
+			Release:          record.lifecycle,
 			LifecycleState:   state,
 		}
 		if grammar, ok := p.actionCommandGrammar[record.meta.id]; ok {
@@ -1261,7 +1252,7 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			Sensitive:           destination.sensitive,
 			LocaleSelector:      record.localeSelector,
 			Completion:          publicCompletion,
-			Release:             releaseLifecycle(record.lifecycle),
+			Release:             record.lifecycle,
 			LifecycleState:      state,
 		}
 	}
@@ -1305,7 +1296,7 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			Origin:         p.declarationOrigin(flag.command),
 			Spelling:       publicSpelling,
 			Hidden:         record.hidden,
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 		}
 	}
@@ -1321,7 +1312,7 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			Origin:         p.declarationOrigin(record.command),
 			Profile:        record.meta.profile,
 			Terms:          slices.Clone(p.termsByForm[record.meta.id]),
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 			Reachability:   p.analysis.ArgumentForm(record.meta.id),
 		}
@@ -1340,16 +1331,16 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			ID:              record.meta.id,
 			Form:            record.form,
 			Origin:          p.declarationOrigin(form.command),
-			Kind:            grammar.kind,
+			Kind:            grammar.Kind(),
 			Name:            record.name,
-			Literal:         grammar.literal,
+			Literal:         grammar.Literal(),
 			Description:     record.presentation.description.Short,
 			Count:           countRange(grammar.count),
-			EndOfOptions:    grammar.endOfOptions,
+			EndOfOptions:    grammar.EndOfOptions(),
 			Hidden:          record.presentation.hidden,
 			SourceSensitive: record.sourceSensitive,
-			HyphenValues:    grammar.hyphenValues,
-			Release:         releaseLifecycle(record.lifecycle),
+			HyphenValues:    grammar.HyphenValues(),
+			Release:         record.lifecycle,
 			LifecycleState:  state,
 		}
 		public.Optional = grammar.count.Minimum() == 0
@@ -1369,7 +1360,7 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 				public.Kind = ArgumentTermSequence
 			}
 		}
-		if grammar.tokenName != "" {
+		if grammar.TokenName() != "" {
 			public.TokenLanguage = &TokenLanguageSyntax{
 				Fragments: grammar.TokenSyntax(),
 			}
@@ -1497,7 +1488,7 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 			Contribution:   contribution,
 			Delimiter:      record.delimiter,
 			Sensitive:      record.sensitive,
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 		}
 	}
@@ -1544,15 +1535,15 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 		}
 		result.ValueDomainEntries[record.meta.id] = ValueDomainEntrySchema{
 			ID:        record.meta.id,
-			Kind:      valueDomainEntryKind(record.kind),
+			Kind:      valueDomainEntryKind(record.Kind()),
 			Origin:    origin,
 			Name:      record.name,
-			Canonical: record.canonical,
+			Canonical: record.Canonical(),
 			Description: Description{
-				Short: record.description,
+				Short: record.Description(),
 			},
 			Hidden:         record.hidden,
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 		}
 	}
@@ -1605,24 +1596,21 @@ func (p *staticArtifactSource) destinationSensitive(id ValueID) (bool, error) {
 	return record.sensitive, nil
 }
 
+// projectConditionOperand resolves a static destination before projecting its typed operand.
+func (p *staticArtifactSource) projectConditionOperand(destination ValueID, operand any) (ValueOperand, error) {
+	record, ok := p.destination(destination)
+	if !ok {
+		return ValueOperand{}, errInvalidModelTopology
+	}
+	return projectValueOperandRecord(record, operand)
+}
+
 func (p *staticArtifactSource) projectConditionExpression(value condition) (ConditionExpression, error) {
-	return projectConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any) (ValueOperand, error) {
-		record, ok := p.destination(destination)
-		if !ok {
-			return ValueOperand{}, errInvalidModelTopology
-		}
-		return projectValueOperandRecord(record, operand)
-	}, p.projectConditionExpression)
+	return projectConditionExpressionWith(value, p.destinationSensitive, p.projectConditionOperand, p.projectConditionExpression)
 }
 
 func (p *staticArtifactSource) projectPolicyConditionExpression(value policyCondition) (ConditionExpression, error) {
-	return projectPolicyConditionExpressionWith(value, p.destinationSensitive, func(destination ValueID, operand any) (ValueOperand, error) {
-		record, ok := p.destination(destination)
-		if !ok {
-			return ValueOperand{}, errInvalidModelTopology
-		}
-		return projectValueOperandRecord(record, operand)
-	}, p.projectPolicyConditionExpression)
+	return projectPolicyConditionExpressionWith(value, p.destinationSensitive, p.projectConditionOperand, p.projectPolicyConditionExpression)
 }
 
 func (p *staticArtifactSource) projectConditionTarget(target conditionTarget) (DeclarationIdentity, CommandID, error) {
@@ -1963,13 +1951,9 @@ func (p *schemaProjector) projectReplacements(result *Schema) error {
 			return err
 		}
 		replacement := &DeclarationReplacement{
-			Target:       target,
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				sourceLifecycle,
-				targetLifecycle,
-			),
+			Target:                          target,
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, sourceLifecycle, targetLifecycle),
 		}
 		if err := setGenericReplacement(result, relation.source, replacement); err != nil {
 			return err
@@ -1995,12 +1979,8 @@ func (p *schemaProjector) projectReplacements(result *Schema) error {
 				Kind:         DeclarationKindCommandEntry,
 				CommandEntry: targetID,
 			},
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				record.lifecycle,
-				target.lifecycle,
-			),
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 		}
 		result.CommandEntries[record.meta.id] = value
 	}
@@ -2023,12 +2003,8 @@ func (p *schemaProjector) projectReplacements(result *Schema) error {
 				Kind:        DeclarationKindActionEntry,
 				ActionEntry: targetID,
 			},
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				record.lifecycle,
-				target.lifecycle,
-			),
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 		}
 		result.ActionEntries[record.meta.id] = value
 	}
@@ -2051,12 +2027,8 @@ func (p *schemaProjector) projectReplacements(result *Schema) error {
 				Kind:             DeclarationKindValueDomainEntry,
 				ValueDomainEntry: targetID,
 			},
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				record.lifecycle,
-				target.lifecycle,
-			),
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 		}
 		result.ValueDomainEntries[record.meta.id] = value
 	}
@@ -2175,8 +2147,8 @@ func (p *staticArtifactSource) replacementPresentation(identity declarationRepla
 		for _, termID := range terms {
 			record, _ := p.argumentTerm(termID)
 			grammar := p.termGrammar[termID]
-			if grammar.kind == ArgumentTermLiteral {
-				parts = append(parts, grammar.literal)
+			if grammar.Kind() == ArgumentTermLiteral {
+				parts = append(parts, grammar.Literal())
 			} else {
 				parts = append(parts, record.name)
 			}
@@ -2188,8 +2160,8 @@ func (p *staticArtifactSource) replacementPresentation(identity declarationRepla
 			return "", errInvalidModelTopology
 		}
 		grammar := p.termGrammar[record.meta.id]
-		if grammar.kind == ArgumentTermLiteral {
-			return grammar.literal, nil
+		if grammar.Kind() == ArgumentTermLiteral {
+			return grammar.Literal(), nil
 		}
 		return record.name, nil
 	case declarationReplacementKindEnvironmentInput:
@@ -2217,11 +2189,11 @@ func (p *staticArtifactSource) actionEntryReplacementPresentation(record actionE
 }
 
 func (p *staticArtifactSource) domainReplacementPresentation(record domainEntryRecord) (string, error) {
-	if record.kind == domainEntryKindCanonical {
+	if record.Kind() == domainEntryKindCanonical {
 		return record.name, nil
 	}
-	canonical, ok := p.domainEntry(record.canonical)
-	if !ok || canonical.kind != domainEntryKindCanonical {
+	canonical, ok := p.domainEntry(record.Canonical())
+	if !ok || canonical.Kind() != domainEntryKindCanonical {
 		return "", errInvalidModelTopology
 	}
 	return canonical.name, nil

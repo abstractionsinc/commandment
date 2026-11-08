@@ -60,15 +60,15 @@ func operationDiagnosticPayload(operation *invocation, truncated bool) payload {
 		id := sourceID(inputSource.id.uint32())
 		projected := source{
 			ID:              id,
-			Kind:            inputSource.kind,
-			Revision:        inputSource.revision,
-			Key:             inputSource.key,
-			Location:        inputSource.location,
+			Kind:            inputSource.Kind(),
+			Revision:        inputSource.Revision(),
+			Key:             inputSource.Key(),
+			Location:        inputSource.Location(),
 			Sensitive:       inputSource.sensitive,
-			CommandShortcut: inputSource.commandShortcut,
+			CommandShortcut: inputSource.CommandShortcut(),
 		}
-		if inputSource.flatText != nil {
-			projected.FlatText = new(*inputSource.flatText)
+		if text, ok := inputSource.FlatText(); ok {
+			projected.FlatText = new(text)
 		}
 		switch inputSource.id {
 		case operation.ArgumentSource().ID():
@@ -79,7 +79,7 @@ func operationDiagnosticPayload(operation *invocation, truncated bool) payload {
 				projected.Entries[i] = entry.Name + "=" + entry.Value
 			}
 		default:
-			if inputSource.kind == InputKindShortcut {
+			if inputSource.Kind() == InputKindShortcut {
 				projected.Entries = operation.ShortcutInputEntries(inputSource.id)
 			}
 		}
@@ -711,11 +711,7 @@ func finalizeOperationFrameworkPresentation(operation *invocation) {
 	if _, finalized := operation.FrameworkPresentation().Locale(); finalized {
 		return
 	}
-	locale, err := selectEffectiveLocale(
-		string(requested),
-		"",
-		model.Application().localization.SourceLocale(),
-	)
+	locale, err := selectEffectiveLocale(string(requested), "", model.Application().localization.SourceLocale())
 	if err != nil {
 		return
 	}
@@ -931,42 +927,7 @@ func grammarIssueSubject(model *effectiveModel, issue grammarIssue) string {
 }
 
 func grammarIssueDeclaration(issue grammarIssue) DeclarationIdentity {
-	switch issue.Kind {
-	case grammarIssueActionConflict:
-		if len(issue.Actions) == 1 {
-			identity := DeclarationIdentity{
-				Kind:        DeclarationKindActionEntry,
-				ActionEntry: issue.Actions[0],
-			}
-			return identity
-		}
-	case grammarIssueNotIntroducedFlag, grammarIssueRemovedFlag, grammarIssueMissingFlagValue:
-		if len(issue.Flags) == 1 && len(issue.Actions) == 0 {
-			identity := DeclarationIdentity{
-				Kind:         DeclarationKindFlagSpelling,
-				FlagSpelling: issue.Flags[0],
-			}
-			return identity
-		}
-		if len(issue.Actions) == 1 && len(issue.Flags) == 0 {
-			identity := DeclarationIdentity{
-				Kind:        DeclarationKindActionEntry,
-				ActionEntry: issue.Actions[0],
-			}
-			return identity
-		}
-	case grammarIssueNoArgumentForm, grammarIssueRejectedArgumentForm:
-		if issue.ArgumentTerm.present() {
-			identity := DeclarationIdentity{
-				Kind:         DeclarationKindArgumentTerm,
-				ArgumentTerm: issue.ArgumentTerm,
-			}
-			return identity
-		}
-	default:
-		return DeclarationIdentity{}
-	}
-	return DeclarationIdentity{}
+	return diagnosticDeclarationIdentity(privateGrammarIssueDeclaration(issue))
 }
 
 func privateGrammarIssueDeclaration(issue grammarIssue) analysisDiagnosticDeclarationIdentity {
@@ -1178,17 +1139,6 @@ func destinationDiagnosticSubject(model *effectiveModel, destination ValueID) st
 	return ""
 }
 
-const (
-	policyValueKindTokenBool     = "bool"
-	policyValueKindTokenCount    = "count"
-	policyValueKindTokenInt      = "int"
-	policyValueKindTokenUint     = "uint"
-	policyValueKindTokenString   = "string"
-	policyValueKindTokenSequence = "sequence"
-	policyValueKindTokenKeyed    = "keyed"
-	policyValueKindTokenCustom   = "custom"
-)
-
 func policyRuleDiagnostic(model *effectiveModel, id RuleID, definition ruleDefinition, violation violation) (Diagnostic, error) {
 	diagnostic, err := policyRuleFailureDiagnostic(model, id, DiagnosticRuleViolation, definition)
 	if err != nil {
@@ -1288,21 +1238,21 @@ func diagnosticProjectValueType(value ValueType) analysisDiagnosticValueType {
 	var kind string
 	switch value.Kind {
 	case ValueKindBool:
-		kind = policyValueKindTokenBool
+		kind = diagnosticValueKindTokenBool
 	case ValueKindCount:
-		kind = policyValueKindTokenCount
+		kind = diagnosticValueKindTokenCount
 	case ValueKindInt:
-		kind = policyValueKindTokenInt
+		kind = diagnosticValueKindTokenInt
 	case ValueKindUint:
-		kind = policyValueKindTokenUint
+		kind = diagnosticValueKindTokenUint
 	case ValueKindString:
-		kind = policyValueKindTokenString
+		kind = diagnosticValueKindTokenString
 	case ValueKindSequence:
-		kind = policyValueKindTokenSequence
+		kind = diagnosticValueKindTokenSequence
 	case ValueKindKeyed:
-		kind = policyValueKindTokenKeyed
+		kind = diagnosticValueKindTokenKeyed
 	case ValueKindCustom:
-		kind = policyValueKindTokenCustom
+		kind = diagnosticValueKindTokenCustom
 	case ValueKindUnknown:
 	}
 	valueType := analysisDiagnosticValueType{

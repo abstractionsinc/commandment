@@ -19,7 +19,7 @@ func BenchmarkHelp(b *testing.B) {
 			definition := cli.Definition[helpConfig]{
 				Name: "tool",
 				Help: cli.HelpConfig{
-					Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+					Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 						page = got
 						return "help", nil
 					},
@@ -168,7 +168,7 @@ func BenchmarkHelpDependencyClosure(b *testing.B) {
 
 func helpAction() cli.HelpConfig {
 	config := cli.HelpConfig{
-		Renderer: func(context.Context, cli.HelpPage) (string, error) {
+		Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
 			return "help", nil
 		},
 	}
@@ -177,7 +177,7 @@ func helpAction() cli.HelpConfig {
 
 func capturingHelpAction(page *cli.HelpPage) cli.HelpConfig {
 	config := cli.HelpConfig{
-		Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+		Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 			*page = got
 			return "help", nil
 		},

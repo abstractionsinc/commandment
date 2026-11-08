@@ -115,19 +115,6 @@ type applicationMetadata struct {
 	frameworkLocalization localizationSnapshot
 }
 
-func snapshotApplicationMetadata(name string, description Description, examples []Example, release ReleaseScheme, localization, frameworkLocalization localizationSnapshot) applicationMetadata {
-	metadata := applicationMetadata{
-		name:                  name,
-		description:           description,
-		examples:              append([]Example(nil), examples...),
-		release:               release,
-		localization:          localization,
-		frameworkLocalization: frameworkLocalization,
-	}
-
-	return metadata
-}
-
 func (metadata applicationMetadata) Examples() []Example {
 	return append([]Example(nil), metadata.examples...)
 }

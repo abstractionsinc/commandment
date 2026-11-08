@@ -106,15 +106,6 @@ func (operation *invocation) publishProviderCommit(slot *providerNamespaceSlot, 
 	settleProviderSlot(slot, commit.outcome, false, nil)
 }
 
-func (operation *invocation) publishProviderCommitPrivate(analysis *analysisState, slot *providerNamespaceSlot, commit providerCommit) {
-	if analysis == nil || slot == nil {
-		panic("invocation: invalid private provider commit")
-	}
-	applyProviderCommit(analysis, commit)
-	analysis.pendingDestinationAcceptances = append(analysis.pendingDestinationAcceptances, commit.destinations...)
-	settleProviderSlot(slot, commit.outcome, false, nil)
-}
-
 func (operation *invocation) publishDynamicDomainCommit(slot *dynamicDomainSlot, commit dynamicDomainCommit) {
 	if operation == nil || slot == nil || commit.analysis == nil {
 		panic("invocation: invalid dynamic-domain commit")
@@ -128,7 +119,16 @@ func (operation *invocation) publishDynamicDomainCommit(slot *dynamicDomainSlot,
 	settleDynamicDomainSlot(slot, commit.outcome, false, nil)
 }
 
-func (operation *invocation) publishDynamicDomainCommitPrivate(analysis *analysisState, slot *dynamicDomainSlot, commit dynamicDomainCommit) {
+func publishProviderCommitPrivate(analysis *analysisState, slot *providerNamespaceSlot, commit providerCommit) {
+	if analysis == nil || slot == nil {
+		panic("invocation: invalid private provider commit")
+	}
+	applyProviderCommit(analysis, commit)
+	analysis.pendingDestinationAcceptances = append(analysis.pendingDestinationAcceptances, commit.destinations...)
+	settleProviderSlot(slot, commit.outcome, false, nil)
+}
+
+func publishDynamicDomainCommitPrivate(analysis *analysisState, slot *dynamicDomainSlot, commit dynamicDomainCommit) {
 	if analysis == nil || slot == nil {
 		panic("invocation: invalid private dynamic-domain commit")
 	}

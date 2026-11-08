@@ -1308,8 +1308,8 @@ func proofUniverseFromSlices(domainEntries []domainEntryRecord, valueDomains []v
 				known = false
 				break
 			}
-			if entry.kind == domainEntryKindAlias {
-				entry = entries[entry.canonical]
+			if entry.Kind() == domainEntryKindAlias {
+				entry = entries[entry.Canonical()]
 			}
 			value, ok := entry.Value()
 			if !ok {

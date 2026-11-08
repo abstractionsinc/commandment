@@ -505,8 +505,7 @@ func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDra
 			negated:   clause.negated,
 		}
 	}
-	frozenMatch := &batchSignalMatch{
-		lineage:         lineage,
+	matchData := signalMatchData{
 		kind:            match.kind,
 		signals:         slices.Clone(match.signals),
 		excludedSignals: slices.Clone(match.excludedSignals),
@@ -523,7 +522,10 @@ func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDra
 		continueMatch:   match.continueMatch,
 		hint:            match.hint,
 	}
-
+	frozenMatch := &batchSignalMatch{
+		signalMatchData: matchData,
+		lineage:         lineage,
+	}
 	plan := value.plan
 	actions := make([]batchSignalAction, len(plan.actions))
 	for index, action := range plan.actions {
@@ -584,8 +586,6 @@ func (draft *providerBatchDraft) freeze() (providerBatch, error) {
 		localization = &snapshot
 	}
 	batch = providerBatch{
-		provider:      draft.provider,
-		parent:        draft.parent,
 		scope:         draft.scope,
 		declarations:  declarations,
 		contributions: contributions,

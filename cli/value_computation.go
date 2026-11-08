@@ -79,16 +79,6 @@ func (computation optionalValueComputation[C, T]) From(dependencies ...Dependenc
 
 // ComputedBy starts a required value computation with the supplied source annotations.
 func (valueConstructors) ComputedBy[C, T any](compute ValueComputation[C, T], options ...SourceOption) valueComputation[C, T] {
-	return stageValueComputation(compute, options...)
-}
-
-// OptionallyComputedBy starts an optional value computation whose callback must return ContributeValue
-// or OmitValue.
-func (valueConstructors) OptionallyComputedBy[C, T any](compute OptionalValueComputation[C, T], options ...SourceOption) optionalValueComputation[C, T] {
-	return stageOptionalValueComputation(compute, options...)
-}
-
-func stageValueComputation[C, T any](compute ValueComputation[C, T], options ...SourceOption) valueComputation[C, T] {
 	computation := valueComputation[C, T]{
 		compute: compute,
 		options: append([]SourceOption(nil), options...),
@@ -96,7 +86,9 @@ func stageValueComputation[C, T any](compute ValueComputation[C, T], options ...
 	return computation
 }
 
-func stageOptionalValueComputation[C, T any](compute OptionalValueComputation[C, T], options ...SourceOption) optionalValueComputation[C, T] {
+// OptionallyComputedBy starts an optional value computation whose callback must return ContributeValue
+// or OmitValue.
+func (valueConstructors) OptionallyComputedBy[C, T any](compute OptionalValueComputation[C, T], options ...SourceOption) optionalValueComputation[C, T] {
 	computation := optionalValueComputation[C, T]{
 		compute: compute,
 		options: append([]SourceOption(nil), options...),
@@ -112,12 +104,7 @@ func (values *Values[C]) ComputedDefault[T any](destination destinationLike[C, T
 		computation: erased,
 		valid:       state != nil && computation.compute != nil && ok,
 	}
-	stageValueDirective(
-		values.session,
-		values.profile,
-		directive,
-		state,
-	)
+	stageValueDirective(values.session, values.profile, directive, state)
 }
 
 func (values *Values[C]) OptionalComputedDefault[T any](destination destinationLike[C, T], computation optionalValueComputation[C, T]) {
@@ -128,12 +115,7 @@ func (values *Values[C]) OptionalComputedDefault[T any](destination destinationL
 		computation: erased,
 		valid:       state != nil && computation.compute != nil && ok,
 	}
-	stageValueDirective(
-		values.session,
-		values.profile,
-		directive,
-		state,
-	)
+	stageValueDirective(values.session, values.profile, directive, state)
 }
 
 func (values *Values[C]) Derive[T any](storage *T, computation valueComputation[C, T]) Destination[C, T] {
@@ -148,11 +130,7 @@ func (values *Values[C]) Derive[T any](storage *T, computation valueComputation[
 		definitionComplete: ok,
 		valid:              storage != nil && bindingOK && computation.compute != nil && ok,
 	}
-	state := stageDestination(
-		values.session,
-		values.profile,
-		destinationValue,
-	)
+	state := stageDestination(values.session, values.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
@@ -171,11 +149,7 @@ func (values *Values[C]) OptionalDerive[T any](storage *T, computation optionalV
 		definitionComplete: ok,
 		valid:              storage != nil && bindingOK && computation.compute != nil && ok,
 	}
-	state := stageDestination(
-		values.session,
-		values.profile,
-		destinationValue,
-	)
+	state := stageDestination(values.session, values.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}

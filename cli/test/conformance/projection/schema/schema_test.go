@@ -176,6 +176,30 @@ func declareSchemaProjectionFixture(root *cli.CommandBuilder[schemaNameSecretIte
 	})
 }
 
+// A redacted literal's published text must be blank. The clitest Text
+// expectation instead proves semantic text equality, which a protected
+// literal cannot disclose even when the public placeholder is empty.
+func assertRedactedSchemaScalarTextBlank(t *testing.T, schema cli.Schema) {
+	t.Helper()
+	for id, value := range schema.Values {
+		if literal := value.StaticDefault.Scalar; literal != nil && literal.Redacted && literal.Text != "" {
+			t.Errorf("value %v published redacted default text", id)
+		}
+	}
+	for id, spelling := range schema.FlagSpellings {
+		if literal := spelling.Spelling.FixedValue; literal != nil && literal.Redacted && literal.Text != "" {
+			t.Errorf("spelling %v published redacted fixed text", id)
+		}
+	}
+	for id, entry := range schema.CommandEntries {
+		for index, def := range entry.Defaults {
+			if literal := def.Value.Scalar; literal != nil && literal.Redacted && literal.Text != "" {
+				t.Errorf("shortcut entry %v default %d published redacted text", id, index)
+			}
+		}
+	}
+}
+
 func TestCompiledApplicationPublishesDetachedStaticSchemaWithoutLoss(t *testing.T) {
 	t.Parallel()
 	type rootConfig = schemaNameSecretVerboseRootConfig
@@ -259,27 +283,28 @@ func TestCompiledApplicationPublishesDetachedStaticSchemaWithoutLoss(t *testing.
 		}),
 		secret.StaticDefault().Scalar().Sensitive(),
 		secret.StaticDefault().Scalar().Redacted(),
-		secret.StaticDefault().Scalar().Text(""),
 		secretSpelling.Sensitive(),
 		secretSpelling.FixedValue().Type(cli.ValueType{
 			Kind: cli.ValueKindString,
 		}),
 		secretSpelling.FixedValue().Sensitive(),
 		secretSpelling.FixedValue().Redacted(),
-		secretSpelling.FixedValue().Text(""),
 		root.HelpFlagGroup("Options").FlagsExactly(root.Flag("--verbose")),
 		root.HelpCommandGroup("Commands").EntriesExactly(child.CanonicalEntry()),
 	}
 	firstProof := clitest.Schema(app)
 	firstProof.Require(t, staticExpectations...)
 	first := firstProof.Schema()
+	assertRedactedSchemaScalarTextBlank(t, first)
 	first.CommandOrder[0] = 0
 	first.Localization.Bundles[0].Translations["tool short"] = "mutated"
 	for id, value := range first.Values {
 		value.StaticDefault = cli.ValueDefault{}
 		first.Values[id] = value
 	}
-	clitest.Schema(app).Require(t, staticExpectations...)
+	secondProof := clitest.Schema(app)
+	secondProof.Require(t, staticExpectations...)
+	assertRedactedSchemaScalarTextBlank(t, secondProof.Schema())
 }
 
 func TestCompiledApplicationPublishesStaticPolicyAndEndpointFreeSignalSchema(t *testing.T) {
@@ -2170,7 +2195,8 @@ func TestProjectSchemaCommandsAndEntries(t *testing.T) {
 	root := clitest.RootCommand()
 	quick := root.Shortcut("quick")
 	defaultValue := quick.ShortcutDefaultAt(0)
-	clitest.Schema(app).Require(t,
+	proof := clitest.Schema(app)
+	proof.Require(t,
 		quick.Kind(cli.CommandEntryShortcut),
 		quick.ShortcutDefaultCount(1),
 		defaultValue.Destination(root.ValueAt(0)),
@@ -2178,8 +2204,8 @@ func TestProjectSchemaCommandsAndEntries(t *testing.T) {
 		defaultValue.Value().Redacted(),
 		defaultValue.Value().Scalar().Sensitive(),
 		defaultValue.Value().Scalar().Redacted(),
-		defaultValue.Value().Scalar().Text(""),
 	)
+	assertRedactedSchemaScalarTextBlank(t, proof.Schema())
 }
 
 func TestProjectValueOperandLocatorConservesRuleAndConditionOperands(t *testing.T) {

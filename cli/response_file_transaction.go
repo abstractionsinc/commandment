@@ -182,8 +182,7 @@ func cloneShortcutStateForResponse(parent shortcutState) shortcutState {
 	}
 	for index, contribution := range parent.defaults {
 		child.defaults[index] = contribution
-		child.defaults[index].Default.value = snapshotMutableValue(contribution.Default.value)
-		child.defaults[index].Default.values = append([]string(nil), contribution.Default.values...)
+		child.defaults[index].Default = contribution.Default.snapshot()
 	}
 	if parent.defaults == nil {
 		child.defaults = nil

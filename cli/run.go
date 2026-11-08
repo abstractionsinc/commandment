@@ -28,12 +28,7 @@ func writeFrameworkOutput(operation *invocation, writer io.Writer, text, subject
 			operation: "write " + subject + " output",
 			cause:     err,
 		}
-		return operationDiagnosticFailure(
-			operation,
-			DiagnosticOutputWriteFailure,
-			subject+" output write failure",
-			failure,
-		)
+		return operationDiagnosticFailure(operation, DiagnosticOutputWriteFailure, subject+" output write failure", failure)
 	}
 	return nil
 }
@@ -79,15 +74,15 @@ func executeVersionAction(ctx context.Context, snapshot *runState) error {
 	if snapshot.stdout == nil {
 		panic("cli: Version selected without an output writer")
 	}
-	profile := profileForWriter(snapshot.stdout, destinationStdoutInformational)
+	format := textFormatForWriter(snapshot.stdout)
 	document := document{
-		Destination: destinationStdoutInformational,
 		Blocks: []block{{
-			Kind:  blockLiteralLine,
-			Lines: []string{version.Text()},
+			payload: literalLineBlock{
+				Lines: []string{version.Text()},
+			},
 		}},
 	}
-	text, err := render(ctx, document, profile)
+	text, err := render(ctx, document, format)
 	if err != nil {
 		failure := &frontendActionError{
 			operation: "render version output",
@@ -109,12 +104,7 @@ func executeShellCompletionExport(snapshot *runState, grammar grammarResult, cat
 	}
 	provider, ok := catalog.Provider(shell)
 	if !ok {
-		return operationDiagnosticFailure(
-			snapshot.invocation,
-			DiagnosticInvalidValue,
-			"invalid shell completion provider",
-			errInvalidShellCompletionProvider,
-		)
+		return operationDiagnosticFailure(snapshot.invocation, DiagnosticInvalidValue, "invalid shell completion provider", errInvalidShellCompletionProvider)
 	}
 	version := ""
 	for _, occurrence := range grammar.Occurrences {
@@ -187,12 +177,7 @@ func policyFailureDetails(model *effectiveModel, analysis policyAnalysis) ([]Dia
 			}
 		case ruleOutcomeEvaluationFailed:
 			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(
-					model,
-					record.meta.id,
-					DiagnosticRuleEvaluationFailure,
-					definition,
-				)
+				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticRuleEvaluationFailure, definition)
 				if err != nil {
 					return nil, err
 				}
@@ -204,12 +189,7 @@ func policyFailureDetails(model *effectiveModel, analysis policyAnalysis) ([]Dia
 			}
 		case ruleOutcomeInvalidResult:
 			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(
-					model,
-					record.meta.id,
-					DiagnosticInvalidRuleResult,
-					definition,
-				)
+				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticInvalidRuleResult, definition)
 				if err != nil {
 					return nil, err
 				}
@@ -275,9 +255,7 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 	if shellCompletion.Selected(staticGrammar.Selection.Selected) &&
 		!staticGrammar.Selection.ActionSelected() && shellDestinationPresent &&
 		len(staticGrammar.Issues) == 0 && len(staticGrammar.IncompleteNamespaces) == 0 {
-		return executeShellCompletionExport(
-			run, staticGrammar, shellCompletion,
-		)
+		return executeShellCompletionExport(run, staticGrammar, shellCompletion)
 	}
 	grammar, err := analyzeCommittedGrammar(ctx, run.invocation)
 	if err != nil {
@@ -295,21 +273,9 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		dependencyValues := operationDependencySeed(run.invocation.analysis)
 		diagnostics, valueTruncated := runValueDiagnostics(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues)
 		if len(diagnostics) != 0 {
-			return valueDiagnosticFailure(
-				run.invocation,
-				run.invocation.analysis.effectiveModel,
-				dependencyValues,
-				diagnostics,
-				grammar.Truncated || valueTruncated,
-			)
+			return valueDiagnosticFailure(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues, diagnostics, grammar.Truncated || valueTruncated)
 		}
-		return runProviderNamespaceBlockedFailure(
-			run.invocation,
-			run.invocation.analysis.effectiveModel,
-			dependencyValues,
-			providerNamespaces,
-			grammar.IncompleteNamespaces,
-		)
+		return runProviderNamespaceBlockedFailure(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues, providerNamespaces, grammar.IncompleteNamespaces)
 	}
 	if len(grammar.Issues) != 0 {
 		return runGrammarDiagnosticFailure(run.invocation, grammar)
@@ -334,21 +300,9 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		dependencyValues := operationDependencySeed(run.invocation.analysis)
 		diagnostics, valueTruncated := runValueDiagnostics(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues)
 		if len(diagnostics) != 0 {
-			return valueDiagnosticFailure(
-				run.invocation,
-				run.invocation.analysis.effectiveModel,
-				dependencyValues,
-				diagnostics,
-				grammar.Truncated || valueTruncated,
-			)
+			return valueDiagnosticFailure(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues, diagnostics, grammar.Truncated || valueTruncated)
 		}
-		return runDynamicDomainBlockedFailure(
-			run.invocation,
-			run.invocation.analysis.effectiveModel,
-			dependencyValues,
-			domainOutcomes,
-			demandedDomains,
-		)
+		return runDynamicDomainBlockedFailure(run.invocation, run.invocation.analysis.effectiveModel, dependencyValues, domainOutcomes, demandedDomains)
 	}
 	effectiveModel := run.invocation.analysis.effectiveModel
 	values := analyzeValues(ctx, run.invocation, grammar)
@@ -372,13 +326,7 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		panic("cli: finalized Run path cannot create execution configurations")
 	}
 	run.configurations = configurations
-	signalPreparation, primaryCtx, signalCallbackCtx, signalErr := prepareRunSignals(
-		ctx,
-		run,
-		grammar.Selection,
-		grammar.SelectedProfiles,
-		values,
-	)
+	signalPreparation, primaryCtx, signalCallbackCtx, signalErr := prepareRunSignals(ctx, run, grammar.Selection, grammar.SelectedProfiles, values)
 	if !signalPreparation.supported {
 		panic("cli: finalized Run signal plan is unsupported")
 	}
@@ -395,23 +343,10 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		analysisCtx = primaryCtx
 	}
 
-	policy := analyzePolicy(
-		analysisCtx,
-		run.invocation,
-		grammar.Selection,
-		grammar.SelectedProfiles,
-		values,
-		policyContextProjector(effectiveModel, values),
-	)
+	policy := analyzePolicy(analysisCtx, run.invocation, grammar.Selection, grammar.SelectedProfiles, values)
 	if policy.Blocked {
 		diagnostics, cause := policyFailureDetails(effectiveModel, policy)
-		return finalizeRunFailures(
-			ctx,
-			signalState,
-			run.invocation,
-			policyDiagnosticFailure(run.invocation, effectiveModel, diagnostics, policy.Truncated, cause),
-			nil,
-		)
+		return finalizeRunFailures(ctx, signalState, run.invocation, policyDiagnosticFailure(run.invocation, effectiveModel, diagnostics, policy.Truncated, cause), nil)
 	}
 	if signalState != nil && primaryCtx.Err() != nil {
 		return finalizeRunFailures(ctx, signalState, run.invocation, context.Cause(primaryCtx), nil)
@@ -419,7 +354,7 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 	if policy.Unsupported {
 		panic("cli: finalized Run policy is unsupported")
 	}
-	locale, _, _, err := realizeExecutionAccess(run, effectiveModel, grammar, values)
+	locale, err := realizeExecutionAccess(run, effectiveModel, grammar, values)
 	if err != nil {
 		return finalizeRunFailures(ctx, signalState, run.invocation, err, nil)
 	}
@@ -450,13 +385,7 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		if selected.RequiresSubcommand() {
 			failure = subcommandRequiredDiagnosticFailure(run.invocation, grammar.Selection.Selected)
 		}
-		return finalizeRunFailures(
-			ctx,
-			signalState,
-			run.invocation,
-			failure,
-			nil,
-		)
+		return finalizeRunFailures(ctx, signalState, run.invocation, failure, nil)
 	}
 	handlerConfiguration, ok := run.configurations.configuration(grammar.Selection.Selected)
 	if !ok {
@@ -481,11 +410,7 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 			})
 		}
 	}
-	prepared := bindExecution(
-		middleware,
-		func(callCtx context.Context) error { return handler(callCtx, handlerConfiguration) },
-		run.invocation.FrameworkPresentation(),
-	)
+	prepared := bindExecution(middleware, func(callCtx context.Context) error { return handler(callCtx, handlerConfiguration) }, run.invocation.FrameworkPresentation())
 
 	var preparedSignals preparedSignalExecution
 	if signalState != nil {
@@ -907,7 +832,16 @@ type runState struct {
 
 func beginRun(app Application, signalSources []compiledSignalSource, request RunRequest) (*runState, error) {
 	model := app.program
-	input, err := snapshotInvocationInput(request.Args, request.Env, request.WorkingDirectory, request.ResponseFiles, request.Defaults, request.Facts, request.Locale, request.Limits)
+	input, err := snapshotInvocationInput(invocationInput{
+		args:             request.Args,
+		environment:      request.Env,
+		workingDirectory: request.WorkingDirectory,
+		responseFiles:    request.ResponseFiles,
+		defaults:         request.Defaults,
+		facts:            request.Facts,
+		locale:           request.Locale,
+		limits:           request.Limits,
+	})
 	if err != nil {
 		return nil, err
 	}

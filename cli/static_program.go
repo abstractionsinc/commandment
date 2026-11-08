@@ -66,76 +66,28 @@ func freezeStaticProgram(records staticRecords, baseline staticIdentityBaseline,
 		panic("semantic: invalid static identity baseline")
 	}
 	model := staticProgram{
-		application: application,
-		records:     records,
-		baseline:    baseline,
-		grammar:     grammar,
-		commands: indexRecords(
-			records.commands,
-			func(record commandRecord) CommandID { return record.meta.id },
-		),
-		destinations: indexRecords(
-			records.destinations,
-			func(record destinationRecord) ValueID { return record.meta.id },
-		),
-		flags: indexRecords(records.flags, func(record flagRecord) FlagID { return record.meta.id }),
-		flagSpellings: indexRecords(
-			records.flagSpellings,
-			func(record flagSpellingRecord) FlagSpellingID { return record.meta.id },
-		),
-		argumentForms: indexRecords(
-			records.argumentForms,
-			func(record argumentFormRecord) ArgumentFormID { return record.meta.id },
-		),
-		argumentTerms: indexRecords(
-			records.argumentTerms,
-			func(record argumentTermRecord) ArgumentTermID { return record.meta.id },
-		),
-		commandEntries: indexRecords(
-			records.commandEntries,
-			func(record commandEntryRecord) CommandEntryID { return record.meta.id },
-		),
-		actionEntries: indexRecords(
-			records.actionEntries,
-			func(record actionEntryRecord) ActionEntryID { return record.meta.id },
-		),
-		defaults: indexRecords(
-			records.defaults,
-			func(record defaultRecord) CommandDefaultID { return record.meta.id },
-		),
-		providers: indexRecords(
-			records.providers,
-			func(record providerRecord) CommandProviderID { return record.meta.id },
-		),
-		rules: indexRecords(records.rules, func(record ruleRecord) RuleID { return record.meta.id }),
-		advisories: indexRecords(
-			records.advisories,
-			func(record advisoryRecord) advisoryID { return record.meta.id },
-		),
-		signalPolicies: indexRecords(
-			records.signalPolicies,
-			func(record signalPolicyRecord) SignalPolicyID { return record.meta.id },
-		),
-		domainEntries: indexRecords(
-			records.domainEntries,
-			func(record domainEntryRecord) ValueDomainEntryID { return record.meta.id },
-		),
-		environmentInputs: indexRecords(
-			records.environmentInputs,
-			func(record environmentInputRecord) EnvironmentInputID { return record.meta.id },
-		),
-		grammarProfiles: indexRecords(
-			records.grammarProfiles,
-			func(record grammarProfileRecord) GrammarProfileID { return record.meta.id },
-		),
-		signalEndpoints: indexRecords(
-			records.signalEndpoints,
-			func(record signalEndpointRecord) SignalEndpointID { return record.meta.id },
-		),
-		signalCounters: indexRecords(
-			records.signalCounters,
-			func(record signalCounterRecord) SignalCounterID { return record.meta.id },
-		),
+		application:       application,
+		records:           records,
+		baseline:          baseline,
+		grammar:           grammar,
+		commands:          indexRecords(records.commands, func(record commandRecord) CommandID { return record.meta.id }),
+		destinations:      indexRecords(records.destinations, func(record destinationRecord) ValueID { return record.meta.id }),
+		flags:             indexRecords(records.flags, func(record flagRecord) FlagID { return record.meta.id }),
+		flagSpellings:     indexRecords(records.flagSpellings, func(record flagSpellingRecord) FlagSpellingID { return record.meta.id }),
+		argumentForms:     indexRecords(records.argumentForms, func(record argumentFormRecord) ArgumentFormID { return record.meta.id }),
+		argumentTerms:     indexRecords(records.argumentTerms, func(record argumentTermRecord) ArgumentTermID { return record.meta.id }),
+		commandEntries:    indexRecords(records.commandEntries, func(record commandEntryRecord) CommandEntryID { return record.meta.id }),
+		actionEntries:     indexRecords(records.actionEntries, func(record actionEntryRecord) ActionEntryID { return record.meta.id }),
+		defaults:          indexRecords(records.defaults, func(record defaultRecord) CommandDefaultID { return record.meta.id }),
+		providers:         indexRecords(records.providers, func(record providerRecord) CommandProviderID { return record.meta.id }),
+		rules:             indexRecords(records.rules, func(record ruleRecord) RuleID { return record.meta.id }),
+		advisories:        indexRecords(records.advisories, func(record advisoryRecord) advisoryID { return record.meta.id }),
+		signalPolicies:    indexRecords(records.signalPolicies, func(record signalPolicyRecord) SignalPolicyID { return record.meta.id }),
+		domainEntries:     indexRecords(records.domainEntries, func(record domainEntryRecord) ValueDomainEntryID { return record.meta.id }),
+		environmentInputs: indexRecords(records.environmentInputs, func(record environmentInputRecord) EnvironmentInputID { return record.meta.id }),
+		grammarProfiles:   indexRecords(records.grammarProfiles, func(record grammarProfileRecord) GrammarProfileID { return record.meta.id }),
+		signalEndpoints:   indexRecords(records.signalEndpoints, func(record signalEndpointRecord) SignalEndpointID { return record.meta.id }),
+		signalCounters:    indexRecords(records.signalCounters, func(record signalCounterRecord) SignalCounterID { return record.meta.id }),
 	}
 	buildDeclarationScopeIndexes(&model)
 	return model
@@ -323,7 +275,7 @@ func (model staticProgram) ValueDomain(index int) (valueDomainRecord, bool) {
 	record := model.records.valueDomains[index]
 	if dynamic, ok := record.DynamicDefinition(); ok {
 		result := acceptDynamicValueDomainRecord(dynamic, record.Uses())
-		result.entries = record.Entries()
+		result = result.WithEntries(record.Entries())
 		return result, true
 	}
 	return acceptValueDomainRecord(record.Entries(), record.Uses()), true
@@ -794,7 +746,7 @@ func (records staticRecords) ValueDomains() []valueDomainRecord {
 	for i, record := range records.valueDomains {
 		if dynamic, ok := record.DynamicDefinition(); ok {
 			copyRecord := acceptDynamicValueDomainRecord(dynamic, record.Uses())
-			copyRecord.entries = record.Entries()
+			copyRecord = copyRecord.WithEntries(record.Entries())
 			result[i] = copyRecord
 		} else {
 			result[i] = acceptValueDomainRecord(record.Entries(), record.Uses())

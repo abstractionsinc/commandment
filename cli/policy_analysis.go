@@ -40,12 +40,18 @@ type ruleOutcome struct {
 	Err        error
 }
 
-func satisfiedRule() ruleOutcome {
-	outcome := ruleOutcome{
+// These terminal outcomes have no violations or causes and are immutable by use.
+// Each consumer receives a value copy; violation outcomes still own fresh slices.
+var (
+	//nolint:gochecknoglobals // Immutable-by-use scalar outcome.
+	satisfiedRuleOutcome = ruleOutcome{
 		Kind: ruleOutcomeSatisfied,
 	}
-	return outcome
-}
+	//nolint:gochecknoglobals // Immutable-by-use scalar outcome.
+	upstreamBlockedRuleOutcome = ruleOutcome{
+		Kind: ruleOutcomeUpstreamBlocked,
+	}
+)
 
 func violatedRule(violations ...violation) ruleOutcome {
 	copied := make([]violation, len(violations))
@@ -55,13 +61,6 @@ func violatedRule(violations ...violation) ruleOutcome {
 	outcome := ruleOutcome{
 		Kind:       ruleOutcomeViolated,
 		Violations: copied,
-	}
-	return outcome
-}
-
-func upstreamBlockedRule() ruleOutcome {
-	outcome := ruleOutcome{
-		Kind: ruleOutcomeUpstreamBlocked,
 	}
 	return outcome
 }
@@ -80,7 +79,6 @@ func ruleDiagnosticCount(outcome ruleOutcome) int {
 }
 
 type ruleEvaluation struct {
-	ID         RuleID
 	Activation conditionOutcome
 	Outcome    ruleOutcome
 	Skipped    bool
@@ -98,7 +96,6 @@ const (
 )
 
 type advisoryEvaluation struct {
-	ID         advisoryID
 	Activation conditionOutcome
 	Status     analysisAdvisoryEvaluationOutcome
 	Err        error
@@ -110,7 +107,6 @@ type noticeSuppressionKey struct {
 }
 
 type noticeSuppressionEvaluation struct {
-	Key       noticeSuppressionKey
 	Condition conditionOutcome
 	Matched   bool
 }
@@ -139,22 +135,19 @@ type policyAnalysis struct {
 	Unsupported          bool
 }
 
-// analysisPolicyContextProjector prepares the phase-authorized analysis context for one
-// callback from the exact destinations its declaration may observe.
-type analysisPolicyContextProjector func(context.Context, []ValueID) context.Context
-
 // analyzePolicy evaluates the operation-effective policy
 // stream after grammar-profile selection has committed. Common declarations and
 // declarations in the selected branch participate; inactive branch declarations
 // are not evaluated and cannot contribute diagnostics or notices.
-func analyzePolicy(ctx context.Context, operation *invocation, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis, projector analysisPolicyContextProjector) policyAnalysis {
+func analyzePolicy(ctx context.Context, operation *invocation, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) policyAnalysis {
 	if operation == nil {
 		panic("invocation: nil policy operation")
 	}
 	result := policyAnalysis{}
-	if values.Unsupported || valueAnalysisHasBlockingIssue(values) {
+	blocked := valueAnalysisHasBlockingIssue(values)
+	if values.Unsupported || blocked {
 		result.Unsupported = values.Unsupported
-		result.Blocked = valueAnalysisHasBlockingIssue(values)
+		result.Blocked = blocked
 		return result
 	}
 	// Selected-path traversal establishes the observable command order. Each
@@ -173,10 +166,10 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 			if ctx.Err() != nil {
 				return result
 			}
-			if !analysisGrammarProfileApplies(selectedProfiles, record.command, record.meta.profile) {
+			if !grammarProfileApplies(selectedProfiles, record.command, record.meta.profile) {
 				continue
 			}
-			evaluation := evaluateRuleRecord(ctx, operation, record, selection.Selected, values, projector)
+			evaluation := evaluateRuleRecord(ctx, operation, record, selection.Selected, values)
 			if result.Rules == nil {
 				result.Rules = make(map[RuleID]ruleEvaluation)
 			}
@@ -224,10 +217,10 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 			if ctx.Err() != nil {
 				return result
 			}
-			if !analysisGrammarProfileApplies(selectedProfiles, record.command, record.meta.profile) {
+			if !grammarProfileApplies(selectedProfiles, record.command, record.meta.profile) {
 				continue
 			}
-			evaluation, notice := evaluateAdvisoryRecord(ctx, operation, record, values, projector)
+			evaluation, notice := evaluateAdvisoryRecord(ctx, operation, record, values)
 			if result.Advisories == nil {
 				result.Advisories = make(map[advisoryID]advisoryEvaluation)
 			}
@@ -267,7 +260,7 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 		}
 		index := suppressionIndexes[record.command]
 		suppressionIndexes[record.command] = index + 1
-		if !analysisGrammarProfileApplies(selectedProfiles, record.command, record.profile) {
+		if !grammarProfileApplies(selectedProfiles, record.command, record.profile) {
 			continue
 		}
 		key := noticeSuppressionKey{
@@ -276,7 +269,6 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 		}
 		outcome := evaluateCondition(record.condition, values)
 		entry := noticeSuppressionEvaluation{
-			Key:       key,
 			Condition: outcome,
 		}
 		if result.Suppressions == nil {
@@ -309,10 +301,9 @@ func valueAnalysisHasBlockingIssue(values valueAnalysis) bool {
 	return false
 }
 
-func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleRecord, selected CommandID, values valueAnalysis, projector analysisPolicyContextProjector) ruleEvaluation {
+func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleRecord, selected CommandID, values valueAnalysis) ruleEvaluation {
 	definition := record.definition
 	evaluation := ruleEvaluation{
-		ID:         record.meta.id,
 		Activation: conditionOutcomeSatisfied,
 	}
 	if activation, ok := definition.Activation(); ok {
@@ -320,11 +311,11 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 		switch evaluation.Activation {
 		case conditionOutcomeUnsatisfied:
 			evaluation.Skipped = true
-			evaluation.Outcome = satisfiedRule()
+			evaluation.Outcome = satisfiedRuleOutcome
 			return evaluation
 		case conditionOutcomeBlocked:
 			evaluation.Skipped = true
-			evaluation.Outcome = upstreamBlockedRule()
+			evaluation.Outcome = upstreamBlockedRuleOutcome
 			return evaluation
 		case conditionOutcomeUnsupported:
 			return evaluation
@@ -335,11 +326,8 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 		evaluation.Outcome = evaluateBuiltinRule(definition, values)
 		return evaluation
 	}
-	if projector == nil {
-		return evaluation
-	}
 	if hasUnreadyDependency(definition.Dependencies(), values) {
-		evaluation.Outcome = upstreamBlockedRule()
+		evaluation.Outcome = upstreamBlockedRuleOutcome
 		return evaluation
 	}
 	configuration, ok := operation.analysisConfiguration(record.command, values.Destinations)
@@ -348,42 +336,25 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 	}
 	authorized := policyAuthorizedDestinations(definition.Subjects(), definition.Dependencies())
 	dependencies := dependenciesFromAuthorizedValueAnalysis(operation.scope, operation.analysis.effectiveModel, authorized, values)
-	callbackContext := projector(ctx, authorized)
-	switch definition.CallbackKind() {
-	case ruleCallbackCheck:
-		result, err := definition.Evaluate(callbackContext, configuration, dependencies)
-		if err != nil {
-			evaluation.Outcome = ruleOutcome{
-				Kind: ruleOutcomeEvaluationFailed,
-				Err:  errors.Join(errRuleEvaluation, err),
-			}
-			return evaluation
+	result, err := definition.Evaluate(ctx, configuration, dependencies)
+	if err != nil {
+		evaluation.Outcome = ruleOutcome{
+			Kind: ruleOutcomeEvaluationFailed,
+			Err:  errors.Join(errRuleEvaluation, err),
 		}
-		if len(result.Violations) != 0 {
-			evaluation.Outcome = ruleOutcome{
-				Kind: ruleOutcomeInvalidResult,
-				Err:  errInvalidRuleResult,
-			}
-			return evaluation
-		}
-		if result.Check {
-			evaluation.Outcome = satisfiedRule()
+		return evaluation
+	}
+	switch result := result.(type) {
+	case ruleCheckResult:
+		if bool(result) {
+			evaluation.Outcome = satisfiedRuleOutcome
 		} else {
 			evaluation.Outcome = violatedRule(violation{
 				Kind: ruleViolationInvalid,
 			})
 		}
-		return evaluation
-	case ruleCallbackValidate:
-		result, err := definition.Evaluate(callbackContext, configuration, dependencies)
-		if err != nil {
-			evaluation.Outcome = ruleOutcome{
-				Kind: ruleOutcomeEvaluationFailed,
-				Err:  errors.Join(errRuleEvaluation, err),
-			}
-			return evaluation
-		}
-		violations, ok := projectRuleViolations(operation, definition.Subjects(), values, result.Violations)
+	case ruleValidateResult:
+		violations, ok := projectRuleViolations(operation, definition.Subjects(), values, result)
 		if !ok {
 			evaluation.Outcome = ruleOutcome{
 				Kind: ruleOutcomeInvalidResult,
@@ -392,14 +363,17 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 			return evaluation
 		}
 		if len(violations) == 0 {
-			evaluation.Outcome = satisfiedRule()
+			evaluation.Outcome = satisfiedRuleOutcome
 		} else {
 			evaluation.Outcome = violatedRule(violations...)
 		}
-		return evaluation
 	default:
-		return evaluation
+		evaluation.Outcome = ruleOutcome{
+			Kind: ruleOutcomeInvalidResult,
+			Err:  errInvalidRuleResult,
+		}
 	}
+	return evaluation
 }
 
 func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOutcome {
@@ -419,10 +393,10 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 		}
 		switch states[0].State {
 		case destinationStateFailed, destinationStateBlocked:
-			return upstreamBlockedRule()
+			return upstreamBlockedRuleOutcome
 		case destinationStateResolved:
 			if kind == RuleRequire {
-				return satisfiedRule()
+				return satisfiedRuleOutcome
 			}
 			ruleViolation := violation{
 				Kind: ruleViolationInvalid,
@@ -430,7 +404,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 			return violatedRule(ruleViolation)
 		case destinationStateAbsent, destinationStateInactive:
 			if kind == RuleForbid {
-				return satisfiedRule()
+				return satisfiedRuleOutcome
 			}
 			ruleViolation := violation{
 				Kind: ruleViolationInvalid,
@@ -448,7 +422,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 				present++
 			case destinationStateAbsent, destinationStateInactive:
 			case destinationStateFailed, destinationStateBlocked:
-				return upstreamBlockedRule()
+				return upstreamBlockedRuleOutcome
 			default:
 				return ruleOutcome{}
 			}
@@ -491,7 +465,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 			RuleKeysDisjoint:
 		}
 		if matched {
-			return satisfiedRule()
+			return satisfiedRuleOutcome
 		}
 		ruleViolation := violation{
 			Kind: ruleViolationConflict,
@@ -501,9 +475,9 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 	for _, state := range states {
 		switch state.State {
 		case destinationStateFailed, destinationStateBlocked:
-			return upstreamBlockedRule()
+			return upstreamBlockedRuleOutcome
 		case destinationStateAbsent, destinationStateInactive:
-			return satisfiedRule()
+			return satisfiedRuleOutcome
 		case destinationStateResolved:
 		default:
 			return ruleOutcome{}
@@ -520,7 +494,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 		rangeValue := definition.Count()
 		maximum, bounded := rangeValue.Maximum()
 		if count >= rangeValue.Minimum() && (!bounded || count <= maximum) {
-			return satisfiedRule()
+			return satisfiedRuleOutcome
 		}
 		ruleViolation := violation{
 			Kind: ruleViolationInvalid,
@@ -536,7 +510,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 		raw[i] = states[i].Value
 	}
 	if predicate(raw) {
-		return satisfiedRule()
+		return satisfiedRuleOutcome
 	}
 	ruleViolation := violation{
 		Kind: ruleViolationInvalid,
@@ -556,10 +530,9 @@ func isPresenceGroupRule(kind RuleKind) bool {
 	}
 }
 
-func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record advisoryRecord, values valueAnalysis, projector analysisPolicyContextProjector) (advisoryEvaluation, *advisoryNotice) {
+func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record advisoryRecord, values valueAnalysis) (advisoryEvaluation, *advisoryNotice) {
 	definition := record.definition
 	evaluation := advisoryEvaluation{
-		ID:         record.meta.id,
 		Activation: conditionOutcomeSatisfied,
 	}
 	var matched bool
@@ -587,10 +560,6 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 			return evaluation, nil
 		}
 	case AdvisoryKindDetector:
-		if projector == nil {
-			evaluation.Status = advisoryEvaluationUnsupported
-			return evaluation, nil
-		}
 		if hasUnreadyDependency(definition.Dependencies(), values) {
 			evaluation.Status = advisoryEvaluationBlocked
 			return evaluation, nil
@@ -603,7 +572,7 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 		authorized := policyAuthorizedDestinations(definition.Subjects(), definition.Dependencies())
 		dependencies := dependenciesFromAuthorizedValueAnalysis(operation.scope, operation.analysis.effectiveModel, authorized, values)
 		var err error
-		matched, err = definition.Evaluate(projector(ctx, authorized), configuration, dependencies)
+		matched, err = definition.Evaluate(ctx, configuration, dependencies)
 		if err != nil {
 			evaluation.Status = advisoryEvaluationFailed
 			evaluation.Err = errors.Join(errAdvisoryEvaluation, err)

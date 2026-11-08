@@ -15,8 +15,6 @@ func (err *helpRenderingError) Error() string { return "render help: " + err.cau
 func (err *helpRenderingError) Unwrap() error { return err.cause }
 
 type helpRequest struct {
-	target CommandID
-
 	selection CommandSelection
 
 	requestedPath []string
@@ -26,8 +24,10 @@ type helpRequest struct {
 type helpAnalysis struct {
 	request helpRequest
 
-	availability map[conditionTarget]conditionOutcome
-	defaults     map[CommandDefaultID]conditionOutcome
+	states     map[conditionTarget]helpTargetState
+	frontier   helpFrontier
+	helpGroups []helpGroupRecord
+	defaults   map[CommandDefaultID]conditionOutcome
 }
 
 type helpTargetState struct {
@@ -92,7 +92,6 @@ func deriveHelpRequest(model *effectiveModel, grammar grammarResult) helpRequest
 	profiles := make(map[CommandID]GrammarProfileID, len(grammar.SelectedProfiles))
 	maps.Copy(profiles, grammar.SelectedProfiles)
 	request := helpRequest{
-		target:        grammar.Selection.Selected,
 		selection:     projectGrammarSelection(grammar.Selection),
 		requestedPath: helpRequestedPath(model, grammar),
 		profiles:      profiles,
@@ -100,7 +99,7 @@ func deriveHelpRequest(model *effectiveModel, grammar grammarResult) helpRequest
 	return request
 }
 
-func (operation *invocation) showHelp(ctx context.Context, stdout io.Writer, grammar grammarResult, request helpRequest, renderer helpRender) error {
+func (operation *invocation) showHelp(ctx context.Context, stdout io.Writer, grammar grammarResult, request helpRequest, renderer HelpRenderer) error {
 	if stdout == nil {
 		panic("cli: Help selected without an output writer")
 	}
@@ -125,19 +124,12 @@ func (operation *invocation) showHelp(ctx context.Context, stdout io.Writer, gra
 		return err
 	}
 
-	renderCtx := withInvocationObservationContext(ctx, page.Locale, page.Selection, true)
-	renderCtx = withProfile(renderCtx, profileForWriter(stdout, destinationStdoutInformational))
-	text, err := renderer(renderCtx, page)
+	text, err := renderer(ctx, page, textFormatForWriter(stdout))
 	if err != nil {
 		failure := &helpRenderingError{
 			cause: err,
 		}
-		return operationDiagnosticFailure(
-			operation,
-			DiagnosticHelpRenderingFailure,
-			"help rendering failure",
-			failure,
-		)
+		return operationDiagnosticFailure(operation, DiagnosticHelpRenderingFailure, "help rendering failure", failure)
 	}
 	return writeFrameworkOutput(operation, stdout, text, "help")
 }
@@ -147,7 +139,7 @@ func (operation *invocation) analyzeHelp(ctx context.Context, grammar grammarRes
 	if operation == nil || operation.analysis == nil {
 		panic("cli: Help analysis requires an invocation analysis")
 	}
-	if request.target != grammar.Selection.Selected || request.selection.Selected != grammar.Selection.Selected {
+	if request.selection.Selected != grammar.Selection.Selected {
 		panic("cli: Help request does not match authoritative grammar selection")
 	}
 
@@ -169,22 +161,24 @@ func (operation *invocation) analyzeHelp(ctx context.Context, grammar grammarRes
 	}
 
 	states := evaluateHelpTargetStates(model, facts.conditions, grammar, frontier, availability, values)
-	if _, ok := states[commandConditionTarget(request.target)]; !ok {
+	if _, ok := states[commandConditionTarget(request.selection.Selected)]; !ok {
 		panic("cli: completed Help analysis lost its authoritative target")
 	}
-	defaults := evaluateHelpDefaultOutcomes(facts.defaults, grammar, request.target, values)
+	defaults := evaluateHelpDefaultOutcomes(facts.defaults, grammar, request.selection.Selected, values)
 
 	result = helpAnalysis{
-		request:      request,
-		availability: availability,
-		defaults:     defaults,
+		request:    request,
+		states:     states,
+		frontier:   frontier,
+		helpGroups: facts.helpGroups,
+		defaults:   defaults,
 	}
 	return result, nil
 }
 
 func (operation *invocation) settleHelpNamespace(ctx context.Context, grammar grammarResult, request helpRequest) error {
 	model := operation.analysis.effectiveModel
-	providers := effectiveProviderRecords(providerRecordsForOwner(model, request.target), request.target, request.profiles)
+	providers := effectiveProviderRecords(providerRecordsForOwner(model, request.selection.Selected), request.selection.Selected, request.profiles)
 	if len(providers) == 0 {
 		return nil
 	}
@@ -196,7 +190,7 @@ func (operation *invocation) settleHelpNamespace(ctx context.Context, grammar gr
 	}
 
 	namespace := operation.materializeGrammarNamespace(ctx, grammarNamespaceDemand{
-		Command: request.target,
+		Command: request.selection.Selected,
 		Grammar: grammar,
 	})
 	if code, err := operation.supplyFailure(); err != nil {
@@ -208,7 +202,7 @@ func (operation *invocation) settleHelpNamespace(ctx context.Context, grammar gr
 		return providerDiagnosticFailure(operation, namespaces, providerCause)
 	}
 	if !namespace.Complete {
-		outcome, ok := namespaces[request.target]
+		outcome, ok := namespaces[request.selection.Selected]
 		if !ok {
 			panic("cli: incomplete Help provider namespace has no outcome")
 		}
@@ -252,14 +246,14 @@ func buildHelpFrontier(model *effectiveModel, grammar grammarResult) (helpFronti
 	frontier.targets[commandConditionTarget(target)] = struct{}{}
 
 	for _, entry := range grammarModel.CommandEntries(target) {
-		if !entry.enabled || !structuralProfileActive(grammar.SelectedProfiles, target, entry.profile) {
+		if !entry.enabled || !grammarProfileApplies(grammar.SelectedProfiles, target, entry.profile) {
 			continue
 		}
 		frontier.targets[commandConditionTarget(entry.target)] = struct{}{}
 	}
 	for _, command := range grammar.Selection.Path {
 		for _, flag := range grammarModel.Flags(command) {
-			if !flag.Enabled() || !structuralProfileActive(grammar.SelectedProfiles, command, flag.profile) {
+			if !flag.Enabled() || !grammarProfileApplies(grammar.SelectedProfiles, command, flag.profile) {
 				continue
 			}
 			if command != target && flag.placement != FlagPlacementSubtree {
@@ -270,7 +264,7 @@ func buildHelpFrontier(model *effectiveModel, grammar grammarResult) (helpFronti
 		}
 	}
 	for _, form := range grammarModel.ArgumentForms(target) {
-		if !form.enabled || !structuralProfileActive(grammar.SelectedProfiles, target, form.profile) {
+		if !form.enabled || !grammarProfileApplies(grammar.SelectedProfiles, target, form.profile) {
 			continue
 		}
 		frontier.forms = append(frontier.forms, form)
@@ -326,7 +320,7 @@ func helpSemanticRequirements(model *effectiveModel, facts helpRelevantFacts, gr
 			continue
 		}
 		owner := structuralConditionOwner(model, record.target)
-		if !structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
+		if !grammarProfileApplies(grammar.SelectedProfiles, owner, record.profile) {
 			continue
 		}
 		if record.effect == ConditionEffectAvailability {
@@ -342,7 +336,7 @@ func helpSemanticRequirements(model *effectiveModel, facts helpRelevantFacts, gr
 	}
 	for _, record := range facts.defaults {
 		if record.parent != grammar.Selection.Selected ||
-			!structuralProfileActive(grammar.SelectedProfiles, record.parent, record.meta.profile) {
+			!grammarProfileApplies(grammar.SelectedProfiles, record.parent, record.meta.profile) {
 			continue
 		}
 		condition, present := record.Condition()
@@ -355,7 +349,7 @@ func helpSemanticRequirements(model *effectiveModel, facts helpRelevantFacts, gr
 	}
 	for _, flag := range facts.localeFlags {
 		if !flag.localeSelector ||
-			!structuralProfileActive(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
+			!grammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
 			continue
 		}
 		requirements.add(acceptDependencyRequirement(flag.destination, true))
@@ -377,7 +371,7 @@ func evaluateHelpTargetStates(model *effectiveModel, conditions []conditionPolic
 			continue
 		}
 		owner := structuralConditionOwner(model, record.target)
-		if !structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
+		if !grammarProfileApplies(grammar.SelectedProfiles, owner, record.profile) {
 			continue
 		}
 		var outcome conditionOutcome
@@ -417,7 +411,7 @@ func evaluateHelpTargetStates(model *effectiveModel, conditions []conditionPolic
 func evaluateHelpDefaultOutcomes(defaults []defaultRecord, grammar grammarResult, target CommandID, values valueAnalysis) map[CommandDefaultID]conditionOutcome {
 	var result map[CommandDefaultID]conditionOutcome
 	for _, record := range defaults {
-		if record.parent != target || !structuralProfileActive(grammar.SelectedProfiles, target, record.meta.profile) {
+		if record.parent != target || !grammarProfileApplies(grammar.SelectedProfiles, target, record.meta.profile) {
 			continue
 		}
 		outcome := conditionOutcomeSatisfied
@@ -444,7 +438,7 @@ func evaluateHelpDefaultOutcomes(defaults []defaultRecord, grammar grammarResult
 func helpDefaultTargets(model *effectiveModel, target CommandID, profiles map[CommandID]GrammarProfileID, outcomes map[CommandDefaultID]conditionOutcome) map[CommandID]struct{} {
 	var result map[CommandID]struct{}
 	for _, record := range model.DefaultsForParent(target) {
-		if !structuralProfileActive(profiles, target, record.meta.profile) {
+		if !grammarProfileApplies(profiles, target, record.meta.profile) {
 			continue
 		}
 		outcome, ok := outcomes[record.meta.id]
@@ -469,26 +463,12 @@ func (operation *invocation) selectHelpLocale(grammar grammarResult, values valu
 		var err error
 		selector, err = resolvedLocaleSelector(model, grammar, values)
 		if err != nil {
-			return "", operationDiagnosticFailure(
-				operation,
-				DiagnosticInvalidValue,
-				"invalid locale selector",
-				err,
-			)
+			return "", operationDiagnosticFailure(operation, DiagnosticInvalidValue, "invalid locale selector", err)
 		}
 	}
-	locale, err := selectEffectiveLocale(
-		string(operation.input.locale),
-		string(selector),
-		model.Application().localization.SourceLocale(),
-	)
+	locale, err := selectEffectiveLocale(string(operation.input.locale), string(selector), model.Application().localization.SourceLocale())
 	if err != nil {
-		return "", operationDiagnosticFailure(
-			operation,
-			DiagnosticInvalidValue,
-			"invalid invocation locale",
-			err,
-		)
+		return "", operationDiagnosticFailure(operation, DiagnosticInvalidValue, "invalid invocation locale", err)
 	}
 	return Locale(locale), nil
 }

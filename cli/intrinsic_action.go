@@ -704,7 +704,7 @@ func captureHelpActionEntries(replace func(*HelpActionEntries)) ([]authoringActi
 			name:        "help",
 			description: description2,
 		}
-		return []authoringActionEntry{
+		entries := []authoringActionEntry{
 			{
 				kind:        authoringActionEntryFlag,
 				action:      intrinsicActionHelp,
@@ -726,7 +726,8 @@ func captureHelpActionEntries(replace func(*HelpActionEntries)) ([]authoringActi
 				command:     command,
 				replacement: -1,
 			},
-		}, nil
+		}
+		return entries, nil
 	}
 	scope := &actionEntryDeclarationScope{
 		action: intrinsicActionHelp,
@@ -755,15 +756,14 @@ func captureVersionActionEntries(replace func(*VersionActionEntries)) ([]authori
 			long:        "version",
 			description: description,
 		}
-		return []authoringActionEntry{
-			{
-				kind:        authoringActionEntryFlag,
-				action:      intrinsicActionVersion,
-				origin:      DeclarationOriginFrontend,
-				flag:        flag,
-				replacement: -1,
-			},
-		}, nil
+		entry := authoringActionEntry{
+			kind:        authoringActionEntryFlag,
+			action:      intrinsicActionVersion,
+			origin:      DeclarationOriginFrontend,
+			flag:        flag,
+			replacement: -1,
+		}
+		return []authoringActionEntry{entry}, nil
 	}
 	scope := &actionEntryDeclarationScope{
 		action: intrinsicActionVersion,
@@ -893,83 +893,58 @@ func (actions authoringIntrinsicActions) semanticDefinition() (intrinsicActions,
 		return intrinsicActions{}, false
 	}
 	helpRenderer := actions.helpRenderer
-	help := acceptHelpActionDefinition(
-		actions.helpDisabled,
-		actions.helpWhenEmpty,
-		func(ctx context.Context, rawPage any) (string, error) {
-			page, ok := rawPage.(HelpPage)
-			if !ok {
-				panic("cli: invalid help renderer input")
-			}
-			return helpRenderer(ctx, page)
-		},
-	)
-	return acceptIntrinsicActions(
-		help,
-		acceptVersionActionDefinition(
-			actions.versionText,
-			actions.versionPresent,
-			actions.versionDisabled,
-			actions.versionWhenEmpty,
-		),
-	), true
+	help := helpActionDefinition{
+		disabled:  actions.helpDisabled,
+		whenEmpty: actions.helpWhenEmpty,
+		render:    helpRenderer,
+	}
+	version := versionActionDefinition{
+		text:      actions.versionText,
+		present:   actions.versionPresent,
+		disabled:  actions.versionDisabled,
+		whenEmpty: actions.versionWhenEmpty,
+	}
+	return acceptIntrinsicActions(help, version), true
 }
 
-func prepareIntrinsicActions(draft *declarationCandidate, root acceptanceCommandRef, rootDialect dialectInput, actions authoringIntrinsicActions) ([]ActionEntryID, error) {
+func prepareIntrinsicActions(draft *declarationCandidate, root acceptanceCommandRef, rootDialect dialectInput, actions authoringIntrinsicActions) error {
 	refs := make([]actionEntryRef, len(actions.entries))
-	ids := make([]ActionEntryID, len(actions.entries))
 	for index, entry := range actions.entries {
 		position := entry.position
 		ref := draft.ActionEntry(root, position)
 		if !entry.origin.valid() {
-			return nil, errStaticDeclarationRejected
+			return errStaticDeclarationRejected
 		}
 		draft.ActionEntryOrigin(ref, entry.origin, position)
 		refs[index] = ref
-		ids[index] = ref.ID()
 		enabled := actionEnabled(actions, entry.action)
 		switch entry.kind {
 		case authoringActionEntryFlag:
 			kind, text, ok := actionFlagGrammar(entry.flag)
 			if !ok {
-				return nil, errStaticDeclarationRejected
+				return errStaticDeclarationRejected
 			}
 			if entry.flag.placement == FlagPlacementUnknown {
 				if rootDialect.DefaultFlagPlacement != FlagPlacementCommand &&
 					rootDialect.DefaultFlagPlacement != FlagPlacementSubtree {
-					return nil, errStaticDeclarationRejected
+					return errStaticDeclarationRejected
 				}
-				draft.ActionFlagGrammarDefaulted(
-					ref,
-					entry.action,
-					kind,
-					text,
-					rootDialect.DefaultFlagPlacement,
-					enabled,
-				)
+				draft.ActionFlagGrammarDefaulted(ref, entry.action, kind, text, rootDialect.DefaultFlagPlacement, enabled)
 			} else {
 				placement, ok := prepareFlagPlacement(entry.flag.placement)
 				if !ok {
-					return nil, errStaticDeclarationRejected
+					return errStaticDeclarationRejected
 				}
 				draft.ActionFlagGrammar(ref, entry.action, kind, text, placement, enabled)
 			}
-			draft.ActionEntryPresentation(
-				ref,
-				semanticPresentation(entry.flag.description, nil, entry.flag.hidden),
-				position,
-			)
+			draft.ActionEntryPresentation(ref, snapshotPresentation(entry.flag.description, nil, entry.flag.hidden), position)
 			draft.ActionEntryLifecycle(ref, entry.flag.release, position)
 		case authoringActionEntryCommand:
 			draft.ActionCommandGrammar(ref, entry.action, entry.command.name, enabled)
-			draft.ActionEntryPresentation(
-				ref,
-				semanticPresentation(entry.command.description, nil, entry.command.hidden),
-				position,
-			)
+			draft.ActionEntryPresentation(ref, snapshotPresentation(entry.command.description, nil, entry.command.hidden), position)
 			draft.ActionEntryLifecycle(ref, entry.command.release, position)
 		default:
-			return nil, errStaticDeclarationRejected
+			return errStaticDeclarationRejected
 		}
 	}
 	for source, entry := range actions.entries {
@@ -977,14 +952,11 @@ func prepareIntrinsicActions(draft *declarationCandidate, root acceptanceCommand
 			continue
 		}
 		if entry.replacement >= len(refs) {
-			return nil, errStaticDeclarationRejected
+			return errStaticDeclarationRejected
 		}
-		draft.ActionEntryReplacement(
-			refs[source], refs[entry.replacement],
-			actions.entries[source].position,
-		)
+		draft.ActionEntryReplacement(refs[source], refs[entry.replacement], actions.entries[source].position)
 	}
-	return ids, nil
+	return nil
 }
 
 type intrinsicAction uint8
@@ -1087,25 +1059,10 @@ func acceptDefaultedActionFlagGrammar(input actionFlagGrammarInput) semanticActi
 	return entry
 }
 
-// helpRender is the erased application-lifetime Help renderer. The facade owns
-// the concrete public HelpPage type and validates the erased request before the
-// callback is invoked.
-type helpRender func(context.Context, any) (string, error)
-
 type helpActionDefinition struct {
 	disabled  bool
 	whenEmpty bool
-	render    helpRender
-}
-
-func acceptHelpActionDefinition(disabled, whenEmpty bool, render helpRender) helpActionDefinition {
-	definition := helpActionDefinition{
-		disabled:  disabled,
-		whenEmpty: whenEmpty,
-		render:    render,
-	}
-
-	return definition
+	render    HelpRenderer
 }
 
 func (definition helpActionDefinition) Valid() bool { return definition.render != nil }
@@ -1114,11 +1071,11 @@ func (definition helpActionDefinition) Disabled() bool { return definition.disab
 
 func (definition helpActionDefinition) WhenEmpty() bool { return definition.whenEmpty }
 
-func (definition helpActionDefinition) Render(ctx context.Context, page any) (string, error) {
+func (definition helpActionDefinition) Render(ctx context.Context, page HelpPage, format TextFormat) (string, error) {
 	if definition.render == nil {
 		panic("semantic: invalid help action definition")
 	}
-	return definition.render(ctx, page)
+	return definition.render(ctx, page, format)
 }
 
 type versionActionDefinition struct {
@@ -1126,17 +1083,6 @@ type versionActionDefinition struct {
 	present   bool
 	disabled  bool
 	whenEmpty bool
-}
-
-func acceptVersionActionDefinition(text string, present, disabled, whenEmpty bool) versionActionDefinition {
-	definition := versionActionDefinition{
-		text:      text,
-		present:   present,
-		disabled:  disabled,
-		whenEmpty: whenEmpty,
-	}
-
-	return definition
 }
 
 func (definition versionActionDefinition) Text() string { return definition.text }

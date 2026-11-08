@@ -29,19 +29,16 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 	if !ok {
 		panic("invocation: application model has no grammar")
 	}
-	model = grammarOperationSource{
-		operation: operation,
-		analysis:  operation.analysis,
-	}.effectiveScope(model, prefix.Grammar.SelectedProfiles)
+	model = effectiveGrammarScope(operation, operation.analysis, model, prefix.Grammar.SelectedProfiles)
 	result := completionSyntaxCandidates{}
 	if prefix.Selecting() || prefix.HelpPath() {
 		for _, entry := range model.CommandEntries(prefix.Current) {
 			if entry.enabled {
-				result.CommandEntries = append(result.CommandEntries, entry.id)
 				entryCandidate := completionSyntaxCandidate{
-					Kind:         completionSyntaxCandidateCommandEntry,
-					CommandEntry: entry.id,
-					Position:     entry.position,
+					id: commandSyntaxEntryID{
+						id: entry.id,
+					},
+					Position: entry.position,
 				}
 				result.CommandOrder = append(result.CommandOrder, entryCandidate)
 			}
@@ -49,11 +46,11 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 		if prefix.Selecting() {
 			for _, action := range model.ActionCommands(prefix.Current) {
 				if action.enabled {
-					result.CommandActions = append(result.CommandActions, action.id)
 					actionCandidate := completionSyntaxCandidate{
-						Kind:        completionSyntaxCandidateCommandAction,
-						ActionEntry: action.id,
-						Position:    action.position,
+						id: commandSyntaxActionID{
+							id: action.id,
+						},
+						Position: action.position,
 					}
 					result.CommandOrder = append(result.CommandOrder, actionCandidate)
 				}
@@ -80,22 +77,22 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 			continue
 		}
 		for _, spelling := range flag.Spellings() {
-			result.FlagSpellings = append(result.FlagSpellings, spelling.id)
 			spellingCandidate := completionSyntaxCandidate{
-				Kind:         completionSyntaxCandidateFlagSpelling,
-				FlagSpelling: spelling.id,
-				Position:     spelling.position,
+				id: flagSyntaxSpellingID{
+					id: spelling.id,
+				},
+				Position: spelling.position,
 			}
 			result.FlagOrder = append(result.FlagOrder, spellingCandidate)
 		}
 	}
 	for _, action := range activeActionFlags(model, prefix.Grammar.Selection.Path) {
 		if action.enabled {
-			result.FlagActions = append(result.FlagActions, action.id)
 			actionCandidate := completionSyntaxCandidate{
-				Kind:        completionSyntaxCandidateFlagAction,
-				ActionEntry: action.id,
-				Position:    action.position,
+				id: flagSyntaxActionID{
+					id: action.id,
+				},
+				Position: action.position,
 			}
 			result.FlagOrder = append(result.FlagOrder, actionCandidate)
 		}
@@ -127,58 +124,30 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 	demandedNamespaces := make(map[CommandID]struct{})
 	current := prefix.Current
 	for {
-		view := grammarOperationSource{
-			operation: operation,
-			analysis:  operation.analysis,
-		}.effectiveScope(model, analysis.Prefix.Grammar.SelectedProfiles)
+		view := effectiveGrammarScope(operation, operation.analysis, model, analysis.Prefix.Grammar.SelectedProfiles)
 		dialect, ok := view.Dialect(current)
 		if !ok {
 			analysis.Settled = false
 			return analysis
 		}
 
+		frontier := buildSelectedPathFlagFrontier(view, analysis.Prefix.Grammar.Selection.Path)
 		var settled bool
-		view, settled = applyFlagAvailabilityAt(
-			ctx,
-			operation,
-			operation.analysis,
-			&analysis.Prefix.Grammar,
-			demands.condition,
-			view,
-			analysis.Prefix.Grammar.Selection.Path,
-			dialect,
-			cursorText,
-			grammarTokenAt(tokenIndex),
-		)
+		view, settled = applyFlagAvailabilityWithFrontierAt(ctx, operation, operation.analysis, &analysis.Prefix.Grammar, demands.condition, view, frontier, dialect, cursorText, grammarTokenAt(tokenIndex))
 		if !settled {
 			analysis.Settled = false
 			return analysis
 		}
-		if grammarProfilePending(operation, current, analysis.Prefix.Grammar.SelectedProfiles) {
-			if profilePrefixCanConsume(
-				operation,
-				view,
-				analysis.Prefix.Grammar.Selection.Path,
-				dialect,
-				cursorText,
-			) {
+		if grammarProfilePendingAt(operation.analysis, current, analysis.Prefix.Grammar.SelectedProfiles) {
+			if profilePrefixCanConsumeAt(operation.analysis, view, analysis.Prefix.Grammar.Selection.Path, dialect, cursorText) {
 				analysis.StructuralOwner = true
 				return analysis
 			}
 
-			selector := grammarProfileSelector(operation, current)
+			selector := grammarProfileSelectorAt(operation.analysis, current)
 			beforeGrammar := grammarDemandSnapshot(analysis.Prefix.Grammar)
 			beforeSeed := operationDependencySeed(operation.analysis)
-			if !resolveGrammarProfileAt(
-				ctx,
-				operation,
-				operation.analysis,
-				&analysis.Prefix.Grammar,
-				view,
-				operation.Args(),
-				current,
-				grammarTokenAt(tokenIndex),
-			) {
+			if !resolveGrammarProfileAt(ctx, operation, operation.analysis, &analysis.Prefix.Grammar, view, operation.Args(), current, grammarTokenAt(tokenIndex)) {
 				afterSeed := operationDependencySeed(operation.analysis)
 				resolution, present := afterSeed.Destinations[selector]
 				if !present || resolution.State == destinationStateAbsent ||
@@ -214,43 +183,20 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 				model = refreshed
 			}
 			if !state.Complete {
-				analysis.Prefix.Grammar.IncompleteNamespaces = appendUniqueCommandID(
-					analysis.Prefix.Grammar.IncompleteNamespaces,
-					current,
-				)
-				preserveCompletionKnownDefaultAmbiguity(
-					ctx,
-					operation,
-					&analysis.Prefix.Grammar,
-					current,
-					tokenIndex,
-				)
+				analysis.Prefix.Grammar.IncompleteNamespaces = appendUniqueCommandID(analysis.Prefix.Grammar.IncompleteNamespaces, current)
+				preserveCompletionKnownDefaultAmbiguity(ctx, operation, &analysis.Prefix.Grammar, current, tokenIndex)
 				analysis.Settled = false
 				return analysis
 			}
 		}
 
-		view = grammarOperationSource{
-			operation: operation,
-			analysis:  operation.analysis,
-		}.effectiveScope(model, analysis.Prefix.Grammar.SelectedProfiles)
+		view = effectiveGrammarScope(operation, operation.analysis, model, analysis.Prefix.Grammar.SelectedProfiles)
 		dialect, ok = view.Dialect(current)
 		if !ok {
 			analysis.Settled = false
 			return analysis
 		}
-		view, settled = applyCommandAvailabilityAt(
-			ctx,
-			operation,
-			operation.analysis,
-			&analysis.Prefix.Grammar,
-			demands.condition,
-			view,
-			current,
-			dialect,
-			cursorText,
-			grammarTokenAt(tokenIndex),
-		)
+		view, settled = applyCommandAvailabilityAt(ctx, operation, operation.analysis, &analysis.Prefix.Grammar, demands.condition, view, current, dialect, cursorText, grammarTokenAt(tokenIndex))
 		if !settled {
 			analysis.Settled = false
 			return analysis
@@ -260,17 +206,7 @@ func analyzeCompletionDefaultScope(ctx context.Context, operation *invocation, p
 			return analysis
 		}
 
-		next, selected := selectDefaultCommandAt(
-			ctx,
-			operation,
-			operation.analysis,
-			&analysis.Prefix.Grammar,
-			demands.defaults,
-			demands.condition,
-			view,
-			current,
-			grammarTokenAt(tokenIndex),
-		)
+		next, selected := selectDefaultCommandAt(ctx, operation, operation.analysis, &analysis.Prefix.Grammar, demands.defaults, demands.condition, view, current, grammarTokenAt(tokenIndex))
 		if !selected {
 			analysis.Settled = false
 			return analysis
@@ -295,14 +231,7 @@ func preserveCompletionKnownDefaultAmbiguity(ctx context.Context, operation *inv
 		return
 	}
 	probe := grammarDemandSnapshot(*grammar)
-	selection := evaluateCommandDefaultsAt(
-		ctx,
-		operation,
-		operation.analysis,
-		&probe,
-		(*invocation).evaluateDefaultCommandWithoutSupplyAt,
-		command,
-	)
+	selection := evaluateCommandDefaultsAt(ctx, operation, operation.analysis, &probe, (*invocation).evaluateDefaultCommandWithoutSupplyAt, command)
 	if len(selection.Applicable) <= 1 {
 		return
 	}
@@ -339,11 +268,11 @@ func argumentFrontierCompletionBranches(frontier argumentFrontier, cursorIndex i
 			continue
 		}
 		window := argumentPathFlagRecognitionWindow(global, path)
-		if term.kind == ArgumentTermLiteral {
-			if !strings.HasPrefix(term.literal, cursor) {
+		if term.Kind() == ArgumentTermLiteral {
+			if !strings.HasPrefix(term.Literal(), cursor) {
 				continue
 			}
-		} else if window == flagRecognitionEligible && isUnknownHyphenFlagToken(cursor) && !argumentTermCanOwnUnknownHyphen(term, cursor) {
+		} else if window == flagRecognitionEligible && isHyphenLeadingToken(cursor) && !argumentTermCanOwnUnknownHyphen(term, cursor) {
 			continue
 		}
 
@@ -369,7 +298,7 @@ func argumentFrontierCompletionBranches(frontier argumentFrontier, cursorIndex i
 			Form:         path.form.id,
 			Term:         term.id,
 			TermIndex:    termIndex,
-			Kind:         term.kind,
+			Kind:         term.Kind(),
 			Destination:  destination,
 			Element:      count,
 			PriorIndices: prior,
@@ -380,7 +309,7 @@ func argumentFrontierCompletionBranches(frontier argumentFrontier, cursorIndex i
 		}
 		next := cloneArgumentPath(path)
 		next.counts[next.term]++
-		if term.kind == ArgumentTermLiteral {
+		if term.Kind() == ArgumentTermLiteral {
 			next.term++
 		}
 		candidates = append(candidates, argumentCompletionBranch{
@@ -458,20 +387,8 @@ func analyzeArgumentCompletion(ctx context.Context, operation *invocation, prefi
 		result.Settled = false
 		return result
 	}
-	model = grammarOperationSource{
-		operation: operation,
-		analysis:  operation.analysis,
-	}.effectiveScope(model, result.Grammar.SelectedProfiles)
-	model, settled := applyArgumentAvailabilityAt(
-		ctx,
-		operation,
-		operation.analysis,
-		&result.Grammar,
-		materialize,
-		model,
-		prefix.Current,
-		grammarTokenAt(len(operation.Args())-1),
-	)
+	model = effectiveGrammarScope(operation, operation.analysis, model, result.Grammar.SelectedProfiles)
+	model, settled := applyArgumentAvailabilityAt(ctx, operation, operation.analysis, &result.Grammar, materialize, model, prefix.Current, grammarTokenAt(len(operation.Args())-1))
 	if !settled {
 		result.Settled = false
 		return result
@@ -533,20 +450,8 @@ func analyzeArgumentCompletionWithFixedTail(ctx context.Context, operation *invo
 		result.Settled = false
 		return result
 	}
-	model = grammarOperationSource{
-		operation: operation,
-		analysis:  operation.analysis,
-	}.effectiveScope(model, result.Grammar.SelectedProfiles)
-	model, settled := applyArgumentAvailabilityAt(
-		ctx,
-		operation,
-		operation.analysis,
-		&result.Grammar,
-		condition,
-		model,
-		prefix.Current,
-		grammarTokenAt(cursorArgument),
-	)
+	model = effectiveGrammarScope(operation, operation.analysis, model, result.Grammar.SelectedProfiles)
+	model, settled := applyArgumentAvailabilityAt(ctx, operation, operation.analysis, &result.Grammar, condition, model, prefix.Current, grammarTokenAt(cursorArgument))
 	if !settled {
 		result.Settled = false
 		return result
@@ -563,13 +468,7 @@ func analyzeArgumentCompletionWithFixedTail(ctx context.Context, operation *invo
 		frontier.rebuild(forms, operation.Args(), fixed.GenericEndOfOptions)
 	}
 	global := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
-	branches := argumentFrontierCompletionBranches(
-		frontier,
-		cursorArgument,
-		cursorText,
-		fixed.GenericEndOfOptions,
-		global,
-	)
+	branches := argumentFrontierCompletionBranches(frontier, cursorArgument, cursorText, fixed.GenericEndOfOptions, global)
 	if len(branches) == 0 {
 		return result
 	}
@@ -617,14 +516,7 @@ func analyzeArgumentCompletionWithFixedTail(ctx context.Context, operation *invo
 			Form:  target.Form,
 			Terms: argumentAllocationWithoutIndex(argumentPathAllocation(candidate.path, indices), cursorArgument),
 		}
-		status, _, err := operation.evaluateArgumentForm(
-			ctx,
-			result.Grammar,
-			valueLanguages,
-			candidate.path.form,
-			target.Allocation.Terms,
-			operation.Args(),
-		)
+		status, _, err := operation.evaluateArgumentForm(ctx, result.Grammar, valueLanguages, candidate.path.form, target.Allocation.Terms, operation.Args())
 		switch status {
 		case argumentFormEvaluationAccepted:
 		case argumentFormEvaluationRejected:
@@ -661,20 +553,8 @@ func analyzeArgumentCompletionWithTrailingInput(ctx context.Context, operation *
 		result.Settled = false
 		return result
 	}
-	model = grammarOperationSource{
-		operation: operation,
-		analysis:  operation.analysis,
-	}.effectiveScope(model, result.Grammar.SelectedProfiles)
-	model, settled := applyArgumentAvailabilityAt(
-		ctx,
-		operation,
-		operation.analysis,
-		&result.Grammar,
-		demands.condition,
-		model,
-		prefix.Current,
-		grammarTokenAt(cursorArgument),
-	)
+	model = effectiveGrammarScope(operation, operation.analysis, model, result.Grammar.SelectedProfiles)
+	model, settled := applyArgumentAvailabilityAt(ctx, operation, operation.analysis, &result.Grammar, demands.condition, model, prefix.Current, grammarTokenAt(cursorArgument))
 	if !settled {
 		result.Settled = false
 		return result
@@ -691,13 +571,7 @@ func analyzeArgumentCompletionWithTrailingInput(ctx context.Context, operation *
 		frontier.rebuild(forms, operation.Args(), prefix.GenericEndOfOptions)
 	}
 	global := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
-	branches := argumentFrontierCompletionBranches(
-		frontier,
-		cursorArgument,
-		cursorText,
-		prefix.GenericEndOfOptions,
-		global,
-	)
+	branches := argumentFrontierCompletionBranches(frontier, cursorArgument, cursorText, prefix.GenericEndOfOptions, global)
 	for _, candidate := range branches {
 		branch, ok := completionScannerFromPrefix(ctx, operation, prefix, result.Grammar, frontier, candidate, cursorArgument, demands)
 		if !ok {
@@ -717,14 +591,7 @@ func analyzeArgumentCompletionWithTrailingInput(ctx context.Context, operation *
 				Form:  target.Form,
 				Terms: argumentAllocationWithoutIndex(argumentPathAllocation(path, branch.argumentFrontier.indices), cursorArgument),
 			}
-			status, _, err := operation.evaluateArgumentForm(
-				ctx,
-				branch.result,
-				valueLanguages,
-				path.form,
-				target.Allocation.Terms,
-				operation.Args(),
-			)
+			status, _, err := operation.evaluateArgumentForm(ctx, branch.result, valueLanguages, path.form, target.Allocation.Terms, operation.Args())
 			switch status {
 			case argumentFormEvaluationAccepted:
 			case argumentFormEvaluationRejected:
@@ -751,8 +618,8 @@ func completionScannerFromPrefix(ctx context.Context, operation *invocation, pre
 		ctx:                 ctx,
 		operation:           operation,
 		analysis:            operation.analysis,
-		args:                operation.Args(),
 		demands:             demands,
+		args:                operation.Args(),
 		model:               model,
 		result:              grammarDemandSnapshot(grammar),
 		current:             prefix.Current,

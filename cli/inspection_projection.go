@@ -18,12 +18,12 @@ func projectInspectionDynamicDomainEntry(result *Inspection, operation *invocati
 	}
 	projected := ValueDomainEntryInspection{
 		ID:        ValueDomainEntryID(entry.meta.id.uint32()),
-		Kind:      valueDomainEntryKind(entry.kind),
+		Kind:      valueDomainEntryKind(entry.Kind()),
 		Origin:    origin,
 		Name:      entry.name,
-		Canonical: ValueDomainEntryID(entry.canonical.uint32()),
+		Canonical: ValueDomainEntryID(entry.Canonical().uint32()),
 		Description: Description{
-			Short: referenceText(operation.LocalizationForCommand(owner), string(locale), entry.description),
+			Short: referenceText(operation.LocalizationForCommand(owner), string(locale), entry.Description()),
 		},
 		Hidden:         entry.hidden,
 		Available:      available,
@@ -43,9 +43,9 @@ func inspectionDynamicDomainReplacement(model *effectiveModel, source domainEntr
 		panic("cli: accepted dynamic domain replacement target is absent")
 	}
 	presentation := target.name
-	if target.kind == domainEntryKindAlias {
-		canonical, ok := model.DomainEntry(target.canonical)
-		if !ok || canonical.kind != domainEntryKindCanonical {
+	if target.Kind() == domainEntryKindAlias {
+		canonical, ok := model.DomainEntry(target.Canonical())
+		if !ok || canonical.Kind() != domainEntryKindCanonical {
 			panic("cli: accepted dynamic domain replacement canonical target is absent")
 		}
 		presentation = canonical.name
@@ -55,18 +55,14 @@ func inspectionDynamicDomainReplacement(model *effectiveModel, source domainEntr
 		ValueDomainEntry: ValueDomainEntryID(replacement.uint32()),
 	}
 	declarationReplacement := &DeclarationReplacement{
-		Target:       identity,
-		Presentation: presentation,
-		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-			model.Application().release,
-			source.lifecycle,
-			target.lifecycle,
-		),
+		Target:                          identity,
+		Presentation:                    presentation,
+		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(model.Application().release, source.lifecycle, target.lifecycle),
 	}
 	return declarationReplacement
 }
 
-func inspectionFromReference(reference referenceProjection) Inspection {
+func inspectionFromReference(reference Reference) Inspection {
 	result := Inspection{
 		CommandOrder:       append([]CommandID(nil), reference.CommandOrder...),
 		Commands:           make(map[CommandID]CommandInspection, len(reference.Commands)),
@@ -434,7 +430,7 @@ func grammarHasActionConflict(grammar grammarResult) bool {
 	return false
 }
 
-func projectGrammarActionSelection(grammar grammarResult, reference referenceProjection) InvocationActionSelection {
+func projectGrammarActionSelection(grammar grammarResult, reference Reference) InvocationActionSelection {
 	if grammarHasActionConflict(grammar) {
 		return InvocationActionSelection{}
 	}
@@ -492,14 +488,14 @@ func projectOperationSources(operation *invocation) map[InputSourceID]InputSourc
 		id := source.id
 		result[id] = InputSource{
 			ID:   id,
-			Kind: source.kind,
+			Kind: source.Kind(),
 			Revision: InputRevision{
-				value: source.revision,
+				value: source.Revision(),
 			},
-			Key:             source.key,
-			Location:        source.location,
+			Key:             source.Key(),
+			Location:        source.Location(),
 			Sensitive:       source.sensitive,
-			CommandShortcut: source.commandShortcut,
+			CommandShortcut: source.CommandShortcut(),
 		}
 	}
 	return result
@@ -534,7 +530,7 @@ func projectOperationOrigins(operation *invocation) map[InputOriginID]InputOrigi
 	return result
 }
 
-func projectGrammarTokens(operation *invocation, grammar grammarResult, reference referenceProjection) []TokenInspection {
+func projectGrammarTokens(operation *invocation, grammar grammarResult, reference Reference) []TokenInspection {
 	includes := operation.ResponseIncludes()
 	slices.SortStableFunc(includes, func(left, right responseIncludeObservation) int {
 		return cmp.Compare(left.BeforeArgument, right.BeforeArgument)
@@ -561,7 +557,7 @@ func projectGrammarTokens(operation *invocation, grammar grammarResult, referenc
 	return result
 }
 
-func projectGrammarToken(token tokenObservation, reference referenceProjection) TokenInspection {
+func projectGrammarToken(token tokenObservation, reference Reference) TokenInspection {
 	ownership := token.Ownership
 	item := TokenInspection{
 		Text:            token.Text,
@@ -1059,12 +1055,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 			}
 		case ruleOutcomeEvaluationFailed:
 			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(
-					model,
-					record.meta.id,
-					DiagnosticRuleEvaluationFailure,
-					definition,
-				)
+				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticRuleEvaluationFailure, definition)
 				if err != nil {
 					return nil, err
 				}
@@ -1075,12 +1066,7 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 			}
 		case ruleOutcomeInvalidResult:
 			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(
-					model,
-					record.meta.id,
-					DiagnosticInvalidRuleResult,
-					definition,
-				)
+				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticInvalidRuleResult, definition)
 				if err != nil {
 					return nil, err
 				}
@@ -1281,7 +1267,7 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 	}
 	if len(operation.signalSources) == 0 {
 		result.SignalSource.Status = SignalIntegrationStatusMissing
-		result.SignalSource.MissingSignals = projectSemanticSignals(plan.requiredSignals)
+		result.SignalSource.MissingSignals = slices.Clone(plan.requiredSignals)
 		result.SignalSource.MissingSourceCapabilities = plan.requiredSource
 		result.SignalSource.MissingHostCapabilities = plan.requiredHost &^ availableHost
 		markActiveSignalPoliciesBlocked(result, activePolicies)
@@ -1303,8 +1289,8 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 		}
 		return []Diagnostic{diagnostic}, true, err
 	}
-	result.SignalSource.ResolvedSignals = projectSemanticSignals(resolved.resolvedSignals)
-	result.SignalSource.MissingSignals = projectSemanticSignals(resolved.compatibility.missingSignals)
+	result.SignalSource.ResolvedSignals = slices.Clone(resolved.resolvedSignals)
+	result.SignalSource.MissingSignals = slices.Clone(resolved.compatibility.missingSignals)
 	result.SignalSource.MissingSourceCapabilities = resolved.compatibility.missingSourceCapabilities
 	result.SignalSource.AvailableHostCapabilities = resolved.compatibility.availableHostCapabilities
 	result.SignalSource.MissingHostCapabilities = resolved.compatibility.missingHostCapabilities
@@ -1379,7 +1365,7 @@ func availableSignalHostCapabilities(snapshot *runState) SignalHostCapabilities 
 	return result
 }
 
-func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID) ([]signalPolicyRecord, bool) {
+func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID) []signalPolicyRecord {
 	var effective []signalPolicyRecord
 	for _, command := range selection.Path {
 		type event struct {
@@ -1423,7 +1409,7 @@ func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, 
 			effective = append(effective, item.policy)
 		}
 	}
-	return effective, true
+	return effective
 }
 
 func markActiveSignalPoliciesBlocked(result *Inspection, policies []SignalPolicyID) {
@@ -1444,10 +1430,6 @@ func signalInspectionDiagnosticFailure(operation *invocation, diagnostics []Diag
 		}
 	}
 	return retainDiagnosticFailure(payload, cause)
-}
-
-func projectSemanticSignals(values []Signal) []Signal {
-	return slices.Clone(values)
 }
 
 // applyStructuralConditionInspection projects the already-authoritative
@@ -1472,7 +1454,7 @@ func applyStructuralConditionInspection(result *Inspection, model *effectiveMode
 	for _, record := range model.ConditionPolicies() {
 		owner := structuralConditionOwner(model, record.target)
 		if !structuralConditionActive(model, selected, record.target) ||
-			!structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
+			!grammarProfileApplies(grammar.SelectedProfiles, owner, record.profile) {
 			setConditionInspectionOutcome(result, model, record, EvaluationOutcomeSkipped)
 			continue
 		}
@@ -1539,10 +1521,6 @@ func structuralConditionActive(model *effectiveModel, selected map[CommandID]str
 	}
 	_, ok = selected[parent]
 	return ok
-}
-
-func structuralProfileActive(selected map[CommandID]GrammarProfileID, owner CommandID, profile GrammarProfileID) bool {
-	return grammarProfileApplies(selected, owner, profile)
 }
 
 func structuralConditionOwner(model *effectiveModel, target conditionTarget) CommandID {

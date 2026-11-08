@@ -262,13 +262,7 @@ func grammarConditionDependencyFailure(operation *invocation, analysis *analysis
 	if len(diagnostics) == 0 {
 		return nil
 	}
-	return valueDiagnosticFailure(
-		operation,
-		analysis.effectiveModel,
-		values,
-		diagnostics,
-		grammar.Truncated || truncated,
-	)
+	return valueDiagnosticFailure(operation, analysis.effectiveModel, values, diagnostics, grammar.Truncated || truncated)
 }
 
 func (operation *invocation) finalizeSupplies(ctx context.Context, selection commandSelection) (DiagnosticCode, error) {

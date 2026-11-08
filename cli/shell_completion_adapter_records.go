@@ -173,7 +173,11 @@ func shellCompletionAdapterRecordsReadError(err error) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, errInvalidShellCompletionAdapter) {
 		return errInvalidShellCompletionAdapter
 	}
-	return &shellCompletionAdapterError{detail: "read request", cause: err}
+	failure := &shellCompletionAdapterError{
+		detail: "read request",
+		cause:  err,
+	}
+	return failure
 }
 
 func readShellCompletionAdapterRecordField(reader *bufio.Reader, escaped bool) (string, byte, error) {
@@ -181,7 +185,11 @@ func readShellCompletionAdapterRecordField(reader *bufio.Reader, escaped bool) (
 	for {
 		character, err := reader.ReadByte()
 		if err != nil {
-			return "", 0, &shellCompletionAdapterReadError{subject: "read Records field", cause: err}
+			failure := &shellCompletionAdapterReadError{
+				subject: "read Records field",
+				cause:   err,
+			}
+			return "", 0, failure
 		}
 		if character == '\t' || character == '\n' {
 			return string(value), character, nil

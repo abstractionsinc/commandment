@@ -227,46 +227,82 @@ func nushellDoubleQuoted(value string) string {
 	return `"` + replacer.Replace(value) + `"`
 }
 
-// Native shell programs are maintained as embedded source files.
+// Native shell sources are individual immutable embedded strings, with no
+// runtime filesystem lookup, conversion, or initializer failure path.
+var (
+	//go:embed shell_completion_templates/bashCompletionScript.bash
+	bashCompletionScript string
+	//go:embed shell_completion_templates/elvish011CompletionScript.elv
+	elvish011CompletionScript string
+	//go:embed shell_completion_templates/elvish012CompletionScript.elv
+	elvish012CompletionScript string
+	//go:embed shell_completion_templates/elvishCompletionScript.elv
+	elvishCompletionScript string
+	//go:embed shell_completion_templates/fishCompletionScript.fish
+	fishCompletionScript string
+	//go:embed shell_completion_templates/nushell0102OwnerRegistration.nu
+	nushell0102OwnerRegistration string
+	//go:embed shell_completion_templates/nushell072OwnerRegistration.nu
+	nushell072OwnerRegistration string
+	//go:embed shell_completion_templates/nushell072RecordEscapeBody.nu
+	nushell072RecordEscapeBody string
+	//go:embed shell_completion_templates/nushellCompletionScript.nu
+	nushellCompletionScript string
+	//go:embed shell_completion_templates/nushellLegacyCompletionScript.nu
+	nushellLegacyCompletionScript string
+	//go:embed shell_completion_templates/nushellLegacyOwnerRegistration.nu
+	nushellLegacyOwnerRegistration string
+	//go:embed shell_completion_templates/nushellLegacyRecordEscapeBody.nu
+	nushellLegacyRecordEscapeBody string
+	//go:embed shell_completion_templates/powerShellCompletionScript.ps1
+	powerShellCompletionScript string
+	//go:embed shell_completion_templates/zshCompletionScript.zsh
+	zshCompletionScript string
+)
 
-//go:embed shell_completion_templates/bashCompletionScript.bash
-var bashCompletionScript string
+// Native shell-specific marker substitution belongs with the shared script dispatcher.
 
-//go:embed shell_completion_templates/elvish011CompletionScript.elv
-var elvish011CompletionScript string
+func generateBashCompletionScript(request shellCompletionScriptRequest) string {
+	identifier := shellCompletionIdentifier(request.ApplicationName)
+	replacements := []string{
+		shellTemplateIDMarker, identifier,
+		shellTemplateAppMarker, shellSingleQuoted(request.ApplicationName),
+		shellTemplateActivationMarker, shellSingleQuoted(request.ActivationEnvironment),
+		shellTemplateActivationValueMarker, request.ActivationValue,
+	}
+	return renderShellCompletionScript(bashCompletionScript, replacements)
+}
 
-//go:embed shell_completion_templates/elvish012CompletionScript.elv
-var elvish012CompletionScript string
+func generateFishCompletionScript(request shellCompletionScriptRequest) string {
+	identifier := shellCompletionIdentifier(request.ApplicationName)
+	replacements := []string{
+		shellTemplateIDMarker, identifier,
+		shellTemplateAppMarker, fishSingleQuoted(request.ApplicationName),
+		shellTemplateActivationMarker, fishSingleQuoted(request.ActivationEnvironment),
+		shellTemplateActivationValueMarker, request.ActivationValue,
+	}
+	return renderShellCompletionScript(fishCompletionScript, replacements)
+}
 
-//go:embed shell_completion_templates/elvishCompletionScript.elv
-var elvishCompletionScript string
+func generatePowerShellCompletionScript(request shellCompletionScriptRequest) string {
+	identifier := shellCompletionIdentifier(request.ApplicationName)
+	replacements := []string{
+		shellTemplateIDMarker, identifier,
+		shellTemplateAppMarker, powerShellSingleQuoted(request.ApplicationName),
+		shellTemplateActivationMarker, powerShellSingleQuoted(request.ActivationEnvironment),
+		shellTemplateActivationValueMarker, powerShellSingleQuoted(request.ActivationValue),
+		"@@BT@@", "`",
+	}
+	return renderShellCompletionScript(powerShellCompletionScript, replacements)
+}
 
-//go:embed shell_completion_templates/fishCompletionScript.fish
-var fishCompletionScript string
-
-//go:embed shell_completion_templates/nushell0102OwnerRegistration.nu
-var nushell0102OwnerRegistration string
-
-//go:embed shell_completion_templates/nushell072OwnerRegistration.nu
-var nushell072OwnerRegistration string
-
-//go:embed shell_completion_templates/nushell072RecordEscapeBody.nu
-var nushell072RecordEscapeBody string
-
-//go:embed shell_completion_templates/nushellCompletionScript.nu
-var nushellCompletionScript string
-
-//go:embed shell_completion_templates/nushellLegacyCompletionScript.nu
-var nushellLegacyCompletionScript string
-
-//go:embed shell_completion_templates/nushellLegacyOwnerRegistration.nu
-var nushellLegacyOwnerRegistration string
-
-//go:embed shell_completion_templates/nushellLegacyRecordEscapeBody.nu
-var nushellLegacyRecordEscapeBody string
-
-//go:embed shell_completion_templates/powerShellCompletionScript.ps1
-var powerShellCompletionScript string
-
-//go:embed shell_completion_templates/zshCompletionScript.zsh
-var zshCompletionScript string
+func generateZshCompletionScript(request shellCompletionScriptRequest) string {
+	identifier := shellCompletionIdentifier(request.ApplicationName)
+	replacements := []string{
+		shellTemplateIDMarker, identifier,
+		shellTemplateAppMarker, shellSingleQuoted(request.ApplicationName),
+		shellTemplateActivationMarker, shellSingleQuoted(request.ActivationEnvironment),
+		shellTemplateActivationValueMarker, request.ActivationValue,
+	}
+	return renderShellCompletionScript(zshCompletionScript, replacements)
+}

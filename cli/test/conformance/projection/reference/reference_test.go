@@ -91,37 +91,26 @@ func TestReferenceRemainsStaticAcrossProviderAndDomainOperations(t *testing.T) {
 	}
 	app := clitest.Compile(t, definition)
 
-	clitest.Reference(app, cli.ReferenceOptions{}).Require(t,
-		clitest.CommandsExactly(clitest.RootCommand()),
-		clitest.Command("remote").DoesNotExist(),
-	)
+	clitest.Reference(app, cli.ReferenceOptions{}).Require(t, clitest.CommandsExactly(clitest.RootCommand()), clitest.Command("remote").DoesNotExist())
 	if providerCalls != 0 || domainCalls != 0 {
 		t.Fatalf("Reference() executed dynamic callbacks: providers=%d domains=%d", providerCalls, domainCalls)
 	}
 
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"remote"},
-	}).Require(t,
-		clitest.InspectionReady(),
-		clitest.Command("remote").Exists(),
-	)
+	}).Require(t, clitest.InspectionReady(), clitest.Command("remote").Exists())
 	if providerCalls != 1 || domainCalls != 0 {
 		t.Fatalf("provider Inspect calls: providers=%d domains=%d", providerCalls, domainCalls)
 	}
 
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"--mode", "prod"},
-	}).Require(t,
-		clitest.InspectionReady(),
-	)
+	}).Require(t, clitest.InspectionReady())
 	if providerCalls != 2 || domainCalls != 1 {
 		t.Fatalf("domain Inspect calls: providers=%d domains=%d", providerCalls, domainCalls)
 	}
 
-	clitest.Reference(app, cli.ReferenceOptions{}).Require(t,
-		clitest.CommandsExactly(clitest.RootCommand()),
-		clitest.Command("remote").DoesNotExist(),
-	)
+	clitest.Reference(app, cli.ReferenceOptions{}).Require(t, clitest.CommandsExactly(clitest.RootCommand()), clitest.Command("remote").DoesNotExist())
 	if providerCalls != 2 || domainCalls != 1 {
 		t.Fatalf("second Reference() executed dynamic callbacks: providers=%d domains=%d", providerCalls, domainCalls)
 	}
@@ -239,15 +228,10 @@ func TestCompiledApplicationPublishesLocalizedReleaseFilteredReference(t *testin
 		Release:    "1",
 	}
 	publicProof := clitest.Reference(app, referenceOptions)
-	publicProof.Require(t,
+	publicExpectations := []clitest.ReferenceExpectation{
 		clitest.EffectiveLocale("fr"),
 		clitest.EvaluatedRelease("1"),
-		clitest.CommandsExactly(
-			clitest.RootCommand(),
-			clitest.Command("alpha"),
-			clitest.Command("completion"),
-			clitest.Command("old"),
-		),
+		clitest.CommandsExactly(clitest.RootCommand(), clitest.Command("alpha"), clitest.Command("completion"), clitest.Command("old")),
 		clitest.RootCommand().PresentedDescription(cli.Description{
 			Short: "outil court",
 		}),
@@ -257,7 +241,8 @@ func TestCompiledApplicationPublishesLocalizedReleaseFilteredReference(t *testin
 		clitest.Command("hidden").PresentedDescription(cli.Description{
 			Short: "cache fr",
 		}),
-	)
+	}
+	publicProof.Require(t, publicExpectations...)
 
 	referenceOptionsUnderTest := cli.ReferenceOptions{
 		Locale:     "fr",
@@ -266,22 +251,18 @@ func TestCompiledApplicationPublishesLocalizedReleaseFilteredReference(t *testin
 		Release:    "2",
 	}
 	allProof := clitest.Reference(app, referenceOptionsUnderTest)
-	allProof.Require(t,
+	allExpectations := []clitest.ReferenceExpectation{
 		clitest.EffectiveLocale("fr"),
 		clitest.EvaluatedRelease("2"),
-		clitest.CommandsExactly(
-			clitest.RootCommand(),
-			clitest.Command("hidden"),
-			clitest.Command("alpha"),
-			clitest.Command("completion"),
-		),
+		clitest.CommandsExactly(clitest.RootCommand(), clitest.Command("hidden"), clitest.Command("alpha"), clitest.Command("completion")),
 		clitest.Command("old").Exists(),
 		clitest.Command("old").Lifecycle(cli.LifecycleStateRemoved),
 		clitest.Command("hidden").Hidden(),
 		clitest.Command("hidden").PresentedDescription(cli.Description{
 			Short: "cache fr",
 		}),
-	)
+	}
+	allProof.Require(t, allExpectations...)
 	if t.Failed() {
 		return
 	}
@@ -295,20 +276,16 @@ func TestCompiledApplicationPublishesLocalizedReleaseFilteredReference(t *testin
 		Order:      cli.ReferenceOrderDeclaration,
 		Release:    "2",
 	}
-	clitest.Reference(app, referenceOptionsUnderTest2).Require(t,
+	secondReferenceExpectations := []clitest.ReferenceExpectation{
 		clitest.EffectiveLocale("fr"),
 		clitest.EvaluatedRelease("2"),
-		clitest.CommandsExactly(
-			clitest.RootCommand(),
-			clitest.Command("hidden"),
-			clitest.Command("alpha"),
-			clitest.Command("completion"),
-		),
+		clitest.CommandsExactly(clitest.RootCommand(), clitest.Command("hidden"), clitest.Command("alpha"), clitest.Command("completion")),
 		clitest.Command("old").Lifecycle(cli.LifecycleStateRemoved),
 		clitest.Command("hidden").PresentedDescription(cli.Description{
 			Short: "cache fr",
 		}),
-	)
+	}
+	clitest.Reference(app, referenceOptionsUnderTest2).Require(t, secondReferenceExpectations...)
 
 	if _, err := app.Reference(cli.ReferenceOptions{
 		Release: "missing",
@@ -392,6 +369,7 @@ func TestPositionalFormSelectionClassifiesFixedAllocationsWithoutDeclarationOrde
 				if reverse {
 					formA, formB = formB, formA
 				}
+				unresolvedValueIDs := []cli.ValueID{fixture.valueAID, fixture.valueBID}
 				if tc.wantMode != "" {
 					wantForm, loseForm := formA, formB
 					wantValue, loseValue := fixture.valueAID, fixture.valueBID
@@ -399,41 +377,31 @@ func TestPositionalFormSelectionClassifiesFixedAllocationsWithoutDeclarationOrde
 						wantForm, loseForm = formB, formA
 						wantValue, loseValue = fixture.valueBID, fixture.valueAID
 					}
-					expectations = append(expectations,
-						wantForm.Selected(),
-						loseForm.NotSelected(),
-						clitest.ValueByID(wantValue).Resolved(),
-						clitest.ValueByID(loseValue).StateIfObserved(
-							cli.ResolutionStateUnknown,
-							cli.ResolutionStateInactive,
-							cli.ResolutionStateAbsent,
-							cli.ResolutionStateFailed,
-							cli.ResolutionStateBlocked,
-						),
-					)
-				} else {
-					nonResolved := []cli.ResolutionState{
-						cli.ResolutionStateUnknown,
-						cli.ResolutionStateInactive,
-						cli.ResolutionStateAbsent,
-						cli.ResolutionStateFailed,
-						cli.ResolutionStateBlocked,
-					}
-					expectations = append(expectations,
-						clitest.ValueByID(fixture.valueAID).StateIfObserved(nonResolved...),
-						clitest.ValueByID(fixture.valueBID).StateIfObserved(nonResolved...),
-					)
+					expectations = append(expectations, wantForm.Selected(), loseForm.NotSelected(), clitest.ValueByID(wantValue).Resolved())
+					unresolvedValueIDs = []cli.ValueID{loseValue}
 				}
 				inspectProof.Require(t, expectations...)
 
-				if fixture.callsA.Load() != 1 || fixture.callsB.Load() != 1 {
-					t.Fatalf(
-						"conversion calls = A:%d B:%d, want each structurally viable form evaluated once",
-						fixture.callsA.Load(),
-						fixture.callsB.Load(),
-					)
+				inspection, err := inspectProof.Inspection()
+				// A failed or ambiguous form-selection stage can leave value
+				// observation incomplete. Check already-published value records
+				// without treating missing records as proof of semantic absence.
+				for _, id := range unresolvedValueIDs {
+					value, observed := inspection.Values[id]
+					if !observed {
+						continue
+					}
+					switch value.State {
+					case cli.ResolutionStateUnknown, cli.ResolutionStateInactive,
+						cli.ResolutionStateAbsent, cli.ResolutionStateFailed,
+						cli.ResolutionStateBlocked:
+					default:
+						t.Errorf("value %d published state %v, want a non-resolved state", id, value.State)
+					}
 				}
-				_, err := inspectProof.Inspection()
+				if fixture.callsA.Load() != 1 || fixture.callsB.Load() != 1 {
+					t.Fatalf("conversion calls = A:%d B:%d, want each structurally viable form evaluated once", fixture.callsA.Load(), fixture.callsB.Load())
+				}
 				if tc.wantFail {
 					if err == nil || !errors.Is(err, fixture.failure) {
 						t.Fatalf("Inspect() error = %v, want operational failure %v", err, fixture.failure)
@@ -455,16 +423,10 @@ func TestProjectOperationReferencePreservesReferenceProjectionSemantics(t *testi
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestProjectReferencePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -476,16 +438,10 @@ func TestProjectReferencePreservesReferenceProjectionSemantics(t *testing.T) {
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceCommandIsAvailablePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -497,16 +453,10 @@ func TestReferenceCommandIsAvailablePreservesReferenceProjectionSemantics(t *tes
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceVisibleCommandPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -518,16 +468,10 @@ func TestReferenceVisibleCommandPreservesReferenceProjectionSemantics(t *testing
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestProjectReferenceCommandsPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -539,16 +483,10 @@ func TestProjectReferenceCommandsPreservesReferenceProjectionSemantics(t *testin
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestProjectReferenceDeclarationsPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -560,16 +498,10 @@ func TestProjectReferenceDeclarationsPreservesReferenceProjectionSemantics(t *te
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestProjectReferenceValuesAndSignalsPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -581,16 +513,10 @@ func TestProjectReferenceValuesAndSignalsPreservesReferenceProjectionSemantics(t
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceLifecycleStatePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -602,16 +528,10 @@ func TestReferenceLifecycleStatePreservesReferenceProjectionSemantics(t *testing
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceHelpForCommandPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -623,16 +543,10 @@ func TestReferenceHelpForCommandPreservesReferenceProjectionSemantics(t *testing
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceCommandOrderPreservesReferenceProjectionSemantics(t *testing.T) {
@@ -644,16 +558,10 @@ func TestReferenceCommandOrderPreservesReferenceProjectionSemantics(t *testing.T
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceCommandEntryVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -665,16 +573,10 @@ func TestReferenceCommandEntryVisiblePreservesReferenceProjectionSemantics(t *te
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceActionEntryVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -686,16 +588,10 @@ func TestReferenceActionEntryVisiblePreservesReferenceProjectionSemantics(t *tes
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceFlagVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -707,16 +603,10 @@ func TestReferenceFlagVisiblePreservesReferenceProjectionSemantics(t *testing.T)
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceFlagSpellingVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -728,16 +618,10 @@ func TestReferenceFlagSpellingVisiblePreservesReferenceProjectionSemantics(t *te
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceFormVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -749,16 +633,10 @@ func TestReferenceFormVisiblePreservesReferenceProjectionSemantics(t *testing.T)
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestReferenceArgumentTermVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
@@ -770,16 +648,10 @@ func TestReferenceArgumentTermVisiblePreservesReferenceProjectionSemantics(t *te
 		Declare: declareReferenceProjectionFixture,
 	}
 	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
+	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
 func TestProjectReference(t *testing.T) {
@@ -819,15 +691,7 @@ func TestProjectReferenceDeclarations(t *testing.T) {
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
 		Order:      cli.ReferenceOrderDeclaration,
-	}).Require(t,
-		clitest.CommandsExactly(
-			clitest.RootCommand(),
-			clitest.Command("child"),
-			clitest.Command("completion"),
-		),
-		clitest.RootCommand().FlagsExactly(clitest.RootCommand().Flag("--verbose")),
-		clitest.RootCommand().ArgumentFormAt(0).TermsExactly(clitest.RootCommand().Argument("name")),
-	)
+	}).Require(t, clitest.CommandsExactly(clitest.RootCommand(), clitest.Command("child"), clitest.Command("completion")), clitest.RootCommand().FlagsExactly(clitest.RootCommand().Flag("--verbose")), clitest.RootCommand().ArgumentFormAt(0).TermsExactly(clitest.RootCommand().Argument("name")))
 }
 
 func TestProjectReferenceValuesAndSignals(t *testing.T) {
@@ -848,10 +712,7 @@ func TestProjectReferenceValuesAndSignals(t *testing.T) {
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
 		Order:      cli.ReferenceOrderDeclaration,
-	}).Require(t,
-		clitest.RootCommand().ValueAt(0).Exists(),
-		clitest.RootCommand().SignalPoliciesExactly(clitest.RootCommand().SignalPolicyAt(0)),
-	)
+	}).Require(t, clitest.RootCommand().ValueAt(0).Exists(), clitest.RootCommand().SignalPoliciesExactly(clitest.RootCommand().SignalPolicyAt(0)))
 }
 
 type referenceTokenLanguageRuntimeABConfig struct {
@@ -876,11 +737,7 @@ func referenceFormSelectionCodec(name string, outcome referencePositionalFormOut
 			case referencePositionalFormAccept:
 				return name + "=" + text, nil
 			case referencePositionalFormReject:
-				return "", cli.Rejection.Message(
-					"form-reject",
-					"form rejected input",
-					cli.Rejection.At(0, 0, len(text)),
-				)
+				return "", cli.Rejection.Message("form-reject", "form rejected input", cli.Rejection.At(0, 0, len(text)))
 			case referencePositionalFormFail:
 				return "", failure
 			default:

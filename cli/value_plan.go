@@ -29,36 +29,67 @@ type valuePlanBuilder struct {
 	analysis *valueAnalysis
 }
 
-type valueCandidatePlan struct {
-	producerKind        ValueProducerKind
-	tier                ResolutionTier
-	order               uint64
-	sensitive           bool
-	origins             []InputOriginID
-	declaration         valueCandidateDeclaration
-	input               string
-	hasInput            bool
-	inputSource         InputSourceID
-	producerIndex       int
-	tracker             *producerTracker
-	tokenLanguage       tokenLanguage
+// A contribution has one materialization shape; alternatives are never stored
+// as inactive closures and sentinel flags on the same candidate.
+type valueContribution interface{ isValueContribution() }
+
+type wholeValueContribution struct {
+	evaluate            func() (any, error)
 	tokenRepresentation func() ([]string, bool, error)
+}
 
-	elementInputs          []valueCandidateComponentInput
-	sequenceWhole          bool
-	keyInput               valueCandidateComponentInput
-	valueInput             valueCandidateComponentInput
-	keyedBatch             bool
-	keyedBatchPresent      bool
-	keyedBatchErr          error
-	keyedBatchFailureInput valueCandidateComponentInput
-	keyedEntries           []keyedEntryPlan
-	keyedReplacement       bool
+func (wholeValueContribution) isValueContribution() {}
 
-	whole    func() (any, error)
-	sequence func() ([]any, error)
-	key      func() (any, error)
-	value    func() (any, error)
+type sequenceValueContribution struct {
+	evaluate func() ([]any, error)
+	inputs   []valueCandidateComponentInput
+	kind     sequenceContributionKind
+}
+
+func (sequenceValueContribution) isValueContribution() {}
+
+type keyedEntryContribution struct {
+	entries      []keyedEntryPlan
+	present      bool
+	failureInput valueCandidateComponentInput
+	err          error
+}
+
+func (keyedEntryContribution) isValueContribution() {}
+
+type keyedReplacementContribution struct {
+	entries []keyedEntryPlan
+}
+
+func (keyedReplacementContribution) isValueContribution() {}
+
+type valueCandidatePlan struct {
+	producerKind  ValueProducerKind
+	tier          ResolutionTier
+	order         uint64
+	sensitive     bool
+	origins       []InputOriginID
+	declaration   valueCandidateDeclaration
+	input         string
+	hasInput      bool
+	inputSource   InputSourceID
+	producerIndex int
+	tracker       *producerTracker
+	contribution  valueContribution
+}
+
+// candidateInput carries the common candidate producer metadata across the
+// scalar, sequence and keyed resolvers. The durable candidate retains its
+// own defensive copy after validation and ID allocation.
+func (plan valueCandidatePlan) candidateInput() valueCandidateInput {
+	input := valueCandidateInput{
+		ProducerKind: plan.producerKind,
+		Tier:         plan.tier,
+		Order:        plan.order,
+		Sensitive:    plan.sensitive,
+		Origins:      plan.origins,
+	}
+	return input
 }
 
 func (builder *valuePlanBuilder) appendGrammarValueCandidatePlans(ctx context.Context, operation *invocation, model grammarView, grammar grammarResult) {
@@ -89,14 +120,7 @@ func (builder *valuePlanBuilder) appendGrammarValueCandidatePlansFromArgs(ctx co
 	builder.appendFlagValueCandidatePlans(ctx, operation, args, grammar, flags, spellings, 0)
 	flagOrderCount := uint64(len(grammar.Occurrences))
 	selectionCount := builder.appendArgumentFormValueCandidatePlans(grammar, forms, flagOrderCount)
-	builder.appendArgumentTermValueCandidatePlans(
-		ctx,
-		operation,
-		args,
-		grammar,
-		terms,
-		flagOrderCount+checkedUint64FromInt(selectionCount),
-	)
+	builder.appendArgumentTermValueCandidatePlans(ctx, operation, args, grammar, terms, flagOrderCount+checkedUint64FromInt(selectionCount))
 }
 
 func (builder *valuePlanBuilder) appendFlagValueCandidatePlans(ctx context.Context, operation *invocation, args []string, grammar grammarResult, flags map[FlagID]flagGrammar, spellings map[FlagSpellingID]flagSpellingGrammar, orderBase uint64) {
@@ -111,7 +135,7 @@ func (builder *valuePlanBuilder) appendFlagValueCandidatePlans(ctx context.Conte
 			continue
 		}
 		if _, ok := builder.selected[flag.command]; !ok ||
-			!analysisGrammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.profile) {
+			!grammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.profile) {
 			continue
 		}
 		if builder.include != nil {
@@ -139,19 +163,118 @@ func (builder *valuePlanBuilder) appendFlagValueCandidatePlans(ctx context.Conte
 			}
 			continue
 		}
-		plan, ok := flagValueCandidatePlan(
-			ctx,
-			operation,
-			builder.state,
-			args,
-			occurrence,
-			flag,
-			spelling,
-			definition,
-			order,
-			originList,
-		)
-		if !ok {
+		plan := valueCandidatePlan{
+			producerIndex: -1,
+			producerKind:  ValueProducerKindFlag,
+			tier:          ResolutionTierExplicit,
+			order:         order,
+			sensitive:     spelling.sensitive,
+			origins:       append([]InputOriginID(nil), originList...),
+			declaration: candidateFlagDeclaration{
+				flag:     flag.id,
+				spelling: spelling.id,
+			},
+			inputSource: flagCandidateInputSource(builder.state, occurrence),
+		}
+		value, fixed, sensitive := spelling.FixedValue()
+		if !fixed && occurrence.OccurrenceForm == flagOccurrenceFormImplicit {
+			value, fixed, sensitive = spelling.ImplicitValue()
+			if !fixed {
+				builder.analysis.Unsupported = true
+				continue
+			}
+		}
+		if fixed {
+			plan.sensitive = plan.sensitive || sensitive
+			plan, ok = typedFixedPlan(plan, definition, value)
+			if !ok {
+				builder.analysis.Unsupported = true
+				continue
+			}
+			builder.plans[occurrence.Destination] = append(builder.plans[occurrence.Destination], plan)
+			continue
+		}
+		texts := occurrenceValueTexts(args, occurrence)
+		if len(texts) == 0 {
+			builder.analysis.Unsupported = true
+			continue
+		}
+		plan.input, plan.hasInput = strings.Join(texts, "\x00"), true
+		if language, present := flag.TokenLanguage(); present {
+			owned := append([]string(nil), texts...)
+			plan.contribution = wholeValueContribution{
+				evaluate: func() (any, error) {
+					return conversionValue(operation.evaluateFlagTokenLanguage(ctx, builder.state, flag.id, language, occurrence, owned))
+				},
+				tokenRepresentation: func() ([]string, bool, error) {
+					outcome := operation.evaluateFlagTokenLanguage(ctx, builder.state, flag.id, language, occurrence, owned)
+					return outcome.TokenRepresentation(flag.valuesPerOccurrence)
+				},
+			}
+			builder.plans[occurrence.Destination] = append(builder.plans[occurrence.Destination], plan)
+			continue
+		}
+		switch definition.Kind() {
+		case destinationKindScalar:
+			if len(texts) != 1 {
+				builder.analysis.Unsupported = true
+				continue
+			}
+			language, present := definition.Language()
+			if !present {
+				builder.analysis.Unsupported = true
+				continue
+			}
+			text := texts[0]
+			plan.contribution = wholeValueContribution{
+				evaluate: func() (any, error) { return language.Parse(text) },
+			}
+		case destinationKindSequence:
+			language, present := definition.Language()
+			if !present {
+				builder.analysis.Unsupported = true
+				continue
+			}
+			inputs := flagComponentInputs(builder.state, occurrence, texts)
+			delimiter, _ := flag.Delimiter()
+			inputs = splitComponentInputs(inputs, delimiter)
+			values := make([]string, len(inputs))
+			for index, input := range inputs {
+				values[index] = input.text
+			}
+			plan.contribution = sequenceValueContribution{
+				kind:     sequenceContributionSegment,
+				inputs:   inputs,
+				evaluate: func() ([]any, error) { return parseSequence(language, values) },
+			}
+		case destinationKindKeyed:
+			language, present := definition.KeyedLanguage()
+			if !present {
+				builder.analysis.Unsupported = true
+				continue
+			}
+			inputs := flagComponentInputs(builder.state, occurrence, texts)
+			if parser, custom := flag.KeyedEntriesParser(); custom {
+				entries, failureInput, err := parseKeyedEntryBatch(language, parser, inputs)
+				plan.contribution = keyedEntryContribution{
+					present:      true,
+					err:          err,
+					failureInput: failureInput,
+					entries:      entries,
+				}
+			} else {
+				delimiter, _ := flag.Delimiter()
+				inputs = splitComponentInputs(inputs, delimiter)
+				entries, present := keyedEntryPlans(language, inputs)
+				if !present {
+					builder.analysis.Unsupported = true
+					continue
+				}
+				plan.contribution = keyedEntryContribution{
+					entries: entries,
+				}
+			}
+		default:
 			builder.analysis.Unsupported = true
 			continue
 		}
@@ -171,10 +294,12 @@ func (builder *valuePlanBuilder) appendFlagValueCandidatePlans(ctx context.Conte
 			tier:          ResolutionTierExplicit,
 			order:         countFirstOrder[flagID],
 			origins:       append([]InputOriginID(nil), origins...),
-			declaration: valueCandidateDeclaration{
-				Flag: flagID,
+			declaration: candidateFlagDeclaration{
+				flag: flagID,
 			},
-			whole: func() (any, error) { return count, nil },
+			contribution: wholeValueContribution{
+				evaluate: func() (any, error) { return count, nil },
+			},
 		}
 		destination := flag.destination
 		builder.plans[destination] = append(builder.plans[destination], plan)
@@ -184,7 +309,7 @@ func (builder *valuePlanBuilder) appendFlagValueCandidatePlans(ctx context.Conte
 func (builder *valuePlanBuilder) appendArgumentFormValueCandidatePlans(grammar grammarResult, forms map[ArgumentFormID]argumentFormGrammar, orderBase uint64) int {
 	selectedForm, ok := forms[grammar.Arguments.Form]
 	if grammar.Arguments.Form.present() &&
-		(!ok || !analysisGrammarProfileApplies(grammar.SelectedProfiles, selectedForm.command, selectedForm.profile)) {
+		(!ok || !grammarProfileApplies(grammar.SelectedProfiles, selectedForm.command, selectedForm.profile)) {
 		builder.analysis.Unsupported = true
 	}
 	if !grammar.Arguments.Form.present() || !ok {
@@ -208,13 +333,13 @@ func (builder *valuePlanBuilder) appendArgumentFormValueCandidatePlans(grammar g
 			builder.analysis.Unsupported = true
 			continue
 		}
-		plan2 := valueCandidatePlan{
+		candidate := valueCandidatePlan{
 			producerIndex: -1,
 			producerKind:  ValueProducerKindArgument,
 			tier:          ResolutionTierExplicit,
 			order:         orderBase + uint64(selectionIndex) + 1,
 		}
-		plan, valid := typedFixedPlan(plan2, definition, selection.value)
+		plan, valid := typedFixedPlan(candidate, definition, selection.value)
 		if !valid {
 			builder.analysis.Unsupported = true
 			continue
@@ -257,12 +382,12 @@ func (builder *valuePlanBuilder) appendArgumentTermValueCandidatePlans(ctx conte
 			tier:         ResolutionTierExplicit,
 			order:        orderBase + uint64(allocationIndex) + 1,
 			origins:      origins,
-			declaration: valueCandidateDeclaration{
-				ArgumentTerm: term.id,
+			declaration: candidateArgumentDeclaration{
+				term: term.id,
 			},
 			inputSource: builder.state.commonOriginSource(origins),
 		}
-		switch term.kind {
+		switch term.Kind() {
 		case ArgumentTermValue:
 			if len(values) == 0 {
 				continue
@@ -276,16 +401,21 @@ func (builder *valuePlanBuilder) appendArgumentTermValueCandidatePlans(ctx conte
 			case definition.Kind() == destinationKindSequence:
 				texts := append([]string(nil), values...)
 				owned := append([]int(nil), allocation.Indices...)
-				plan.sequence = func() ([]any, error) {
-					return parseSequenceFrozen(operation, builder.state, destination, language, texts, owned)
+				plan.contribution = sequenceValueContribution{
+					kind:   sequenceContributionSegment,
+					inputs: componentInputs(texts, allocation.Indices, builder.state),
+					evaluate: func() ([]any, error) {
+						return parseSequenceFrozen(operation, builder.state, destination, language, texts, owned)
+					},
 				}
-				plan.elementInputs = componentInputs(texts, allocation.Indices, builder.state)
 			case len(values) == 1:
 				text := values[0]
 				index := allocation.Indices[0]
 				plan.input, plan.hasInput = text, true
-				plan.whole = func() (any, error) {
-					return conversionValue(operation.evaluateValueLanguage(builder.state, destination, language, text, index))
+				plan.contribution = wholeValueContribution{
+					evaluate: func() (any, error) {
+						return conversionValue(operation.evaluateValueLanguage(builder.state, destination, language, text, index))
+					},
 				}
 			default:
 				builder.analysis.Unsupported = true
@@ -294,24 +424,30 @@ func (builder *valuePlanBuilder) appendArgumentTermValueCandidatePlans(ctx conte
 		case ArgumentTermRemainder:
 			plan.producerKind = ValueProducerKindRemainder
 			texts := append([]string(nil), values...)
-			plan.elementInputs = componentInputs(texts, allocation.Indices, builder.state)
-			plan.sequence = func() ([]any, error) {
-				items := make([]any, len(texts))
-				for i := range texts {
-					items[i] = texts[i]
-				}
-				return items, nil
+			plan.contribution = sequenceValueContribution{
+				kind:   sequenceContributionSegment,
+				inputs: componentInputs(texts, allocation.Indices, builder.state),
+				evaluate: func() ([]any, error) {
+					items := make([]any, len(texts))
+					for i := range texts {
+						items[i] = texts[i]
+					}
+					return items, nil
+				},
 			}
 		case ArgumentTermPassThrough:
 			plan.producerKind = ValueProducerKindPassThrough
 			texts := append([]string(nil), values...)
-			plan.elementInputs = componentInputs(texts, allocation.Indices, builder.state)
-			plan.sequence = func() ([]any, error) {
-				items := make([]any, len(texts))
-				for i := range texts {
-					items[i] = texts[i]
-				}
-				return items, nil
+			plan.contribution = sequenceValueContribution{
+				kind:   sequenceContributionSegment,
+				inputs: componentInputs(texts, allocation.Indices, builder.state),
+				evaluate: func() ([]any, error) {
+					items := make([]any, len(texts))
+					for i := range texts {
+						items[i] = texts[i]
+					}
+					return items, nil
+				},
 			}
 		case ArgumentTermTokens:
 			language, languageOK := term.TokenLanguage()
@@ -321,13 +457,14 @@ func (builder *valuePlanBuilder) appendArgumentTermValueCandidatePlans(ctx conte
 			}
 			texts := append([]string(nil), values...)
 			owned := append([]int(nil), allocation.Indices...)
-			plan.tokenLanguage = language
-			plan.whole = func() (any, error) {
-				return conversionValue(operation.evaluateArgumentTokenLanguage(ctx, builder.state, term.id, language, owned, texts))
-			}
-			plan.tokenRepresentation = func() ([]string, bool, error) {
-				outcome := operation.evaluateArgumentTokenLanguage(ctx, builder.state, term.id, language, owned, texts)
-				return outcome.TokenRepresentation(term.count)
+			plan.contribution = wholeValueContribution{
+				evaluate: func() (any, error) {
+					return conversionValue(operation.evaluateArgumentTokenLanguage(ctx, builder.state, term.id, language, owned, texts))
+				},
+				tokenRepresentation: func() ([]string, bool, error) {
+					outcome := operation.evaluateArgumentTokenLanguage(ctx, builder.state, term.id, language, owned, texts)
+					return outcome.TokenRepresentation(term.count)
+				},
 			}
 		default:
 			continue
@@ -336,133 +473,42 @@ func (builder *valuePlanBuilder) appendArgumentTermValueCandidatePlans(ctx conte
 	}
 }
 
-func flagValueCandidatePlan(ctx context.Context, operation *invocation, state *analysisState, args []string, occurrence flagOccurrence, flag flagGrammar, spelling flagSpellingGrammar, definition destinationDefinition, order uint64, origins []InputOriginID) (valueCandidatePlan, bool) {
-	plan := valueCandidatePlan{
-		producerIndex: -1,
-		producerKind:  ValueProducerKindFlag,
-		tier:          ResolutionTierExplicit,
-		order:         order,
-		sensitive:     spelling.sensitive,
-		origins:       append([]InputOriginID(nil), origins...),
-		declaration: valueCandidateDeclaration{
-			Flag:         flag.id,
-			FlagSpelling: spelling.id,
-		},
-		inputSource: flagCandidateInputSource(state, occurrence),
-	}
-	if value, ok, sensitive := spelling.FixedValue(); ok {
-		plan.sensitive = plan.sensitive || sensitive
-		return typedFixedPlan(plan, definition, value)
-	}
-	if occurrence.OccurrenceForm == flagOccurrenceFormImplicit {
-		if value, ok, sensitive := spelling.ImplicitValue(); ok {
-			plan.sensitive = plan.sensitive || sensitive
-			return typedFixedPlan(plan, definition, value)
-		}
-		return valueCandidatePlan{}, false
-	}
-
-	texts := occurrenceValueTexts(args, occurrence)
-	if len(texts) == 0 {
-		return valueCandidatePlan{}, false
-	}
-	plan.input, plan.hasInput = strings.Join(texts, "\x00"), true
-	if language, ok := flag.TokenLanguage(); ok {
-		owned := append([]string(nil), texts...)
-		plan.tokenLanguage = language
-		plan.whole = func() (any, error) {
-			return conversionValue(operation.evaluateFlagTokenLanguage(ctx, state, flag.id, language, occurrence, owned))
-		}
-		plan.tokenRepresentation = func() ([]string, bool, error) {
-			outcome := operation.evaluateFlagTokenLanguage(ctx, state, flag.id, language, occurrence, owned)
-			return outcome.TokenRepresentation(flag.valuesPerOccurrence)
-		}
-		return plan, true
-	}
-	switch definition.Kind() {
-	case destinationKindScalar:
-		if len(texts) != 1 {
-			return valueCandidatePlan{}, false
-		}
-		language, ok := definition.Language()
-		if !ok {
-			return valueCandidatePlan{}, false
-		}
-		text := texts[0]
-		plan.whole = func() (any, error) { return language.Parse(text) }
-		return plan, true
-	case destinationKindSequence:
-		language, ok := definition.Language()
-		if !ok {
-			return valueCandidatePlan{}, false
-		}
-		inputs := flagComponentInputs(state, occurrence, texts)
-		delimiter, _ := flag.Delimiter()
-		inputs = splitComponentInputs(inputs, delimiter)
-		values := make([]string, len(inputs))
-		for index, input := range inputs {
-			values[index] = input.text
-		}
-		plan.elementInputs = inputs
-		plan.sequence = func() ([]any, error) { return parseSequence(language, values) }
-		return plan, true
-	case destinationKindKeyed:
-		language, ok := definition.KeyedLanguage()
-		if !ok {
-			return valueCandidatePlan{}, false
-		}
-		inputs := flagComponentInputs(state, occurrence, texts)
-		if parser, custom := flag.KeyedEntriesParser(); custom {
-			entries, failureInput, err := parseKeyedEntryBatch(language, parser, inputs)
-			plan.keyedBatch = true
-			plan.keyedBatchPresent = true
-			plan.keyedBatchErr = err
-			plan.keyedBatchFailureInput = failureInput
-			plan.keyedEntries = entries
-			return plan, true
-		}
-		delimiter, _ := flag.Delimiter()
-		inputs = splitComponentInputs(inputs, delimiter)
-		entries, ok := keyedEntryPlans(language, inputs)
-		if !ok {
-			return valueCandidatePlan{}, false
-		}
-		plan.keyedBatch = true
-		plan.keyedEntries = entries
-		return plan, true
-	default:
-		return valueCandidatePlan{}, false
-	}
-}
-
 func typedFixedPlan(plan valueCandidatePlan, definition destinationDefinition, value any) (valueCandidatePlan, bool) {
 	switch definition.Kind() {
 	case destinationKindScalar, destinationKindOpaque:
-		plan.whole = func() (any, error) {
-			snapshot, ok := definition.Snapshot(value)
-			if !ok {
-				return nil, errValueLanguageTypeMismatch
-			}
-			return snapshot, nil
+		plan.contribution = wholeValueContribution{
+			evaluate: func() (any, error) {
+				snapshot, ok := definition.Snapshot(value)
+				if !ok {
+					return nil, errValueLanguageTypeMismatch
+				}
+				return snapshot, nil
+			},
 		}
 	case destinationKindSequence:
 		items, ok := definition.UnpackSequence(value)
 		if !ok {
 			return valueCandidatePlan{}, false
 		}
-		plan.sequence = func() ([]any, error) { return append([]any(nil), items...), nil }
+		plan.contribution = sequenceValueContribution{
+			kind: sequenceContributionSegment,
+			evaluate: func() ([]any, error) {
+				return append([]any(nil), items...), nil
+			},
+		}
 	case destinationKindKeyed:
 		entries, ok := definition.UnpackKeyed(value)
 		if !ok {
 			return valueCandidatePlan{}, false
 		}
-		plan.keyedBatch = true
+		contribution := keyedEntryContribution{}
 		for _, entry := range entries {
-			plan.keyedEntries = append(plan.keyedEntries, keyedEntryPlan{
+			contribution.entries = append(contribution.entries, keyedEntryPlan{
 				key:   func() (any, error) { return snapshotMutableValue(entry.Key), nil },
 				value: func() (any, error) { return snapshotMutableValue(entry.Value), nil },
 			})
 		}
+		plan.contribution = contribution
 	default:
 		return valueCandidatePlan{}, false
 	}
@@ -470,15 +516,10 @@ func typedFixedPlan(plan valueCandidatePlan, definition destinationDefinition, v
 }
 
 func (builder *valuePlanBuilder) appendEnvironmentValueCandidatePlans(operation *invocation) {
-	profiles := builder.profiles
-	selected := builder.selected
-	include := builder.include
-	plans := builder.plans
-	analysis := builder.analysis
 	matches, err := operation.matchEnvironmentProducersAt(builder.state)
 	if err != nil {
-		analysis.Unsupported = true
-		analysis.Issues = append(analysis.Issues, valueIssue{
+		builder.analysis.Unsupported = true
+		builder.analysis.Issues = append(builder.analysis.Issues, valueIssue{
 			Kind: valueIssueUnsupported,
 			Err:  err,
 		})
@@ -487,21 +528,21 @@ func (builder *valuePlanBuilder) appendEnvironmentValueCandidatePlans(operation 
 	for index, match := range matches {
 		record, ok := builder.state.effectiveModel.EnvironmentInput(match.Producer)
 		if !ok {
-			analysis.Unsupported = true
+			builder.analysis.Unsupported = true
 			continue
 		}
-		if _, ok := selected[record.command]; !ok ||
-			!analysisGrammarProfileApplies(profiles, record.command, record.meta.profile) {
+		if _, ok := builder.selected[record.command]; !ok ||
+			!grammarProfileApplies(builder.profiles, record.command, record.meta.profile) {
 			continue
 		}
-		if include != nil {
-			if _, wanted := include[match.Destination]; !wanted {
+		if builder.include != nil {
+			if _, wanted := builder.include[match.Destination]; !wanted {
 				continue
 			}
 		}
 		definition, ok := analysisDestinationDefinition(builder.state, match.Destination)
 		if !ok {
-			analysis.Unsupported = true
+			builder.analysis.Unsupported = true
 			continue
 		}
 		plan := valueCandidatePlan{
@@ -511,8 +552,8 @@ func (builder *valuePlanBuilder) appendEnvironmentValueCandidatePlans(operation 
 			order:         uint64(index + 1),
 			sensitive:     match.Sensitive,
 			origins:       []InputOriginID{match.Origin},
-			declaration: valueCandidateDeclaration{
-				EnvironmentInput: match.Producer,
+			declaration: candidateEnvironmentDeclaration{
+				input: match.Producer,
 			},
 			input:       match.ValueText,
 			hasInput:    true,
@@ -522,76 +563,79 @@ func (builder *valuePlanBuilder) appendEnvironmentValueCandidatePlans(operation 
 		case environmentContributionScalar:
 			language, ok := definition.Language()
 			if !ok {
-				analysis.Unsupported = true
+				builder.analysis.Unsupported = true
 				continue
 			}
 			text := match.ValueText
-			plan.whole = func() (any, error) { return language.Parse(text) }
+			plan.contribution = wholeValueContribution{
+				evaluate: func() (any, error) { return language.Parse(text) },
+			}
 		case environmentContributionSequenceElements:
 			language, ok := definition.Language()
 			if !ok {
-				analysis.Unsupported = true
+				builder.analysis.Unsupported = true
 				continue
 			}
 			texts := environmentCollectionParts(match.ValueText, match.Delimiter)
-			plan.elementInputs = repeatedOriginComponentInputs(texts, match.Origin)
-			plan.sequence = func() ([]any, error) { return parseSequence(language, texts) }
+			plan.contribution = sequenceValueContribution{
+				kind:     sequenceContributionSegment,
+				inputs:   repeatedOriginComponentInputs(texts, match.Origin),
+				evaluate: func() ([]any, error) { return parseSequence(language, texts) },
+			}
 		case environmentContributionWholeSequence:
-			plan.sequenceWhole = true
 			language, ok := definition.Language()
 			if !ok {
-				analysis.Unsupported = true
+				builder.analysis.Unsupported = true
 				continue
 			}
 			texts := environmentCollectionParts(match.ValueText, match.Delimiter)
-			plan.elementInputs = repeatedOriginComponentInputs(texts, match.Origin)
-			plan.sequence = func() ([]any, error) { return parseSequence(language, texts) }
+			plan.contribution = sequenceValueContribution{
+				kind:     sequenceContributionWhole,
+				inputs:   repeatedOriginComponentInputs(texts, match.Origin),
+				evaluate: func() ([]any, error) { return parseSequence(language, texts) },
+			}
 		case environmentContributionKeyedEntries:
 			language, ok := definition.KeyedLanguage()
 			if !ok {
-				analysis.Unsupported = true
+				builder.analysis.Unsupported = true
 				continue
 			}
-			plan.keyedBatch = true
+			contribution := keyedEntryContribution{}
 			if record.prefix {
-				plan.keyedEntries = []keyedEntryPlan{
-					keyedDirectEntryPlan(
-						language,
-						match.KeyText,
-						match.ValueText,
-						[]InputOriginID{match.Origin},
-					),
-				}
+				entry, _ := keyedEntryPlanFromParts(language, match.KeyText, match.ValueText, true, []InputOriginID{match.Origin})
+				contribution.entries = []keyedEntryPlan{entry}
 			} else if match.ValueText != "" {
 				raw := repeatedOriginComponentInputs(splitContribution(match.ValueText, match.Delimiter), match.Origin)
 				entries, ok := keyedEntryPlans(language, raw)
 				if !ok {
-					analysis.Unsupported = true
+					builder.analysis.Unsupported = true
 					continue
 				}
-				plan.keyedEntries = entries
+				contribution.entries = entries
 			}
+			plan.contribution = contribution
 		case environmentContributionWholeKeyed:
 			language, ok := definition.KeyedLanguage()
 			if !ok {
-				analysis.Unsupported = true
+				builder.analysis.Unsupported = true
 				continue
 			}
-			plan.keyedReplacement = true
+			contribution := keyedReplacementContribution{}
 			if match.ValueText != "" {
 				raw := repeatedOriginComponentInputs(splitContribution(match.ValueText, match.Delimiter), match.Origin)
 				entries, ok := keyedEntryPlans(language, raw)
 				if !ok {
-					analysis.Unsupported = true
+					builder.analysis.Unsupported = true
 					continue
 				}
-				plan.keyedEntries = entries
+				contribution.entries = entries
 			}
+			plan.contribution = contribution
 		default:
-			analysis.Unsupported = true
+			builder.analysis.Unsupported = true
 			continue
 		}
-		plans[match.Destination] = append(plans[match.Destination], plan)
+		builder.plans[match.Destination] = append(builder.plans[match.Destination], plan)
 	}
 }
 
@@ -747,6 +791,35 @@ func splitComponentInputs(inputs []valueCandidateComponentInput, delimiter strin
 
 var errKeyedEntryValueRequired = errors.New("keyed entry value required")
 
+// keyedEntryPlanFromParts binds one admitted raw entry to its key/value
+// languages. Both literal and custom entry producers use the same conversion
+// and origin ownership; the caller retains the producer-specific rejection.
+func keyedEntryPlanFromParts(language keyedValueLanguage, keyText, valueText string, hasValue bool, origins []InputOriginID) (keyedEntryPlan, bool) {
+	entry := keyedEntryPlan{
+		keyInput: valueCandidateComponentInput{
+			text:    keyText,
+			present: true,
+			origins: append([]InputOriginID(nil), origins...),
+		},
+	}
+	entry.key = func() (any, error) { return language.Key().Parse(keyText) }
+	if !hasValue {
+		keyOnly, ok := language.KeyOnly()
+		if !ok {
+			return keyedEntryPlan{}, false
+		}
+		entry.value = func() (any, error) { return snapshotMutableValue(keyOnly), nil }
+		return entry, true
+	}
+	entry.valueInput = valueCandidateComponentInput{
+		text:    valueText,
+		present: true,
+		origins: append([]InputOriginID(nil), origins...),
+	}
+	entry.value = func() (any, error) { return language.Value().Parse(valueText) }
+	return entry, true
+}
+
 func parseKeyedEntryBatch(language keyedValueLanguage, parser KeyedEntriesParser, inputs []valueCandidateComponentInput) ([]keyedEntryPlan, valueCandidateComponentInput, error) {
 	var result []keyedEntryPlan
 	for _, input := range inputs {
@@ -755,29 +828,9 @@ func parseKeyedEntryBatch(language keyedValueLanguage, parser KeyedEntriesParser
 			return nil, input, err
 		}
 		for _, raw := range entries {
-			entry := keyedEntryPlan{
-				keyInput: valueCandidateComponentInput{
-					text:    raw.Key,
-					present: true,
-					origins: append([]InputOriginID(nil), input.origins...),
-				},
-			}
-			keyText := raw.Key
-			entry.key = func() (any, error) { return language.Key().Parse(keyText) }
-			if !raw.HasValue {
-				keyOnly, ok := language.KeyOnly()
-				if !ok {
-					return nil, input, errKeyedEntryValueRequired
-				}
-				entry.value = func() (any, error) { return snapshotMutableValue(keyOnly), nil }
-			} else {
-				valueText := raw.Value
-				entry.valueInput = valueCandidateComponentInput{
-					text:    valueText,
-					present: true,
-					origins: append([]InputOriginID(nil), input.origins...),
-				}
-				entry.value = func() (any, error) { return language.Value().Parse(valueText) }
+			entry, ok := keyedEntryPlanFromParts(language, raw.Key, raw.Value, raw.HasValue, input.origins)
+			if !ok {
+				return nil, input, errKeyedEntryValueRequired
 			}
 			result = append(result, entry)
 		}
@@ -789,51 +842,13 @@ func keyedEntryPlans(language keyedValueLanguage, inputs []valueCandidateCompone
 	result := make([]keyedEntryPlan, 0, len(inputs))
 	for _, input := range inputs {
 		keyText, valueText, hasValue := strings.Cut(input.text, language.Separator())
-		entry := keyedEntryPlan{
-			keyInput: valueCandidateComponentInput{
-				text:    keyText,
-				present: true,
-				origins: append([]InputOriginID(nil), input.origins...),
-			},
-		}
-		if !hasValue {
-			keyOnly, ok := language.KeyOnly()
-			if !ok {
-				return nil, false
-			}
-			entry.key = func() (any, error) { return language.Key().Parse(keyText) }
-			entry.value = func() (any, error) { return snapshotMutableValue(keyOnly), nil }
-		} else {
-			entry.valueInput = valueCandidateComponentInput{
-				text:    valueText,
-				present: true,
-				origins: append([]InputOriginID(nil), input.origins...),
-			}
-			entry.key = func() (any, error) { return language.Key().Parse(keyText) }
-			entry.value = func() (any, error) { return language.Value().Parse(valueText) }
+		entry, ok := keyedEntryPlanFromParts(language, keyText, valueText, hasValue, input.origins)
+		if !ok {
+			return nil, false
 		}
 		result = append(result, entry)
 	}
 	return result, true
-}
-
-func keyedDirectEntryPlan(language keyedValueLanguage, keyText, valueText string, origins []InputOriginID) keyedEntryPlan {
-	plan := keyedEntryPlan{
-		keyInput: valueCandidateComponentInput{
-			text:    keyText,
-			present: true,
-			origins: append([]InputOriginID(nil), origins...),
-		},
-		valueInput: valueCandidateComponentInput{
-			text:    valueText,
-			present: true,
-			origins: append([]InputOriginID(nil), origins...),
-		},
-		key:   func() (any, error) { return language.Key().Parse(keyText) },
-		value: func() (any, error) { return language.Value().Parse(valueText) },
-	}
-
-	return plan
 }
 
 func conversionValue(outcome conversionOutcome) (any, error) {
@@ -910,50 +925,4 @@ func findPlanIndex(plans []valueCandidatePlan, producerKind ValueProducerKind, t
 		}
 	}
 	return -1
-}
-
-type memoValue struct {
-	fn    func() (any, error)
-	done  bool
-	value any
-	err   error
-}
-
-func memoizeValue(fn func() (any, error)) *memoValue {
-	value := &memoValue{
-		fn: fn,
-	}
-	return value
-}
-
-func (memo *memoValue) get() (any, error) {
-	if !memo.done {
-		memo.value, memo.err = memo.fn()
-		memo.done = true
-		memo.fn = nil
-	}
-	return memo.value, memo.err
-}
-
-type memoSequence struct {
-	fn    func() ([]any, error)
-	done  bool
-	value []any
-	err   error
-}
-
-func memoizeSequence(fn func() ([]any, error)) *memoSequence {
-	sequence := &memoSequence{
-		fn: fn,
-	}
-	return sequence
-}
-
-func (memo *memoSequence) get() ([]any, error) {
-	if !memo.done {
-		memo.value, memo.err = memo.fn()
-		memo.done = true
-		memo.fn = nil
-	}
-	return append([]any(nil), memo.value...), memo.err
 }

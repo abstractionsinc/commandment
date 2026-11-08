@@ -31,21 +31,38 @@ type advisoryCapability[C any] struct {
 
 // Always declares an Advisory that applies whenever its owning command reaches Advisory evaluation.
 func (advisoryCapability advisoryCapability[C]) Always(advisory Advisory) AdvisoryDeclaration[C] {
-	return stageAlwaysAdvisory[C](advisoryCapability.session, advisoryCapability.profile, advisory)
+	value := advisoryDraft{
+		kind:     AdvisoryKindAlways,
+		advisory: advisory,
+		valid:    true,
+	}
+	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
 }
 
 // When declares an Advisory controlled by the structural condition.
 func (advisoryCapability advisoryCapability[C]) When(condition Condition, advisory Advisory) AdvisoryDeclaration[C] {
 	valid := advisoryCapability.session != nil && condition.state != nil && condition.state.valid &&
 		condition.state.owner != nil
-	return stageConditionalAdvisory[C](advisoryCapability.session, advisoryCapability.profile, condition, advisory, valid)
+	value := advisoryDraft{
+		kind:      AdvisoryKindConditional,
+		advisory:  advisory,
+		condition: condition,
+		valid:     valid,
+	}
+	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
 }
 
 // Detect declares an Advisory whose read-only analysis callback decides applicability; true, nil
 // matches and any non-nil error is Advisory evaluation failure.
 func (advisoryCapability advisoryCapability[C]) Detect(predicate AdvisoryPredicate[C], advisory Advisory) AdvisoryDeclaration[C] {
 	callback := eraseAdvisoryPredicate(predicate)
-	return stageDetectorAdvisory[C](advisoryCapability.session, advisoryCapability.profile, advisory, callback)
+	value := advisoryDraft{
+		kind:     AdvisoryKindDetector,
+		advisory: advisory,
+		callback: callback,
+		valid:    callback != nil,
+	}
+	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
 }
 
 func stageAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, value advisoryDraft) AdvisoryDeclaration[C] {
@@ -75,38 +92,6 @@ func stageAdvisory[C any](session *declarationSession, profile grammarProfileCas
 		advisory: ref,
 	}
 	return declaration
-}
-
-func stageAlwaysAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, advisory Advisory) AdvisoryDeclaration[C] {
-	value := advisoryDraft{
-		kind:     AdvisoryKindAlways,
-		advisory: advisory,
-		valid:    true,
-	}
-
-	return stageAdvisory[C](session, profile, value)
-}
-
-func stageConditionalAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, condition Condition, advisory Advisory, valid bool) AdvisoryDeclaration[C] {
-	value := advisoryDraft{
-		kind:      AdvisoryKindConditional,
-		advisory:  advisory,
-		condition: condition,
-		valid:     valid,
-	}
-
-	return stageAdvisory[C](session, profile, value)
-}
-
-func stageDetectorAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, advisory Advisory, callback authoringAdvisoryCallback) AdvisoryDeclaration[C] {
-	value := advisoryDraft{
-		kind:     AdvisoryKindDetector,
-		advisory: advisory,
-		callback: callback,
-		valid:    callback != nil,
-	}
-
-	return stageAdvisory[C](session, profile, value)
 }
 
 func eraseAdvisoryPredicate[C any](predicate AdvisoryPredicate[C]) authoringAdvisoryCallback {
@@ -200,17 +185,31 @@ const (
 
 type advisoryCallback func(context.Context, any, Dependencies) (bool, error)
 
+// The accepted Advisory owns one variant. Invalid-capable authoring drafts
+// remain separate from these immutable, mutually exclusive payloads.
+type advisoryPayload interface{ isAdvisoryPayload() }
+
+type (
+	advisoryAlways      struct{}
+	advisoryConditional struct{ activation condition }
+	advisoryDetector    struct {
+		dependencies []dependencyRequirement
+		callback     advisoryCallback
+	}
+)
+
+func (advisoryAlways) isAdvisoryPayload()      {}
+func (advisoryConditional) isAdvisoryPayload() {}
+func (advisoryDetector) isAdvisoryPayload()    {}
+
 type advisoryDefinition struct {
-	kind         AdvisoryKind
-	code         string
-	severity     uint8
-	message      string
-	reason       string
-	hint         string
-	activation   *condition
-	subjects     []ValueID
-	dependencies []dependencyRequirement
-	callback     advisoryCallback
+	code     string
+	severity uint8
+	message  string
+	reason   string
+	hint     string
+	subjects []ValueID
+	payload  advisoryPayload
 }
 
 type advisoryContent struct {
@@ -223,53 +222,52 @@ type advisoryContent struct {
 
 func acceptAlwaysAdvisoryDefinition(content advisoryContent, subjects []ValueID) advisoryDefinition {
 	definition := advisoryDefinition{
-		kind:     AdvisoryKindAlways,
 		code:     content.Code,
 		severity: content.Severity,
 		message:  content.Message,
 		reason:   content.Reason,
 		hint:     content.Hint,
 		subjects: subjects,
+		payload:  advisoryAlways{},
 	}
 	return finalizeAdvisoryDefinition(definition)
 }
 
 func acceptConditionalAdvisoryDefinition(content advisoryContent, activation condition, subjects []ValueID) advisoryDefinition {
+	payload := advisoryConditional{
+		activation: activation,
+	}
 	definition := advisoryDefinition{
-		kind:       AdvisoryKindConditional,
-		code:       content.Code,
-		severity:   content.Severity,
-		message:    content.Message,
-		reason:     content.Reason,
-		hint:       content.Hint,
-		activation: &activation,
-		subjects:   subjects,
+		code:     content.Code,
+		severity: content.Severity,
+		message:  content.Message,
+		reason:   content.Reason,
+		hint:     content.Hint,
+		subjects: subjects,
+		payload:  payload,
 	}
 	return finalizeAdvisoryDefinition(definition)
 }
 
 func acceptDetectorAdvisoryDefinition(content advisoryContent, subjects []ValueID, dependencies []dependencyRequirement, callback advisoryCallback) advisoryDefinition {
-	definition := advisoryDefinition{
-		kind:         AdvisoryKindDetector,
-		code:         content.Code,
-		severity:     content.Severity,
-		message:      content.Message,
-		reason:       content.Reason,
-		hint:         content.Hint,
-		subjects:     subjects,
-		dependencies: dependencies,
+	payload := advisoryDetector{
+		dependencies: append([]dependencyRequirement(nil), dependencies...),
 		callback:     callback,
+	}
+	definition := advisoryDefinition{
+		code:     content.Code,
+		severity: content.Severity,
+		message:  content.Message,
+		reason:   content.Reason,
+		hint:     content.Hint,
+		subjects: subjects,
+		payload:  payload,
 	}
 	return finalizeAdvisoryDefinition(definition)
 }
 
 func finalizeAdvisoryDefinition(definition advisoryDefinition) advisoryDefinition {
 	definition.subjects = append([]ValueID(nil), definition.subjects...)
-	definition.dependencies = append([]dependencyRequirement(nil), definition.dependencies...)
-	if definition.activation != nil {
-		activationCopy := *definition.activation
-		definition.activation = &activationCopy
-	}
 	if !definition.Valid() {
 		panic("semantic: invalid Advisory definition")
 	}
@@ -277,48 +275,59 @@ func finalizeAdvisoryDefinition(definition advisoryDefinition) advisoryDefinitio
 }
 
 func (definition advisoryDefinition) Valid() bool {
-	if definition.kind < AdvisoryKindAlways || definition.kind > AdvisoryKindDetector || definition.code == "" ||
-		(definition.severity != 1 && definition.severity != 2) ||
-		definition.message == "" {
+	if definition.code == "" || (definition.severity != 1 && definition.severity != 2) || definition.message == "" {
 		return false
 	}
-	for _, id := range definition.subjects {
-		if !id.present() {
+	for _, subject := range definition.subjects {
+		if !subject.present() {
 			return false
 		}
 	}
-	for _, dependency := range definition.dependencies {
-		if !dependency.Destination().present() {
+	switch payload := definition.payload.(type) {
+	case advisoryAlways:
+		return true
+	case advisoryConditional:
+		return payload.activation.Valid()
+	case advisoryDetector:
+		if payload.callback == nil {
 			return false
 		}
+		for _, dependency := range payload.dependencies {
+			if !dependency.Destination().present() {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
-	if definition.kind == AdvisoryKindConditional {
-		return definition.activation != nil && definition.activation.Valid() && definition.callback == nil &&
-			len(definition.dependencies) == 0
-	}
-	if definition.kind == AdvisoryKindDetector {
-		return definition.activation == nil && definition.callback != nil
-	}
-	return definition.activation == nil && definition.callback == nil && len(definition.dependencies) == 0
 }
 
-func (definition advisoryDefinition) Kind() AdvisoryKind { return definition.kind }
+func (definition advisoryDefinition) Kind() AdvisoryKind {
+	switch definition.payload.(type) {
+	case advisoryAlways:
+		return AdvisoryKindAlways
+	case advisoryConditional:
+		return AdvisoryKindConditional
+	case advisoryDetector:
+		return AdvisoryKindDetector
+	default:
+		return AdvisoryKindUnknown
+	}
+}
 
-func (definition advisoryDefinition) Code() string { return definition.code }
-
+func (definition advisoryDefinition) Code() string    { return definition.code }
 func (definition advisoryDefinition) Severity() uint8 { return definition.severity }
-
 func (definition advisoryDefinition) Message() string { return definition.message }
-
-func (definition advisoryDefinition) Reason() string { return definition.reason }
-
-func (definition advisoryDefinition) Hint() string { return definition.hint }
+func (definition advisoryDefinition) Reason() string  { return definition.reason }
+func (definition advisoryDefinition) Hint() string    { return definition.hint }
 
 func (definition advisoryDefinition) Activation() (condition, bool) {
-	if definition.activation == nil {
+	payload, ok := definition.payload.(advisoryConditional)
+	if !ok {
 		return condition{}, false
 	}
-	return *definition.activation, true
+	return payload.activation, true
 }
 
 func (definition advisoryDefinition) Subjects() []ValueID {
@@ -326,14 +335,19 @@ func (definition advisoryDefinition) Subjects() []ValueID {
 }
 
 func (definition advisoryDefinition) Dependencies() []dependencyRequirement {
-	return append([]dependencyRequirement(nil), definition.dependencies...)
+	payload, ok := definition.payload.(advisoryDetector)
+	if !ok {
+		return nil
+	}
+	return append([]dependencyRequirement(nil), payload.dependencies...)
 }
 
 func (definition advisoryDefinition) Evaluate(ctx context.Context, config any, dependencies Dependencies) (bool, error) {
-	if definition.callback == nil {
+	payload, ok := definition.payload.(advisoryDetector)
+	if !ok || payload.callback == nil {
 		panic("semantic: Advisory has no callback")
 	}
-	return definition.callback(ctx, config, dependencies)
+	return payload.callback(ctx, config, dependencies)
 }
 
 type advisoryRecord struct {

@@ -71,9 +71,9 @@ func TestCompleteArgumentFormPrunesRejectedPriorAllocationBeforeDependencies(t *
 			qualified := root.Values.Sequence(&root.Config.Qualified, qualifiedLanguage)
 			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
 				form.ValueFor(resource, "TYPE")
-				form.Sequence(names, "NAME", cli.Count.ZeroOrMore()).CompleteBy(func(ctx context.Context, cfg *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				form.Sequence(names, "NAME", cli.Count.ZeroOrMore()).CompleteBy(func(_ context.Context, cfg *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
 					resourceCalls++
-					state, ok := cli.ValueStateFromContext(ctx, resource)
+					state, ok := request.Dependencies.State(resource)
 					resourceStateOK = ok
 					if ok {
 						resourceState = state.State()
@@ -277,9 +277,9 @@ func TestCompleteArgumentFormPrunesRejectedPriorAllocationWithTrailingInput(t *t
 			qualified := root.Values.Sequence(&root.Config.Qualified, qualifiedLanguage)
 			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
 				form.ValueFor(resource, "TYPE")
-				form.ValueFor(name, "NAME").CompleteBy(func(ctx context.Context, cfg *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				form.ValueFor(name, "NAME").CompleteBy(func(_ context.Context, cfg *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
 					resourceCalls++
-					state, ok := cli.ValueStateFromContext(ctx, resource)
+					state, ok := request.Dependencies.State(resource)
 					resourceStateOK = ok
 					if ok {
 						resourceState = state.State()
@@ -933,9 +933,15 @@ func TestNormalizeCompletionGroups(t *testing.T) {
 				},
 			},
 		}
-		clitest.Complete(t.Context(), app, completionRequest).Require(t,
-			clitest.CompletionGroupsExactly(group), group.Label(""), group.Sensitive(),
-		)
+		proof := clitest.Complete(t.Context(), app, completionRequest)
+		proof.Require(t, clitest.CompletionGroupsExactly(group), group.Sensitive())
+		completion, err := proof.Completion()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(completion.Groups) != 1 || completion.Groups[0].Label != "" {
+			t.Fatal("sensitive completion group label was published")
+		}
 	})
 }
 
@@ -1260,9 +1266,9 @@ func TestCompletionCallbackContext(t *testing.T) {
 					})
 					cases.Default(func(*cli.CommandBuilder[config]) {})
 				})
-				root.Flags.String(&root.Config.Target).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				root.Flags.String(&root.Config.Target).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
 					called = true
-					state, ok := cli.ValueStateFromContext(ctx, source)
+					state, ok := request.Dependencies.State(source)
 					observedPresent = ok
 					if ok {
 						observed = state.State()
@@ -1779,15 +1785,22 @@ func TestCompleteClientMatchingDoesNotExposeSensitiveCandidateText(t *testing.T)
 			},
 		},
 	}
-	clitest.Complete(t.Context(), app, completionRequest).Require(t,
+	proof := clitest.Complete(t.Context(), app, completionRequest)
+	proof.Require(t,
 		clitest.CompletionItemsExactly(item),
 		item.Sensitive(),
-		item.Value(""),
-		item.DisplayText(""), item.Match(cli.CompletionMatchKindPrefix), item.MatchRangesExactly(cli.CompletionRange{
+		item.Match(cli.CompletionMatchKindPrefix), item.MatchRangesExactly(cli.CompletionRange{
 			Start: 0,
 			End:   3,
 		}),
 	)
+	completion, err := proof.Completion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(completion.Items) != 1 || completion.Items[0].Value != "" || completion.Items[0].DisplayText != "" {
+		t.Fatal("sensitive completion item text was published")
+	}
 }
 
 func TestCompleteRejectsCallbackReplacementOutsideCurrentArgument(t *testing.T) {
@@ -2662,11 +2675,11 @@ func TestCompletionHonorsApplicationLocaleSelectorPrecedence(t *testing.T) {
 					Occurrences(cli.Count.Optional()).
 					Long("locale")
 				root.Flags.String(&root.Config.Path).
-					CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
 						contribution := cli.CompletionContribution{
 							Candidates: []cli.CompletionCandidate{
 								{
-									Value: string(cli.EffectiveLocale(ctx)),
+									Value: string(request.Locale),
 								},
 							},
 						}
@@ -3055,10 +3068,10 @@ func TestCompleteValueCallbackSeesOnlyPriorResolvedDependencyAndComposesFallback
 				if cfg.Mode != "fast" || cfg.Path != "" {
 					t.Fatalf("callback config = %#v", cfg)
 				}
-				if cli.EffectiveLocale(ctx) != "en" {
-					t.Fatalf("EffectiveLocale() = %q", cli.EffectiveLocale(ctx))
+				if request.Locale != "en" {
+					t.Fatalf("ValueCompletionRequest.Locale = %q", request.Locale)
 				}
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+				state, ok := request.Dependencies.State(mode)
 				if !ok || state.State() != cli.ResolutionStateResolved {
 					t.Fatalf("dependency state = %#v, ok=%v", state, ok)
 				}

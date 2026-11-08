@@ -383,10 +383,7 @@ func validateRepairSource(repair repairSource, repairTarget source) error {
 	}
 	text := append([]textEdit(nil), repair.TextEdits...)
 	slices.SortStableFunc(text, func(left, right textEdit) int {
-		return cmp.Or(
-			cmp.Compare(left.Span.Entry, right.Span.Entry),
-			cmp.Compare(left.Span.Start.Offset, right.Span.Start.Offset),
-		)
+		return cmp.Or(cmp.Compare(left.Span.Entry, right.Span.Entry), cmp.Compare(left.Span.Start.Offset, right.Span.Start.Offset))
 	})
 	for i, edit := range text {
 		if edit.Span.Source != repair.Source {
@@ -401,23 +398,14 @@ func validateRepairSource(repair repairSource, repairTarget source) error {
 	}
 	entries := append([]entryEdit(nil), repair.EntryEdits...)
 	slices.SortStableFunc(entries, func(left, right entryEdit) int {
-		return cmp.Or(
-			cmp.Compare(left.Start, right.Start),
-			cmp.Compare(left.End, right.End),
-		)
+		return cmp.Or(cmp.Compare(left.Start, right.Start), cmp.Compare(left.End, right.End))
 	})
 	for i, edit := range entries {
 		if edit.Start < 0 || edit.End < edit.Start || edit.End > len(repairTarget.Entries) {
 			return errDiagnosticGraphInvalidEntryEditRange
 		}
-		if i > 0 {
-			prev := entries[i-1]
-			if prev.End > edit.Start || (prev.Start == prev.End && edit.Start == edit.End && prev.Start == edit.Start) {
-				// Same-boundary insertions are legal but are coalesced during rebasing.
-				if prev.Start != prev.End || edit.Start != edit.End || prev.Start != edit.Start {
-					return errDiagnosticGraphOverlappingEntryEdits
-				}
-			}
+		if i > 0 && entries[i-1].End > edit.Start {
+			return errDiagnosticGraphOverlappingEntryEdits
 		}
 	}
 	for _, edit := range text {
@@ -500,11 +488,7 @@ func rebaseRepair(value repair, sourceMap map[sourceID]sourceID) (repair, error)
 			}
 		}
 		slices.SortStableFunc(ordered, func(left, right orderedEntryEdit) int {
-			return cmp.Or(
-				cmp.Compare(left.edit.Start, right.edit.Start),
-				cmp.Compare(left.edit.End, right.edit.End),
-				cmp.Compare(left.order, right.order),
-			)
+			return cmp.Or(cmp.Compare(left.edit.Start, right.edit.Start), cmp.Compare(left.edit.End, right.edit.End), cmp.Compare(left.order, right.order))
 		})
 		for _, orderedEdit := range ordered {
 			edit := orderedEdit.edit
@@ -516,9 +500,7 @@ func rebaseRepair(value repair, sourceMap map[sourceID]sourceID) (repair, error)
 				}
 				entries[i] = rebased
 			}
-			if n := len(
-				out.EntryEdits,
-			); n != 0 && edit.Start == edit.End && out.EntryEdits[n-1].Start == edit.Start &&
+			if n := len(out.EntryEdits); n != 0 && edit.Start == edit.End && out.EntryEdits[n-1].Start == edit.Start &&
 				out.EntryEdits[n-1].End == edit.End {
 				out.EntryEdits[n-1].Entries = append(out.EntryEdits[n-1].Entries, entries...)
 			} else {

@@ -220,38 +220,18 @@ func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRe
 	return true
 }
 
-func semanticPresentation(description Description, examples []Example, hidden bool) presentation {
-	return snapshotPresentation(description, examples, hidden)
-}
-
 func flagPresentation(value flagAcceptanceInput) (presentation, string, bool, bool) {
 	description := Description{
 		Short: value.description,
 	}
-	return snapshotPresentation(
-		description,
-		nil,
-		value.hidden,
-	), value.valueName, value.required, value.localeSelector
+	return snapshotPresentation(description, nil, value.hidden), value.valueName, value.required, value.localeSelector
 }
 
 func argumentPresentation(value argumentTermAcceptanceInput) presentation {
 	description := Description{
 		Short: value.description,
 	}
-	return snapshotPresentation(
-		description,
-		nil,
-		value.hidden,
-	)
-}
-
-func flagReleaseLifecycle(value flagAcceptanceInput) ReleaseLifecycle {
-	return value.release
-}
-
-func argumentReleaseLifecycle(value argumentTermAcceptanceInput) (ReleaseLifecycle, bool) {
-	return value.release, value.releaseSet
+	return snapshotPresentation(description, nil, value.hidden)
 }
 
 func applySpellingDirective(config spellingAcceptanceConfig, directive spellingDirectiveAcceptanceInput) (spellingAcceptanceConfig, bool) {
@@ -481,10 +461,6 @@ func applyDialectDirective(result dialectInput, directive dialectDirectiveDefini
 	return result, endOfOptionsConfigured, true
 }
 
-func validSemanticDialectInput(input dialectInput) bool {
-	return validDialectInput(input)
-}
-
 func validEndOfOptionsTokens(tokens []string) bool {
 	seen := make(map[string]struct{}, len(tokens))
 	for _, token := range tokens {
@@ -555,7 +531,6 @@ func prepareDashlessFlagMode(value DashlessFlagMode) (DashlessFlagMode, bool) {
 }
 
 type grammarFlagDraft struct {
-	ref                acceptanceFlagRef
 	placement          FlagPlacement
 	occurrences        semanticCountRange
 	values             semanticCountRange
@@ -569,7 +544,6 @@ type grammarFlagDraft struct {
 }
 
 type formDraft struct {
-	ref      argumentFormRef
 	enabled  bool
 	position declarationPosition
 }
@@ -740,7 +714,6 @@ func (draft *declarationCandidate) FlagGrammar(flag acceptanceFlagRef, grammar f
 		return
 	}
 	state.flags[flag.ID()] = grammarFlagDraft{
-		ref:                flag,
 		placement:          grammar.placement,
 		occurrences:        grammar.occurrences,
 		values:             grammar.values,
@@ -824,7 +797,7 @@ func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpel
 		spellingGrammar := items[index]
 		switch kind {
 		case flagSpellingDirectiveFixedValue:
-			if spellingGrammar.hasFixedValue || spellingGrammar.hasImplicitValue || spellingGrammar.mode != FlagValueModeNone {
+			if spellingGrammar.value != nil || spellingGrammar.mode != FlagValueModeNone {
 				draft.rejectStructural(record.meta.position)
 				return
 			}
@@ -835,12 +808,9 @@ func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpel
 			if !ok {
 				panic("semantic: invalid fixed flag-spelling value")
 			}
-			spellingGrammar.fixedValue = frozen
-			spellingGrammar.hasFixedValue = true
-			spellingGrammar.fixedSensitive = sensitive
-			spellingGrammar.fixedSnapshot = snapshot
+			spellingGrammar = spellingGrammar.withFixedValue(frozen, sensitive, snapshot)
 		case flagSpellingDirectiveImplicitValue:
-			if spellingGrammar.hasFixedValue || spellingGrammar.hasImplicitValue || spellingGrammar.mode != FlagValueModeOptional {
+			if spellingGrammar.value != nil || spellingGrammar.mode != FlagValueModeOptional {
 				draft.rejectStructural(record.meta.position)
 				return
 			}
@@ -851,10 +821,7 @@ func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpel
 			if !ok {
 				panic("semantic: invalid implicit flag-spelling value")
 			}
-			spellingGrammar.implicitValue = frozen
-			spellingGrammar.hasImplicitValue = true
-			spellingGrammar.implicitSensitive = sensitive
-			spellingGrammar.implicitSnapshot = snapshot
+			spellingGrammar = spellingGrammar.withImplicitValue(frozen, sensitive, snapshot)
 		default:
 			panic("semantic: invalid flag-spelling value directive")
 		}
@@ -881,7 +848,6 @@ func (draft *declarationCandidate) ArgumentFormGrammar(form argumentFormRef) {
 		return
 	}
 	state.forms[form.ID()] = formDraft{
-		ref:      form,
 		enabled:  true,
 		position: record.meta.position,
 	}
@@ -925,9 +891,10 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 	state := draft.grammar
 	root, ok := draft.rootCommand()
 	if !ok {
-		return grammarModel{}, true, []rejection{{
+		failure := rejection{
 			Kind: rejectionStructuralInvalidity,
-		}}
+		}
+		return grammarModel{}, true, []rejection{failure}
 	}
 	input := grammarInput{
 		Root:            root,
@@ -1008,10 +975,7 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 	}
 	model := acceptGrammarModel(input)
 	rejections := validateGrammarStructure(model)
-	rejections = append(
-		rejections,
-		validateLifecycleLexicalCollisions(draft.application.release, draft.input, model)...,
-	)
+	rejections = append(rejections, validateLifecycleLexicalCollisions(draft.application.release, draft.input, model)...)
 	return model, true, acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections).Rejections()
 }
 
@@ -1058,7 +1022,6 @@ func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *gra
 		tokenLanguage, _ := flag.TokenLanguage()
 		keyedEntriesParser, _ := flag.KeyedEntriesParser()
 		state.flags[flag.id] = grammarFlagDraft{
-			ref:                issueStagingRef(draft.owner, flag.id),
 			placement:          flag.placement,
 			occurrences:        flag.occurrences,
 			values:             flag.valuesPerOccurrence,
@@ -1082,7 +1045,6 @@ func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *gra
 	}
 	for _, form := range model.AllArgumentForms() {
 		state.forms[form.id] = formDraft{
-			ref:      issueStagingRef(draft.owner, form.id),
 			enabled:  form.enabled,
 			position: form.position,
 		}
@@ -1211,13 +1173,7 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
 	}
 	for _, record := range draft.input.ConditionPolicies {
-		ownerCommand, targetProfile, ok := conditionTargetProfile(
-			record.target,
-			commands,
-			flags,
-			forms,
-			draft.input.ArgumentTerms,
-		)
+		ownerCommand, targetProfile, ok := conditionTargetProfile(record.target, commands, flags, forms, draft.input.ArgumentTerms)
 		if !ok || !validProfileOwner(record.profile, ownerCommand, record.position) ||
 			!grammarProfileCanSee(record.profile, targetProfile) {
 			rejections = append(rejections, semanticRejection(record.position))
@@ -1285,18 +1241,8 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 			explicitProfiles = append(explicitProfiles, profile)
 		}
 		if selector.present() {
-			rejections = append(
-				rejections,
-				draft.validateGrammarProfileSelector(
-					command,
-					selector,
-					commandProfiles,
-					defaultCount != 0,
-					destinations,
-					flags,
-					forms,
-				)...,
-			)
+			selectorRejections := draft.validateGrammarProfileSelector(command, selector, commandProfiles, defaultCount != 0, destinations)
+			rejections = append(rejections, selectorRejections...)
 		}
 	}
 	return rejections
@@ -1488,9 +1434,10 @@ func (draft *declarationCandidate) validateEarlySelectorFlag(command CommandID, 
 func (draft *declarationCandidate) validateEarlySelector(command CommandID, selector ValueID, destinations map[ValueID]destinationRecord) []rejection {
 	selectorRecord, ok := destinations[selector]
 	if !ok {
-		return []rejection{{
+		failure := rejection{
 			Kind: rejectionStructuralInvalidity,
-		}}
+		}
+		return []rejection{failure}
 	}
 	position := selectorRecord.meta.position
 	var rejections []rejection
@@ -1542,12 +1489,13 @@ func (draft *declarationCandidate) validateEarlySelector(command CommandID, sele
 	return rejections
 }
 
-func (draft *declarationCandidate) validateGrammarProfileSelector(command CommandID, selector ValueID, profiles []grammarProfileRecord, hasDefault bool, destinations map[ValueID]destinationRecord, flags map[FlagID]flagRecord, forms map[ArgumentFormID]argumentFormRecord) []rejection {
+func (draft *declarationCandidate) validateGrammarProfileSelector(command CommandID, selector ValueID, profiles []grammarProfileRecord, hasDefault bool, destinations map[ValueID]destinationRecord) []rejection {
 	selectorRecord, ok := destinations[selector]
 	if !ok {
-		return []rejection{{
+		failure := rejection{
 			Kind: rejectionStructuralInvalidity,
-		}}
+		}
+		return []rejection{failure}
 	}
 	position := selectorRecord.meta.position
 	var rejections []rejection
@@ -1596,7 +1544,7 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 	effectiveValues := make([]any, 0)
 	for _, id := range selectorDomain.Entries() {
 		entry, ok := entryByID[id]
-		if !ok || entry.kind != domainEntryKindCanonical {
+		if !ok || entry.Kind() != domainEntryKindCanonical {
 			continue
 		}
 		value, ok := entry.Value()
@@ -1643,8 +1591,6 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 
 	rejections = append(rejections, draft.validateEarlySelector(command, selector, destinations)...)
 
-	_ = flags
-	_ = forms
 	return rejections
 }
 
@@ -1652,9 +1598,10 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 // ownership is lifecycle-aware and lives in ValidateLifecycleLexicalCollisions.
 func validateGrammarStructure(model grammarModel) []rejection {
 	if !model.Valid() {
-		return []rejection{{
+		failure := rejection{
 			Kind: rejectionStructuralInvalidity,
-		}}
+		}
+		return []rejection{failure}
 	}
 	commandRejections := validateCommandNamespaceStructure(model)
 	flagRejections := validateFlagNamespaceStructure(model)
@@ -1749,7 +1696,7 @@ func validateFlagNamespaceStructure(model grammarModel) []rejection {
 				}
 				if terminator, present := flag.Terminator(); present {
 					if terminator == "" || strings.ContainsRune(terminator, '\x00') ||
-						containsExact(dialect.EndOfOptions(), terminator) {
+						slices.Contains(dialect.EndOfOptions(), terminator) {
 						rejections = append(rejections, rejection{
 							Kind:  rejectionStructuralInvalidity,
 							Order: uint64(flag.position),
@@ -1836,9 +1783,9 @@ func validateArgumentForms(model grammarModel) []rejection {
 							})
 						}
 					}
-					if term.endOfOptions {
-						if endOfOptionsSeen || term.kind != ArgumentTermLiteral ||
-							(dialectOK && containsExact(dialect.EndOfOptions(), term.literal)) {
+					if term.EndOfOptions() {
+						if endOfOptionsSeen || term.Kind() != ArgumentTermLiteral ||
+							(dialectOK && slices.Contains(dialect.EndOfOptions(), term.Literal())) {
 							appendRejection(rejection{
 								Kind:  rejectionStructuralInvalidity,
 								Order: uint64(term.position),
@@ -1846,7 +1793,7 @@ func validateArgumentForms(model grammarModel) []rejection {
 						}
 						endOfOptionsSeen = true
 					}
-					switch term.kind {
+					switch term.Kind() {
 					case ArgumentTermRemainder, ArgumentTermPassThrough:
 						if index != len(terms)-1 {
 							appendRejection(rejection{
@@ -1885,10 +1832,6 @@ func grammarBranchDialect(model grammarModel, command CommandID, profile Grammar
 
 func grammarBranchContains(branch, declaration GrammarProfileID) bool {
 	return !declaration.present() || declaration == branch
-}
-
-func containsExact(values []string, target string) bool {
-	return slices.Contains(values, target)
 }
 
 // normalizeName applies the locale-independent recognition normalization used
@@ -1972,21 +1915,21 @@ func validateLexicalCollisions(entries []lexicalEntry) []rejection {
 	for _, entry := range entries {
 		name, ok := normalizeName(entry.Mode, entry.Name)
 		if !ok {
-			rejectionValue2 := rejection{
+			issue := rejection{
 				Kind:    rejectionInvalidNormalization,
 				Order:   entry.Order,
 				Subject: entry.Subject,
 			}
-			rejections = append(rejections, rejectionValue2)
+			rejections = append(rejections, issue)
 			continue
 		}
 		if !entry.Lifecycle.Valid() {
-			rejectionValue3 := rejection{
+			issue := rejection{
 				Kind:    rejectionInvalidLifecycleInterval,
 				Order:   entry.Order,
 				Subject: entry.Subject,
 			}
-			rejections = append(rejections, rejectionValue3)
+			rejections = append(rejections, issue)
 			continue
 		}
 		prepared = append(prepared, normalizedEntry{

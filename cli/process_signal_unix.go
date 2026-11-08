@@ -10,7 +10,7 @@ import (
 )
 
 func processPlatformSignalDescriptors() []SignalDescriptor[os.Signal] {
-	return []SignalDescriptor[os.Signal]{
+	descriptors := []SignalDescriptor[os.Signal]{
 		{
 			Signal:       syscall.SIGTERM,
 			Classes:      SignalClassTerminate,
@@ -31,6 +31,7 @@ func processPlatformSignalDescriptors() []SignalDescriptor[os.Signal] {
 			Fidelity:     SignalSourceDeliveryFidelityCoalesced,
 		},
 	}
+	return descriptors
 }
 
 var errUnsupportedProcessReraiseSignal = errors.New("cli: process reraise requires a native Unix signal")

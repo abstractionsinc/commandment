@@ -217,71 +217,64 @@ func (source CommandDeclaration[C]) authoringReplacementTarget() authoringReplac
 }
 
 func (source FlagDeclaration[C, T]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.flag
 	target := authoringReplacementTarget{
 		kind:    authoringReplacementFlag,
 		session: source.state,
-		flag:    ref,
+		flag:    source.flag,
 	}
 	return target
 }
 
 func (source ArgumentDeclaration[C, T]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.term
 	target := authoringReplacementTarget{
 		kind:     authoringReplacementArgument,
 		session:  source.state,
-		argument: ref,
+		argument: source.term,
 	}
 	return target
 }
 
 func (source FlagSpellingDeclaration[C, T]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.spelling
 	target := authoringReplacementTarget{
 		kind:     authoringReplacementFlagSpelling,
 		session:  source.state,
-		spelling: ref,
+		spelling: source.spelling,
 	}
 	return target
 }
 
 func (source EnvironmentInputDeclaration[C, T]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.producer
 	target := authoringReplacementTarget{
 		kind:        authoringReplacementEnvironment,
 		session:     source.state,
-		environment: ref,
+		environment: source.producer,
 	}
 	return target
 }
 
 func (source EnvironmentPrefixDeclaration[C, K, V]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.producer
 	target := authoringReplacementTarget{
 		kind:        authoringReplacementEnvironment,
 		session:     source.state,
-		environment: ref,
+		environment: source.producer,
 	}
 	return target
 }
 
 func (source ArgumentFormDeclaration[C]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.form
 	target := authoringReplacementTarget{
 		kind:         authoringReplacementArgumentForm,
 		session:      source.state,
-		argumentForm: ref,
+		argumentForm: source.form,
 	}
 	return target
 }
 
 func (source ArgumentLiteralDeclaration[C]) authoringReplacementTarget() authoringReplacementTarget {
-	ref := source.term
 	target := authoringReplacementTarget{
 		kind:     authoringReplacementArgumentLiteral,
 		session:  source.state,
-		argument: ref,
+		argument: source.term,
 	}
 	return target
 }
@@ -421,23 +414,27 @@ const (
 	declarationReplacementKindEnvironmentInput
 )
 
+// Identity carries exactly one typed namespace, preserving comparability and
+// preventing unrelated accepted declaration IDs from coexisting in a value.
+type declarationReplacementValue interface{ isDeclarationReplacementValue() }
+
+type typedReplacementValue[T comparable] struct{ id T }
+
+func (typedReplacementValue[T]) isDeclarationReplacementValue() {}
+
 type declarationReplacementIdentity struct {
-	kind             declarationReplacementKind
-	commandEntry     CommandEntryID
-	flag             FlagID
-	flagSpelling     FlagSpellingID
-	argumentForm     ArgumentFormID
-	argumentTerm     ArgumentTermID
-	environmentInput EnvironmentInputID
+	value declarationReplacementValue
 }
 
 func commandEntryReplacementIdentity(id CommandEntryID) declarationReplacementIdentity {
 	if !id.present() {
-		panic("semantic: invalid command-entry replacement identity")
+		panic("semantic: invalid commandEntry replacement identity")
+	}
+	value := typedReplacementValue[CommandEntryID]{
+		id: id,
 	}
 	identity := declarationReplacementIdentity{
-		kind:         declarationReplacementKindCommandEntry,
-		commandEntry: id,
+		value: value,
 	}
 	return identity
 }
@@ -446,100 +443,151 @@ func flagReplacementIdentity(id FlagID) declarationReplacementIdentity {
 	if !id.present() {
 		panic("semantic: invalid flag replacement identity")
 	}
+	value := typedReplacementValue[FlagID]{
+		id: id,
+	}
 	identity := declarationReplacementIdentity{
-		kind: declarationReplacementKindFlag,
-		flag: id,
+		value: value,
 	}
 	return identity
 }
 
 func flagSpellingReplacementIdentity(id FlagSpellingID) declarationReplacementIdentity {
 	if !id.present() {
-		panic("semantic: invalid flag-spelling replacement identity")
+		panic("semantic: invalid flagSpelling replacement identity")
+	}
+	value := typedReplacementValue[FlagSpellingID]{
+		id: id,
 	}
 	identity := declarationReplacementIdentity{
-		kind:         declarationReplacementKindFlagSpelling,
-		flagSpelling: id,
+		value: value,
 	}
 	return identity
 }
 
 func argumentFormReplacementIdentity(id ArgumentFormID) declarationReplacementIdentity {
 	if !id.present() {
-		panic("semantic: invalid argument-form replacement identity")
+		panic("semantic: invalid argumentForm replacement identity")
+	}
+	value := typedReplacementValue[ArgumentFormID]{
+		id: id,
 	}
 	identity := declarationReplacementIdentity{
-		kind:         declarationReplacementKindArgumentForm,
-		argumentForm: id,
+		value: value,
 	}
 	return identity
 }
 
 func argumentTermReplacementIdentity(id ArgumentTermID) declarationReplacementIdentity {
 	if !id.present() {
-		panic("semantic: invalid argument-term replacement identity")
+		panic("semantic: invalid argumentTerm replacement identity")
+	}
+	value := typedReplacementValue[ArgumentTermID]{
+		id: id,
 	}
 	identity := declarationReplacementIdentity{
-		kind:         declarationReplacementKindArgumentTerm,
-		argumentTerm: id,
+		value: value,
 	}
 	return identity
 }
 
 func environmentInputReplacementIdentity(id EnvironmentInputID) declarationReplacementIdentity {
 	if !id.present() {
-		panic("semantic: invalid environment-input replacement identity")
+		panic("semantic: invalid environmentInput replacement identity")
+	}
+	value := typedReplacementValue[EnvironmentInputID]{
+		id: id,
 	}
 	identity := declarationReplacementIdentity{
-		kind:             declarationReplacementKindEnvironmentInput,
-		environmentInput: id,
+		value: value,
 	}
 	return identity
 }
 
 func (identity declarationReplacementIdentity) Valid() bool {
-	switch identity.kind {
-	case declarationReplacementKindCommandEntry:
-		return identity.commandEntry.present()
-	case declarationReplacementKindFlag:
-		return identity.flag.present()
-	case declarationReplacementKindFlagSpelling:
-		return identity.flagSpelling.present()
-	case declarationReplacementKindArgumentForm:
-		return identity.argumentForm.present()
-	case declarationReplacementKindArgumentTerm:
-		return identity.argumentTerm.present()
-	case declarationReplacementKindEnvironmentInput:
-		return identity.environmentInput.present()
+	switch value := identity.value.(type) {
+	case typedReplacementValue[CommandEntryID]:
+		return value.id.present()
+	case typedReplacementValue[FlagID]:
+		return value.id.present()
+	case typedReplacementValue[FlagSpellingID]:
+		return value.id.present()
+	case typedReplacementValue[ArgumentFormID]:
+		return value.id.present()
+	case typedReplacementValue[ArgumentTermID]:
+		return value.id.present()
+	case typedReplacementValue[EnvironmentInputID]:
+		return value.id.present()
 	default:
 		return false
 	}
 }
 
 func (identity declarationReplacementIdentity) Kind() declarationReplacementKind {
-	return identity.kind
+	switch identity.value.(type) {
+	case typedReplacementValue[CommandEntryID]:
+		return declarationReplacementKindCommandEntry
+	case typedReplacementValue[FlagID]:
+		return declarationReplacementKindFlag
+	case typedReplacementValue[FlagSpellingID]:
+		return declarationReplacementKindFlagSpelling
+	case typedReplacementValue[ArgumentFormID]:
+		return declarationReplacementKindArgumentForm
+	case typedReplacementValue[ArgumentTermID]:
+		return declarationReplacementKindArgumentTerm
+	case typedReplacementValue[EnvironmentInputID]:
+		return declarationReplacementKindEnvironmentInput
+	default:
+		return declarationReplacementKindUnknown
+	}
 }
 
 func (identity declarationReplacementIdentity) CommandEntry() CommandEntryID {
-	return identity.commandEntry
+	value, ok := identity.value.(typedReplacementValue[CommandEntryID])
+	if !ok {
+		return 0
+	}
+	return value.id
 }
 
-func (identity declarationReplacementIdentity) Flag() FlagID { return identity.flag }
+func (identity declarationReplacementIdentity) Flag() FlagID {
+	value, ok := identity.value.(typedReplacementValue[FlagID])
+	if !ok {
+		return 0
+	}
+	return value.id
+}
 
 func (identity declarationReplacementIdentity) FlagSpelling() FlagSpellingID {
-	return identity.flagSpelling
+	value, ok := identity.value.(typedReplacementValue[FlagSpellingID])
+	if !ok {
+		return 0
+	}
+	return value.id
 }
 
 func (identity declarationReplacementIdentity) ArgumentForm() ArgumentFormID {
-	return identity.argumentForm
+	value, ok := identity.value.(typedReplacementValue[ArgumentFormID])
+	if !ok {
+		return 0
+	}
+	return value.id
 }
 
 func (identity declarationReplacementIdentity) ArgumentTerm() ArgumentTermID {
-	return identity.argumentTerm
+	value, ok := identity.value.(typedReplacementValue[ArgumentTermID])
+	if !ok {
+		return 0
+	}
+	return value.id
 }
 
 func (identity declarationReplacementIdentity) EnvironmentInput() EnvironmentInputID {
-	return identity.environmentInput
+	value, ok := identity.value.(typedReplacementValue[EnvironmentInputID])
+	if !ok {
+		return 0
+	}
+	return value.id
 }
 
 type declarationReplacementRecord struct {

@@ -56,7 +56,7 @@ func prepareDestinationDefinitionForRelease(destinationValue destinationAcceptan
 		if use.kind != want {
 			return destinationDefinition{}, false
 		}
-		language, ok := prepareEffectiveDomainValueLanguage(use.state, scheme)
+		language, ok := eraseEffectiveDomainValueLanguage(use.state, scheme)
 		if !ok {
 			return destinationDefinition{}, false
 		}
@@ -72,7 +72,7 @@ func prepareDestinationDefinitionForRelease(destinationValue destinationAcceptan
 		seenKey := false
 		seenValue := false
 		for _, use := range destinationValue.domainUses {
-			language, ok := prepareEffectiveDomainValueLanguage(use.state, scheme)
+			language, ok := eraseEffectiveDomainValueLanguage(use.state, scheme)
 			if !ok {
 				return destinationDefinition{}, false
 			}

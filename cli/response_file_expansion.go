@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"unicode/utf8"
 )
@@ -440,7 +441,6 @@ type responseInclude struct {
 }
 
 type committedResponseEntry struct {
-	Text     string
 	Spelling string
 	Origin   originRef
 	Include  bool
@@ -562,9 +562,7 @@ func (session *responseFileSession) commit(expansion responseExpansion) {
 	if session == nil || commit == nil || commit.session != session || commit.committed {
 		panic("invocation: invalid response-file expansion session commit")
 	}
-	for key, snapshot := range commit.sourceByKey {
-		session.sourceByKey[key] = snapshot
-	}
+	maps.Copy(session.sourceByKey, commit.sourceByKey)
 	if session.lexemesByKey == nil {
 		session.lexemesByKey = make(map[string][]responseLexeme)
 	}
@@ -634,8 +632,7 @@ func (state *responseExpansionState) expand(ctx context.Context, path, base stri
 				include:       true,
 				parentInclude: frame.parentInclude,
 			})
-			child, err := state.openFrame(ctx, childPath,
-				state.sources[frame.sourceIndex].snapshot.IncludeBase, len(stack)+1, entryIndex)
+			child, err := state.openFrame(ctx, childPath, state.sources[frame.sourceIndex].snapshot.IncludeBase, len(stack)+1, entryIndex)
 			if err != nil {
 				state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
 				return err
@@ -701,23 +698,34 @@ func (state *responseExpansionState) openFrame(ctx context.Context, path, base s
 			}
 			return responseExpansionFrame{}, responseLimitError(path, limit)
 		}
-		return responseExpansionFrame{}, &responseFileError{Kind: responseFileErrorLoad, Path: path, Err: err}
+		failure := &responseFileError{
+			Kind: responseFileErrorLoad,
+			Path: path,
+			Err:  err,
+		}
+		return responseExpansionFrame{}, failure
 	}
 	if err := checkResponseCancellation(ctx, path); err != nil {
 		return responseExpansionFrame{}, err
 	}
 	if snapshot.Key == "" {
-		return responseExpansionFrame{}, &responseFileError{
-			Kind: responseFileErrorSource, Path: path, Err: errResponseFileEmptyLogicalSourceKey,
+		failure := &responseFileError{
+			Kind: responseFileErrorSource,
+			Path: path,
+			Err:  errResponseFileEmptyLogicalSourceKey,
 		}
+		return responseExpansionFrame{}, failure
 	}
 	if limits.SourceBytes > 0 && len(snapshot.Content) > limits.SourceBytes {
 		return responseExpansionFrame{}, responseLimitError(path, "source-bytes")
 	}
 	if _, cycle := state.active[snapshot.Key]; cycle {
-		return responseExpansionFrame{}, &responseFileError{
-			Kind: responseFileErrorCycle, Path: path, Key: snapshot.Key,
+		failure := &responseFileError{
+			Kind: responseFileErrorCycle,
+			Path: path,
+			Key:  snapshot.Key,
 		}
+		return responseExpansionFrame{}, failure
 	}
 
 	sourceIndex, err := state.acceptSnapshot(path, snapshot)
@@ -744,10 +752,14 @@ func (state *responseExpansionState) openFrame(ctx context.Context, path, base s
 			source.lexemes = []responseLexeme{}
 		}
 	}
-	return responseExpansionFrame{
-		path: path, key: snapshot.Key, sourceIndex: sourceIndex,
-		parentInclude: parentInclude, lexemes: source.lexemes,
-	}, nil
+	frame := responseExpansionFrame{
+		path:          path,
+		key:           snapshot.Key,
+		sourceIndex:   sourceIndex,
+		parentInclude: parentInclude,
+		lexemes:       source.lexemes,
+	}
+	return frame, nil
 }
 
 // acceptSnapshot owns operation-local key equality, unique-byte accounting and
@@ -756,18 +768,26 @@ func (state *responseExpansionState) openFrame(ctx context.Context, path, base s
 func (state *responseExpansionState) acceptSnapshot(path string, snapshot responseFileSnapshot) (int, error) {
 	if sourceIndex, existing := state.sourceByKey[snapshot.Key]; existing {
 		if !sameResponseSnapshot(state.sources[sourceIndex].snapshot, snapshot) {
-			return 0, &responseFileError{
-				Kind: responseFileErrorSource, Path: path, Key: snapshot.Key, Err: errResponseFileContradictorySnapshot,
+			failure := &responseFileError{
+				Kind: responseFileErrorSource,
+				Path: path,
+				Key:  snapshot.Key,
+				Err:  errResponseFileContradictorySnapshot,
 			}
+			return 0, failure
 		}
 		return sourceIndex, nil
 	}
 
 	accepted, acceptedBeforeFrame := state.session.sourceByKey[snapshot.Key]
 	if acceptedBeforeFrame && !sameResponseSnapshot(accepted, snapshot) {
-		return 0, &responseFileError{
-			Kind: responseFileErrorSource, Path: path, Key: snapshot.Key, Err: errResponseFileContradictorySnapshot,
+		failure := &responseFileError{
+			Kind: responseFileErrorSource,
+			Path: path,
+			Key:  snapshot.Key,
+			Err:  errResponseFileContradictorySnapshot,
 		}
+		return 0, failure
 	}
 	if !acceptedBeforeFrame {
 		limit := state.session.limits.TotalSourceBytes
@@ -794,14 +814,21 @@ func (state *responseExpansionState) acceptSnapshot(path string, snapshot respon
 	}
 	sourceIndex := len(state.sources)
 	state.sources = append(state.sources, responseExpansionSource{
-		snapshot: snapshot, revision: revision, lexemes: state.session.lexemesByKey[snapshot.Key],
+		snapshot: snapshot,
+		revision: revision,
+		lexemes:  state.session.lexemesByKey[snapshot.Key],
 	})
 	state.sourceByKey[snapshot.Key] = sourceIndex
 	return sourceIndex, nil
 }
 
 func responseUnrepresentable(path string) error {
-	return &responseFileError{Kind: responseFileErrorInvalid, Path: path, Err: errResponseFileUnrepresentable}
+	failure := &responseFileError{
+		Kind: responseFileErrorInvalid,
+		Path: path,
+		Err:  errResponseFileUnrepresentable,
+	}
+	return failure
 }
 
 func (state *responseExpansionState) recognizeLexeme(lexeme responseLexeme) (string, string, bool, error) {
@@ -995,7 +1022,6 @@ func (analysis *analysisState) commitResponseExpansionProvenance(operation *invo
 		}
 		origin := analysis.addOrigin(operation, span, parents, sensitive)
 		entry2 := committedResponseEntry{
-			Text:     entry.text,
 			Spelling: entry.spelling,
 			Origin:   origin,
 			Include:  entry.include,

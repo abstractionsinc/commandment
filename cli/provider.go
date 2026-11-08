@@ -49,38 +49,24 @@ func declareCommandProvider[C any](subcommands *Subcommands[C], provider Command
 	if subcommands == nil || subcommands.session == nil {
 		panicBuilderMisuse()
 	}
-	provide, providerOK := compileCommandProvider(provider)
-	descriptors, dependenciesOK := dependencyDescriptors(dependencies)
-	if !providerOK || !dependenciesOK {
-		stageCommandProvider(subcommands.session, subcommands.profile, subcommands.helpGroup, nil, nil, false)
-		return
+	pending, dependenciesOK := dependencyDescriptors(dependencies)
+	valid := provider != nil && dependenciesOK
+	var provide commandProviderFunc
+	if valid {
+		provide = func(ctx context.Context, call providerCall) (providerBatch, error) {
+			return captureProviderBatch(ctx, call, provider)
+		}
+	} else {
+		pending = nil
 	}
-	stageCommandProvider(subcommands.session, subcommands.profile, subcommands.helpGroup, descriptors, provide, true)
-}
-
-func compileCommandProvider[C any](provider CommandProvider[C]) (commandProviderFunc, bool) {
-	if provider == nil {
-		return nil, false
-	}
-	provide := func(ctx context.Context, call providerCall) (providerBatch, error) {
-		return captureProviderBatch(ctx, call, provider)
-	}
-	return provide, true
-}
-
-func stageCommandProvider(session *declarationSession, profile grammarProfileCaseRef, helpGroup helpGroupRef, pending []destinationDependency, provide commandProviderFunc, valid bool) {
-	if session == nil {
-		panicBuilderMisuse()
-	}
-
-	session.use(func(draft *declarationDraft, command commandRef) {
-		dependencies, ok := freezeAuthoringDestinationDependencies(draft, pending)
+	subcommands.session.use(func(draft *declarationDraft, command commandRef) {
+		frozen, ok := freezeAuthoringDestinationDependencies(draft, pending)
 		record := commandProviderDraft{
 			position:     draft.nextPosition(),
 			command:      command,
-			profile:      profile,
-			helpGroup:    helpGroup,
-			dependencies: dependencies,
+			profile:      subcommands.profile,
+			helpGroup:    subcommands.helpGroup,
+			dependencies: frozen,
 			provide:      provide,
 			valid:        valid && ok,
 		}
@@ -99,11 +85,7 @@ func stageStaticProviderDefinitions(draft *declarationCandidate, input declarati
 		if !provider.ID().present() || !value.valid || value.provide == nil {
 			panic("cli: validated provider has unavailable accepted state")
 		}
-		dependencies := make(
-			[]dependencyRequirement,
-			0,
-			len(source.providers.entries[record.familyIndex].value.dependencies),
-		)
+		dependencies := make([]dependencyRequirement, 0, len(value.dependencies))
 		for _, dependency := range value.dependencies {
 			id := state.mustValueID(dependency.destination)
 			dependencies = append(dependencies, acceptDependencyRequirement(id, dependency.optional))

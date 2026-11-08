@@ -204,7 +204,7 @@ func projectShellCompletionAdapterResponse(completion Completion, failed bool, c
 		response.Messages = append([]CompletionMessage(nil), completion.Messages...)
 	}
 	for _, native := range completion.NativeRequests {
-		if shellCompletionNativeCapabilityAllows(capabilities.Native, native.Kind) {
+		if completionNativeSupported(capabilities.Native, native.Kind) {
 			response.Native = append(response.Native, native.Kind)
 		}
 	}
@@ -214,27 +214,6 @@ func projectShellCompletionAdapterResponse(completion Completion, failed bool, c
 		response.Delegation = &copyDelegation
 	}
 	return response
-}
-
-func shellCompletionNativeCapabilityAllows(capabilities CompletionNativeCapabilities, kind CompletionNativeKind) bool {
-	switch kind {
-	case CompletionNativePaths:
-		return capabilities.Paths
-	case CompletionNativeFiles:
-		return capabilities.Files
-	case CompletionNativeDirectories:
-		return capabilities.Directories
-	case CompletionNativeExecutables:
-		return capabilities.Executables
-	case CompletionNativeUsers:
-		return capabilities.Users
-	case CompletionNativeHosts:
-		return capabilities.Hosts
-	case CompletionNativeEnvironmentVariables:
-		return capabilities.EnvironmentVariables
-	default:
-		return false
-	}
 }
 
 func decodeShellCompletionAdapterRequest(reader io.Reader, codec shellCompletionAdapterCodec) (shellCompletionAdapterRequest, error) {

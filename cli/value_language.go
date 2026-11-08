@@ -183,14 +183,11 @@ func (operation *invocation) evaluateFlagTokenLanguage(ctx context.Context, anal
 		flag:     flag,
 		rangeKey: conversionRangeKey(coordinates),
 	}
-	return operation.evaluateConversion(
-		analysis,
-		key,
-		func() conversionOutcome {
-			outcome := language.Evaluate(ctx, tokens)
-			return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
-		},
-	)
+	evaluate := func() conversionOutcome {
+		outcome := language.Evaluate(ctx, tokens)
+		return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
+	}
+	return operation.evaluateConversion(analysis, key, evaluate)
 }
 
 func (operation *invocation) evaluateArgumentTokenLanguage(ctx context.Context, analysis *analysisState, term ArgumentTermID, language tokenLanguage, indices []int, tokens []string) conversionOutcome {
@@ -203,14 +200,11 @@ func (operation *invocation) evaluateArgumentTokenLanguage(ctx context.Context, 
 		term:     term,
 		rangeKey: conversionRangeKey(coordinates),
 	}
-	return operation.evaluateConversion(
-		analysis,
-		key,
-		func() conversionOutcome {
-			outcome := language.Evaluate(ctx, tokens)
-			return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
-		},
-	)
+	evaluate := func() conversionOutcome {
+		outcome := language.Evaluate(ctx, tokens)
+		return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
+	}
+	return operation.evaluateConversion(analysis, key, evaluate)
 }
 
 // ValueLanguage is a typed scalar language accepted by value-producing declarations. Built-in
@@ -252,10 +246,13 @@ type TokenLanguageCompleter[C any] func(context.Context, *C, TokenLanguageComple
 // TokenLanguageCompletionRequest describes one bounded-language completion call. Target identifies
 // the exact producer; Tokens contains complete owned child tokens before the current token; Text,
 // Cursor, and Replace describe the current token, while Selection, WorkingDirectory, Trigger, and
-// Limit carry the surrounding completion context.
+// Limit carry the surrounding completion context. Locale is the effective operation locale;
+// Dependencies grants finalized declared State observations but no resolved-value Get.
 type TokenLanguageCompletionRequest struct {
 	Target           CompletionTarget
 	Selection        CommandSelection
+	Locale           Locale
+	Dependencies     Dependencies
 	Tokens           []string
 	Text             string
 	Cursor           int
@@ -352,7 +349,6 @@ type normalizedValueLanguage[T any] struct {
 	format   func(T) string
 	snapshot func(T) T
 	domain   *valueDomainState
-	builtin  string
 }
 
 func normalizeValueLanguage[T any](language ValueLanguage[T]) (normalizedValueLanguage[T], error) {
@@ -365,7 +361,6 @@ func normalizeValueLanguage[T any](language ValueLanguage[T]) (normalizedValueLa
 		result := normalizedValueLanguage[T]{
 			kind:     normalizedValueLanguageBuiltin,
 			name:     language.name,
-			builtin:  language.name,
 			parse:    parse,
 			format:   format,
 			snapshot: func(value T) T { return value },
@@ -480,7 +475,7 @@ func eraseEffectiveDomainValueLanguage(state *valueDomainState, scheme ReleaseSc
 		return valueLanguage{}, false
 	}
 	if state.dynamic != nil {
-		return acceptDynamicDomainValueLanguage(), true
+		return dynamicDomainValueLanguage, true
 	}
 	type entrySnapshot struct {
 		name      string
@@ -528,26 +523,23 @@ func eraseEffectiveDomainValueLanguage(state *valueDomainState, scheme ReleaseSc
 		}
 	}
 
-	language := acceptValueLanguage(
-		valueLanguageKindDomain,
-		"",
-		func(text string) (any, error) {
-			for _, entry := range entries {
-				if entry.name == text {
-					return entry.value, nil
-				}
+	parse := func(text string) (any, error) {
+		for _, entry := range entries {
+			if entry.name == text {
+				return entry.value, nil
 			}
-			return nil, errInvalidValueLanguage
-		},
-		func(value any) (string, bool) {
-			for _, entry := range entries {
-				if entry.canonical && state.equal.Equal(entry.value, value) {
-					return entry.name, true
-				}
+		}
+		return nil, errInvalidValueLanguage
+	}
+	format := func(value any) (string, bool) {
+		for _, entry := range entries {
+			if entry.canonical && state.equal.Equal(entry.value, value) {
+				return entry.name, true
 			}
-			return "", false
-		},
-	)
+		}
+		return "", false
+	}
+	language := acceptValueLanguage(valueLanguageKindDomain, "", parse, format)
 	if state.snapshot == nil {
 		return valueLanguage{}, false
 	}
@@ -569,30 +561,27 @@ func eraseNormalizedValueLanguage[T any](language normalizedValueLanguage[T]) (v
 	if language.kind == normalizedValueLanguageBuiltin {
 		kind = valueLanguageKindBuiltin
 	}
-	erased := acceptValueLanguageWithEvaluation(
-		kind,
-		language.name,
-		func(text string) conversionOutcome {
-			value, err := language.parse(text)
-			if err != nil {
-				if language.kind == normalizedValueLanguageBuiltin {
-					return rejectedConversion(err)
-				}
-				if collectInputRejections(err, []string{text}) {
-					return rejectedConversion(err)
-				}
-				return failedConversion(err)
+	parse := func(text string) conversionOutcome {
+		value, err := language.parse(text)
+		if err != nil {
+			if language.kind == normalizedValueLanguageBuiltin {
+				return rejectedConversion(err)
 			}
-			return acceptedConversion(value)
-		},
-		func(value any) (string, bool) {
-			typed, ok := value.(T)
-			if !ok {
-				return "", false
+			if collectInputRejections(err, []string{text}) {
+				return rejectedConversion(err)
 			}
-			return language.format(typed), true
-		},
-	)
+			return failedConversion(err)
+		}
+		return acceptedConversion(value)
+	}
+	format := func(value any) (string, bool) {
+		typed, ok := value.(T)
+		if !ok {
+			return "", false
+		}
+		return language.format(typed), true
+	}
+	erased := acceptValueLanguageWithEvaluation(kind, language.name, parse, format)
 	erased = erased.WithSnapshot(func(value any) (any, bool) {
 		typed, ok := value.(T)
 		if !ok {
@@ -604,30 +593,26 @@ func eraseNormalizedValueLanguage[T any](language normalizedValueLanguage[T]) (v
 }
 
 func eraseNormalizedTokenLanguage[T any](language normalizedTokenLanguage[T]) (tokenLanguage, bool) {
-	if _, ok := prepareCountRange(
-		language.count,
-	); !ok || language.name == "" || language.parse == nil ||
+	if _, ok := prepareCountRange(language.count); !ok || language.name == "" || language.parse == nil ||
 		language.format == nil {
 		return tokenLanguage{}, false
 	}
-	return compileTokenLanguage(
-		language.name,
-		func(ctx context.Context, tokens []string) conversionOutcome {
-			value, err := language.parse(ctx, append([]string(nil), tokens...))
-			if err != nil {
-				if collectInputRejections(err, tokens) {
-					return rejectedConversion(err)
-				}
-				return failedConversion(err)
+	parse := func(ctx context.Context, tokens []string) conversionOutcome {
+		value, err := language.parse(ctx, append([]string(nil), tokens...))
+		if err != nil {
+			if collectInputRejections(err, tokens) {
+				return rejectedConversion(err)
 			}
-			// Parse owns the returned T. TokenLanguage has no caller-retained input value, so
-			// its explicit snapshot policy is typed assignment rather than shape discovery.
-			frozen := value
-			return acceptedTokenConversion(frozen, func() []string {
-				return append([]string(nil), language.format(frozen)...)
-			})
-		},
-	), true
+			return failedConversion(err)
+		}
+		// Parse owns the returned T. TokenLanguage has no caller-retained input value, so
+		// its explicit snapshot policy is typed assignment rather than shape discovery.
+		frozen := value
+		return acceptedTokenConversion(frozen, func() []string {
+			return append([]string(nil), language.format(frozen)...)
+		})
+	}
+	return compileTokenLanguage(language.name, parse), true
 }
 
 type normalizedTokenLanguage[T any] struct {

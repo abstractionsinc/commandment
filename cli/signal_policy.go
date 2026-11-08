@@ -37,27 +37,27 @@ type signalMatches[C any] struct {
 
 // Interrupt starts a selector for the source's interrupt semantic signal class.
 func (matches signalMatches[C]) Interrupt() signalSelector[C] {
-	return stageSignalSelector(matches, semanticSignalSelectorInterrupt(), nil)
+	return stageSignalSelector(matches, signalSelectorKindInterrupt, nil)
 }
 
 // Terminate starts a selector for the source's terminate semantic signal class.
 func (matches signalMatches[C]) Terminate() signalSelector[C] {
-	return stageSignalSelector(matches, semanticSignalSelectorTerminate(), nil)
+	return stageSignalSelector(matches, signalSelectorKindTerminate, nil)
 }
 
 // Shutdown starts a selector for the source's shutdown semantic signal class.
 func (matches signalMatches[C]) Shutdown() signalSelector[C] {
-	return stageSignalSelector(matches, semanticSignalSelectorShutdown(), nil)
+	return stageSignalSelector(matches, signalSelectorKindShutdown, nil)
 }
 
 // On starts a selector for the exact supplied signals.
 func (matches signalMatches[C]) On(selected ...Signal) signalSelector[C] {
-	return stageSignalSelector(matches, semanticSignalSelectorListed(), selected)
+	return stageSignalSelector(matches, signalSelectorKindListed, selected)
 }
 
 // Asynchronous starts a selector for the source's asynchronous semantic signal class.
 func (matches signalMatches[C]) Asynchronous() signalSelector[C] {
-	return stageSignalSelector(matches, semanticSignalSelectorAsynchronous(), nil)
+	return stageSignalSelector(matches, signalSelectorKindAsynchronous, nil)
 }
 
 // When restricts this selector to events whose declared Condition is satisfied.
@@ -118,19 +118,19 @@ func (selector signalSelector[C]) Between(minimum, maximum int) signalPolicyMatc
 
 // Each selects per-event aggregation for fixed signal routing windows.
 func (selector signalSelector[C]) Each() signalAggregationMatch[C] {
-	return signalAggregation(selector, semanticSignalAggregationEach())
+	return signalAggregation(selector, SignalAggregationEach)
 }
 
 // Coalesce selects coalesced-window aggregation, preserving the full occurrence range while using
 // the first notification as the representative.
 func (selector signalSelector[C]) Coalesce() signalAggregationMatch[C] {
-	return signalAggregation(selector, semanticSignalAggregationCoalesced())
+	return signalAggregation(selector, SignalAggregationCoalesced)
 }
 
 // Latest selects latest-window aggregation, preserving the full occurrence range while using the
 // last notification as the representative.
 func (selector signalSelector[C]) Latest() signalAggregationMatch[C] {
-	return signalAggregation(selector, semanticSignalAggregationLatest())
+	return signalAggregation(selector, SignalAggregationLatest)
 }
 
 // Deferred marks this policy for dynamic action-dispatch deferral; source acceptance, counting, and
@@ -159,17 +159,17 @@ func (selector signalSelector[C]) Hint(hint string) signalPolicyMatch[C] {
 
 // Each selects per-event aggregation for the already occurrence-qualified match.
 func (match signalPolicyMatch[C]) Each() signalAggregationMatch[C] {
-	return signalAggregation(match, semanticSignalAggregationEach())
+	return signalAggregation(match, SignalAggregationEach)
 }
 
 // Coalesce selects coalesced-window aggregation for the already occurrence-qualified match.
 func (match signalPolicyMatch[C]) Coalesce() signalAggregationMatch[C] {
-	return signalAggregation(match, semanticSignalAggregationCoalesced())
+	return signalAggregation(match, SignalAggregationCoalesced)
 }
 
 // Latest selects latest-window aggregation for the already occurrence-qualified match.
 func (match signalPolicyMatch[C]) Latest() signalAggregationMatch[C] {
-	return signalAggregation(match, semanticSignalAggregationLatest())
+	return signalAggregation(match, SignalAggregationLatest)
 }
 
 // Deferred marks the occurrence-qualified policy for dynamic action-dispatch deferral.
@@ -212,9 +212,7 @@ type authoringSignalTarget struct {
 
 type signalCounterLineage struct{}
 
-type authoringSignalMatch struct {
-	owner           *draftIdentity
-	lineage         *signalCounterLineage
+type signalMatchData struct {
 	kind            signalSelectorKind
 	signals         []Signal
 	excludedSignals []Signal
@@ -228,13 +226,21 @@ type authoringSignalMatch struct {
 	maximum         int
 	aggregation     SignalAggregation
 	deferred        bool
-	deferredSet     bool
 	continueMatch   bool
-	continueSet     bool
 	hint            string
-	hintSet         bool
-	phasesSet       bool
-	valid           bool
+}
+
+type authoringSignalMatch struct {
+	signalMatchData
+
+	owner   *draftIdentity
+	lineage *signalCounterLineage
+
+	deferredSet bool
+	continueSet bool
+	hintSet     bool
+	phasesSet   bool
+	valid       bool
 }
 
 type authoringSignalAction struct {
@@ -263,11 +269,14 @@ type signalActionPlanState struct {
 }
 
 func stageSignalSelector[C any](matches signalMatches[C], kind signalSelectorKind, selected []Signal) signalSelector[C] {
-	state := &authoringSignalMatch{
-		lineage:     &signalCounterLineage{},
+	matchData := signalMatchData{
 		kind:        kind,
 		minimum:     1,
 		aggregation: SignalAggregationEach,
+	}
+	state := &authoringSignalMatch{
+		signalMatchData: matchData,
+		lineage:         &signalCounterLineage{},
 	}
 	if matches.session != nil {
 		matches.session.use(func(draft *declarationDraft, _ commandRef) {
@@ -638,38 +647,6 @@ func normalizedSignalPhases(values []SignalPhase) []SignalPhase {
 	return result
 }
 
-func semanticSignalSelectorInterrupt() signalSelectorKind {
-	return signalSelectorKindInterrupt
-}
-
-func semanticSignalSelectorTerminate() signalSelectorKind {
-	return signalSelectorKindTerminate
-}
-
-func semanticSignalSelectorListed() signalSelectorKind {
-	return signalSelectorKindListed
-}
-
-func semanticSignalSelectorAsynchronous() signalSelectorKind {
-	return signalSelectorKindAsynchronous
-}
-
-func semanticSignalSelectorShutdown() signalSelectorKind {
-	return signalSelectorKindShutdown
-}
-
-func semanticSignalAggregationEach() SignalAggregation {
-	return SignalAggregationEach
-}
-
-func semanticSignalAggregationCoalesced() SignalAggregation {
-	return SignalAggregationCoalesced
-}
-
-func semanticSignalAggregationLatest() SignalAggregation {
-	return SignalAggregationLatest
-}
-
 type signalPolicyRecord struct {
 	meta       recordMeta[SignalPolicyID]
 	command    CommandID
@@ -725,9 +702,20 @@ func (kind signalSelectorKind) Valid() bool {
 	return kind >= signalSelectorKindInterrupt && kind <= signalSelectorKindShutdown
 }
 
+// Only an explicit listed selector carries included signal identities. Other
+// accepted selector modes are class interpretations, not empty list carriers.
+type signalSelectorPayload interface{ isSignalSelectorPayload() }
+
+type (
+	listedSignalSelector struct{ signals []Signal }
+	classSignalSelector  struct{ kind signalSelectorKind }
+)
+
+func (listedSignalSelector) isSignalSelectorPayload() {}
+func (classSignalSelector) isSignalSelectorPayload()  {}
+
 type signalSelectorDefinition struct {
-	kind                 signalSelectorKind
-	signals              []Signal
+	payload              signalSelectorPayload
 	excludedSignals      []Signal
 	origins              []SignalOrigin
 	excludedOrigins      []SignalOrigin
@@ -748,8 +736,6 @@ type signalSelectorInput struct {
 
 func acceptSignalSelectorDefinition(input signalSelectorInput) signalSelectorDefinition {
 	definition := signalSelectorDefinition{
-		kind:            input.Kind,
-		signals:         append([]Signal(nil), input.Signals...),
 		excludedSignals: append([]Signal(nil), input.ExcludedSignals...),
 		origins:         append([]SignalOrigin(nil), input.Origins...),
 		excludedOrigins: append([]SignalOrigin(nil), input.ExcludedOrigins...),
@@ -757,12 +743,21 @@ func acceptSignalSelectorDefinition(input signalSelectorInput) signalSelectorDef
 		phases:          append([]SignalPhase(nil), input.Phases...),
 	}
 
+	if input.Kind == signalSelectorKindListed {
+		definition.payload = listedSignalSelector{
+			signals: append([]Signal(nil), input.Signals...),
+		}
+	} else if len(input.Signals) == 0 {
+		definition.payload = classSignalSelector{
+			kind: input.Kind,
+		}
+	}
 	return definition
 }
 
 func (selector signalSelectorDefinition) WithExcludedSenderTarget(target signalTargetDefinition) signalSelectorDefinition {
 	if selector.excludedSender == "" || target.Name() != selector.excludedSender || target.MatchesSender() == nil {
-		selector.kind = 0
+		selector.payload = nil
 		return selector
 	}
 	selector.excludedSenderTarget = target
@@ -770,14 +765,13 @@ func (selector signalSelectorDefinition) WithExcludedSenderTarget(target signalT
 }
 
 func (selector signalSelectorDefinition) Valid() bool {
-	if !selector.kind.Valid() || selector.kind == signalSelectorKindListed && len(selector.signals) == 0 ||
-		len(selector.phases) == 0 {
+	if !selector.Kind().Valid() || len(selector.phases) == 0 {
 		return false
 	}
-	if selector.kind != signalSelectorKindListed && len(selector.signals) != 0 {
+	if listed, ok := selector.payload.(listedSignalSelector); ok && len(listed.signals) == 0 {
 		return false
 	}
-	if !validSignalSet(selector.signals) || !validSignalSet(selector.excludedSignals) {
+	if !validSignalSet(selector.Signals()) || !validSignalSet(selector.excludedSignals) {
 		return false
 	}
 	seenOrigins := make(map[SignalOrigin]struct{}, len(selector.origins)+len(selector.excludedOrigins))
@@ -807,11 +801,24 @@ func (selector signalSelectorDefinition) Valid() bool {
 	return true
 }
 
-func (selector signalSelectorDefinition) Kind() signalSelectorKind { return selector.kind }
+func (selector signalSelectorDefinition) Kind() signalSelectorKind {
+	switch payload := selector.payload.(type) {
+	case listedSignalSelector:
+		return signalSelectorKindListed
+	case classSignalSelector:
+		return payload.kind
+	default:
+		return signalSelectorKindUnknown
+	}
+}
 
 // Signals returns the selector's explicitly included semantic signal identities.
 func (selector signalSelectorDefinition) Signals() []Signal {
-	return append([]Signal(nil), selector.signals...)
+	listed, ok := selector.payload.(listedSignalSelector)
+	if !ok {
+		return nil
+	}
+	return append([]Signal(nil), listed.signals...)
 }
 
 // ExcludedSignals returns the selector's explicitly excluded semantic signal identities.
@@ -840,7 +847,7 @@ func (selector signalSelectorDefinition) Phases() []SignalPhase {
 func validSignalSet(values []Signal) bool {
 	seen := make(map[Signal]struct{}, len(values))
 	for _, signal := range values {
-		if !validSignal(signal) {
+		if !signal.valid() {
 			return false
 		}
 		if _, duplicate := seen[signal]; duplicate {
@@ -922,132 +929,242 @@ func (kind signalActionKind) Valid() bool {
 	return kind >= signalActionKindIgnore && kind <= signalActionKindEmit
 }
 
-type signalActionDefinition struct {
-	kind        signalActionKind
-	name        string
-	handler     signalHandlerCallback
-	target      signalTargetDefinition
-	signal      Signal
-	signalValue ValueID
-	endpoint    SignalEndpointID
-	delayed     bool
-	delay       time.Duration
-	delayValue  ValueID
-	exitCode    int
-	sensitive   bool
-}
+// Accepted signal actions retain the resolved, mutually exclusive payload
+// through policy publication, schema projection and execution. Scheduling is
+// orthogonal to the selected action and may express an explicit delay source.
+type signalActionPayload interface{ isSignalActionPayload() }
 
-type signalActionDelivery struct {
-	Signal Signal
-	Value  ValueID
-}
-
-type signalActionDelay struct {
-	Present  bool
-	Duration time.Duration
-	Value    ValueID
-}
-
-type signalActionCandidate struct {
-	Kind      signalActionKind
-	Name      string
-	Handler   signalHandlerCallback
-	Target    signalTargetDefinition
-	Delivery  signalActionDelivery
-	Endpoint  SignalEndpointID
-	Delay     signalActionDelay
-	ExitCode  int
-	Sensitive bool
-}
-
-func acceptSignalActionDefinition(candidate signalActionCandidate) signalActionDefinition {
-	definition := signalActionDefinition{
-		kind:        candidate.Kind,
-		name:        candidate.Name,
-		handler:     candidate.Handler,
-		target:      candidate.Target,
-		signal:      candidate.Delivery.Signal,
-		signalValue: candidate.Delivery.Value,
-		endpoint:    candidate.Endpoint,
-		delayed:     candidate.Delay.Present,
-		delay:       candidate.Delay.Duration,
-		delayValue:  candidate.Delay.Value,
-		exitCode:    candidate.ExitCode,
-		sensitive:   candidate.Sensitive,
+type (
+	signalIgnoreAction  struct{}
+	signalCancelAction  struct{}
+	signalReraiseAction struct{}
+	signalHandleAction  struct {
+		name    string
+		handler signalHandlerCallback
 	}
+)
 
-	return definition
+type (
+	signalForwardDefinition struct{ target signalTargetDefinition }
+	signalSendDefinition    struct {
+		target  signalTargetDefinition
+		operand signalSendOperand
+	}
+)
+
+type (
+	signalAbortPayload   struct{ exitCode int }
+	signalEmitDefinition struct{ endpoint SignalEndpointID }
+)
+
+// Send source is one literal signal or one resolved value destination.
+type (
+	signalSendOperand        interface{ isSignalSendOperand() }
+	literalSignalOperand     struct{ signal Signal }
+	destinationSignalOperand struct{ value ValueID }
+)
+
+func (literalSignalOperand) isSignalSendOperand()     {}
+func (destinationSignalOperand) isSignalSendOperand() {}
+
+func acceptSignalSendOperand(signal Signal, value ValueID) signalSendOperand {
+	switch {
+	case signal.valid() && !value.present():
+		operand := literalSignalOperand{
+			signal: signal,
+		}
+		return operand
+	case !signal.valid() && value.present():
+		operand := destinationSignalOperand{
+			value: value,
+		}
+		return operand
+	default:
+		return nil
+	}
+}
+
+// Scheduling is independent of action identity but only one accepted delay
+// source is meaningful at a time.
+type (
+	signalDelayPayload     interface{ isSignalDelayPayload() }
+	immediateSignalDelay   struct{}
+	fixedSignalDelay       struct{ duration time.Duration }
+	destinationSignalDelay struct{ destination ValueID }
+)
+
+func (immediateSignalDelay) isSignalDelayPayload()   {}
+func (fixedSignalDelay) isSignalDelayPayload()       {}
+func (destinationSignalDelay) isSignalDelayPayload() {}
+
+func acceptSignalDelay(delayed bool, duration time.Duration, value ValueID) signalDelayPayload {
+	switch {
+	case !delayed && duration == 0 && !value.present():
+		return immediateSignalDelay{}
+	case delayed && duration > 0 && !value.present():
+		delay := fixedSignalDelay{
+			duration: duration,
+		}
+		return delay
+	case delayed && duration == 0 && value.present():
+		delay := destinationSignalDelay{
+			destination: value,
+		}
+		return delay
+	default:
+		return nil
+	}
+}
+
+func (signalIgnoreAction) isSignalActionPayload()      {}
+func (signalCancelAction) isSignalActionPayload()      {}
+func (signalReraiseAction) isSignalActionPayload()     {}
+func (signalHandleAction) isSignalActionPayload()      {}
+func (signalForwardDefinition) isSignalActionPayload() {}
+func (signalSendDefinition) isSignalActionPayload()    {}
+func (signalAbortPayload) isSignalActionPayload()      {}
+func (signalEmitDefinition) isSignalActionPayload()    {}
+
+type signalActionDefinition struct {
+	payload   signalActionPayload
+	delay     signalDelayPayload
+	sensitive bool
 }
 
 func (a signalActionDefinition) Valid() bool {
-	if !a.kind.Valid() {
+	if a.delay == nil {
 		return false
 	}
-	if a.delayed {
-		if (a.delayValue.present() && a.delay != 0) || (!a.delayValue.present() && a.delay <= 0) {
-			return false
-		}
-	} else if a.delay != 0 || a.delayValue.present() {
-		return false
-	}
-	switch a.kind {
-	case signalActionKindIgnore, signalActionKindCancel, signalActionKindReraise:
-		return a.name == "" && a.handler == nil && !a.target.ValidForDelivery() && !a.signal.valid() &&
-			!a.signalValue.present() &&
-			!a.endpoint.present()
-	case signalActionKindHandle:
-		return a.name != "" && a.handler != nil && !a.target.ValidForDelivery() && !a.signal.valid() &&
-			!a.signalValue.present() &&
-			!a.endpoint.present()
-	case signalActionKindForward:
-		return a.target.ValidForDelivery() && a.name == a.target.Name() && a.handler == nil && !a.signal.valid() &&
-			!a.signalValue.present() &&
-			!a.endpoint.present()
-	case signalActionKindSend:
-		return a.target.ValidForDelivery() && a.name == a.target.Name() && a.handler == nil && !a.endpoint.present() &&
-			((a.signal.valid() && validSignal(a.signal) && !a.signalValue.present()) ||
-				(!a.signal.valid() && a.signalValue.present()))
-	case signalActionKindAbort:
-		return a.name == "" && a.handler == nil && !a.target.ValidForDelivery() && !a.signal.valid() &&
-			!a.signalValue.present() &&
-			!a.endpoint.present()
-	case signalActionKindEmit:
-		return !a.delayed && a.name == "" && a.handler == nil && !a.target.ValidForDelivery() && !a.signal.valid() &&
-			!a.signalValue.present() &&
-			a.endpoint.present()
+	switch value := a.payload.(type) {
+	case signalIgnoreAction, signalCancelAction, signalReraiseAction, signalAbortPayload:
+		return true
+	case signalHandleAction:
+		return value.name != "" && value.handler != nil
+	case signalForwardDefinition:
+		return value.target.ValidForDelivery()
+	case signalSendDefinition:
+		return value.target.ValidForDelivery() && value.operand != nil
+	case signalEmitDefinition:
+		_, immediate := a.delay.(immediateSignalDelay)
+		return immediate && value.endpoint.present()
 	default:
 		return false
 	}
 }
 
-func (a signalActionDefinition) Kind() signalActionKind { return a.kind }
+func (a signalActionDefinition) Kind() signalActionKind {
+	switch a.payload.(type) {
+	case signalIgnoreAction:
+		return signalActionKindIgnore
+	case signalCancelAction:
+		return signalActionKindCancel
+	case signalReraiseAction:
+		return signalActionKindReraise
+	case signalHandleAction:
+		return signalActionKindHandle
+	case signalForwardDefinition:
+		return signalActionKindForward
+	case signalSendDefinition:
+		return signalActionKindSend
+	case signalAbortPayload:
+		return signalActionKindAbort
+	case signalEmitDefinition:
+		return signalActionKindEmit
+	default:
+		return signalActionKindUnknown
+	}
+}
 
-func (a signalActionDefinition) Name() string { return a.name }
+func (a signalActionDefinition) Name() string {
+	switch value := a.payload.(type) {
+	case signalHandleAction:
+		return value.name
+	case signalForwardDefinition:
+		return value.target.Name()
+	case signalSendDefinition:
+		return value.target.Name()
+	default:
+		return ""
+	}
+}
 
-func (a signalActionDefinition) Handler() signalHandlerCallback { return a.handler }
+func (a signalActionDefinition) Handler() signalHandlerCallback {
+	if value, ok := a.payload.(signalHandleAction); ok {
+		return value.handler
+	}
+	return nil
+}
 
-func (a signalActionDefinition) Target() signalTargetDefinition { return a.target }
+func (a signalActionDefinition) Target() signalTargetDefinition {
+	switch value := a.payload.(type) {
+	case signalForwardDefinition:
+		return value.target
+	case signalSendDefinition:
+		return value.target
+	default:
+		return signalTargetDefinition{}
+	}
+}
 
 // Signal returns the signal used by a send action.
-func (a signalActionDefinition) Signal() Signal { return a.signal }
+func (a signalActionDefinition) Signal() Signal {
+	if value, ok := a.payload.(signalSendDefinition); ok {
+		literal, ok := value.operand.(literalSignalOperand)
+		if ok {
+			return literal.signal
+		}
+	}
+	return Signal{}
+}
 
 func (a signalActionDefinition) SignalValue() (ValueID, bool) {
-	return a.signalValue, a.signalValue.present()
+	if value, ok := a.payload.(signalSendDefinition); ok {
+		destination, ok := value.operand.(destinationSignalOperand)
+		if ok {
+			return destination.value, destination.value.present()
+		}
+	}
+	return 0, false
 }
 
 func (a signalActionDefinition) Endpoint() (SignalEndpointID, bool) {
-	return a.endpoint, a.endpoint.present()
+	if value, ok := a.payload.(signalEmitDefinition); ok {
+		return value.endpoint, value.endpoint.present()
+	}
+	return 0, false
 }
 
-func (a signalActionDefinition) Delayed() bool { return a.delayed }
+func (a signalActionDefinition) Delayed() bool {
+	switch a.delay.(type) {
+	case fixedSignalDelay, destinationSignalDelay:
+		return true
+	default:
+		return false
+	}
+}
 
-func (a signalActionDefinition) Delay() time.Duration { return a.delay }
+func (a signalActionDefinition) Delay() time.Duration {
+	fixed, ok := a.delay.(fixedSignalDelay)
+	if ok {
+		return fixed.duration
+	}
+	return 0
+}
 
 func (a signalActionDefinition) DelayValue() (ValueID, bool) {
-	return a.delayValue, a.delayValue.present()
+	value, ok := a.delay.(destinationSignalDelay)
+	if ok {
+		return value.destination, value.destination.present()
+	}
+	return 0, false
 }
 
-func (a signalActionDefinition) ExitCode() int { return a.exitCode }
+func (a signalActionDefinition) ExitCode() int {
+	if value, ok := a.payload.(signalAbortPayload); ok {
+		return value.exitCode
+	}
+	return 0
+}
 
 func (a signalActionDefinition) Sensitive() bool { return a.sensitive }
 

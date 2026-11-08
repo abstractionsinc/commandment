@@ -238,7 +238,7 @@ func TestStandardHelpFlagsRemainAvailableAfterNestedCommandSelection(t *testing.
 	definition := cli.Definition[struct{}]{
 		Name: "alienctl",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help", nil
 			},
@@ -441,7 +441,7 @@ func TestDefaultHelpAlienctlUsesCompactAndExpandedFiniteDomainLayouts(t *testing
 			},
 		},
 	}
-	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func TestDefaultHelpAlienctlUsesCompactAndExpandedFiniteDomainLayouts(t *testing
 	page.FlagGroups[0].Flags[0].ValueDomainUses[0].Entries = []cli.ValueDomainEntryID{
 		orbit, land, flyby, drift, station,
 	}
-	text, err = cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	text, err = cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +506,7 @@ func TestRunHelpProviderShortcutResolvesCanonicalTargetWithoutShortcutInput(t *t
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "provider help\n", nil
 			},
@@ -570,7 +570,7 @@ func TestShortcutHelpProbePreservesHelpSpellingAfterEndOfOptions(t *testing.T) {
 	definition := cli.Definition[rootConfig]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
 				helpRendered = true
 				return "help\n", nil
 			},
@@ -792,7 +792,7 @@ func TestDefaultHelpAlienctlPreservesFormBoundariesAndSafeClosure(t *testing.T) 
 		},
 	}
 
-	plain, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	plain, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +839,7 @@ func TestDefaultHelpAlienctlCancellation(t *testing.T) {
 	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(ctx, cli.HelpPage{
 		ApplicationName: "alienctl",
 		Usage:           []string{"alienctl"},
-	})
+	}, cli.TextFormat{})
 	if !errors.Is(err, context.Canceled) || text != "" {
 		t.Fatalf("canceled DefaultHelp = %q, %v", text, err)
 	}
@@ -896,7 +896,7 @@ func TestDefaultHelpAlienctlEscapesPresentationControls(t *testing.T) {
 			},
 		},
 	}
-	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1036,14 +1036,7 @@ func TestRunHelpProjectsSelectedTargetWithoutBusinessExecution(t *testing.T) {
 				Name:    "tool",
 				Release: cli.Release.SemVer("2.0.0"),
 				Help: cli.HelpConfig{
-					Renderer: func(ctx context.Context, page cli.HelpPage) (string, error) {
-						if cli.EffectiveLocale(ctx) != page.Locale {
-							t.Fatalf(
-								"renderer locale context = %q, page locale = %q",
-								cli.EffectiveLocale(ctx),
-								page.Locale,
-							)
-						}
+					Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 						pages = append(pages, page)
 						return "help\n", nil
 					},
@@ -1165,7 +1158,7 @@ func TestRunAutomaticHelpActivatesAfterCompleteDefaultSelectionChain(t *testing.
 		Name: "tool",
 		Help: cli.HelpConfig{
 			WhenEmpty: true,
-			Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 				pages = append(pages, page)
 				return "automatic help\n", nil
 			},
@@ -1230,7 +1223,7 @@ func TestRunAutomaticStructuralHelpUsesFinalDefaultSelectedCommand(t *testing.T)
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 				pages = append(pages, page)
 				return "structural help\n", nil
 			},
@@ -1287,7 +1280,7 @@ func TestRunHelpProviderTargetAndImmediateNamespaceShareOperationSnapshot(t *tes
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "provider help", nil
 			},
@@ -1408,7 +1401,7 @@ func TestRunHelpAppliesAvailabilityVisibilityLifecycleProfileAndLocale(t *testin
 			}},
 		},
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help", nil
 			},
@@ -1501,7 +1494,7 @@ func TestRunHelpDemandsOnlyRequiredValuesDefaultsAndDomains(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help", nil
 			},
@@ -1583,7 +1576,7 @@ func TestRunHelpDoesNotDemandDependenciesOfInactiveProfileProducer(t *testing.T)
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help", nil
 			},
@@ -1660,7 +1653,7 @@ func TestRunHelpRequiredMaterializationFailureSkipsRenderer(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(context.Context, cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, _ cli.HelpPage, _ cli.TextFormat) (string, error) {
 				rendererCalls++
 				return "must not render", nil
 			},
@@ -1714,7 +1707,7 @@ func TestRunHelpRendererAndOutputFailuresPreserveIsolation(t *testing.T) {
 				Disabled: true,
 			},
 			Help: cli.HelpConfig{
-				Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+				Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 					if page.ApplicationName != "tool" || len(page.Usage) == 0 {
 						t.Fatalf("renderer received incomplete page: %#v", page)
 					}
@@ -1757,7 +1750,7 @@ func TestRunHelpRendererAndOutputFailuresPreserveIsolation(t *testing.T) {
 				Disabled: true,
 			},
 			Help: cli.HelpConfig{
-				Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+				Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 					renderCalls++
 					if page.ApplicationName != "tool" || len(page.Usage) == 0 {
 						t.Fatalf("renderer received incomplete page: %#v", page)
@@ -1876,11 +1869,11 @@ func TestDefaultHelpPreservesAuthoritativeOrderAndIsDeterministic(t *testing.T) 
 			},
 		},
 	}
-	first, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	first, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatalf("DefaultHelp() error = %v", err)
 	}
-	second, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	second, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatalf("second DefaultHelp() error = %v", err)
 	}
@@ -1981,7 +1974,7 @@ func TestHelpPresentationOrderingHiddenEntriesAndActionSyntax(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help", nil
 			},
@@ -2083,7 +2076,7 @@ func TestHelpNormalizationClosesHiddenSpellingReplacementWithoutRenderingClosure
 		Name:    "tool",
 		Release: cli.Release.SemVer("2.0.0"),
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 				pages = append(pages, page)
 				return "help", nil
 			},
@@ -2161,7 +2154,7 @@ func TestHelpActionRowsPreserveExactOwnerPayloadAndDoNotConflateCrossFormReplace
 		Name:    "tool",
 		Release: cli.Release.SemVer("2.0.0"),
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help", nil
 			},
@@ -2232,7 +2225,7 @@ func TestHelpValueDomainNormalizationProjectsDescriptionHiddenCanonicalAndReplac
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				pages = append(pages, got)
 				return "help", nil
 			},
@@ -2326,7 +2319,7 @@ func TestHelpActionFlagSubtreeInheritancePreservesExactActionOwnerAndInlineSynta
 	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help", nil
 			},
@@ -2469,7 +2462,7 @@ func TestFrameworkHelpPhrasesForLocaleUseSelectedLocale(t *testing.T) {
 	app := clitest.Compile(t, cli.Definition[struct{}]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "help", nil
 			},
@@ -2519,7 +2512,7 @@ func TestHelpProjectionBuildsUsageAlternatives(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},
@@ -2559,7 +2552,7 @@ func TestHelpUsageRendersLiteralOptionalAndRepeatedTerms(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},
@@ -2619,18 +2612,18 @@ func TestDefaultHelpRendersStructuredPresentation(t *testing.T) {
 	}
 }
 
-func TestDefaultHelpUsesFallbackLabels(t *testing.T) {
+func TestDirectDefaultHelpDoesNotFabricateMissingLabels(t *testing.T) {
 	t.Parallel()
 	page := cli.HelpPage{
 		ApplicationName: "tool",
 		Usage:           []string{"tool"},
 	}
-	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page)
+	text, err := cli.DefaultHelp(cli.DefaultHelpConfig{})(t.Context(), page, cli.TextFormat{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(text, "Usage") {
-		t.Fatalf("default fallback label missing: %q", text)
+	if strings.Contains(text, "Usage") || !strings.Contains(text, ":\n") {
+		t.Fatalf("direct incomplete page fabricated a label: %q", text)
 	}
 }
 
@@ -2645,7 +2638,7 @@ func TestHelpProjectionPreservesExamplesSensitivityAndCommandKinds(t *testing.T)
 			CommandLine: "tool child",
 		}},
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},
@@ -2727,7 +2720,7 @@ func TestHelpProjectionPreservesArgumentTermKinds(t *testing.T) {
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},

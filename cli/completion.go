@@ -9,7 +9,7 @@ var errInvalidCompletionAdapterInvocation = errors.New("cli: invalid completion 
 
 type authoringCompletion struct {
 	kind         completionDeclarationKind
-	callback     completionCallback
+	callback     completionCallbackDraft
 	pending      []destinationDependency
 	dependencies []authoringDestinationDependency
 	options      []SourceOption
@@ -53,7 +53,7 @@ type argumentDelegationCompletion[C any] struct {
 
 // CompleteBy attaches semantic value completion to this flag declaration.
 func (flag FlagDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) flagCompletion[C, T] {
-	setFlagAuthoringCompletion(flag.state, flag.flag, valueCompletionAuthoring(complete, nil, nil, options))
+	setFlagAuthoringCompletion(flag.state, flag.flag, valueCompletionAuthoring(complete, options))
 	completion := flagCompletion[C, T]{
 		state: flag.state,
 		flag:  flag.flag,
@@ -63,7 +63,7 @@ func (flag FlagDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options
 
 // CompleteTokensBy attaches token-language completion to this flag declaration.
 func (flag FlagDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) flagCompletion[C, T] {
-	setFlagAuthoringCompletion(flag.state, flag.flag, valueCompletionAuthoring(nil, complete, nil, options))
+	setFlagAuthoringCompletion(flag.state, flag.flag, tokenCompletionAuthoring(complete, options))
 	completion := flagCompletion[C, T]{
 		state: flag.state,
 		flag:  flag.flag,
@@ -167,7 +167,7 @@ func (completion flagCompletedDeclaration[C, T]) flagDeclaration() FlagDeclarati
 
 // CompleteBy attaches semantic value completion to this positional declaration.
 func (argument ArgumentDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) argumentCompletion[C] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, valueCompletionAuthoring(complete, nil, nil, options))
+	setArgumentAuthoringCompletion(argument.state, argument.term, valueCompletionAuthoring(complete, options))
 	completion := argumentCompletion[C]{
 		state: argument.state,
 		term:  argument.term,
@@ -177,7 +177,7 @@ func (argument ArgumentDeclaration[C, T]) CompleteBy(complete ValueCompleter[C],
 
 // CompleteTokensBy attaches token-language completion to this positional declaration.
 func (argument ArgumentDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) argumentCompletion[C] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, valueCompletionAuthoring(nil, complete, nil, options))
+	setArgumentAuthoringCompletion(argument.state, argument.term, tokenCompletionAuthoring(complete, options))
 	completion := argumentCompletion[C]{
 		state: argument.state,
 		term:  argument.term,
@@ -255,7 +255,7 @@ func setFlagCompletionDependencies(state *declarationSession, flag flagRef, depe
 			record.valid = false
 			return
 		}
-		pending, ok := completionDependencies(dependencies)
+		pending, ok := dependencyDescriptors(dependencies)
 		record.completion.pending = pending
 		record.completion.dependencies = nil
 		record.completion.valid = record.completion.valid && ok
@@ -269,7 +269,7 @@ func setArgumentCompletionDependencies(state *declarationSession, term argumentT
 			record.valid = false
 			return
 		}
-		pending, ok := completionDependencies(dependencies)
+		pending, ok := dependencyDescriptors(dependencies)
 		record.completion.pending = pending
 		record.completion.dependencies = nil
 		record.completion.valid = record.completion.valid && ok
@@ -307,48 +307,50 @@ func composeArgumentCompletion(state *declarationSession, term argumentTermDraft
 	})
 }
 
-func completionDependencies(values []Dependency) ([]destinationDependency, bool) {
-	return dependencyDescriptors(values)
-}
-
-func valueCompletionAuthoring[C any](complete ValueCompleter[C], tokens TokenLanguageCompleter[C], dependencies []Dependency, options []SourceOption) authoringCompletion {
-	deps, ok := completionDependencies(dependencies)
-	if !ok || (complete == nil) == (tokens == nil) {
+func valueCompletionAuthoring[C any](complete ValueCompleter[C], options []SourceOption) authoringCompletion {
+	if complete == nil {
 		return authoringCompletion{}
 	}
-	result := authoringCompletion{
-		pending: deps,
+	completion := authoringCompletion{
+		kind:    completionDeclarationKindValue,
 		options: append([]SourceOption(nil), options...),
 		valid:   true,
 	}
-	if complete != nil {
-		result.kind = completionDeclarationKindValue
-		result.callback.value = func(ctx context.Context, rawConfiguration any, request ValueCompletionRequest) (CompletionContribution, error) {
-			configuration, ok := rawConfiguration.(*C)
-			if !ok {
-				return CompletionContribution{}, errInvalidCompletionAdapterInvocation
-			}
-			return complete(ctx, configuration, request)
-		}
-		return result
-	}
-	result.kind = completionDeclarationKindTokenLanguage
-	result.callback.tokenLanguage = func(ctx context.Context, rawConfiguration any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
+	completion.callback.value = func(ctx context.Context, rawConfiguration any, request ValueCompletionRequest) (CompletionContribution, error) {
 		configuration, ok := rawConfiguration.(*C)
 		if !ok {
 			return CompletionContribution{}, errInvalidCompletionAdapterInvocation
 		}
-		return tokens(ctx, configuration, request)
+		return complete(ctx, configuration, request)
 	}
-	return result
+	return completion
+}
+
+func tokenCompletionAuthoring[C any](complete TokenLanguageCompleter[C], options []SourceOption) authoringCompletion {
+	if complete == nil {
+		return authoringCompletion{}
+	}
+	completion := authoringCompletion{
+		kind:    completionDeclarationKindTokenLanguage,
+		options: append([]SourceOption(nil), options...),
+		valid:   true,
+	}
+	completion.callback.tokenLanguage = func(ctx context.Context, rawConfiguration any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
+		configuration, ok := rawConfiguration.(*C)
+		if !ok {
+			return CompletionContribution{}, errInvalidCompletionAdapterInvocation
+		}
+		return complete(ctx, configuration, request)
+	}
+	return completion
 }
 
 func delegationCompletionAuthoring[C any](delegate CompletionDelegator[C], dependencies []Dependency, options []SourceOption) authoringCompletion {
-	deps, ok := completionDependencies(dependencies)
+	deps, ok := dependencyDescriptors(dependencies)
 	if !ok || delegate == nil {
 		return authoringCompletion{}
 	}
-	callback := completionCallback{}
+	callback := completionCallbackDraft{}
 	callback.delegation = func(ctx context.Context, rawConfiguration any, request CompletionDelegationRequest) (CompletionDelegation, error) {
 		configuration, ok := rawConfiguration.(*C)
 		if !ok {
@@ -410,15 +412,15 @@ func prepareAuthoringCompletion(completion authoringCompletion, resolver destina
 	if !ok {
 		return completionDeclaration{}, completionCallback{}, false
 	}
-	callback := completion.callback
-	if callback.present() && len(resolved.keys) != 0 {
+	callbackDraft := completion.callback
+	if callbackDraft.present() && len(resolved.keys) != 0 {
 		frozen := freezeResolvedDestinationDependencies(resolved)
-		callback = callback.withValueStateKeyAliases(frozen.keys)
+		callbackDraft = callbackDraft.withStateAliases(frozen.keys)
 	}
 	candidate := completionDeclarationCandidate{
 		Kind: completion.kind,
 		Callback: completionCallbackCandidate{
-			Callback:     callback,
+			Callback:     callbackDraft,
 			Dependencies: resolved.requirements,
 			Source:       source,
 		},
@@ -428,11 +430,15 @@ func prepareAuthoringCompletion(completion authoringCompletion, resolver destina
 			Present: completion.hasNative,
 		},
 	}
-	if !callback.present() && completion.kind != completionDeclarationKindNative {
+	if !callbackDraft.present() && completion.kind != completionDeclarationKindNative {
 		return completionDeclaration{}, completionCallback{}, false
 	}
 	definition := acceptCompletionDeclaration(candidate)
-	return definition, callback, definition.Valid()
+	if !definition.Valid() {
+		return completionDeclaration{}, completionCallback{}, false
+	}
+	callback := acceptCompletionCallback(callbackDraft, completion.kind)
+	return definition, callback, true
 }
 
 // CompletionRequest describes one semantic analysis of an incomplete invocation. Args is the
@@ -904,12 +910,15 @@ type CompletionSpan struct {
 }
 
 // ValueCompletionRequest is the canonical client-independent request for one semantic
-// value-completion callback. It exposes only the target, finalized prior selection/dependencies,
-// incomplete text and byte range, host working directory, trigger, and bound needed by that
-// callback.
+// value-completion callback. Locale is the effective operation locale; Dependencies
+// authorizes only finalized declared State observations, never resolved-value Get. The
+// target, prior selection, incomplete text and byte range, working directory, trigger,
+// and limit retain their independent completion semantics.
 type ValueCompletionRequest struct {
-	Target    CompletionTarget
-	Selection CommandSelection
+	Target       CompletionTarget
+	Selection    CommandSelection
+	Locale       Locale
+	Dependencies Dependencies
 
 	Text string
 
@@ -1113,11 +1122,14 @@ type CompletionNativeRequest struct {
 type CompletionDelegator[C any] func(context.Context, *C, CompletionDelegationRequest) (CompletionDelegation, error)
 
 // CompletionDelegationRequest is the canonical client-independent handoff request for delegated
-// completion. It preserves the owning target, prior command selection, argument vector, and
-// cursor.
+// completion. Locale is the effective operation locale and Dependencies exposes only
+// finalized declared State observations with no Get authority. The target, prior command
+// selection, argument vector and cursor retain their delegation semantics.
 type CompletionDelegationRequest struct {
-	Target    CompletionTarget
-	Selection CommandSelection
+	Target       CompletionTarget
+	Selection    CommandSelection
+	Locale       Locale
+	Dependencies Dependencies
 
 	Args []string
 
@@ -1206,17 +1218,17 @@ func (kind completionDeclarationKind) Valid() bool {
 	return kind >= completionDeclarationKindValue && kind <= completionDeclarationKindNative
 }
 
-type completionCallback struct {
+type completionCallbackDraft struct {
 	value         func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
 	tokenLanguage func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
 	delegation    func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
 }
 
-func (callback completionCallback) present() bool {
+func (callback completionCallbackDraft) present() bool {
 	return callback.value != nil || callback.tokenLanguage != nil || callback.delegation != nil
 }
 
-func (callback completionCallback) validFor(kind completionDeclarationKind) bool {
+func (callback completionCallbackDraft) validFor(kind completionDeclarationKind) bool {
 	switch kind {
 	case completionDeclarationKindValue:
 		return callback.value != nil && callback.tokenLanguage == nil && callback.delegation == nil
@@ -1233,29 +1245,115 @@ func (callback completionCallback) validFor(kind completionDeclarationKind) bool
 	}
 }
 
-func (callback completionCallback) withValueStateKeyAliases(aliases map[destinationRef]ValueID) completionCallback {
+func (callback completionCallbackDraft) withStateAliases(aliases map[destinationRef]ValueID) completionCallbackDraft {
 	if len(aliases) == 0 {
 		return callback
 	}
 	if callback.value != nil {
 		base := callback.value
 		callback.value = func(ctx context.Context, configuration any, request ValueCompletionRequest) (CompletionContribution, error) {
-			return base(contextWithValueStateKeyAliases(ctx, aliases), configuration, request)
+			request.Dependencies = request.Dependencies.withStateAliases(aliases)
+			return base(ctx, configuration, request)
 		}
 	}
 	if callback.tokenLanguage != nil {
 		base := callback.tokenLanguage
 		callback.tokenLanguage = func(ctx context.Context, configuration any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
-			return base(contextWithValueStateKeyAliases(ctx, aliases), configuration, request)
+			request.Dependencies = request.Dependencies.withStateAliases(aliases)
+			return base(ctx, configuration, request)
 		}
 	}
 	if callback.delegation != nil {
 		base := callback.delegation
 		callback.delegation = func(ctx context.Context, configuration any, request CompletionDelegationRequest) (CompletionDelegation, error) {
-			return base(contextWithValueStateKeyAliases(ctx, aliases), configuration, request)
+			request.Dependencies = request.Dependencies.withStateAliases(aliases)
+			return base(ctx, configuration, request)
 		}
 	}
 	return callback
+}
+
+// Accepted callbacks carry exactly one typed signature. Raw authoring callbacks
+// remain malformed-capable until completion acceptance validates their kind.
+type acceptedCompletionCallback interface{ isAcceptedCompletionCallback() }
+
+type (
+	valueCompletionCallback      func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
+	tokenCompletionCallback      func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
+	delegationCompletionCallback func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
+)
+
+func (valueCompletionCallback) isAcceptedCompletionCallback()      {}
+func (tokenCompletionCallback) isAcceptedCompletionCallback()      {}
+func (delegationCompletionCallback) isAcceptedCompletionCallback() {}
+
+type completionCallback struct{ accepted acceptedCompletionCallback }
+
+func (callback completionCallback) present() bool {
+	return callback.accepted != nil
+}
+
+func (callback completionCallback) validFor(kind completionDeclarationKind) bool {
+	switch kind {
+	case completionDeclarationKindValue:
+		_, ok := callback.accepted.(valueCompletionCallback)
+		return ok
+	case completionDeclarationKindTokenLanguage:
+		_, ok := callback.accepted.(tokenCompletionCallback)
+		return ok
+	case completionDeclarationKindDelegation:
+		_, ok := callback.accepted.(delegationCompletionCallback)
+		return ok
+	case completionDeclarationKindNative:
+		return callback.accepted == nil
+	default:
+		return false
+	}
+}
+
+func acceptCompletionCallback(raw completionCallbackDraft, kind completionDeclarationKind) completionCallback {
+	if !raw.validFor(kind) {
+		return completionCallback{}
+	}
+	var accepted acceptedCompletionCallback
+	switch kind {
+	case completionDeclarationKindValue:
+		accepted = valueCompletionCallback(raw.value)
+	case completionDeclarationKindTokenLanguage:
+		accepted = tokenCompletionCallback(raw.tokenLanguage)
+	case completionDeclarationKindDelegation:
+		accepted = delegationCompletionCallback(raw.delegation)
+	case completionDeclarationKindUnknown, completionDeclarationKindNative:
+		return completionCallback{}
+	}
+	result := completionCallback{
+		accepted: accepted,
+	}
+	return result
+}
+
+func (callback completionCallback) Value(ctx context.Context, config any, request ValueCompletionRequest) (CompletionContribution, error) {
+	accepted, ok := callback.accepted.(valueCompletionCallback)
+	if !ok {
+		panic("cli: invalid accepted value completion callback")
+	}
+	return accepted(ctx, config, request)
+}
+
+func (callback completionCallback) TokenLanguage(ctx context.Context, config any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
+	accepted, ok := callback.accepted.(tokenCompletionCallback)
+	if !ok {
+		panic("cli: invalid accepted token completion callback")
+	}
+	return accepted(ctx, config, request)
+}
+
+func (callback completionCallback) Delegation(ctx context.Context, config any, request CompletionDelegationRequest) (CompletionDelegation, error) {
+	accepted, ok := callback.accepted.(delegationCompletionCallback)
+	if !ok {
+		panic("cli: invalid accepted delegation completion callback")
+	}
+	return accepted(ctx, config, request)
 }
 
 type completionDeclaration struct {
@@ -1271,7 +1369,7 @@ type completionDeclaration struct {
 // completion declaration. It intentionally permits combinations that later
 // CompletionDeclaration.Valid rejects.
 type completionCallbackCandidate struct {
-	Callback     completionCallback
+	Callback     completionCallbackDraft
 	Dependencies []dependencyRequirement
 	Source       semanticProducerSource
 }

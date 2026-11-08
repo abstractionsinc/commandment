@@ -79,10 +79,6 @@ func (input declarationPlan) argumentTermInput(source *declarationDraft, record 
 	return result, true
 }
 
-func argumentSourceSensitive(value argumentTermAcceptanceInput) bool {
-	return value.sourceSensitive
-}
-
 // Arguments declares positional grammar for one command. Declarations made directly on Arguments
 // belong to the implicit argument form; Form opens an explicit form. It is valid only during the
 // owning command declaration callback; its zero value and retained, concurrent, or post-callback
@@ -468,15 +464,7 @@ func declareArgumentString[C any](form *ArgumentFormBuilder[C], storage *string,
 	if err != nil {
 		panic(err)
 	}
-	return declareEmbeddedArgument(
-		form,
-		storage,
-		argumentTermValue,
-		destinationDeclarationValue,
-		language,
-		name,
-		Count.Exactly(1),
-	)
+	return declareEmbeddedArgument(form, storage, argumentTermValue, destinationDeclarationValue, language, name, Count.Exactly(1))
 }
 
 func declareArgumentInt[C any](form *ArgumentFormBuilder[C], storage *int, name string) ArgumentDeclaration[C, int] {
@@ -484,15 +472,7 @@ func declareArgumentInt[C any](form *ArgumentFormBuilder[C], storage *int, name 
 	if err != nil {
 		panic(err)
 	}
-	return declareEmbeddedArgument(
-		form,
-		storage,
-		argumentTermValue,
-		destinationDeclarationValue,
-		language,
-		name,
-		Count.Exactly(1),
-	)
+	return declareEmbeddedArgument(form, storage, argumentTermValue, destinationDeclarationValue, language, name, Count.Exactly(1))
 }
 
 func declareArgumentStrings[C any](form *ArgumentFormBuilder[C], storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
@@ -500,15 +480,7 @@ func declareArgumentStrings[C any](form *ArgumentFormBuilder[C], storage *[]stri
 	if err != nil {
 		panic(err)
 	}
-	return declareEmbeddedArgument(
-		form,
-		storage,
-		argumentTermSequence,
-		destinationDeclarationSequence,
-		language,
-		name,
-		count,
-	)
+	return declareEmbeddedArgument(form, storage, argumentTermSequence, destinationDeclarationSequence, language, name, count)
 }
 
 func formState[C any](form *ArgumentFormBuilder[C]) *declarationSession {
@@ -531,9 +503,10 @@ func (form ArgumentFormDeclaration[C]) AvailableWhen(condition Condition) Argume
 	if !form.form.valid() {
 		panicBuilderMisuse()
 	}
-	stageAvailabilityCondition(form.state, grammarProfileCaseRef{}, authoringArgumentFormConditionTarget{
+	target := authoringArgumentFormConditionTarget{
 		reference: form.form,
-	}, condition)
+	}
+	stageAvailabilityCondition(form.state, grammarProfileCaseRef{}, target, condition)
 	return form
 }
 
@@ -543,9 +516,10 @@ func (form ArgumentFormDeclaration[C]) VisibleWhen(condition Condition) Argument
 	if !form.form.valid() {
 		panicBuilderMisuse()
 	}
-	stageVisibilityCondition(form.state, grammarProfileCaseRef{}, authoringArgumentFormConditionTarget{
+	target := authoringArgumentFormConditionTarget{
 		reference: form.form,
-	}, condition)
+	}
+	stageVisibilityCondition(form.state, grammarProfileCaseRef{}, target, condition)
 	return form
 }
 
@@ -619,9 +593,10 @@ func (declaration FlagDeclaration[C, T]) VisibleWhen(condition Condition) FlagDe
 	if !declaration.flag.valid() {
 		panicBuilderMisuse()
 	}
-	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, authoringFlagConditionTarget{
+	target := authoringFlagConditionTarget{
 		reference: declaration.flag,
-	}, condition)
+	}
+	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -630,9 +605,10 @@ func (declaration ArgumentDeclaration[C, T]) AvailableWhen(condition Condition) 
 	if !declaration.term.valid() {
 		panicBuilderMisuse()
 	}
-	stageAvailabilityCondition(declaration.state, grammarProfileCaseRef{}, authoringArgumentTermConditionTarget{
+	target := authoringArgumentTermConditionTarget{
 		reference: declaration.term,
-	}, condition)
+	}
+	stageAvailabilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -642,9 +618,10 @@ func (declaration ArgumentDeclaration[C, T]) VisibleWhen(condition Condition) Ar
 	if !declaration.term.valid() {
 		panicBuilderMisuse()
 	}
-	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, authoringArgumentTermConditionTarget{
+	target := authoringArgumentTermConditionTarget{
 		reference: declaration.term,
-	}, condition)
+	}
+	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -937,21 +914,36 @@ func stageArgumentFormSelection(session *declarationSession, form argumentFormDr
 	})
 }
 
+type argumentTermPayload interface{ isArgumentTermPayload() }
+
+type literalArgumentTerm struct {
+	text         string
+	endOfOptions bool
+}
+type destinationArgumentTerm struct {
+	kind         ArgumentTermKind
+	destination  ValueID
+	hyphenValues HyphenValueMode
+}
+type tokensArgumentTerm struct {
+	destination  ValueID
+	hyphenValues HyphenValueMode
+	name         string
+	syntax       []string
+	language     tokenLanguage
+}
+
+func (literalArgumentTerm) isArgumentTermPayload()     {}
+func (destinationArgumentTerm) isArgumentTermPayload() {}
+func (tokensArgumentTerm) isArgumentTermPayload()      {}
+
 type argumentTermGrammar struct {
-	id             ArgumentTermID
-	kind           ArgumentTermKind
-	disabled       bool
-	destination    ValueID
-	hasDestination bool
-	count          semanticCountRange
-	literal        string
-	allocation     semanticArgumentAllocationPreference
-	endOfOptions   bool
-	hyphenValues   HyphenValueMode
-	tokenName      string
-	tokenSyntax    []string
-	tokenLanguage  tokenLanguage
-	position       declarationPosition
+	id         ArgumentTermID
+	disabled   bool
+	count      semanticCountRange
+	allocation semanticArgumentAllocationPreference
+	payload    argumentTermPayload
+	position   declarationPosition
 }
 
 type argumentTermGrammarInput struct {
@@ -1015,38 +1007,101 @@ func acceptArgumentTermGrammar(input argumentTermGrammarInput) argumentTermGramm
 	if hyphen == HyphenValueUnknown {
 		hyphen = HyphenValueDisallow
 	}
-	tokenSyntax := append([]string(nil), input.TokenSyntax...)
-	grammar := argumentTermGrammar{
-		id:             input.ID,
-		kind:           input.Kind,
-		destination:    input.Destination,
-		hasDestination: input.HasDestination,
-		count:          input.Count,
-		literal:        input.Literal,
-		allocation:     input.Allocation,
-		endOfOptions:   input.EndOfOptions,
-		hyphenValues:   hyphen,
-		tokenName:      input.TokenName,
-		tokenSyntax:    tokenSyntax,
-		tokenLanguage:  input.TokenLanguage,
-		position:       input.Position,
+	var payload argumentTermPayload
+	switch input.Kind {
+	case ArgumentTermLiteral:
+		payload = literalArgumentTerm{
+			text:         input.Literal,
+			endOfOptions: input.EndOfOptions,
+		}
+	case ArgumentTermTokens:
+		payload = tokensArgumentTerm{
+			destination:  input.Destination,
+			hyphenValues: hyphen,
+			name:         input.TokenName,
+			syntax:       append([]string(nil), input.TokenSyntax...),
+			language:     input.TokenLanguage,
+		}
+	default:
+		payload = destinationArgumentTerm{
+			kind:         input.Kind,
+			destination:  input.Destination,
+			hyphenValues: hyphen,
+		}
 	}
-
+	grammar := argumentTermGrammar{
+		id:         input.ID,
+		count:      input.Count,
+		allocation: input.Allocation,
+		payload:    payload,
+		position:   input.Position,
+	}
 	return grammar
 }
 
 func (term argumentTermGrammar) Enabled() bool { return !term.disabled }
 
+func (term argumentTermGrammar) Kind() ArgumentTermKind {
+	switch payload := term.payload.(type) {
+	case literalArgumentTerm:
+		return ArgumentTermLiteral
+	case tokensArgumentTerm:
+		return ArgumentTermTokens
+	case destinationArgumentTerm:
+		return payload.kind
+	default:
+		return ArgumentTermUnknown
+	}
+}
+
 func (term argumentTermGrammar) Destination() (ValueID, bool) {
-	return term.destination, term.hasDestination
+	switch payload := term.payload.(type) {
+	case tokensArgumentTerm:
+		return payload.destination, true
+	case destinationArgumentTerm:
+		return payload.destination, true
+	default:
+		return 0, false
+	}
+}
+
+func (term argumentTermGrammar) Literal() string {
+	payload, _ := term.payload.(literalArgumentTerm)
+	return payload.text
+}
+
+func (term argumentTermGrammar) EndOfOptions() bool {
+	payload, _ := term.payload.(literalArgumentTerm)
+	return payload.endOfOptions
+}
+
+func (term argumentTermGrammar) HyphenValues() HyphenValueMode {
+	switch payload := term.payload.(type) {
+	case destinationArgumentTerm:
+		return payload.hyphenValues
+	case tokensArgumentTerm:
+		return payload.hyphenValues
+	default:
+		return HyphenValueDisallow
+	}
+}
+
+func (term argumentTermGrammar) TokenName() string {
+	payload, _ := term.payload.(tokensArgumentTerm)
+	return payload.name
 }
 
 func (term argumentTermGrammar) TokenLanguage() (tokenLanguage, bool) {
-	return term.tokenLanguage, term.tokenLanguage.Valid()
+	payload, ok := term.payload.(tokensArgumentTerm)
+	if !ok {
+		return tokenLanguage{}, false
+	}
+	return payload.language, payload.language.Valid()
 }
 
 func (term argumentTermGrammar) TokenSyntax() []string {
-	return append([]string(nil), term.tokenSyntax...)
+	payload, _ := term.payload.(tokensArgumentTerm)
+	return append([]string(nil), payload.syntax...)
 }
 
 type argumentFormGrammar struct {

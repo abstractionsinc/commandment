@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -207,7 +208,7 @@ func (localization localizationSnapshot) Bundles() []translationBundleInput {
 	for locale := range localization.bundles {
 		locales = append(locales, locale)
 	}
-	sortStrings(locales)
+	slices.Sort(locales)
 	result := make([]translationBundleInput, 0, len(locales))
 	for _, locale := range locales {
 		translations := make(map[string]string, len(localization.bundles[locale]))
@@ -287,7 +288,7 @@ func settleInvocationLocaleSelector(ctx context.Context, operation *invocation, 
 	requirements := make([]dependencyRequirement, 0, 1)
 	for _, command := range grammar.Selection.Path {
 		for _, flag := range model.FlagsForCommand(command) {
-			if !flag.localeSelector || !structuralProfileActive(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
+			if !flag.localeSelector || !grammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
 				continue
 			}
 			requirements = append(requirements, acceptDependencyRequirement(flag.destination, true))
@@ -302,12 +303,7 @@ func settleInvocationLocaleSelector(ctx context.Context, operation *invocation, 
 	}
 	selector, err := resolvedLocaleSelector(model, grammar, values)
 	if err != nil {
-		return "", operationDiagnosticFailure(
-			operation,
-			DiagnosticInvalidValue,
-			"invalid locale selector",
-			err,
-		)
+		return "", operationDiagnosticFailure(operation, DiagnosticInvalidValue, "invalid locale selector", err)
 	}
 	return selector, nil
 }
@@ -567,14 +563,6 @@ func dedupeStrings(values []string) []string {
 	return result
 }
 
-func sortStrings(values []string) {
-	for i := 1; i < len(values); i++ {
-		for j := i; j > 0 && values[j] < values[j-1]; j-- {
-			values[j], values[j-1] = values[j-1], values[j]
-		}
-	}
-}
-
 const (
 	frameworkHelpLabelTokenDefault    = "default"
 	frameworkHelpLabelTokenRequired   = "required"
@@ -584,7 +572,7 @@ const (
 )
 
 func defaultHelpLabels(localization localizationSnapshot, locale Locale) HelpLabels {
-	labels := frameworkHelpSourceLabels()
+	labels := frameworkHelpSourceLabels
 	translate := func(source string) string {
 		translated, _, err := localization.Resolve(string(locale), source)
 		if err != nil {
@@ -618,100 +606,30 @@ func defaultHelpLabels(localization localizationSnapshot, locale Locale) HelpLab
 	return labels
 }
 
-func helpLabelsWithFrameworkFallbacks(labels HelpLabels) HelpLabels {
-	fallback := frameworkHelpSourceLabels()
-	if labels.Usage == "" {
-		labels.Usage = fallback.Usage
-	}
-	if labels.Commands == "" {
-		labels.Commands = fallback.Commands
-	}
-	if labels.Arguments == "" {
-		labels.Arguments = fallback.Arguments
-	}
-	if labels.Flags == "" {
-		labels.Flags = fallback.Flags
-	}
-	if labels.GlobalFlags == "" {
-		labels.GlobalFlags = fallback.GlobalFlags
-	}
-	if labels.Aliases == "" {
-		labels.Aliases = fallback.Aliases
-	}
-	if labels.Environment == "" {
-		labels.Environment = fallback.Environment
-	}
-	if labels.Default == "" {
-		labels.Default = fallback.Default
-	}
-	if labels.Required == "" {
-		labels.Required = fallback.Required
-	}
-	if labels.Optional == "" {
-		labels.Optional = fallback.Optional
-	}
-	if labels.Deprecated == "" {
-		labels.Deprecated = fallback.Deprecated
-	}
-	if labels.Examples == "" {
-		labels.Examples = fallback.Examples
-	}
-	if labels.Alias == "" {
-		labels.Alias = fallback.Alias
-	}
-	if labels.Shortcut == "" {
-		labels.Shortcut = fallback.Shortcut
-	}
-	if labels.Values == "" {
-		labels.Values = fallback.Values
-	}
-	if labels.Keys == "" {
-		labels.Keys = fallback.Keys
-	}
-	if labels.Syntax == "" {
-		labels.Syntax = fallback.Syntax
-	}
-	if labels.AliasFor == "" {
-		labels.AliasFor = fallback.AliasFor
-	}
-	if labels.Use == "" {
-		labels.Use = fallback.Use
-	}
-	if labels.ImplicitValue == "" {
-		labels.ImplicitValue = fallback.ImplicitValue
-	}
-	if labels.FixedValue == "" {
-		labels.FixedValue = fallback.FixedValue
-	}
-	return labels
-}
-
-func frameworkHelpSourceLabels() HelpLabels {
-	labels := HelpLabels{
-		Usage:         "Usage",
-		Commands:      "Commands",
-		Arguments:     "Arguments",
-		Flags:         "Flags",
-		GlobalFlags:   "Global flags",
-		Aliases:       "Aliases",
-		Environment:   "Environment",
-		Default:       frameworkHelpLabelTokenDefault,
-		Required:      frameworkHelpLabelTokenRequired,
-		Optional:      "optional",
-		Deprecated:    frameworkHelpLabelTokenDeprecated,
-		Examples:      "Examples",
-		Alias:         frameworkHelpLabelTokenAlias,
-		Shortcut:      frameworkHelpLabelTokenShortcut,
-		Values:        "Values",
-		Keys:          "Keys",
-		Syntax:        "Syntax",
-		AliasFor:      "alias for",
-		Use:           "use",
-		ImplicitValue: "Implicit value",
-		FixedValue:    "Fixed value",
-	}
-
-	return labels
+// frameworkHelpSourceLabels is immutable-by-use source text; consumers copy it before
+// applying locale-specific translations.
+var frameworkHelpSourceLabels = HelpLabels{ //nolint:gochecknoglobals // Immutable string-only framework labels.
+	Usage:         "Usage",
+	Commands:      "Commands",
+	Arguments:     "Arguments",
+	Flags:         "Flags",
+	GlobalFlags:   "Global flags",
+	Aliases:       "Aliases",
+	Environment:   "Environment",
+	Default:       frameworkHelpLabelTokenDefault,
+	Required:      frameworkHelpLabelTokenRequired,
+	Optional:      "optional",
+	Deprecated:    frameworkHelpLabelTokenDeprecated,
+	Examples:      "Examples",
+	Alias:         frameworkHelpLabelTokenAlias,
+	Shortcut:      frameworkHelpLabelTokenShortcut,
+	Values:        "Values",
+	Keys:          "Keys",
+	Syntax:        "Syntax",
+	AliasFor:      "alias for",
+	Use:           "use",
+	ImplicitValue: "Implicit value",
+	FixedValue:    "Fixed value",
 }
 
 // Locale carries locale identity for localization configuration and operation presentation. Stored

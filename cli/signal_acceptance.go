@@ -13,37 +13,44 @@ type signalEndpointAcceptanceInput struct {
 }
 
 type signalMatchAcceptanceInput struct {
-	lineage         any
-	kind            signalSelectorKind
-	signals         []Signal
-	excludedSignals []Signal
-	origins         []SignalOrigin
-	excludedOrigins []SignalOrigin
-	excludedSender  authoringSignalTarget
-	hasSender       bool
-	phases          []SignalPhase
-	conditions      []signalConditionClause
-	minimum         int
-	maximum         int
-	aggregation     SignalAggregation
-	deferred        bool
-	continueMatch   bool
-	hint            string
+	signalMatchData
+
+	lineage any
 }
 
+// Each accepted action carries only the operands meaningful for its kind.
+// Scheduling is shared by the actions permitted to execute after a delay.
 type signalActionAcceptanceInput struct {
-	kind        signalActionKind
-	name        string
-	handler     signalHandlerCallback
-	target      authoringSignalTarget
-	signal      Signal
-	signalValue destinationIdentity
-	endpoint    *signalEndpointAcceptanceInput
-	delayed     bool
-	delay       time.Duration
-	delayValue  destinationIdentity
-	exitCode    int
+	action     signalAcceptedAction
+	delayed    bool
+	delay      time.Duration
+	delayValue destinationIdentity
 }
+
+type signalAcceptedAction interface{ isAcceptedSignalAction() }
+
+// Forward, Send, and Emit still need acceptance-stage payloads because
+// their declared targets/endpoints are not resolved until publication.
+type (
+	signalForwardAcceptance struct{ target authoringSignalTarget }
+	signalSendAcceptance    struct {
+		target      authoringSignalTarget
+		signal      Signal
+		signalValue destinationIdentity
+	}
+	signalEmitAcceptance struct {
+		endpoint *signalEndpointAcceptanceInput
+	}
+)
+
+func (signalIgnoreAction) isAcceptedSignalAction()      {}
+func (signalCancelAction) isAcceptedSignalAction()      {}
+func (signalReraiseAction) isAcceptedSignalAction()     {}
+func (signalHandleAction) isAcceptedSignalAction()      {}
+func (signalForwardAcceptance) isAcceptedSignalAction() {}
+func (signalSendAcceptance) isAcceptedSignalAction()    {}
+func (signalAbortPayload) isAcceptedSignalAction()      {}
+func (signalEmitAcceptance) isAcceptedSignalAction()    {}
 
 type signalPlanAcceptanceInput struct {
 	actions []signalActionAcceptanceInput
@@ -61,21 +68,7 @@ func staticSignalPolicyAcceptanceInput(source *declarationDraft, value signalPol
 	match := value.match
 	acceptedMatch := &signalMatchAcceptanceInput{
 		lineage:         match.lineage,
-		kind:            match.kind,
-		signals:         match.signals,
-		excludedSignals: match.excludedSignals,
-		origins:         match.origins,
-		excludedOrigins: match.excludedOrigins,
-		excludedSender:  match.excludedSender,
-		hasSender:       match.hasSender,
-		phases:          match.phases,
-		conditions:      match.conditions,
-		minimum:         match.minimum,
-		maximum:         match.maximum,
-		aggregation:     match.aggregation,
-		deferred:        match.deferred,
-		continueMatch:   match.continueMatch,
-		hint:            match.hint,
+		signalMatchData: match.signalMatchData,
 	}
 	actions := make([]signalActionAcceptanceInput, len(value.plan.actions))
 	for index, action := range value.plan.actions {
@@ -99,19 +92,45 @@ func staticSignalPolicyAcceptanceInput(source *declarationDraft, value signalPol
 				adapt:   value.adapt,
 			}
 		}
-		actions[index] = signalActionAcceptanceInput{
-			kind:        action.kind,
-			name:        action.name,
-			handler:     action.handler,
-			target:      action.target,
-			signal:      action.signal,
-			signalValue: signalValue,
-			endpoint:    endpoint,
-			delayed:     action.delayed,
-			delay:       action.delay,
-			delayValue:  delayValue,
-			exitCode:    action.exitCode,
+		accepted := signalActionAcceptanceInput{
+			delayed:    action.delayed,
+			delay:      action.delay,
+			delayValue: delayValue,
 		}
+		switch action.kind {
+		case signalActionKindIgnore:
+			accepted.action = signalIgnoreAction{}
+		case signalActionKindCancel:
+			accepted.action = signalCancelAction{}
+		case signalActionKindReraise:
+			accepted.action = signalReraiseAction{}
+		case signalActionKindHandle:
+			accepted.action = signalHandleAction{
+				name:    action.name,
+				handler: action.handler,
+			}
+		case signalActionKindForward:
+			accepted.action = signalForwardAcceptance{
+				target: action.target,
+			}
+		case signalActionKindSend:
+			accepted.action = signalSendAcceptance{
+				target:      action.target,
+				signal:      action.signal,
+				signalValue: signalValue,
+			}
+		case signalActionKindAbort:
+			accepted.action = signalAbortPayload{
+				exitCode: action.exitCode,
+			}
+		case signalActionKindEmit:
+			accepted.action = signalEmitAcceptance{
+				endpoint: endpoint,
+			}
+		case signalActionKindUnknown:
+			// Keep an invalid draft unrepresented for normal validation.
+		}
+		actions[index] = accepted
 	}
 	input := &signalPlanAcceptanceInput{
 		actions: actions,
@@ -130,21 +149,7 @@ func batchSignalPolicyAcceptanceInput(declarations *batchDeclarations, value bat
 	match := value.match
 	acceptedMatch := &signalMatchAcceptanceInput{
 		lineage:         match.lineage,
-		kind:            match.kind,
-		signals:         match.signals,
-		excludedSignals: match.excludedSignals,
-		origins:         match.origins,
-		excludedOrigins: match.excludedOrigins,
-		excludedSender:  match.excludedSender,
-		hasSender:       match.hasSender,
-		phases:          match.phases,
-		conditions:      match.conditions,
-		minimum:         match.minimum,
-		maximum:         match.maximum,
-		aggregation:     match.aggregation,
-		deferred:        match.deferred,
-		continueMatch:   match.continueMatch,
-		hint:            match.hint,
+		signalMatchData: match.signalMatchData,
 	}
 	actions := make([]signalActionAcceptanceInput, len(value.plan.actions))
 	for index, action := range value.plan.actions {
@@ -161,19 +166,45 @@ func batchSignalPolicyAcceptanceInput(declarations *batchDeclarations, value bat
 				adapt:   value.adapt,
 			}
 		}
-		actions[index] = signalActionAcceptanceInput{
-			kind:        action.kind,
-			name:        action.name,
-			handler:     action.handler,
-			target:      action.target,
-			signal:      action.signal,
-			signalValue: action.signalValue,
-			endpoint:    endpoint,
-			delayed:     action.delayed,
-			delay:       action.delay,
-			delayValue:  action.delayValue,
-			exitCode:    action.exitCode,
+		accepted := signalActionAcceptanceInput{
+			delayed:    action.delayed,
+			delay:      action.delay,
+			delayValue: action.delayValue,
 		}
+		switch action.kind {
+		case signalActionKindIgnore:
+			accepted.action = signalIgnoreAction{}
+		case signalActionKindCancel:
+			accepted.action = signalCancelAction{}
+		case signalActionKindReraise:
+			accepted.action = signalReraiseAction{}
+		case signalActionKindHandle:
+			accepted.action = signalHandleAction{
+				name:    action.name,
+				handler: action.handler,
+			}
+		case signalActionKindForward:
+			accepted.action = signalForwardAcceptance{
+				target: action.target,
+			}
+		case signalActionKindSend:
+			accepted.action = signalSendAcceptance{
+				target:      action.target,
+				signal:      action.signal,
+				signalValue: action.signalValue,
+			}
+		case signalActionKindAbort:
+			accepted.action = signalAbortPayload{
+				exitCode: action.exitCode,
+			}
+		case signalActionKindEmit:
+			accepted.action = signalEmitAcceptance{
+				endpoint: endpoint,
+			}
+		case signalActionKindUnknown:
+			// Keep an invalid draft unrepresented for normal validation.
+		}
+		actions[index] = accepted
 	}
 	input := &signalPlanAcceptanceInput{
 		actions: actions,
@@ -213,9 +244,7 @@ func prepareSignalPolicyDefinition(draft *declarationCandidate, policyValue sign
 	}
 	selector := acceptSignalSelectorDefinition(input)
 	if match.hasSender {
-		selector = selector.WithExcludedSenderTarget(acceptSignalTargetDefinition(
-			match.excludedSender.name, nil, match.excludedSender.matchesSender,
-		))
+		selector = selector.WithExcludedSenderTarget(acceptSignalTargetDefinition(match.excludedSender.name, nil, match.excludedSender.matchesSender))
 	}
 	if !selector.Valid() {
 		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
@@ -240,7 +269,7 @@ func prepareSignalPolicyDefinition(draft *declarationCandidate, policyValue sign
 		if err != nil {
 			return signalPolicyDefinition{}, err
 		}
-		if action.kind == signalActionKindReraise {
+		if definition.Kind() == signalActionKindReraise {
 			requiredSource |= SignalSourceCapabilityReraise
 		}
 		requiredHost |= host
@@ -301,13 +330,12 @@ func prepareSignalActivation(clauses []signalConditionClause, resolver destinati
 }
 
 func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandRef, action signalActionAcceptanceInput, resolver destinationAcceptanceResolver, endpoints map[any]signalEndpointRef, position declarationPosition) (signalActionDefinition, SignalHostCapabilities, error) {
-	if !action.kind.Valid() {
-		return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
-	}
+	// Preserve the prior resolution precedence: a supplied Send signal is
+	// resolved before a separately declared escalation duration.
 	var signalValue ValueID
-	if action.signalValue != nil {
-		id, ok := resolver.ValueID(action.signalValue)
-		if !ok {
+	if send, ok := action.action.(signalSendAcceptance); ok && send.signalValue != nil {
+		id, found := resolver.ValueID(send.signalValue)
+		if !found {
 			return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
 		}
 		signalValue = id
@@ -320,60 +348,47 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 		}
 		delayValue = id
 	}
-	var endpoint SignalEndpointID
-	if action.kind == signalActionKindEmit {
-		if action.endpoint == nil || !action.endpoint.binding.Valid() {
-			return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
-		}
-		ref, exists := endpoints[action.endpoint.key]
-		if !exists {
-			ref = draft.SignalEndpoint(command, position)
-			draft.SignalEndpointBinding(ref, action.endpoint.binding, action.endpoint.adapt, position)
-			endpoints[action.endpoint.key] = ref
-		}
-		endpoint = ref.ID()
-	}
-
-	var target signalTargetDefinition
-	if action.kind == signalActionKindForward || action.kind == signalActionKindSend {
-		target = acceptSignalTargetDefinition(
-			action.target.name,
-			action.target.deliver,
-			action.target.matchesSender,
-		)
+	definition := signalActionDefinition{
+		delay: acceptSignalDelay(action.delayed, action.delay, delayValue),
 	}
 	var host SignalHostCapabilities
-	switch action.kind {
-	case signalActionKindAbort:
-		host |= SignalHostCapabilityAbort
-	case signalActionKindUnknown,
-		signalActionKindReraise,
-		signalActionKindIgnore,
-		signalActionKindCancel,
-		signalActionKindHandle,
-		signalActionKindForward,
-		signalActionKindSend,
-		signalActionKindEmit:
+	switch accepted := action.action.(type) {
+	case signalIgnoreAction:
+		definition.payload = accepted
+	case signalCancelAction:
+		definition.payload = accepted
+	case signalReraiseAction:
+		definition.payload = accepted
+	case signalHandleAction:
+		definition.payload = accepted
+	case signalForwardAcceptance:
+		definition.payload = signalForwardDefinition{
+			target: acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender),
+		}
+	case signalSendAcceptance:
+		definition.payload = signalSendDefinition{
+			target:  acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender),
+			operand: acceptSignalSendOperand(accepted.signal, signalValue),
+		}
+	case signalAbortPayload:
+		definition.payload = accepted
+		host = SignalHostCapabilityAbort
+	case signalEmitAcceptance:
+		if accepted.endpoint == nil || !accepted.endpoint.binding.Valid() {
+			return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
+		}
+		ref, exists := endpoints[accepted.endpoint.key]
+		if !exists {
+			ref = draft.SignalEndpoint(command, position)
+			draft.SignalEndpointBinding(ref, accepted.endpoint.binding, accepted.endpoint.adapt, position)
+			endpoints[accepted.endpoint.key] = ref
+		}
+		definition.payload = signalEmitDefinition{
+			endpoint: ref.ID(),
+		}
+	default:
+		return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
 	}
-	candidate := signalActionCandidate{
-		Kind:    action.kind,
-		Name:    action.name,
-		Handler: action.handler,
-		Target:  target,
-		Delivery: signalActionDelivery{
-			Signal: action.signal,
-			Value:  signalValue,
-		},
-		Endpoint: endpoint,
-		Delay: signalActionDelay{
-			Present:  action.delayed,
-			Duration: action.delay,
-			Value:    delayValue,
-		},
-		ExitCode:  action.exitCode,
-		Sensitive: false,
-	}
-	definition := acceptSignalActionDefinition(candidate)
 	if !definition.Valid() {
 		return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
 	}
@@ -381,44 +396,25 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 }
 
 func prepareSignalOrigins(values []SignalOrigin) ([]SignalOrigin, bool) {
-	result := make([]SignalOrigin, len(values))
-	for i, value := range values {
-		switch value {
-		case SignalOriginTerminal:
-			result[i] = SignalOriginTerminal
-		case SignalOriginProcess:
-			result[i] = SignalOriginProcess
-		case SignalOriginKernel:
-			result[i] = SignalOriginKernel
-		case SignalOriginChild:
-			result[i] = SignalOriginChild
-		case SignalOriginRuntime:
-			result[i] = SignalOriginRuntime
-		default:
+	for _, origin := range values {
+		// Unknown is an admissible event origin but is not an explicit policy selector.
+		if origin < SignalOriginTerminal || origin > SignalOriginRuntime {
 			return nil, false
 		}
 	}
-	return result, true
+	return slices.Clone(values), true
 }
 
 func prepareSignalPhases(values []SignalPhase) ([]SignalPhase, bool) {
 	if len(values) == 0 {
 		return []SignalPhase{SignalPhaseExecution}, true
 	}
-	result := make([]SignalPhase, len(values))
-	for i, value := range values {
-		switch value {
-		case SignalPhaseResolution:
-			result[i] = SignalPhaseResolution
-		case SignalPhaseExecution:
-			result[i] = SignalPhaseExecution
-		case SignalPhaseCleanup:
-			result[i] = SignalPhaseCleanup
-		default:
+	for _, phase := range values {
+		if !phase.valid() {
 			return nil, false
 		}
 	}
-	return result, true
+	return slices.Clone(values), true
 }
 
 func semanticSignalIDs(values []Signal) []Signal {
@@ -597,7 +593,7 @@ func (draft *declarationCandidate) validateSignalReferences(index referenceValid
 				rejections = append(rejections, semanticRejection(group.position))
 			}
 		}
-		switch group.family {
+		switch group.Family() {
 		case helpGroupFamilyCommand:
 			for _, entry := range group.CommandEntries() {
 				switch entry.Kind() {

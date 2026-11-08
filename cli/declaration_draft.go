@@ -618,7 +618,7 @@ type ruleDraft struct {
 	operands         []any
 	count            CountRange
 	pattern          string
-	callbackKind     authoringRuleCallbackKind
+	callbackKind     ruleCallbackKind
 	callback         authoringRuleCallback
 	builtinPredicate authoringBuiltinRulePredicate
 	valid            bool

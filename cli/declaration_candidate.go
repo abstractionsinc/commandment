@@ -604,10 +604,7 @@ func (draft *declarationCandidate) Command(parent acceptanceCommandRef, position
 		draft.reject(position)
 		return result
 	}
-	draft.input.Commands = append(
-		draft.input.Commands,
-		acceptCommandRecord(id, parent.ID(), position, configuration, requireSubcommand, origin),
-	)
+	draft.input.Commands = append(draft.input.Commands, acceptCommandRecord(id, parent.ID(), position, configuration, requireSubcommand, origin))
 	return result
 }
 
@@ -619,10 +616,7 @@ func (draft *declarationCandidate) Destination(command acceptanceCommandRef, pos
 		draft.reject(position)
 		return result
 	}
-	draft.input.Destinations = append(
-		draft.input.Destinations,
-		acceptDestinationRecord(id, command.ID(), position, definition, binding),
-	)
+	draft.input.Destinations = append(draft.input.Destinations, acceptDestinationRecord(id, command.ID(), position, definition, binding))
 	return result
 }
 
@@ -980,10 +974,7 @@ func (draft *declarationCandidate) ArgumentFormSelection(form argumentFormRef, d
 		draft.preflight = append(draft.preflight, candidateRejection)
 		return
 	}
-	formRecord.selections = append(
-		append([]argumentFormSelection(nil), formRecord.selections...),
-		acceptArgumentFormSelection(destination.ID(), value),
-	)
+	formRecord.selections = append(append([]argumentFormSelection(nil), formRecord.selections...), acceptArgumentFormSelection(destination.ID(), value))
 	draft.input.ArgumentForms[formIndex] = formRecord
 }
 
@@ -1049,10 +1040,7 @@ func (draft *declarationCandidate) ArgumentValueTerm(form argumentFormRef, desti
 		draft.reject(position)
 		return result
 	}
-	draft.input.ArgumentTerms = append(
-		draft.input.ArgumentTerms,
-		acceptArgumentValueTermRecord(id, form.ID(), destination.ID(), position),
-	)
+	draft.input.ArgumentTerms = append(draft.input.ArgumentTerms, acceptArgumentValueTermRecord(id, form.ID(), destination.ID(), position))
 	return result
 }
 
@@ -1064,10 +1052,7 @@ func (draft *declarationCandidate) CommandEntry(parent, target acceptanceCommand
 		draft.reject(position)
 		return result
 	}
-	draft.input.CommandEntries = append(
-		draft.input.CommandEntries,
-		acceptCommandEntryRecord(id, parent.ID(), target.ID(), position),
-	)
+	draft.input.CommandEntries = append(draft.input.CommandEntries, acceptCommandEntryRecord(id, parent.ID(), target.ID(), position))
 	return result
 }
 
@@ -1082,12 +1067,7 @@ func (draft *declarationCandidate) CommandEntryShortcut(entry commandEntryRef, d
 		draft.reject(position)
 		return
 	}
-	shortcut := acceptShortcutDefinition(
-		definition.Args(),
-		definition.AppendArgs(),
-		definition.Defaults(),
-		definition.Source(),
-	)
+	shortcut := acceptShortcutDefinition(definition.Args(), definition.AppendArgs(), definition.Defaults(), definition.Source())
 	record.shortcut = &shortcut
 	draft.input.CommandEntries[index] = record
 }
@@ -1207,13 +1187,7 @@ func (draft *declarationCandidate) DefaultCondition(defaultRef defaultRef, condi
 }
 
 func (draft *declarationCandidate) CommandCondition(command acceptanceCommandRef, effect ConditionEffect, condition condition, position declarationPosition) {
-	draft.conditionPolicy(
-		command.OwnedBy(draft.owner),
-		commandConditionTarget(command.ID()),
-		effect,
-		condition,
-		position,
-	)
+	draft.conditionPolicy(command.OwnedBy(draft.owner), commandConditionTarget(command.ID()), effect, condition, position)
 }
 
 func (draft *declarationCandidate) FlagCondition(flag acceptanceFlagRef, effect ConditionEffect, condition condition, position declarationPosition) {
@@ -1221,23 +1195,11 @@ func (draft *declarationCandidate) FlagCondition(flag acceptanceFlagRef, effect 
 }
 
 func (draft *declarationCandidate) ArgumentFormCondition(form argumentFormRef, effect ConditionEffect, condition condition, position declarationPosition) {
-	draft.conditionPolicy(
-		form.OwnedBy(draft.owner),
-		argumentFormConditionTarget(form.ID()),
-		effect,
-		condition,
-		position,
-	)
+	draft.conditionPolicy(form.OwnedBy(draft.owner), argumentFormConditionTarget(form.ID()), effect, condition, position)
 }
 
 func (draft *declarationCandidate) ArgumentTermCondition(term argumentTermRef, effect ConditionEffect, condition condition, position declarationPosition) {
-	draft.conditionPolicy(
-		term.OwnedBy(draft.owner),
-		argumentTermConditionTarget(term.ID()),
-		effect,
-		condition,
-		position,
-	)
+	draft.conditionPolicy(term.OwnedBy(draft.owner), argumentTermConditionTarget(term.ID()), effect, condition, position)
 }
 
 func (draft *declarationCandidate) conditionPolicy(owned bool, target conditionTarget, effect ConditionEffect, condition condition, position declarationPosition) {
@@ -1247,10 +1209,7 @@ func (draft *declarationCandidate) conditionPolicy(owned bool, target conditionT
 		draft.reject(position)
 		return
 	}
-	draft.input.ConditionPolicies = append(
-		draft.input.ConditionPolicies,
-		acceptConditionPolicyRecord(target, effect, condition, position),
-	)
+	draft.input.ConditionPolicies = append(draft.input.ConditionPolicies, acceptConditionPolicyRecord(target, effect, condition, position))
 }
 
 func (draft *declarationCandidate) ConditionPolicyProfile(index int, profile grammarProfileRef, position declarationPosition) {
@@ -1380,10 +1339,7 @@ func (draft *declarationCandidate) NoticeSuppression(command acceptanceCommandRe
 		draft.reject(position)
 		return -1
 	}
-	draft.input.NoticeSuppressions = append(
-		draft.input.NoticeSuppressions,
-		acceptNoticeSuppressionRecord(command.ID(), position, match, condition),
-	)
+	draft.input.NoticeSuppressions = append(draft.input.NoticeSuppressions, acceptNoticeSuppressionRecord(command.ID(), position, match, condition))
 	return len(draft.input.NoticeSuppressions) - 1
 }
 
@@ -1468,17 +1424,17 @@ func (draft *declarationCandidate) SignalPolicyScope(command acceptanceCommandRe
 	if profile.ID().present() {
 		profileID = profile.ID()
 	}
-	draft.input.SignalPolicyScopes = append(
-		draft.input.SignalPolicyScopes,
-		acceptSignalPolicyScope(command.ID(), profileID, clearInherited, position),
-	)
+	draft.input.SignalPolicyScopes = append(draft.input.SignalPolicyScopes, acceptSignalPolicyScope(command.ID(), profileID, clearInherited, position))
 }
 
 func (draft *declarationCandidate) DomainEntry(position declarationPosition) domainEntryRef {
 	draft.mustOpen()
 	id := draft.ids.AllocateDomainEntryID()
 	result := issueIndexedStagingRef(draft.owner, id, len(draft.input.DomainEntries))
-	draft.input.DomainEntries = append(draft.input.DomainEntries, acceptDomainEntryRecord(id, position))
+	record := domainEntryRecord{
+		meta: acceptRecordMeta(id, position),
+	}
+	draft.input.DomainEntries = append(draft.input.DomainEntries, record)
 	return result
 }
 
@@ -1495,10 +1451,7 @@ func (draft *declarationCandidate) DomainValue(position declarationPosition, nam
 		Hidden:      hidden,
 		Lifecycle:   lifecycle,
 	}
-	draft.input.DomainEntries = append(
-		draft.input.DomainEntries,
-		acceptDomainValueRecord(input2),
-	)
+	draft.input.DomainEntries = append(draft.input.DomainEntries, acceptDomainValueRecord(input2))
 	return result
 }
 
@@ -1518,10 +1471,7 @@ func (draft *declarationCandidate) DomainAlias(position declarationPosition, nam
 		Hidden:    hidden,
 		Lifecycle: lifecycle,
 	}
-	draft.input.DomainEntries = append(
-		draft.input.DomainEntries,
-		acceptDomainAliasRecord(input2),
-	)
+	draft.input.DomainEntries = append(draft.input.DomainEntries, acceptDomainAliasRecord(input2))
 	return result
 }
 
@@ -1596,7 +1546,7 @@ func (draft *declarationCandidate) ValueDomainEntries(domain valueDomainRef, ent
 		ids[index] = entry.ID()
 	}
 	record := draft.input.ValueDomains[domain.Index()]
-	record.entries = append([]ValueDomainEntryID(nil), ids...)
+	record = record.WithEntries(ids)
 	draft.input.ValueDomains[domain.Index()] = record
 }
 
@@ -1631,10 +1581,7 @@ func (draft *declarationCandidate) EnvironmentInputWithSyntax(command acceptance
 		Delimiter:    syntax.delimiter,
 		Sensitive:    syntax.sensitive,
 	}
-	draft.input.EnvironmentInputs = append(
-		draft.input.EnvironmentInputs,
-		acceptEnvironmentInputRecordWithSyntax(input2),
-	)
+	draft.input.EnvironmentInputs = append(draft.input.EnvironmentInputs, acceptEnvironmentInputRecordWithSyntax(input2))
 	return result
 }
 
@@ -1687,10 +1634,7 @@ func (draft *declarationCandidate) GrammarProfile(command acceptanceCommandRef, 
 		draft.reject(position)
 		return result
 	}
-	draft.input.GrammarProfiles = append(
-		draft.input.GrammarProfiles,
-		acceptGrammarProfileRecord(id, command.ID(), position),
-	)
+	draft.input.GrammarProfiles = append(draft.input.GrammarProfiles, acceptGrammarProfileRecord(id, command.ID(), position))
 	return result
 }
 
@@ -1702,10 +1646,7 @@ func (draft *declarationCandidate) SignalEndpoint(command acceptanceCommandRef, 
 		draft.reject(position)
 		return result
 	}
-	draft.input.SignalEndpoints = append(
-		draft.input.SignalEndpoints,
-		acceptSignalEndpointRecord(id, command.ID(), position),
-	)
+	draft.input.SignalEndpoints = append(draft.input.SignalEndpoints, acceptSignalEndpointRecord(id, command.ID(), position))
 	return result
 }
 
@@ -1775,10 +1716,7 @@ func (draft *declarationCandidate) DeclarationReplacement(source, target replace
 		draft.reject(position)
 		return
 	}
-	draft.input.Replacements = append(
-		draft.input.Replacements,
-		acceptDeclarationReplacementRecord(source.Identity(), target.Identity(), position),
-	)
+	draft.input.Replacements = append(draft.input.Replacements, acceptDeclarationReplacementRecord(source.Identity(), target.Identity(), position))
 }
 
 // stagingOwner is an opaque transaction-local ownership token for declaration

@@ -55,25 +55,3 @@ func setGenericReplacement(result *Schema, source declarationReplacementIdentity
 	}
 	return nil
 }
-
-func targetDeprecatedDuringMigration(scheme ReleaseScheme, source, target ReleaseLifecycle) bool {
-	if !scheme.valid() || target.DeprecatedIn == "" {
-		return false
-	}
-	start := source.DeprecatedIn
-	if start == "" {
-		start = source.RemovedIn
-	}
-	if start == "" {
-		return false
-	}
-	cmpStart, err := scheme.compare(target.DeprecatedIn, start)
-	if err != nil || cmpStart < 0 {
-		return false
-	}
-	if source.RemovedIn == "" {
-		return true
-	}
-	cmpEnd, err := scheme.compare(target.DeprecatedIn, source.RemovedIn)
-	return err == nil && cmpEnd <= 0
-}

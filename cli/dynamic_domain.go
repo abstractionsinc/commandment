@@ -21,7 +21,6 @@ const (
 )
 
 type dynamicDomainOutcome struct {
-	index     int
 	status    dynamicDomainOutcomeStatus
 	err       error
 	entries   []ValueDomainEntryID
@@ -122,7 +121,7 @@ func (operation *invocation) materializeDynamicDomainAt(ctx context.Context, ana
 		case commit != nil && analysis == operation.analysis:
 			operation.publishDynamicDomainCommit(slot, *commit)
 		case commit != nil:
-			operation.publishDynamicDomainCommitPrivate(analysis, slot, *commit)
+			publishDynamicDomainCommitPrivate(analysis, slot, *commit)
 		default:
 			settleDynamicDomainSlot(slot, outcome, false, nil)
 		}
@@ -187,18 +186,10 @@ func dynamicDomainIndexesForDestination(model *effectiveModel, destination Value
 		panic("cli: nil effective model for dynamic-domain demand")
 	}
 
-	domains := model.ValueDomains()
-	indexes := make([]int, 0, 1)
-	for index, domain := range domains {
-		for _, use := range domain.Uses() {
-			if use.destination == destination {
-				indexes = append(indexes, index)
-				break
-			}
-		}
-	}
-
-	return indexes
+	// Each value domain is demanded once, even when it declares repeated uses
+	// of the same destination. Both the base and provider indexes follow
+	// published value-domain order.
+	return slices.Compact(model.ValueDomainIndexesForDestination(destination))
 }
 
 func (operation *invocation) materializeDynamicDomainsForDestination(ctx context.Context, grammar grammarResult, destination ValueID) map[int]dynamicDomainOutcome {
@@ -249,7 +240,6 @@ func (state *dynamicDomainState) outcomes() map[int]dynamicDomainOutcome {
 
 func (operation *invocation) evaluateDynamicDomainAt(ctx context.Context, analysis *analysisState, grammar grammarResult, index int) (dynamicDomainOutcome, *dynamicDomainCommit) {
 	result := dynamicDomainOutcome{
-		index:  index,
 		status: dynamicDomainOutcomeBlocked,
 	}
 	effectiveModel := analysis.effectiveModel
@@ -266,7 +256,7 @@ func (operation *invocation) evaluateDynamicDomainAt(ctx context.Context, analys
 	}
 	if err := ctx.Err(); err != nil {
 		result.status = dynamicDomainOutcomeCanceled
-		result.err = err
+		result.err = context.Cause(ctx)
 		return result, nil
 	}
 	dependencyAnalysis := analyzeDependenciesAt(ctx, operation, analysis, grammar, definition.Dependencies())
@@ -296,7 +286,12 @@ func (operation *invocation) evaluateDynamicDomainAt(ctx context.Context, analys
 		default:
 			result.status = dynamicDomainOutcomeFailed
 		}
+		// An independent callback error is its own cause. Context cancellation
+		// is additional provenance only when the parent actually canceled.
 		result.err = err
+		if result.status == dynamicDomainOutcomeCanceled && ctx.Err() != nil {
+			result.err = joinOrdered(err, context.Cause(ctx))
+		}
 		return result, nil
 	}
 	if !validValueDomainState(evaluation.state) || evaluation.state.dynamic != nil {
@@ -343,7 +338,7 @@ func (operation *invocation) evaluateDynamicDomainAt(ctx context.Context, analys
 
 	if err := ctx.Err(); err != nil {
 		result.status = dynamicDomainOutcomeCanceled
-		result.err = err
+		result.err = context.Cause(ctx)
 		return result, nil
 	}
 	accepted, err := acceptance.Accept(acceptAcceptanceDecision(acceptanceBoundaryProviderBatch))

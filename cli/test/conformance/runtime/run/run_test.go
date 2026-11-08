@@ -111,7 +111,7 @@ func TestRunShellCompletionIntrinsicHelpPrecedesExport(t *testing.T) {
 	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, observed cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = observed
 				return "completion help\n", nil
 			},
@@ -302,22 +302,21 @@ func TestWithInvocationObservationContextPreservesInvocationInvariant(t *testing
 	}
 }
 
-func TestInvocationObservationContextHelpersHaveHarmlessNoStateBehavior(t *testing.T) {
+func TestRunPreservesCallerOwnedContextMetadata(t *testing.T) {
 	t.Parallel()
-	if got := cli.EffectiveLocale(nil); got != "" { //nolint:staticcheck
-		t.Fatalf("EffectiveLocale(nil) = %q", got)
-	}
 	type config = invocationContextConfig
+	type callerContextKey struct{}
+	ctx := context.WithValue(t.Context(), callerContextKey{}, "original")
 	app := runMustCompilePublic(t, cli.Definition[config]{
 		Name: "tool",
 		Run: func(ctx context.Context, _ *config) error {
-			if got := cli.EffectiveLocale(ctx); got != "" {
-				t.Fatalf("EffectiveLocale without localization = %q", got)
+			if got, ok := ctx.Value(callerContextKey{}).(string); !ok || got != "original" {
+				t.Fatalf("caller context metadata = %q,%v", got, ok)
 			}
 			return nil
 		},
 	})
-	if err := app.Run(t.Context(), cli.RunRequest{}); err != nil {
+	if err := app.Run(ctx, cli.RunRequest{}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 }

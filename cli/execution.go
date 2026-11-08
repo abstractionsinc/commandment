@@ -99,10 +99,7 @@ func stageStaticExecution(input declarationPlan, source *declarationDraft, draft
 		if record.commandIndex < 0 || record.commandIndex >= len(input.records) {
 			panic("cli: validated static access has invalid command index")
 		}
-		accessByCommand[record.commandIndex] = append(
-			accessByCommand[record.commandIndex],
-			value,
-		)
+		accessByCommand[record.commandIndex] = append(accessByCommand[record.commandIndex], value)
 	}
 	if len(rootAccess) != 0 {
 		access, valid := prepareExecutionAccess(rootAccess, state)
@@ -214,25 +211,12 @@ func executePreparedMiddleware(ctx context.Context, middleware boundMiddleware, 
 		beginCleanup()
 	}
 	if !called && middlewareErr == nil && protocolErr == nil {
-		protocolErr = middlewareProtocolFailure(presentation, middlewareViolationMissingNext)
+		protocolErr = middlewareProtocolFailure(presentation)
 	}
 	return preserveMiddlewareErrors(protocolErr, downstreamErr, middlewareErr)
 }
 
-type middlewareViolationKind uint8
-
-const (
-	middlewareViolationInvalid middlewareViolationKind = iota
-	middlewareViolationMissingNext
-	middlewareViolationRepeatedNext
-	middlewareViolationNilContext
-	middlewareViolationExpiredNext
-	middlewareViolationActiveAtReturn
-)
-
-type middlewareProtocolError struct {
-	kind middlewareViolationKind
-}
+type middlewareProtocolError struct{}
 
 func (err *middlewareProtocolError) Error() string {
 	return "commandment: middleware protocol violation"
@@ -265,18 +249,18 @@ func prepareContinuationState(presentation *frameworkPresentationState) *continu
 func (state *continuationState) call(authoritative, supplied context.Context, downstream func(context.Context) error) error {
 	state.mu.Lock()
 	if state.expired {
-		err := state.recordViolationLocked(middlewareViolationExpiredNext)
+		err := state.recordViolationLocked()
 		state.mu.Unlock()
 		return err
 	}
 	if state.used {
-		err := state.recordViolationLocked(middlewareViolationRepeatedNext)
+		err := state.recordViolationLocked()
 		state.mu.Unlock()
 		return err
 	}
 	state.used = true
 	if supplied == nil {
-		err := state.recordViolationLocked(middlewareViolationNilContext)
+		err := state.recordViolationLocked()
 		state.mu.Unlock()
 		return err
 	}
@@ -305,7 +289,7 @@ func (state *continuationState) finish() (bool, error, error) {
 	state.expired = true
 	active := state.active
 	if active {
-		_ = state.recordViolationLocked(middlewareViolationActiveAtReturn)
+		_ = state.recordViolationLocked()
 	}
 	state.mu.Unlock()
 
@@ -320,17 +304,15 @@ func (state *continuationState) finish() (bool, error, error) {
 	return state.called, state.downstreamErr, state.protocolErr
 }
 
-func (state *continuationState) recordViolationLocked(kind middlewareViolationKind) error {
+func (state *continuationState) recordViolationLocked() error {
 	if state.protocolErr == nil {
-		state.protocolErr = middlewareProtocolFailure(state.presentation, kind)
+		state.protocolErr = middlewareProtocolFailure(state.presentation)
 	}
 	return state.protocolErr
 }
 
-func middlewareProtocolFailure(presentation *frameworkPresentationState, kind middlewareViolationKind) error {
-	cause := &middlewareProtocolError{
-		kind: kind,
-	}
+func middlewareProtocolFailure(presentation *frameworkPresentationState) error {
+	cause := &middlewareProtocolError{}
 	failure := payload{
 		Diagnostics: []diagnostic{{
 			Code:             string(DiagnosticMiddlewareProtocolViolation),

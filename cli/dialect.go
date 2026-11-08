@@ -310,7 +310,7 @@ func applyStaticDialectDirectives(initial dialectInput, input declarationPlan, s
 			return dialectInput{}, errStaticDeclarationRejected
 		}
 	}
-	if !validSemanticDialectInput(result) {
+	if !validDialectInput(result) {
 		return dialectInput{}, errStaticDeclarationRejected
 	}
 	return result, nil
@@ -359,10 +359,16 @@ type dialectInput struct {
 }
 
 func validDialectInput(input dialectInput) bool {
-	if input.CommandMatching == NameMatchingUnknown || input.CommandNormalization == NameNormalizationUnknown ||
-		input.FlagMatching == NameMatchingUnknown || input.FlagNormalization == NameNormalizationUnknown ||
-		input.FlagOrder == FlagOrderUnknown || input.ShortClustering == ShortFlagClusteringUnknown ||
-		input.DashlessFlags == DashlessFlagModeUnknown || input.DefaultFlagPlacement == FlagPlacementUnknown {
+	if input.CommandMatching == NameMatchingUnknown || input.CommandNormalization == NameNormalizationUnknown {
+		return false
+	}
+	if input.FlagMatching == NameMatchingUnknown || input.FlagNormalization == NameNormalizationUnknown {
+		return false
+	}
+	if input.FlagOrder == FlagOrderUnknown || input.ShortClustering == ShortFlagClusteringUnknown {
+		return false
+	}
+	if input.DashlessFlags == DashlessFlagModeUnknown || input.DefaultFlagPlacement == FlagPlacementUnknown {
 		return false
 	}
 	return !slices.Contains(input.EndOfOptions, "")

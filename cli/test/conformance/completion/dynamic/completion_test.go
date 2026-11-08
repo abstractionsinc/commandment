@@ -1146,7 +1146,7 @@ func TestStaticCompletionGroupClassificationIsStableAcrossLocalizedHelpTitles(t 
 			},
 		},
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, page cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, page cli.HelpPage, _ cli.TextFormat) (string, error) {
 				helpPage = page
 				return "help", nil
 			},

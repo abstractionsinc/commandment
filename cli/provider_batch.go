@@ -14,11 +14,11 @@ type providerBatchRejectionError struct {
 	cause error
 }
 
-func (err providerBatchRejectionError) Error() string { return "cli: invalid provider batch" }
+func (providerBatchRejectionError) Error() string { return "cli: invalid provider batch" }
 
 func (err providerBatchRejectionError) Unwrap() error { return err.cause }
 
-func (err providerBatchRejectionError) Is(target error) bool {
+func (providerBatchRejectionError) Is(target error) bool {
 	return target == errInvalidProviderBatch
 }
 
@@ -360,7 +360,7 @@ type batchRule struct {
 	operands         []any
 	count            CountRange
 	pattern          string
-	callbackKind     authoringRuleCallbackKind
+	callbackKind     ruleCallbackKind
 	callback         authoringRuleCallback
 	builtinPredicate authoringBuiltinRulePredicate
 }
@@ -420,22 +420,9 @@ type batchSignalEndpoint struct {
 }
 
 type batchSignalMatch struct {
-	lineage         *batchSignalCounterLineage
-	kind            signalSelectorKind
-	signals         []Signal
-	excludedSignals []Signal
-	origins         []SignalOrigin
-	excludedOrigins []SignalOrigin
-	excludedSender  authoringSignalTarget
-	hasSender       bool
-	phases          []SignalPhase
-	conditions      []signalConditionClause
-	minimum         int
-	maximum         int
-	aggregation     SignalAggregation
-	deferred        bool
-	continueMatch   bool
-	hint            string
+	signalMatchData
+
+	lineage *batchSignalCounterLineage
 }
 
 type batchSignalAction struct {
@@ -505,6 +492,7 @@ type localCommandTarget struct {
 func (localCommandTarget) batchCommandTarget() {}
 
 type batchDestinationTarget interface {
+	destinationIdentity
 	batchDestinationTarget()
 }
 
@@ -650,9 +638,7 @@ type providerBatchDraft struct {
 }
 
 type providerBatch struct {
-	provider CommandProviderID
-	parent   CommandID
-	scope    identityScope
+	scope identityScope
 
 	declarations  batchDeclarations
 	contributions []batchContribution
@@ -1009,13 +995,13 @@ func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSo
 		case declarationRecordFlag:
 			flag := draft.declarations.flags.entries[record.familyIndex].value
 			if flag.completionSet && flag.completion.callback.present() {
-				callbacks.completions.flags[batchRefAt[batchFlag](record.familyIndex)] = flag.completion.callback
+				callbacks.completions.flags[batchRefAt[batchFlag](record.familyIndex)] = acceptCompletionCallback(flag.completion.callback, flag.completion.kind)
 			}
 
 		case declarationRecordArgumentTerm:
 			argument := draft.declarations.argumentTerms.entries[record.familyIndex].value
 			if argument.completionSet && argument.completion.callback.present() {
-				callbacks.completions.arguments[batchRefAt[batchArgumentTerm](record.familyIndex)] = argument.completion.callback
+				callbacks.completions.arguments[batchRefAt[batchArgumentTerm](record.familyIndex)] = acceptCompletionCallback(argument.completion.callback, argument.completion.kind)
 			}
 
 		case declarationRecordValueDirective:
@@ -1083,7 +1069,7 @@ func freezeBatchValueProducer(evaluate authoringValueEvaluator) valueProducer {
 			return valueEvaluation{}, err
 		}
 		if !present {
-			return valueOmitted(), nil
+			return valueEvaluation{}, nil
 		}
 		return valuePresent(value), nil
 	}

@@ -45,36 +45,32 @@ func (operation *invocation) initializeInputSources() {
 	operation.analysis.provenance.argumentSource = operation.addSource(InputKindArguments, exactInputEntriesRevision(operation.analysis.args), false)
 	operation.analysis.provenance.argumentOrigins = make([]originRef, len(operation.analysis.args))
 	for index, argument := range operation.analysis.args {
-		spanRefValue := spanRef{
+		span := spanRef{
 			Source: operation.analysis.provenance.argumentSource,
 			Entry:  index,
 			Start:  0,
 			End:    len(argument),
 		}
-		operation.analysis.provenance.argumentOrigins[index] = operation.addOrigin(spanRefValue, nil, false)
+		operation.analysis.provenance.argumentOrigins[index] = operation.addOrigin(span, nil, false)
 	}
 
 	environmentEntries := make([]string, len(operation.input.environment))
 	for index, entry := range operation.input.environment {
 		environmentEntries[index] = entry.Name + "=" + entry.Value
 	}
-	operation.analysis.provenance.environmentSource = operation.addSource(
-		InputKindEnvironment,
-		exactInputEntriesRevision(environmentEntries),
-		false,
-	)
+	operation.analysis.provenance.environmentSource = operation.addSource(InputKindEnvironment, exactInputEntriesRevision(environmentEntries), false)
 	operation.analysis.provenance.environmentOrigins = make([]originRef, len(operation.input.environment))
 	for index, entry := range operation.input.environment {
 		// The prepared Env shape has structured Name/Value fields rather than
 		// caller-owned raw NAME=VALUE storage. The full prepared element extent
 		// is represented deterministically as len(name)+1+len(value).
-		spanRefValue2 := spanRef{
+		span := spanRef{
 			Source: operation.analysis.provenance.environmentSource,
 			Entry:  index,
 			Start:  0,
 			End:    len(entry.Name) + 1 + len(entry.Value),
 		}
-		operation.analysis.provenance.environmentOrigins[index] = operation.addOrigin(spanRefValue2, nil, false)
+		operation.analysis.provenance.environmentOrigins[index] = operation.addOrigin(span, nil, false)
 	}
 }
 
@@ -321,36 +317,55 @@ func (operation *invocation) AddDerivedOrigin(span spanRef, parents []originRef,
 	if operation == nil {
 		panic("invocation: nil operation")
 	}
-	return operation.addOrigin(span, append([]originRef(nil), parents...), sensitive)
+	return operation.addOrigin(span, parents, sensitive)
 }
 
 // InputSourceKind classifies one operation-local input container. This is
 // private semantic vocabulary; public projection is owned downstream.
 
-// inputSourceRecord is one immutable operation-local source snapshot identity.
+// inputSourceRecord carries exactly the kind-specific provenance of one
+// immutable source. Normal, shortcut and response sources have different
+// lifetimes and identities; their inactive payloads cannot coexist.
+type inputSourcePayload interface{ isInputSourcePayload() }
+
+type ordinaryInputSource struct {
+	kind     InputKind
+	revision string
+}
+type (
+	shortcutInputSource struct{ entry CommandEntryID }
+	responseInputSource struct {
+		revision    string
+		key         string
+		location    string
+		includeBase string
+		flatText    string
+	}
+)
+
+func (ordinaryInputSource) isInputSourcePayload() {}
+func (shortcutInputSource) isInputSourcePayload() {}
+func (responseInputSource) isInputSourcePayload() {}
+
 type inputSourceRecord struct {
-	id              InputSourceID
-	kind            InputKind
-	revision        string
-	key             string
-	location        string
-	includeBase     string
-	flatText        *string
-	commandShortcut CommandEntryID
-	sensitive       bool
+	id        InputSourceID
+	payload   inputSourcePayload
+	sensitive bool
 }
 
 func acceptInputSourceRecord(id InputSourceID, kind InputKind, revision string, sensitive bool) inputSourceRecord {
 	if !id.present() || kind == InputKindUnknown || kind == InputKindShortcut || kind == InputKindResponseFile {
 		panic("semantic: invalid input source record")
 	}
+	payload := ordinaryInputSource{
+		kind:     kind,
+		revision: revision,
+	}
 	record := inputSourceRecord{
 		id:        id,
-		kind:      kind,
-		revision:  revision,
+		payload:   payload,
 		sensitive: sensitive,
 	}
-
 	return record
 }
 
@@ -358,13 +373,14 @@ func acceptShortcutInputSourceRecord(id InputSourceID, shortcut CommandEntryID, 
 	if !id.present() || !shortcut.present() {
 		panic("semantic: invalid shortcut input source record")
 	}
-	record := inputSourceRecord{
-		id:              id,
-		kind:            InputKindShortcut,
-		commandShortcut: shortcut,
-		sensitive:       sensitive,
+	payload := shortcutInputSource{
+		entry: shortcut,
 	}
-
+	record := inputSourceRecord{
+		id:        id,
+		payload:   payload,
+		sensitive: sensitive,
+	}
 	return record
 }
 
@@ -383,18 +399,68 @@ func acceptResponseInputSourceRecord(input responseInputSourceInput) inputSource
 	if !input.ID.present() || input.Key == "" || input.Revision == "" {
 		panic("semantic: invalid response input source record")
 	}
-	record := inputSourceRecord{
-		id:          input.ID,
-		kind:        InputKindResponseFile,
+	payload := responseInputSource{
 		revision:    input.Revision,
 		key:         input.Key,
 		location:    input.Location,
 		includeBase: input.IncludeBase,
-		flatText:    new(string(input.Content)),
-		sensitive:   input.Sensitive,
+		flatText:    string(input.Content),
 	}
-
+	record := inputSourceRecord{
+		id:        input.ID,
+		payload:   payload,
+		sensitive: input.Sensitive,
+	}
 	return record
+}
+
+func (record inputSourceRecord) Kind() InputKind {
+	switch payload := record.payload.(type) {
+	case ordinaryInputSource:
+		return payload.kind
+	case shortcutInputSource:
+		return InputKindShortcut
+	case responseInputSource:
+		return InputKindResponseFile
+	default:
+		return InputKindUnknown
+	}
+}
+
+func (record inputSourceRecord) Revision() string {
+	switch payload := record.payload.(type) {
+	case ordinaryInputSource:
+		return payload.revision
+	case responseInputSource:
+		return payload.revision
+	default:
+		return ""
+	}
+}
+
+func (record inputSourceRecord) Key() string {
+	payload, _ := record.payload.(responseInputSource)
+	return payload.key
+}
+
+func (record inputSourceRecord) Location() string {
+	payload, _ := record.payload.(responseInputSource)
+	return payload.location
+}
+
+func (record inputSourceRecord) IncludeBase() string {
+	payload, _ := record.payload.(responseInputSource)
+	return payload.includeBase
+}
+
+func (record inputSourceRecord) FlatText() (string, bool) {
+	payload, ok := record.payload.(responseInputSource)
+	return payload.flatText, ok
+}
+
+func (record inputSourceRecord) CommandShortcut() CommandEntryID {
+	payload, _ := record.payload.(shortcutInputSource)
+	return payload.entry
 }
 
 func exactInputEntriesRevision(entries []string) string {

@@ -87,7 +87,7 @@ func writeDiagnosticPresentation(writer io.Writer, err error) error {
 	if len(report.Diagnostics) == 0 {
 		return errMissingDiagnosticPresentation
 	}
-	text, renderErr := renderDiagnosticReport(report, profileForWriter(writer, destinationStderrDiagnostic))
+	text, renderErr := renderDiagnosticReport(report, textFormatForWriter(writer))
 	if renderErr != nil {
 		return renderErr
 	}
@@ -102,10 +102,8 @@ func writeDiagnosticPresentation(writer io.Writer, err error) error {
 	return nil
 }
 
-func renderDiagnosticReport(report report, profile profile) (string, error) {
-	document := document{
-		Destination: destinationStderrDiagnostic,
-	}
+func renderDiagnosticReport(report report, format TextFormat) (string, error) {
+	document := document{}
 	limit := min(len(report.Diagnostics), diagnosticPresentationLimit)
 	diagnostics := report.Diagnostics[:limit]
 	for index := 0; index < len(diagnostics); {
@@ -124,27 +122,26 @@ func renderDiagnosticReport(report report, profile profile) (string, error) {
 	}
 	if omitted := len(report.Diagnostics) - limit; omitted > 0 {
 		omittedBlock := block{
-			Kind: blockHint,
-			Spans: []presentationSpan{{
-				Text: fmt.Sprintf(
-					report.ResolveFrameworkText("%d additional diagnostics were omitted from this human view."),
-					omitted,
-				),
-			}},
+			payload: hintBlock{
+				Spans: []presentationSpan{{
+					Text: fmt.Sprintf(report.ResolveFrameworkText("%d additional diagnostics were omitted from this human view."), omitted),
+				}},
+			},
 		}
 		document.Blocks = append(document.Blocks, omittedBlock)
 	}
 	if report.Truncated {
 		truncatedBlock := block{
-			Kind: blockHint,
-			Spans: []presentationSpan{{
-				Text: report.ResolveFrameworkText("Analysis was truncated; additional diagnostic information may be unavailable."),
-				Role: spanWarning,
-			}},
+			payload: hintBlock{
+				Spans: []presentationSpan{{
+					Text: report.ResolveFrameworkText("Analysis was truncated; additional diagnostic information may be unavailable."),
+					Role: spanWarning,
+				}},
+			},
 		}
 		document.Blocks = append(document.Blocks, truncatedBlock)
 	}
-	return render(context.Background(), document, profile)
+	return render(context.Background(), document, format)
 }
 
 func actionConflictPresentationBlock(report report, diagnostics []diagnostic) block {
@@ -196,16 +193,10 @@ func actionConflictPresentationBlock(report report, diagnostics []diagnostic) bl
 			}
 		}
 		if len(subjects) > 1 {
-			problem = fmt.Sprintf(
-				report.ResolveFrameworkText("conflicting actions: %s"),
-				strings.Join(subjects, " and "),
-			)
+			problem = fmt.Sprintf(report.ResolveFrameworkText("conflicting actions: %s"), strings.Join(subjects, " and "))
 		}
 	case len(participants) == 1 && participants[0].count > 1 && participants[0].subject != "":
-		problem = fmt.Sprintf(
-			report.ResolveFrameworkText("action %s was specified more than once"),
-			participants[0].subject,
-		)
+		problem = fmt.Sprintf(report.ResolveFrameworkText("action %s was specified more than once"), participants[0].subject)
 	}
 
 	prefix := boundedDiagnosticText(report.ApplicationName())
@@ -213,8 +204,9 @@ func actionConflictPresentationBlock(report report, diagnostics []diagnostic) bl
 		prefix = "commandment"
 	}
 	result := block{
-		Kind:  blockDiagnosticGroup,
-		Title: prefix + ": " + problem,
+		payload: diagnosticGroupBlock{
+			Title: prefix + ": " + problem,
+		},
 	}
 	return result
 }
@@ -230,9 +222,10 @@ func diagnosticPresentationBlock(report report, diagnostic diagnostic) block {
 		title += " [" + boundedDiagnosticText(diagnostic.Code) + "]"
 	}
 	value := block{
-		Kind:  blockDiagnosticGroup,
-		Title: title,
-		Items: diagnosticPresentationItems(report, diagnostic),
+		payload: diagnosticGroupBlock{
+			Title: title,
+			Items: diagnosticPresentationItems(report, diagnostic),
+		},
 	}
 	return value
 }

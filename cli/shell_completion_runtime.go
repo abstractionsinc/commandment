@@ -19,7 +19,9 @@ func stripCompletionActivation(environment Env, name string) Env {
 	return result
 }
 
-func serveCompletionProcess(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer, captureHost func() (Env, string, ResponseFileAccess, error)) error {
+// The process adapter supplies the bounded native acquisition capability
+// directly. The public response-file host contract remains unchanged.
+func serveCompletionProcessWithNativeLoader(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer, captureHost func() (Env, string, ResponseFileAccess, error), acquireNative func(context.Context, ResponseFileRequest, int) (ResponseFile, error)) error {
 	if activationValue != shellCompletionActivationValue {
 		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid completion process activation", errInvalidShellCompletionAdapter)
 	}
@@ -46,6 +48,12 @@ func serveCompletionProcess(ctx context.Context, app Application, activationName
 	semanticRequest.Env = stripCompletionActivation(environment, activationName)
 	semanticRequest.WorkingDirectory = workingDirectory
 	semanticRequest.ResponseFiles = responseFiles
+	if acquireNative != nil {
+		limit := responseFileAcquisitionLimit(semanticRequest.Limits.ResponseFiles)
+		semanticRequest.ResponseFiles.Load = func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+			return acquireNative(ctx, request, limit)
+		}
+	}
 
 	result, completionErr := app.Complete(ctx, semanticRequest)
 	response := projectShellCompletionAdapterResponse(result, completionErr != nil, request.capabilities)

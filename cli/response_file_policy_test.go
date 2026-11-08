@@ -328,10 +328,7 @@ func TestResponseFilePositiveTotalSourcePreReadAndReason(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			access := ResponseFileAccess{Load: func(ctx context.Context, _ ResponseFileRequest) (ResponseFile, error) {
-				if ctx.Value(responseFileSourceBudget{}) != 3 {
-					t.Fatalf("acquisition selection: %v", ctx.Value(responseFileSourceBudget{}))
-				}
+			access := ResponseFileAccess{Load: func(context.Context, ResponseFileRequest) (ResponseFile, error) {
 				return ResponseFile{Key: "source", Content: []byte("abcd")}, nil
 			}}
 			session, err := prepareResponseFileSession(tc.limits)
@@ -344,5 +341,27 @@ func TestResponseFilePositiveTotalSourcePreReadAndReason(t *testing.T) {
 				t.Fatalf("limits=%+v error=%v", tc.limits, err)
 			}
 		})
+	}
+}
+
+// An application loader must observe the original operation context. A
+// selected acquisition ceiling is not an undisclosed context value.
+func TestResponseFileHostCallbackReceivesUnmodifiedContext(t *testing.T) {
+	t.Parallel()
+	ctx := context.WithValue(context.Background(), struct{ key string }{"host"}, "present")
+	access := ResponseFileAccess{
+		Load: func(got context.Context, _ ResponseFileRequest) (ResponseFile, error) {
+			if got != ctx {
+				t.Errorf("loader context replaced to transport private configuration")
+			}
+			resultValue := ResponseFile{
+				Key:     "source",
+				Content: []byte("abc"),
+			}
+			return resultValue, nil
+		},
+	}
+	if _, err := responseFileLoad(access, 4)(ctx, "path", ""); err != nil {
+		t.Fatal(err)
 	}
 }

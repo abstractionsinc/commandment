@@ -368,7 +368,7 @@ func (runtime *signalRuntime[C]) endActionAdmission() {
 	runtime.signalWake()
 }
 
-func (runtime *signalRuntime[C]) armEscalation(ctx context.Context, _ *C, batch signalDeliveryBatch, policyID SignalPolicyID, actionIndex int, delay time.Duration, action signalDispatchAction[C]) error {
+func (runtime *signalRuntime[C]) armEscalation(batch signalDeliveryBatch, policyID SignalPolicyID, actionIndex int, delay time.Duration, action signalDispatchAction[C]) error {
 	if delay <= 0 || !action.valid() || !batch.Valid() {
 		return errSignalDispatchEscalation
 	}
@@ -391,12 +391,12 @@ func (runtime *signalRuntime[C]) armEscalation(ctx context.Context, _ *C, batch 
 	}
 	runtime.arms[arm.id] = arm
 	runtime.armWG.Add(1)
-	arm.timer = time.AfterFunc(delay, func() { runtime.fireEscalation(ctx, arm) })
+	arm.timer = time.AfterFunc(delay, func() { runtime.fireEscalation(arm) })
 	runtime.mu.Unlock()
 	return nil
 }
 
-func (runtime *signalRuntime[C]) fireEscalation(_ context.Context, arm *signalDelayedArm[C]) {
+func (runtime *signalRuntime[C]) fireEscalation(arm *signalDelayedArm[C]) {
 	defer arm.done.Do(runtime.armWG.Done)
 	runtime.admissionSerial.Lock()
 	defer runtime.admissionSerial.Unlock()
@@ -537,7 +537,7 @@ func (runtime *signalRuntime[C]) waitSettlementBarrier(ctx context.Context, barr
 		}
 		runtime.mu.Unlock()
 		runtime.signalWake()
-		return ctx.Err() //nolint:wrapcheck // Barrier cancellation must preserve the exact context error identity.
+		return context.Cause(ctx) //nolint:wrapcheck // Preserve the settlement barrier's originating cancellation cause.
 	}
 }
 

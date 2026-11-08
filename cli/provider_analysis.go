@@ -136,7 +136,7 @@ func (operation *invocation) materializeProviderNamespaceAt(ctx context.Context,
 		case commit != nil && analysis == operation.analysis:
 			operation.publishProviderCommit(slot, *commit)
 		case commit != nil:
-			operation.publishProviderCommitPrivate(analysis, slot, *commit)
+			publishProviderCommitPrivate(analysis, slot, *commit)
 		default:
 			settleProviderSlot(slot, outcome, false, nil)
 		}
@@ -255,11 +255,7 @@ func providerBlockedDependencies(namespaces map[CommandID]providerNamespaceOutco
 
 func (operation *invocation) evaluateProviderNamespaceAt(ctx context.Context, analysis *analysisState, owner CommandID, grammar grammarResult) (providerNamespaceOutcome, *providerCommit) {
 	model := analysis.effectiveModel
-	providers := effectiveProviderRecords(
-		model.ProvidersForParent(owner),
-		owner,
-		grammar.SelectedProfiles,
-	)
+	providers := effectiveProviderRecords(model.ProvidersForParent(owner), owner, grammar.SelectedProfiles)
 	if len(providers) == 0 {
 		outcome := providerNamespaceOutcome{
 			complete: true,
@@ -289,16 +285,17 @@ func (operation *invocation) evaluateProviderNamespaceAt(ctx context.Context, an
 		definition := record.definition
 		if err := ctx.Err(); err != nil {
 			results[index].status = providerOutcomeCanceled
-			results[index].err = err
+			results[index].err = context.Cause(ctx)
 			continue
 		}
 		configuration, configurationReady := operation.analysisConfigurationAt(analysis, owner, dependencyAnalysis.Values.Destinations)
 		if !configurationReady {
 			panic("cli: accepted provider command has no analysis configuration")
 		}
-		dependencies, ready := dependenciesFromValueAnalysis(operation.scope, model, definition.Dependencies(), dependencyAnalysis.Values)
+		providerDependencies := definition.Dependencies()
+		dependencies, ready := dependenciesFromValueAnalysis(operation.scope, model, providerDependencies, dependencyAnalysis.Values)
 		if !ready {
-			results[index].blockedBy = blockedDependencyIDs(definition.Dependencies(), dependencyAnalysis.Values)
+			results[index].blockedBy = blockedDependencyIDs(providerDependencies, dependencyAnalysis.Values)
 			if len(results[index].blockedBy) == 0 {
 				panic("cli: provider dependency analysis is not ready without a blocking dependency")
 			}
@@ -344,23 +341,14 @@ func (operation *invocation) evaluateProviderNamespaceAt(ctx context.Context, an
 				results[index].err = err
 				return
 			}
-			if err := validateProviderSignalSourcePolicies(
-				batch.declarations,
-				operation.signalDescription,
-			); err != nil {
+			if err := validateProviderSignalSourcePolicies(batch.declarations, operation.signalDescription); err != nil {
 				results[index].status = providerOutcomeRejected
 				results[index].err = err
 				return
 			}
 			results[index].status = providerOutcomeReady
 			results[index].batch = batch
-		}(
-			index,
-			record,
-			callback,
-			configuration,
-			dependencies,
-		)
+		}(index, record, callback, configuration, dependencies)
 	}
 	evaluations.Wait()
 	for _, recovered := range panics {
@@ -383,16 +371,7 @@ func (operation *invocation) evaluateProviderNamespaceAt(ctx context.Context, an
 	var commit *providerCommit
 	if len(active) != 0 {
 		var err error
-		changed, commit, err = operation.prepareProviderProgramsAt(
-			ctx,
-			analysis,
-			model,
-			owner,
-			providers,
-			results,
-			active,
-			grammar.SelectedProfiles,
-		)
+		changed, commit, err = operation.prepareProviderProgramsAt(ctx, analysis, owner, providers, results, active, grammar.SelectedProfiles)
 		if err != nil {
 			changed = false
 			commit = nil
@@ -460,7 +439,7 @@ func providerRecordsForOwner(model *effectiveModel, owner CommandID) []providerR
 	return result
 }
 
-func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, analysis *analysisState, model *effectiveModel, ownerID CommandID, providers []providerRecord, results []providerOutcome, active []int, selected map[CommandID]GrammarProfileID) (bool, *providerCommit, error) {
+func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, analysis *analysisState, ownerID CommandID, providers []providerRecord, results []providerOutcome, active []int, selected map[CommandID]GrammarProfileID) (bool, *providerCommit, error) {
 	for len(active) != 0 {
 		identities, acceptance, ok := operation.prepareProviderPublication(analysis, ownerID, nil)
 		if !ok {
@@ -475,15 +454,9 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 		for _, index := range active {
 			provider := providers[index]
 			batch := results[index].batch
-			state := prepareProviderPublicationState(batch.declarations, owner, provider.meta.position)
-			collectProviderSpellingConfigs(&batch.declarations, state)
-			if err := stageProviderDeclarations(
-				&batch.declarations,
-				model.Application(),
-				ownerDialect,
-				draft,
-				state,
-			); err != nil {
+			state := prepareProviderPublicationState(&batch.declarations, owner, provider.meta.position)
+			collectProviderSpellingConfigs(state)
+			if err := stageProviderDeclarations(analysis.effectiveModel.Application(), ownerDialect, draft, state); err != nil {
 				if !errors.Is(err, errProviderBatchRejected) {
 					panic("cli: validated provider batch cannot stage")
 				}
@@ -492,7 +465,7 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 				stagingRejected = true
 				break
 			}
-			coordinatesByProvider[provider.meta.id] = providerCoordinatesFromState(state, batch.declarations)
+			coordinatesByProvider[provider.meta.id] = providerCoordinatesFromState(state)
 		}
 		if stagingRejected {
 			active = active[:0]
@@ -588,23 +561,12 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 				switch contribution := raw.(type) {
 				case aliasContribution:
 					draft.CommandEntryGrammar(entry, CommandEntryAlias, contribution.alias.Name, true)
-					draft.CommandEntryPresentation(
-						entry,
-						semanticPresentation(contribution.alias.Description, nil, contribution.alias.Hidden),
-						position,
-					)
+					draft.CommandEntryPresentation(entry, snapshotPresentation(contribution.alias.Description, nil, contribution.alias.Hidden), position)
 					draft.CommandEntryLifecycle(entry, contribution.alias.Release, position)
 				case shortcutContribution:
 					draft.CommandEntryGrammar(entry, CommandEntryShortcut, contribution.shortcut.Name, true)
-					draft.CommandEntryPresentation(
-						entry,
-						semanticPresentation(
-							contribution.shortcut.Description,
-							contribution.shortcut.Examples,
-							contribution.shortcut.Hidden,
-						),
-						position,
-					)
+					presentation := snapshotPresentation(contribution.shortcut.Description, contribution.shortcut.Examples, contribution.shortcut.Hidden)
+					draft.CommandEntryPresentation(entry, presentation, position)
 					draft.CommandEntryLifecycle(entry, contribution.shortcut.Release, position)
 					definition, ok := providerShortcutDefinition(preview, coordinates, contribution)
 					if !ok {
@@ -641,13 +603,7 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 			}
 		}
 
-		commandLocalization, entryLocalization, providerEntries := providerPublicationMetadata(
-			active,
-			providers,
-			results,
-			coordinatesByProvider,
-			entryByContribution,
-		)
+		commandLocalization, entryLocalization, providerEntries := providerPublicationMetadata(active, providers, results, coordinatesByProvider, entryByContribution)
 		callbacks := declarationCallbacks{}
 		acceptances := make([]destinationAcceptance, 0)
 		for _, index := range active {
@@ -661,7 +617,7 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 		}
 		if err := ctx.Err(); err != nil {
 			failure := &providerContextError{
-				cause: err,
+				cause: context.Cause(ctx),
 			}
 			return false, nil, failure
 		}
@@ -673,13 +629,7 @@ func (operation *invocation) prepareProviderProgramsAt(ctx context.Context, anal
 			}
 			return false, nil, failure
 		}
-		providerPublication := freezeProviderPublication(
-			accepted.Declarations(),
-			accepted.Grammar(),
-			commandLocalization,
-			entryLocalization,
-			providerEntries,
-		)
+		providerPublication := freezeProviderPublication(accepted.Declarations(), accepted.Grammar(), commandLocalization, entryLocalization, providerEntries)
 		commit := &providerCommit{
 			analysis:     analysis,
 			identities:   identities,
@@ -747,10 +697,7 @@ type providerContributionRef struct {
 }
 
 func settleProviderLexicalBatches(operation *invocation, analysis *analysisState, owner CommandID, providers []providerRecord, results []providerOutcome, selected map[CommandID]GrammarProfileID) {
-	grammar, ok := grammarOperationSource{
-		operation: operation,
-		analysis:  analysis,
-	}.scope(selected)
+	grammar, ok := operationGrammarScope(operation, analysis, selected)
 	if !ok {
 		panic("cli: provider settlement has no effective grammar")
 	}
@@ -828,10 +775,7 @@ func effectiveProviderDialect(grammar grammarView, owner CommandID, selected map
 }
 
 func providerOwnerDialectAt(operation *invocation, analysis *analysisState, owner CommandID, selected map[CommandID]GrammarProfileID) dialectInput {
-	grammar, ok := grammarOperationSource{
-		operation: operation,
-		analysis:  analysis,
-	}.scope(selected)
+	grammar, ok := operationGrammarScope(operation, analysis, selected)
 	if !ok {
 		panic("cli: provider publication has no effective grammar")
 	}
@@ -848,13 +792,14 @@ func providerOwnerDialectAt(operation *invocation, analysis *analysisState, owne
 		EndOfOptions:         dialect.EndOfOptions(),
 		ResponseFiles:        dialect.ResponseFiles(),
 	}
-	if !validSemanticDialectInput(input) {
+	if !validDialectInput(input) {
 		panic("cli: provider publication owner has invalid dialect")
 	}
 	return input
 }
 
-func providerCoordinatesFromState(state *providerPublicationState, declarations batchDeclarations) providerPublicationCoordinates {
+func providerCoordinatesFromState(state *providerPublicationState) providerPublicationCoordinates {
+	declarations := state.declarations
 	coordinates := providerPublicationCoordinates{
 		commands:          make([]CommandID, len(state.slots)),
 		commandEntries:    make([][]CommandEntryID, len(state.slots)),
@@ -1118,12 +1063,7 @@ func providerShortcutDefinition(preview publicationPreview, coordinates provider
 	if !ok {
 		panic("cli: validated provider shortcut has invalid source")
 	}
-	definition := acceptShortcutDefinition(
-		contribution.shortcut.Args,
-		contribution.shortcut.AppendArgs,
-		defaults,
-		source,
-	)
+	definition := acceptShortcutDefinition(contribution.shortcut.Args, contribution.shortcut.AppendArgs, defaults, source)
 	if !definition.HasContribution() {
 		panic("cli: validated provider shortcut has no contribution")
 	}

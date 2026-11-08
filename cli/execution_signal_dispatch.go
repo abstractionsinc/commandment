@@ -78,7 +78,7 @@ type runSignalOccurrence struct {
 }
 
 func acceptSignalOccurrence(event signalAcceptedNotification, occurrence uint64) (runSignalOccurrence, error) {
-	if occurrence == 0 || event.Sequence() == 0 || !event.Watch().Valid() || !event.Notification().Valid() {
+	if occurrence == 0 || event.Sequence() == 0 || !event.watch.Valid() || !event.Notification().Valid() {
 		return runSignalOccurrence{}, errSignalOccurrenceInvalid
 	}
 	accepted := runSignalOccurrence{
@@ -90,7 +90,7 @@ func acceptSignalOccurrence(event signalAcceptedNotification, occurrence uint64)
 
 func (occurrence runSignalOccurrence) Valid() bool {
 	return occurrence.occurrence != 0 && occurrence.event.Sequence() != 0 &&
-		occurrence.event.Watch().Valid() && occurrence.event.Notification().Valid()
+		occurrence.event.watch.Valid() && occurrence.event.Notification().Valid()
 }
 
 func (occurrence runSignalOccurrence) Event() signalAcceptedNotification {
@@ -194,10 +194,11 @@ func buildSignalDeliveryBatches(aggregation runSignalAggregation, window []runSi
 		}
 		return result, nil
 	case runSignalAggregationCoalesced, runSignalAggregationLatest:
-		return []signalDeliveryBatch{{
+		batch := signalDeliveryBatch{
 			aggregation: aggregation,
 			occurrences: copied,
-		}}, nil
+		}
+		return []signalDeliveryBatch{batch}, nil
 	default:
 		return nil, errSignalAggregationInvalid
 	}
@@ -256,49 +257,82 @@ const (
 	signalDispatchActionReraise
 )
 
+// A dispatch action retains the only payload meaningful for its accepted kind.
+// The cancellation action has no callback slot; a terminal action cannot be
+// constructed by pairing a discriminator with an unrelated callback slot.
+type signalDispatchPayload[C any] interface {
+	dispatchKind() signalDispatchActionKind
+	invoke(ctx context.Context, config *C, batch signalDeliveryBatch) error
+}
+
+type callbackSignalDispatch[C any] struct {
+	run func(context.Context, *C, signalDeliveryBatch) error
+}
+
+type abortSignalDispatch[C any] struct {
+	run func(context.Context, *C, signalDeliveryBatch) error
+}
+
+type reraiseSignalDispatch[C any] struct {
+	run func(context.Context, *C, signalDeliveryBatch) error
+}
+
+type cancelSignalDispatch[C any] struct{}
+
+func (callbackSignalDispatch[C]) dispatchKind() signalDispatchActionKind {
+	return signalDispatchActionCallback
+}
+
+func (abortSignalDispatch[C]) dispatchKind() signalDispatchActionKind {
+	return signalDispatchActionAbort
+}
+
+func (reraiseSignalDispatch[C]) dispatchKind() signalDispatchActionKind {
+	return signalDispatchActionReraise
+}
+
+func (cancelSignalDispatch[C]) dispatchKind() signalDispatchActionKind {
+	return signalDispatchActionCancel
+}
+
+func (payload callbackSignalDispatch[C]) invoke(ctx context.Context, config *C, batch signalDeliveryBatch) error {
+	return payload.run(ctx, config, batch)
+}
+
+func (payload abortSignalDispatch[C]) invoke(ctx context.Context, config *C, batch signalDeliveryBatch) error {
+	return payload.run(ctx, config, batch)
+}
+
+func (payload reraiseSignalDispatch[C]) invoke(ctx context.Context, config *C, batch signalDeliveryBatch) error {
+	return payload.run(ctx, config, batch)
+}
+
+func (cancelSignalDispatch[C]) invoke(_ context.Context, _ *C, _ signalDeliveryBatch) error {
+	return nil
+}
+
 // signalDispatchAction receives one immutable routing delivery batch.
 type signalDispatchAction[C any] struct {
-	kind signalDispatchActionKind
-	run  func(context.Context, *C, signalDeliveryBatch) error
+	payload signalDispatchPayload[C]
 }
 
-func signalBatchCallbackAction[C any](run func(context.Context, *C, signalDeliveryBatch) error) signalDispatchAction[C] {
-	action := signalDispatchAction[C]{
-		kind: signalDispatchActionCallback,
-		run:  run,
+func (action signalDispatchAction[C]) kind() signalDispatchActionKind {
+	if action.payload == nil {
+		return signalDispatchActionInvalid
 	}
-	return action
-}
-
-func signalCancelDispatchAction[C any]() signalDispatchAction[C] {
-	action := signalDispatchAction[C]{
-		kind: signalDispatchActionCancel,
-	}
-	return action
-}
-
-func signalBatchAbortAction[C any](run func(context.Context, *C, signalDeliveryBatch) error) signalDispatchAction[C] {
-	action := signalDispatchAction[C]{
-		kind: signalDispatchActionAbort,
-		run:  run,
-	}
-	return action
-}
-
-func signalBatchReraiseAction[C any](run func(context.Context, *C, signalDeliveryBatch) error) signalDispatchAction[C] {
-	action := signalDispatchAction[C]{
-		kind: signalDispatchActionReraise,
-		run:  run,
-	}
-	return action
+	return action.payload.dispatchKind()
 }
 
 func (action signalDispatchAction[C]) valid() bool {
-	switch action.kind {
-	case signalDispatchActionCallback, signalDispatchActionAbort, signalDispatchActionReraise:
-		return action.run != nil
-	case signalDispatchActionCancel:
-		return action.run == nil
+	switch payload := action.payload.(type) {
+	case callbackSignalDispatch[C]:
+		return payload.run != nil
+	case abortSignalDispatch[C]:
+		return payload.run != nil
+	case reraiseSignalDispatch[C]:
+		return payload.run != nil
+	case cancelSignalDispatch[C]:
+		return true
 	default:
 		return false
 	}
@@ -323,28 +357,21 @@ type signalDispatchPolicy[C any] struct {
 	ContinueMatching bool
 }
 
-type signalBatchEscalationArm[C any] func(context.Context, *C, signalDeliveryBatch, SignalPolicyID, int, time.Duration, signalDispatchAction[C]) error
+type signalBatchEscalationArm[C any] func(signalDeliveryBatch, SignalPolicyID, int, time.Duration, signalDispatchAction[C]) error
 
 type signalDispatchActionFailureError struct {
-	PolicyID   SignalPolicyID
-	Index      int
-	Kind       signalDispatchActionKind
-	Event      signalAcceptedNotification
-	Occurrence uint64
-	Batch      signalDeliveryBatch
-	Err        error
+	PolicyID SignalPolicyID
+	Index    int
+	Kind     signalDispatchActionKind
+	Batch    signalDeliveryBatch
+	Err      error
 }
 
 func (failure *signalDispatchActionFailureError) Error() string {
 	if failure == nil {
 		return "signal action failed"
 	}
-	return fmt.Sprintf(
-		"signal action failed: policy %d action %d kind %d",
-		failure.PolicyID.uint32(),
-		failure.Index,
-		failure.Kind,
-	)
+	return fmt.Sprintf("signal action failed: policy %d action %d kind %d", failure.PolicyID.uint32(), failure.Index, failure.Kind)
 }
 
 func (failure *signalDispatchActionFailureError) Unwrap() error {
@@ -356,7 +383,6 @@ func (failure *signalDispatchActionFailureError) Unwrap() error {
 
 type signalPolicyMatchFailureError struct {
 	PolicyID SignalPolicyID
-	Event    signalAcceptedNotification
 	Err      error
 }
 
@@ -376,14 +402,12 @@ func (failure *signalPolicyMatchFailureError) Unwrap() error {
 
 type signalCancellationCauseError struct {
 	PolicyID SignalPolicyID
-	Event    signalAcceptedNotification
 	Batch    signalDeliveryBatch
 }
 
 func (cause *signalCancellationCauseError) Error() string { return "signal canceled primary execution" }
 
 type signalTerminalOutcome struct {
-	Event       signalAcceptedNotification
 	Batch       signalDeliveryBatch
 	PolicyID    SignalPolicyID
 	ActionIndex int
@@ -391,7 +415,7 @@ type signalTerminalOutcome struct {
 }
 
 func (terminal signalTerminalOutcome) Valid() bool {
-	return terminal.Event.Sequence() != 0 && terminal.PolicyID.present() &&
+	return terminal.Batch.Valid() && terminal.PolicyID.present() &&
 		(terminal.Kind == signalDispatchActionAbort || terminal.Kind == signalDispatchActionReraise)
 }
 
@@ -585,86 +609,54 @@ func (dispatcher *signalDispatcher[C]) executePolicyBatch(ctx context.Context, c
 	action := escalation.Action
 	delay := escalation.Delay
 	if delay <= 0 {
-		return false, signalDispatchActionFailure(
-			policy.ID,
-			index,
-			action.kind,
-			batch,
-			errSignalDispatchEscalation,
-		)
+		return false, signalDispatchActionFailure(policy.ID, index, action.kind(), batch, errSignalDispatchEscalation)
 	}
 	dispatcher.mu.Lock()
 	arm := dispatcher.armBatchEscalation
 	dispatcher.mu.Unlock()
 	if arm == nil {
-		return false, signalDispatchActionFailure(
-			policy.ID,
-			index,
-			action.kind,
-			batch,
-			errSignalDispatchEscalation,
-		)
+		return false, signalDispatchActionFailure(policy.ID, index, action.kind(), batch, errSignalDispatchEscalation)
 	}
-	err := arm(ctx, config, batch, policy.ID, index, delay, action)
+	err := arm(batch, policy.ID, index, delay, action)
 	if err != nil {
-		return false, signalDispatchActionFailure(policy.ID, index, action.kind, batch, err)
+		return false, signalDispatchActionFailure(policy.ID, index, action.kind(), batch, err)
 	}
 	return false, nil
 }
 
 func (dispatcher *signalDispatcher[C]) executeActionBatch(ctx context.Context, config *C, batch signalDeliveryBatch, policyID SignalPolicyID, index int, action signalDispatchAction[C]) (bool, error) {
 	if !action.valid() {
-		return false, signalDispatchActionFailure(
-			policyID,
-			index,
-			action.kind,
-			batch,
-			errSignalDispatchInvalidAction,
-		)
+		return false, signalDispatchActionFailure(policyID, index, action.kind(), batch, errSignalDispatchInvalidAction)
 	}
 	terminal := false
-	switch action.kind {
+	switch action.kind() {
 	case signalDispatchActionInvalid:
-		return false, signalDispatchActionFailure(
-			policyID,
-			index,
-			action.kind,
-			batch,
-			errSignalDispatchInvalidAction,
-		)
+		return false, signalDispatchActionFailure(policyID, index, action.kind(), batch, errSignalDispatchInvalidAction)
 	case signalDispatchActionCallback:
 	case signalDispatchActionCancel:
 		if dispatcher.cancelPrimary == nil {
-			return false, signalDispatchActionFailure(
-				policyID,
-				index,
-				action.kind,
-				batch,
-				errSignalDispatchCancelUnavailable,
-			)
+			return false, signalDispatchActionFailure(policyID, index, action.kind(), batch, errSignalDispatchCancelUnavailable)
 		}
 		dispatcher.cancelPrimary(&signalCancellationCauseError{
-			Event: batch.FirstEvent(),
 			Batch: batch,
 		})
 		return false, nil
 	case signalDispatchActionAbort, signalDispatchActionReraise:
 		terminal = true
 		signalTerminalOutcomeValue := signalTerminalOutcome{
-			Event:       batch.FirstEvent(),
 			Batch:       batch,
 			PolicyID:    policyID,
 			ActionIndex: index,
-			Kind:        action.kind,
+			Kind:        action.kind(),
 		}
 		dispatcher.terminal.Assign(signalTerminalOutcomeValue)
 	}
-	err := action.run(ctx, config, batch)
+	err := action.payload.invoke(ctx, config, batch)
 	if cause := context.Cause(ctx); cause != nil {
 		err = suppressConsequentialCancellation(err, cause, cause)
 	}
 	if err != nil {
-		return terminal, signalDispatchActionFailure(policyID, index, action.kind, batch, err)
+		return terminal, signalDispatchActionFailure(policyID, index, action.kind(), batch, err)
 	}
 	return terminal, nil
 }
@@ -676,10 +668,6 @@ func signalDispatchActionFailure(policyID SignalPolicyID, index int, kind signal
 		Kind:     kind,
 		Batch:    batch,
 		Err:      err,
-	}
-	if batch.Valid() {
-		failure.Event = batch.FirstEvent()
-		failure.Occurrence = batch.FirstOccurrence()
 	}
 	return failure
 }
@@ -812,12 +800,12 @@ func (routing *signalRouting) Accept(ctx context.Context, accepted signalAccepte
 	if routing == nil || routing.closed {
 		return errSignalRoutingClosed
 	}
-	if accepted.Sequence() == 0 || !accepted.Watch().Valid() || !accepted.Notification().Valid() {
+	if accepted.Sequence() == 0 || !accepted.watch.Valid() || !accepted.Notification().Valid() {
 		return errSignalDispatchInvalidEvent
 	}
 	state := &signalRoutingCursor{
 		accepted: accepted,
-		policies: accepted.Watch().Acceptance().Policies(),
+		policies: accepted.watch.acceptance.Policies(),
 		counts:   make(map[SignalCounterID]uint64),
 	}
 	return routing.route(ctx, state)
@@ -835,7 +823,6 @@ func (routing *signalRouting) route(ctx context.Context, state *signalRoutingCur
 		if err != nil {
 			result := &signalPolicyMatchFailureError{
 				PolicyID: policy.ID,
-				Event:    state.accepted,
 				Err:      err,
 			}
 
@@ -864,24 +851,12 @@ func (routing *signalRouting) route(ctx context.Context, state *signalRoutingCur
 		blocked, generation := state.accepted.DispatchBlocked()
 		deferred := policy.Deferred && state.accepted.DispatchDeferred()
 		transitionDeferred := state.accepted.TransitionDeferred()
-		blocked, generation, err = routing.signalWindowState(
-			policy.ID,
-			blocked,
-			deferred || transitionDeferred,
-			generation,
-		)
+		blocked, generation, err = routing.signalWindowState(policy.ID, blocked, deferred || transitionDeferred, generation)
 		if err != nil {
 			return err
 		}
 		if blocked || deferred || transitionDeferred {
-			if err := routing.appendWindow(
-				policy,
-				routed,
-				state,
-				deferred,
-				transitionDeferred,
-				generation,
-			); err != nil {
+			if err := routing.appendWindow(policy, routed, state, deferred, transitionDeferred, generation); err != nil {
 				return err
 			}
 			return nil
@@ -936,14 +911,7 @@ func (routing *signalRouting) pendingGeneration(policyID SignalPolicyID) (uint64
 
 func (routing *signalRouting) appendWindow(policy signalDispatchPolicy[struct{}], occurrence runSignalOccurrence, state *signalRoutingCursor, deferred, transitionDeferred bool, generation uint64) error {
 	current := routing.open[policy.ID]
-	if current != nil && !sameSignalRoutingWindow(
-		current,
-		occurrence.Event(),
-		policy,
-		deferred,
-		transitionDeferred,
-		generation,
-	) {
+	if current != nil && !sameSignalRoutingWindow(current, occurrence.Event(), policy, deferred, transitionDeferred, generation) {
 		current.closed = true
 		delete(routing.open, policy.ID)
 		current = nil
@@ -952,7 +920,7 @@ func (routing *signalRouting) appendWindow(policy signalDispatchPolicy[struct{}]
 		current = &signalRoutingWindow{
 			policyID:           policy.ID,
 			policy:             policy,
-			revision:           occurrence.Event().Watch().Revision(),
+			revision:           occurrence.event.watch.revision,
 			phase:              occurrence.Event().Phase(),
 			counter:            policy.Counter,
 			generation:         generation,
@@ -969,8 +937,7 @@ func (routing *signalRouting) appendWindow(policy signalDispatchPolicy[struct{}]
 
 func sameSignalRoutingWindow(window *signalRoutingWindow, accepted signalAcceptedNotification, policy signalDispatchPolicy[struct{}], deferred, transitionDeferred bool, generation uint64) bool {
 	if window == nil || window.closed || window.policyID != policy.ID || window.counter != policy.Counter ||
-		window.revision != accepted.Watch().
-			Revision() ||
+		window.revision != accepted.watch.revision ||
 		window.phase != accepted.Phase() || window.deferred != deferred ||
 		window.transitionDeferred != transitionDeferred {
 		return false

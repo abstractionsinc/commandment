@@ -217,10 +217,7 @@ func (draft *declarationCandidate) validateStructuralReferences(index referenceV
 			}
 		}
 	}
-	rejections = append(
-		rejections,
-		draft.validateDestinationProducers(commands, destinations, draft.input.Destinations)...,
-	)
+	rejections = append(rejections, draft.validateDestinationProducers(commands, destinations, draft.input.Destinations)...)
 	for _, record := range draft.input.Flags {
 		destination, destinationOK := destinations[record.destination]
 		_, commandOK := commands[record.command]
@@ -431,7 +428,7 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 		}
 		for _, grammar := range draft.grammar.terms[record.form] {
 			if grammar.id == id {
-				return grammar.kind
+				return grammar.Kind()
 			}
 		}
 		return ArgumentTermUnknown
@@ -448,7 +445,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				command:   record.parent,
 				profile:   record.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return value, true
 		case declarationReplacementKindFlag:
@@ -461,7 +457,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				command:   record.command,
 				profile:   record.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return value, true
 		case declarationReplacementKindFlagSpelling:
@@ -479,7 +474,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				flag:      record.flag,
 				profile:   flag.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return result, true
 		case declarationReplacementKindArgumentForm:
@@ -492,7 +486,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				command:   record.command,
 				profile:   record.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return value, true
 		case declarationReplacementKindArgumentTerm:
@@ -510,7 +503,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				termKind:  termKind(record.meta.id),
 				profile:   form.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return result, true
 		case declarationReplacementKindEnvironmentInput:
@@ -523,7 +515,6 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				command:   record.command,
 				profile:   record.meta.profile,
 				lifecycle: record.lifecycle,
-				position:  record.meta.position,
 			}
 			return value, true
 		default:
@@ -607,17 +598,8 @@ func (draft *declarationCandidate) validateValueAndProfileReferences(index refer
 	forms := index.forms
 	profiles := index.profiles
 	policies := index.policies
-	rejections = append(
-		rejections,
-		validateValueDomains(
-			commands,
-			destinations,
-			flags,
-			profiles,
-			draft.input.DomainEntries,
-			draft.input.ValueDomains,
-		)...,
-	)
+	domainRejections := validateValueDomains(commands, destinations, flags, profiles, draft.input.DomainEntries, draft.input.ValueDomains)
+	rejections = append(rejections, domainRejections...)
 	rejections = append(rejections, draft.validateLocaleSelector(destinations, flags, provider)...)
 	environmentByDestination := make(map[ValueID][]environmentInputRecord)
 	for _, record := range draft.input.EnvironmentInputs {
@@ -688,12 +670,7 @@ type rejection struct {
 func normalizeRejections(rejections []rejection) []rejection {
 	result := append([]rejection(nil), rejections...)
 	slices.SortStableFunc(result, func(left, right rejection) int {
-		return cmp.Or(
-			cmp.Compare(left.Order, right.Order),
-			cmp.Compare(left.Kind, right.Kind),
-			cmp.Compare(left.Subject, right.Subject),
-			cmp.Compare(left.Related, right.Related),
-		)
+		return cmp.Or(cmp.Compare(left.Order, right.Order), cmp.Compare(left.Kind, right.Kind), cmp.Compare(left.Subject, right.Subject), cmp.Compare(left.Related, right.Related))
 	})
 	return result
 }

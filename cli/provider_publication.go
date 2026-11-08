@@ -20,7 +20,7 @@ func resolveBatchDependencies(dependencies []batchDestinationDependency, state *
 	result := make([]dependencyRequirement, 0, len(dependencies))
 	seen := make(map[ValueID]struct{}, len(dependencies))
 	for _, dependency := range dependencies {
-		id, ok := state.batchValueID(dependency.destination)
+		id, ok := state.ValueID(dependency.destination)
 		if !ok || !id.present() {
 			return nil, false
 		}
@@ -167,20 +167,21 @@ func batchArgumentTermAcceptanceInput(state *providerPublicationState, value bat
 	return input
 }
 
-func stageProviderDestinationDomains(draft *declarationCandidate, state *providerPublicationState, declarations *batchDeclarations, uses []batchDomainUse, destination acceptanceDestinationRef, position declarationPosition, metadata applicationMetadata) {
+func stageProviderDestinationDomains(draft *declarationCandidate, state *providerPublicationState, uses []batchDomainUse, destination acceptanceDestinationRef, position declarationPosition, metadata applicationMetadata) {
 	for _, use := range uses {
 		if !use.domain.valid() || use.kind == ValueDomainUseUnknown {
 			panic("cli: validated provider batch cannot be published")
 		}
-		domain := stageProviderValueDomain(draft, state, declarations, use.domain, metadata)
+		domain := stageProviderValueDomain(draft, state, use.domain, metadata)
 		draft.ValueDomainUse(domain, destination, use.kind, position)
 	}
 }
 
-func stageProviderValueDomain(draft *declarationCandidate, state *providerPublicationState, declarations *batchDeclarations, ref batchValueDomainRef, metadata applicationMetadata) valueDomainRef {
-	if draft == nil || state == nil || declarations == nil || !ref.valid() {
+func stageProviderValueDomain(draft *declarationCandidate, state *providerPublicationState, ref batchValueDomainRef, metadata applicationMetadata) valueDomainRef {
+	if draft == nil || state == nil || state.declarations == nil || !ref.valid() {
 		panic("cli: validated provider batch cannot be published")
 	}
+	declarations := state.declarations
 	if domain, exists := state.domains[ref]; exists {
 		return domain
 	}
@@ -225,7 +226,8 @@ func providerReplacementRef(target batchReplacementTarget, state *providerPublic
 	return replacement
 }
 
-func establishProviderDestination(declarations *batchDeclarations, metadata applicationMetadata, draft *declarationCandidate, state *providerPublicationState, index int, value batchDestination) acceptanceDestinationRef {
+func establishProviderDestination(metadata applicationMetadata, draft *declarationCandidate, state *providerPublicationState, index int, value batchDestination) acceptanceDestinationRef {
+	declarations := state.declarations
 	if index < 0 || index >= len(declarations.order) {
 		panic("cli: validated provider batch cannot be published")
 	}
@@ -249,16 +251,17 @@ func establishProviderDestination(declarations *batchDeclarations, metadata appl
 	if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 		draft.DestinationProfile(destination, profile, position)
 	}
-	stageProviderDestinationDomains(draft, state, declarations, value.domainUses, destination, position, metadata)
+	stageProviderDestinationDomains(draft, state, value.domainUses, destination, position, metadata)
 	return destination
 }
 
-func stageProviderDeclarations(declarations *batchDeclarations, metadata applicationMetadata, rootInitial dialectInput, draft *declarationCandidate, state *providerPublicationState) error {
-	if draft == nil || state == nil || !state.root.ID().present() || len(state.slots) != len(declarations.order) {
+func stageProviderDeclarations(metadata applicationMetadata, rootInitial dialectInput, draft *declarationCandidate, state *providerPublicationState) error {
+	if draft == nil || state == nil || state.declarations == nil || !state.root.ID().present() || len(state.slots) != len(state.declarations.order) {
 		panic("cli: validated provider batch cannot be published")
 	}
-	stageProviderCommandIdentity(declarations, draft, state)
-	stageProviderGrammarProfiles(declarations, rootInitial, draft, state)
+	declarations := state.declarations
+	stageProviderCommandIdentity(draft, state)
+	stageProviderGrammarProfiles(rootInitial, draft, state)
 
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
@@ -275,7 +278,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 			// defaults, and replacement are attached after destinations exist.
 		case declarationRecordDestination:
 			value := declarations.destinations[record.familyIndex]
-			destination := establishProviderDestination(declarations, metadata, draft, state, index, value)
+			destination := establishProviderDestination(metadata, draft, state, index, value)
 			if !prepareBatchIntrinsicDestinationProducer(draft, state, value, destination, position) {
 				panic("cli: validated provider destination producer cannot be published")
 			}
@@ -290,7 +293,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 				draft.FlagProfile(flag, profile, position)
 			}
-			draft.FlagLifecycle(flag, flagReleaseLifecycle(flagValue), position)
+			draft.FlagLifecycle(flag, flagValue.release, position)
 			flagPresentation, valueName, required, localeSelector := flagPresentation(flagValue)
 			draft.FlagPresentation(flag, flagPresentation, valueName, required, localeSelector, position)
 			if declarations.flags[record.familyIndex].completionSet {
@@ -317,11 +320,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 			state.slots[index].spelling = spelling
 			flagValue := batchFlagAcceptanceInput(state, declarations.flags[declarations.order[flagIndex].familyIndex])
 			producer := flagValue.producer
-			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(
-				spellingValue.kind,
-				producer,
-				state.slots[index].spellingConfig,
-			)
+			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(spellingValue.kind, producer, state.slots[index].spellingConfig)
 			if !valid {
 				panic("cli: validated provider batch cannot be published")
 			}
@@ -329,14 +328,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 			if !valid {
 				panic("cli: validated provider batch cannot be published")
 			}
-			draft.FlagSpellingGrammarWithKind(
-				spelling,
-				kind,
-				spellingValue.text,
-				mode,
-				forms,
-				sensitive,
-			)
+			draft.FlagSpellingGrammarWithKind(spelling, kind, spellingValue.text, mode, forms, sensitive)
 			definitionRef := state.mustDestination(flagValue.destinationIndex)
 			definition, definitionOK := draft.existingDestinationDefinitionForRef(definitionRef)
 			if !definitionOK || !definition.Valid() {
@@ -346,11 +338,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.fixedValue) {
 					panic("cli: validated provider batch cannot be published")
 				}
-				draft.FlagSpellingFixedValue(
-					spelling,
-					state.slots[index].spellingConfig.fixedValue,
-					state.slots[index].spellingConfig.fixedSensitive,
-				)
+				draft.FlagSpellingFixedValue(spelling, state.slots[index].spellingConfig.fixedValue, state.slots[index].spellingConfig.fixedSensitive)
 			} else if producer == flagProducerBool {
 				draft.FlagSpellingFixedValue(spelling, true, false)
 			}
@@ -358,21 +346,13 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.implicitVal) {
 					panic("cli: validated provider batch cannot be published")
 				}
-				draft.FlagSpellingImplicitValue(
-					spelling,
-					state.slots[index].spellingConfig.implicitVal,
-					state.slots[index].spellingConfig.implicitSensitive,
-				)
+				draft.FlagSpellingImplicitValue(spelling, state.slots[index].spellingConfig.implicitVal, state.slots[index].spellingConfig.implicitSensitive)
 			}
 			if state.slots[index].spellingConfig.hidden {
 				draft.FlagSpellingHidden(spelling, position)
 			}
 			if state.slots[index].spellingConfig.hasRelease {
-				draft.FlagSpellingLifecycle(
-					spelling,
-					state.slots[index].spellingConfig.lifecycle,
-					position,
-				)
+				draft.FlagSpellingLifecycle(spelling, state.slots[index].spellingConfig.lifecycle, position)
 			}
 		case declarationRecordFlagSpellingDirective:
 			directive := declarations.flagSpellingDirectives[record.familyIndex]
@@ -405,11 +385,11 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 				term = draft.ArgumentValueTerm(form, destination, position)
 			}
 			state.slots[index].argumentTerm = term
-			lifecycle, present := argumentReleaseLifecycle(termValue)
+			lifecycle, present := termValue.release, termValue.releaseSet
 			if present {
 				draft.ArgumentTermLifecycle(term, lifecycle, position)
 			}
-			draft.ArgumentTermPresentation(term, argumentPresentation(termValue), termValue.name, argumentSourceSensitive(termValue), position)
+			draft.ArgumentTermPresentation(term, argumentPresentation(termValue), termValue.name, termValue.sourceSensitive, position)
 			if declarations.argumentTerms[record.familyIndex].completionSet {
 				completion, valid := prepareBatchCompletion(declarations.argumentTerms[record.familyIndex].completion, state)
 				if !valid {
@@ -473,11 +453,7 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 					return providerDestinationConstraintFailure(recordValue.destination)
 				}
 				source := snapshotProducerSource(nil, recordValue.sensitive)
-				producer := acceptStaticValueProducer(
-					declaredProducerKindDefault,
-					recordValue.value,
-					source,
-				)
+				producer := acceptStaticValueProducer(declaredProducerKindDefault, recordValue.value, source)
 				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
 					producer.profile = profile.ID()
 				}
@@ -551,27 +527,13 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 		selector, ok := state.acceptanceDestinationRef(draft, profileSwitch.selector)
 		profile := state.mustProfile(index)
 		dialect := state.mustSlot(index).dialect
-		if !ok || !validSemanticDialectInput(dialect) || !selector.ID().present() {
+		if !ok || !validDialectInput(dialect) || !selector.ID().present() {
 			panic("cli: validated provider grammar profile cannot be published")
 		}
 		if recordValue.defaultCase {
-			draft.GrammarProfileDefaultCase(
-				profile,
-				selector,
-				recordValue.value,
-				profileSwitch.equal,
-				dialect,
-				state.position,
-			)
+			draft.GrammarProfileDefaultCase(profile, selector, recordValue.value, profileSwitch.equal, dialect, state.position)
 		} else {
-			draft.GrammarProfileCase(
-				profile,
-				selector,
-				recordValue.value,
-				profileSwitch.equal,
-				dialect,
-				state.position,
-			)
+			draft.GrammarProfileCase(profile, selector, recordValue.value, profileSwitch.equal, dialect, state.position)
 		}
 	}
 
@@ -603,21 +565,21 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 		draft.ArgumentFormSelection(form, destination, recordValue.value, state.position)
 	}
 
-	stageProviderExecution(declarations, draft, state)
+	stageProviderExecution(draft, state)
 
-	stageProviderConditions(declarations, draft, state)
+	stageProviderConditions(draft, state)
 
-	stageProviderShortcuts(draft, declarations, state)
-	stageProviderDefinitions(draft, declarations, state)
+	stageProviderShortcuts(draft, state)
+	stageProviderDefinitions(draft, state)
 
-	stageProviderPolicies(draft, declarations, state)
-	stageProviderSignals(draft, declarations, state)
+	stageProviderPolicies(draft, state)
+	stageProviderSignals(draft, state)
 
-	stageProviderHelpGroups(draft, declarations, state)
+	stageProviderHelpGroups(draft, state)
 
-	stageProviderLifecycles(declarations, draft, state)
+	stageProviderLifecycles(draft, state)
 
-	stageProviderReplacements(draft, declarations, state)
+	stageProviderReplacements(draft, state)
 
 	if state.nextDomain != len(declarations.valueDomains) {
 		panic("cli: validated provider value-domain publication is incomplete")
@@ -625,7 +587,8 @@ func stageProviderDeclarations(declarations *batchDeclarations, metadata applica
 	return nil
 }
 
-func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declarationCandidate, state *providerPublicationState) {
+func stageProviderCommandIdentity(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind == declarationRecordShortcut {
@@ -642,17 +605,10 @@ func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declar
 			position := state.position
 			entry := draft.CommandEntry(parent, target, position)
 			draft.CommandEntryGrammar(entry, CommandEntryShortcut, shortcut.name, true)
-			draft.CommandEntryPresentation(
-				entry,
-				semanticPresentation(shortcut.description, shortcut.examples, shortcut.hidden),
-				position,
-			)
+			draft.CommandEntryPresentation(entry, snapshotPresentation(shortcut.description, shortcut.examples, shortcut.hidden), position)
 			draft.CommandEntryLifecycle(entry, shortcut.release, position)
 			state.slots[index].shortcutEntry = entry
-			state.slots[record.commandIndex].commandEntries = append(
-				state.slots[record.commandIndex].commandEntries,
-				entry,
-			)
+			state.slots[record.commandIndex].commandEntries = append(state.slots[record.commandIndex].commandEntries, entry)
 			continue
 		}
 		if record.kind != declarationRecordCommand {
@@ -664,7 +620,7 @@ func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declar
 		configuration := acceptCommandConfiguration(value.makeConfig)
 		command := draft.Command(parent, position, configuration, value.requireSubcommand, DeclarationOriginProvider)
 		state.slots[index].command = command
-		commandPresentation := semanticPresentation(value.description, value.examples, value.hidden)
+		commandPresentation := snapshotPresentation(value.description, value.examples, value.hidden)
 		draft.CommandPresentation(command, commandPresentation, position)
 		entry := draft.CommandEntry(parent, command, position)
 		draft.CommandEntryGrammar(entry, CommandEntryCanonical, value.name, true)
@@ -674,11 +630,7 @@ func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declar
 		for _, alias := range value.aliases {
 			aliasEntry := draft.CommandEntry(parent, command, position)
 			draft.CommandEntryGrammar(aliasEntry, CommandEntryAlias, alias.Name, true)
-			draft.CommandEntryPresentation(
-				aliasEntry,
-				semanticPresentation(alias.Description, nil, alias.Hidden),
-				position,
-			)
+			draft.CommandEntryPresentation(aliasEntry, snapshotPresentation(alias.Description, nil, alias.Hidden), position)
 			draft.CommandEntryLifecycle(aliasEntry, alias.Release, position)
 			state.slots[index].commandEntries = append(state.slots[index].commandEntries, aliasEntry)
 		}
@@ -692,7 +644,8 @@ func stageProviderCommandIdentity(declarations *batchDeclarations, draft *declar
 	}
 }
 
-func stageProviderGrammarProfiles(declarations *batchDeclarations, rootInitial dialectInput, draft *declarationCandidate, state *providerPublicationState) dialectInput {
+func stageProviderGrammarProfiles(rootInitial dialectInput, draft *declarationCandidate, state *providerPublicationState) dialectInput {
+	declarations := state.declarations
 	rootDialect := applyProviderDialectDirectives(rootInitial, declarations, -1, -1)
 	state.rootDialect = rootDialect
 	draft.Dialect(state.root, rootDialect)
@@ -707,7 +660,7 @@ func stageProviderGrammarProfiles(declarations *batchDeclarations, rootInitial d
 				base, ok = state.rootDialect, true
 			} else {
 				ownerSlot := state.mustSlot(record.commandIndex)
-				base, ok = ownerSlot.dialect, validSemanticDialectInput(ownerSlot.dialect)
+				base, ok = ownerSlot.dialect, validDialectInput(ownerSlot.dialect)
 			}
 			if !ok {
 				panic("cli: validated provider grammar profile has no base dialect")
@@ -722,12 +675,12 @@ func stageProviderGrammarProfiles(declarations *batchDeclarations, rootInitial d
 			switch {
 			case record.profileIndex >= 0:
 				profileSlot := state.mustSlot(record.profileIndex)
-				base, ok = profileSlot.dialect, validSemanticDialectInput(profileSlot.dialect)
+				base, ok = profileSlot.dialect, validDialectInput(profileSlot.dialect)
 			case record.commandIndex == -1:
 				base, ok = state.rootDialect, true
 			default:
 				parentSlot := state.mustSlot(record.commandIndex)
-				base, ok = parentSlot.dialect, validSemanticDialectInput(parentSlot.dialect)
+				base, ok = parentSlot.dialect, validDialectInput(parentSlot.dialect)
 			}
 			if !ok {
 				panic("cli: validated provider batch cannot be published")
@@ -765,10 +718,11 @@ func stageProviderGrammarProfiles(declarations *batchDeclarations, rootInitial d
 	return rootDialect
 }
 
-func stageProviderExecution(declarations *batchDeclarations, draft *declarationCandidate, state *providerPublicationState) {
-	if state == nil {
+func stageProviderExecution(draft *declarationCandidate, state *providerPublicationState) {
+	if state == nil || state.declarations == nil {
 		panic("cli: validated provider batch cannot be published")
 	}
+	declarations := state.declarations
 	rootAccess := make([]accessDefinition, 0)
 	accessByCommand := make([][]accessDefinition, len(declarations.order))
 	for index := range len(declarations.order) {
@@ -783,10 +737,7 @@ func stageProviderExecution(declarations *batchDeclarations, draft *declarationC
 		if record.commandIndex < 0 || record.commandIndex >= len(declarations.order) {
 			panic("cli: validated provider batch cannot be published")
 		}
-		accessByCommand[record.commandIndex] = append(
-			accessByCommand[record.commandIndex],
-			declarations.accesses[record.familyIndex],
-		)
+		accessByCommand[record.commandIndex] = append(accessByCommand[record.commandIndex], declarations.accesses[record.familyIndex])
 	}
 	if len(rootAccess) != 0 {
 		access, valid := prepareExecutionAccess(rootAccess, state)
@@ -818,7 +769,8 @@ func stageProviderExecution(declarations *batchDeclarations, draft *declarationC
 	}
 }
 
-func stageProviderConditions(declarations *batchDeclarations, draft *declarationCandidate, state *providerPublicationState) {
+func stageProviderConditions(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind != declarationRecordCommand {
@@ -885,7 +837,8 @@ func stageProviderConditions(declarations *batchDeclarations, draft *declaration
 	}
 }
 
-func stageProviderLifecycles(declarations *batchDeclarations, draft *declarationCandidate, state *providerPublicationState) {
+func stageProviderLifecycles(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind != declarationRecordLifecycleDirective {
@@ -921,10 +874,11 @@ func stageProviderLifecycles(declarations *batchDeclarations, draft *declaration
 	}
 }
 
-func collectProviderSpellingConfigs(declarations *batchDeclarations, state *providerPublicationState) {
-	if state == nil || len(state.slots) != len(declarations.order) {
+func collectProviderSpellingConfigs(state *providerPublicationState) {
+	if state == nil || state.declarations == nil || len(state.slots) != len(state.declarations.order) {
 		panic("cli: validated provider batch cannot be published")
 	}
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind != declarationRecordFlagSpellingDirective {
@@ -966,13 +920,14 @@ func applyProviderDialectDirectives(initial dialectInput, declarations *batchDec
 			panic("cli: validated provider dialect directive cannot be applied")
 		}
 	}
-	if !validSemanticDialectInput(result) {
+	if !validDialectInput(result) {
 		panic("cli: validated provider batch cannot be published")
 	}
 	return result
 }
 
-func stageProviderHelpGroups(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
+func stageProviderHelpGroups(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	groups := make(map[helpGroupAcceptanceKey]*helpGroupAcceptanceState)
 	groupOrder := make([]helpGroupAcceptanceKey, 0)
 	for index := range len(declarations.order) {
@@ -1010,14 +965,15 @@ func stageProviderHelpGroups(draft *declarationCandidate, declarations *batchDec
 
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
-		stageProviderCommandHelpGroupMembership(index, record, declarations, state, groups)
-		stageProviderFlagHelpGroupMembership(index, record, declarations, state, groups)
+		stageProviderCommandHelpGroupMembership(index, record, state, groups)
+		stageProviderFlagHelpGroupMembership(index, record, state, groups)
 	}
 
 	publishHelpGroups(draft, groupOrder, groups)
 }
 
-func stageProviderCommandHelpGroupMembership(index int, record batchDeclarationOrderEntry, declarations *batchDeclarations, state *providerPublicationState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+func stageProviderCommandHelpGroupMembership(index int, record batchDeclarationOrderEntry, state *providerPublicationState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+	declarations := state.declarations
 	if record.commandHelpGroupIndex < 0 {
 		return
 	}
@@ -1054,7 +1010,8 @@ func stageProviderCommandHelpGroupMembership(index int, record batchDeclarationO
 	}
 }
 
-func stageProviderFlagHelpGroupMembership(index int, record batchDeclarationOrderEntry, declarations *batchDeclarations, state *providerPublicationState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+func stageProviderFlagHelpGroupMembership(index int, record batchDeclarationOrderEntry, state *providerPublicationState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+	declarations := state.declarations
 	if record.flagHelpGroupIndex < 0 {
 		return
 	}
@@ -1080,10 +1037,11 @@ func stageProviderFlagHelpGroupMembership(index int, record batchDeclarationOrde
 	}
 }
 
-func stageProviderPolicies(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
-	if draft == nil || state == nil {
+func stageProviderPolicies(draft *declarationCandidate, state *providerPublicationState) {
+	if draft == nil || state == nil || state.declarations == nil {
 		panic("cli: validated provider batch cannot be published")
 	}
+	declarations := state.declarations
 	ruleSubjects := make([][]ValueID, len(declarations.order))
 	ruleDependencies := make([][]dependencyRequirement, len(declarations.order))
 	ruleLookups := make([]resolvedDestinationDependencies, len(declarations.order))
@@ -1111,16 +1069,10 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 			case ruleDirectiveSubject:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
 			case ruleDirectiveDependency:
-				ruleDependencies[ruleIndex] = appendUniqueDependency(
-					ruleDependencies[ruleIndex],
-					acceptDependencyRequirement(id, recordValue.optional),
-				)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, recordValue.optional))
 			case ruleDirectiveGroupDependency:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
-				ruleDependencies[ruleIndex] = appendUniqueDependency(
-					ruleDependencies[ruleIndex],
-					acceptDependencyRequirement(id, recordValue.optional),
-				)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, recordValue.optional))
 			default:
 				panic("cli: validated provider batch cannot be published")
 			}
@@ -1141,10 +1093,7 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 			case advisoryDirectiveSubject:
 				advisorySubjects[advisoryIndex] = appendUniqueDestination(advisorySubjects[advisoryIndex], id)
 			case advisoryDirectiveDependency:
-				advisoryDependencies[advisoryIndex] = appendUniqueDependency(
-					advisoryDependencies[advisoryIndex],
-					acceptDependencyRequirement(id, recordValue.optional),
-				)
+				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], acceptDependencyRequirement(id, recordValue.optional))
 			default:
 				panic("cli: validated provider batch cannot be published")
 			}
@@ -1184,21 +1133,17 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 				}
 				activation = &condition
 			}
-			callbackKind := ruleCallbackNone
 			var callback ruleCallback
 			if recordValue.callback != nil {
 				switch recordValue.callbackKind {
-				case authoringRuleCallbackCheck:
-					callbackKind = ruleCallbackCheck
-				case authoringRuleCallbackValidate:
-					callbackKind = ruleCallbackValidate
+				case ruleCallbackCheck, ruleCallbackValidate:
 				default:
 					panic("cli: validated provider batch cannot be published")
 				}
 				erased := recordValue.callback
 				frozen := freezeResolvedDestinationDependencies(ruleLookups[index])
 				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (ruleCallbackResult, error) {
-					ctx = contextWithValueStateKeyAliases(ctx, frozen.keys)
+					dependencies = dependencies.withStateAliases(frozen.keys)
 					return erased(ctx, configuration, dependencies)
 				}
 			}
@@ -1218,30 +1163,18 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 			var definition ruleDefinition
 			if recordValue.kind == RuleCustom {
 				input := customRuleDefinitionInput{
-					Code:         string(recordValue.code),
 					Subjects:     subjects,
 					Dependencies: dependencies,
 					Activation:   activation,
-					Callback:     callback,
+					Payload:      prepareCustomRulePayload(string(recordValue.code), recordValue.callbackKind, callback),
 				}
-				switch callbackKind {
-				case ruleCallbackCheck:
-					definition = acceptCustomRuleCheckDefinition(input)
-				case ruleCallbackValidate:
-					definition = acceptCustomRuleValidateDefinition(input)
-				default:
-					panic("semantic: invalid Rule definition")
-				}
+				definition = acceptCustomRuleDefinition(input)
 			} else {
 				input := builtinRuleDefinitionInput{
-					Kind:         recordValue.kind,
 					Subjects:     subjects,
 					Dependencies: dependencies,
-					Operands:     recordValue.operands,
 					Activation:   activation,
-					Count:        count,
-					Pattern:      recordValue.pattern,
-					Predicate:    builtinPredicate,
+					Payload:      prepareBuiltinRulePayload(recordValue.kind, recordValue.operands, count, recordValue.pattern, builtinPredicate),
 				}
 				definition = acceptBuiltinRuleDefinition(input)
 			}
@@ -1269,7 +1202,7 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 				erased := recordValue.callback
 				frozen := freezeResolvedDestinationDependencies(advisoryLookups[index])
 				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (bool, error) {
-					ctx = contextWithValueStateKeyAliases(ctx, frozen.keys)
+					dependencies = dependencies.withStateAliases(frozen.keys)
 					return erased(ctx, configuration, dependencies)
 				}
 			}
@@ -1300,9 +1233,7 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 				if activation != nil {
 					panic("semantic: invalid Advisory definition")
 				}
-				definition = acceptDetectorAdvisoryDefinition(
-					content, advisorySubjects[index], dependencies, callback,
-				)
+				definition = acceptDetectorAdvisoryDefinition(content, advisorySubjects[index], dependencies, callback)
 			default:
 				panic("semantic: invalid Advisory definition")
 			}
@@ -1329,7 +1260,8 @@ func stageProviderPolicies(draft *declarationCandidate, declarations *batchDecla
 	}
 }
 
-func stageProviderDefinitions(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
+func stageProviderDefinitions(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind != declarationRecordProvider {
@@ -1342,7 +1274,7 @@ func stageProviderDefinitions(draft *declarationCandidate, declarations *batchDe
 		value := declarations.providers[record.familyIndex]
 		dependencies := make([]dependencyRequirement, 0, len(value.dependencies))
 		for _, dependency := range value.dependencies {
-			id, ok := state.batchValueID(dependency.destination)
+			id, ok := state.ValueID(dependency.destination)
 			if !ok {
 				panic("cli: validated provider batch cannot be published")
 			}
@@ -1353,7 +1285,8 @@ func stageProviderDefinitions(draft *declarationCandidate, declarations *batchDe
 	}
 }
 
-func stageProviderReplacements(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
+func stageProviderReplacements(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	for index := range len(declarations.order) {
 		record := declarations.order[index]
 		if record.kind != declarationRecordReplacement {
@@ -1366,7 +1299,8 @@ func stageProviderReplacements(draft *declarationCandidate, declarations *batchD
 	}
 }
 
-func stageProviderShortcuts(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
+func stageProviderShortcuts(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	defaults := make([][]shortcutDefault, len(declarations.order))
 	replacements := make([]int, len(declarations.order))
 	for index := range replacements {
@@ -1397,10 +1331,7 @@ func stageProviderShortcuts(draft *declarationCandidate, declarations *batchDecl
 			if !ok {
 				panic("cli: validated provider batch cannot be published")
 			}
-			defaults[shortcutIndex] = append(
-				defaults[shortcutIndex],
-				acceptShortcutDestinationDefault(id, recordValue.value, source),
-			)
+			defaults[shortcutIndex] = append(defaults[shortcutIndex], acceptShortcutDestinationDefault(id, recordValue.value, source))
 		case commandShortcutDirectiveReplacement:
 			if !recordValue.replacement.valid() {
 				panic("cli: validated provider batch cannot be published")
@@ -1426,12 +1357,7 @@ func stageProviderShortcuts(draft *declarationCandidate, declarations *batchDecl
 			panic("cli: validated provider batch cannot be published")
 		}
 		value := declarations.shortcuts[record.familyIndex]
-		definition := acceptShortcutDefinition(
-			value.args,
-			value.appendArgs,
-			defaults[index],
-			snapshotProducerSource(nil, false),
-		)
+		definition := acceptShortcutDefinition(value.args, value.appendArgs, defaults[index], snapshotProducerSource(nil, false))
 		if !definition.HasContribution() {
 			panic("cli: validated provider batch cannot be published")
 		}
@@ -1447,7 +1373,8 @@ func stageProviderShortcuts(draft *declarationCandidate, declarations *batchDecl
 	}
 }
 
-func stageProviderSignals(draft *declarationCandidate, declarations *batchDeclarations, state *providerPublicationState) {
+func stageProviderSignals(draft *declarationCandidate, state *providerPublicationState) {
+	declarations := state.declarations
 	if draft == nil {
 		panic("cli: validated provider batch cannot be published")
 	}
@@ -1527,6 +1454,7 @@ type batchRecordCoordinate struct {
 }
 
 type providerPublicationState struct {
+	declarations    *batchDeclarations
 	slots           []declarationAcceptanceSlot
 	root            acceptanceCommandRef
 	rootDialect     dialectInput
@@ -1538,11 +1466,12 @@ type providerPublicationState struct {
 	position        declarationPosition
 }
 
-func prepareProviderPublicationState(declarations batchDeclarations, root acceptanceCommandRef, position declarationPosition) *providerPublicationState {
+func prepareProviderPublicationState(declarations *batchDeclarations, root acceptanceCommandRef, position declarationPosition) *providerPublicationState {
 	if !root.ID().present() || position == 0 {
 		panic("cli: invalid provider publication frontier")
 	}
 	state := &providerPublicationState{
+		declarations:    declarations,
 		slots:           make([]declarationAcceptanceSlot, len(declarations.order)),
 		root:            root,
 		domains:         make(map[batchValueDomainRef]valueDomainRef, len(declarations.valueDomains)),
@@ -1616,24 +1545,6 @@ func (state *providerPublicationState) mustDestination(index int) acceptanceDest
 	return destination
 }
 
-func (state *providerPublicationState) batchValueID(target batchDestinationTarget) (ValueID, bool) {
-	if state == nil {
-		return ValueID(0), false
-	}
-	switch target := target.(type) {
-	case localDestinationTarget:
-		ref, ok := state.destinations[target.destination]
-		if !ok || !ref.ID().present() {
-			return ValueID(0), false
-		}
-		return ref.ID(), true
-	case acceptedDestinationIdentity:
-		return target.id, target.id.present() && target.scope.valid()
-	default:
-		return ValueID(0), false
-	}
-}
-
 func (state *providerPublicationState) ValueID(identity destinationIdentity) (ValueID, bool) {
 	if state == nil {
 		return ValueID(0), false
@@ -1699,7 +1610,7 @@ func (state *providerPublicationState) mustDialectForIndexes(commandIndex, profi
 	default:
 		dialect = state.mustSlot(commandIndex).dialect
 	}
-	if !validSemanticDialectInput(dialect) {
+	if !validDialectInput(dialect) {
 		panic("cli: validated provider dialect coordinate cannot resolve")
 	}
 	return dialect

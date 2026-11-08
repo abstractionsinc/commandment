@@ -674,20 +674,13 @@ func TestZeroValueCandidateConflictsWithIsEmpty(t *testing.T) {
 	}
 }
 
-func TestValueStateFromContextNilContextReturnsUnknown(t *testing.T) {
+func TestZeroDependenciesStateReturnsUnknown(t *testing.T) {
 	t.Parallel()
 	type config = valueStateModeConfig
 	var mode cli.Destination[config, string]
-	app := clitest.Compile(t, cli.Definition[config]{
-		Name: "tool",
-		Declare: func(root *cli.CommandBuilder[config]) {
-			mode = root.Values.String(&root.Config.Mode)
-		},
-	})
-	_ = app
-	var nilContext context.Context
-	if state, ok := cli.ValueStateFromContext(nilContext, mode); ok || state.State() != cli.ResolutionStateUnknown {
-		t.Fatalf("ValueStateFromContext(nil) = (%#v, %v), want unknown,false", state, ok)
+	var dependencies cli.Dependencies
+	if state, ok := dependencies.State(mode); ok || state.State() != cli.ResolutionStateUnknown {
+		t.Fatalf("empty Dependencies.State = (%#v, %v), want unknown,false", state, ok)
 	}
 }
 
@@ -712,8 +705,8 @@ func TestValueStateCandidatesExposeCompletionDependencyCandidates(t *testing.T) 
 			mode := root.Values.String(&root.Config.Mode)
 			root.Values.ResolveWith(mode, cli.Value.KeepLast())
 			root.Flags.ValueFor(mode).Occurrences(cli.Count.Between(1, 2)).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok {
 					t.Fatal("completion dependency ValueState is unavailable")
 				}
@@ -754,8 +747,8 @@ func TestValueStateProducersExposeExplicitAndDefaultProducers(t *testing.T) {
 			mode := root.Values.String(&root.Config.Mode)
 			root.Values.Default(mode, "default")
 			root.Flags.ValueFor(mode).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok {
 					t.Fatal("completion dependency ValueState is unavailable")
 				}
@@ -801,8 +794,8 @@ func TestValueStateSensitivityPropagatesToCandidates(t *testing.T) {
 		Declare: func(root *cli.CommandBuilder[config]) {
 			secret := root.Values.String(&root.Config.Secret).Sensitive()
 			root.Flags.ValueFor(secret).Long("secret").Sensitive()
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, secret)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(secret)
 				if !ok || !state.Sensitive() || len(state.Candidates()) != 1 || !state.Candidates()[0].Sensitive() {
 					t.Fatalf("sensitive ValueState = %#v, ok=%v", state, ok)
 				}
@@ -839,8 +832,8 @@ func TestValueCandidateInspectionAccessorsExposeResolvedMetadata(t *testing.T) {
 		Declare: func(root *cli.CommandBuilder[config]) {
 			mode := root.Values.String(&root.Config.Mode)
 			root.Flags.ValueFor(mode).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok || len(state.Candidates()) != 1 {
 					t.Fatalf("ValueState = %#v, ok=%v", state, ok)
 				}
@@ -881,8 +874,8 @@ func TestValueCandidateInputSourceIsAvailableForObservedInput(t *testing.T) {
 		Declare: func(root *cli.CommandBuilder[config]) {
 			mode := root.Values.String(&root.Config.Mode)
 			root.Flags.ValueFor(mode).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok || len(state.Candidates()) != 1 {
 					t.Fatalf("ValueState = %#v, ok=%v", state, ok)
 				}
@@ -915,8 +908,8 @@ func TestValueCandidateInputReturnsObservedInput(t *testing.T) {
 		Declare: func(root *cli.CommandBuilder[config]) {
 			mode := root.Values.String(&root.Config.Mode)
 			root.Flags.ValueFor(mode).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok || len(state.Candidates()) != 1 {
 					t.Fatalf("ValueState = %#v, ok=%v", state, ok)
 				}
@@ -950,8 +943,8 @@ func TestValueCandidateRepresentationReturnsObservedText(t *testing.T) {
 		Declare: func(root *cli.CommandBuilder[config]) {
 			mode := root.Values.String(&root.Config.Mode)
 			root.Flags.ValueFor(mode).Long("mode")
-			root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-				state, ok := cli.ValueStateFromContext(ctx, mode)
+			root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				state, ok := request.Dependencies.State(mode)
 				if !ok || len(state.Candidates()) != 1 {
 					t.Fatalf("ValueState = %#v, ok=%v", state, ok)
 				}
@@ -988,8 +981,8 @@ func TestValueCandidateRelationsExposeSuppressionAndConflicts(t *testing.T) {
 				mode := root.Values.String(&root.Config.Mode)
 				root.Values.ResolveWith(mode, cli.Value.KeepLast())
 				root.Flags.ValueFor(mode).Occurrences(cli.Count.Between(1, 2)).Long("mode")
-				root.Flags.String(&root.Config.Path).CompleteBy(func(ctx context.Context, _ *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
-					state, ok := cli.ValueStateFromContext(ctx, mode)
+				root.Flags.String(&root.Config.Path).CompleteBy(func(_ context.Context, _ *config, request cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					state, ok := request.Dependencies.State(mode)
 					if !ok || len(state.Candidates()) != 2 {
 						t.Fatalf("ValueState = %#v, ok=%v", state, ok)
 					}
@@ -1427,11 +1420,13 @@ func TestSourceOptionsRetainExactDeclaredMetadata(t *testing.T) {
 	}
 	app := clitest.Compile(t, definition)
 	fixed := clitest.RootCommand().Flag("--mode").Spelling("--mode").FixedValue()
-	clitest.Schema(app).Require(t,
-		fixed.Sensitive(),
-		fixed.Redacted(),
-		fixed.Text(""),
-	)
+	proof := clitest.Schema(app)
+	proof.Require(t, fixed.Sensitive(), fixed.Redacted())
+	for id, spelling := range proof.Schema().FlagSpellings {
+		if literal := spelling.Spelling.FixedValue; literal != nil && literal.Redacted && literal.Text != "" {
+			t.Errorf("spelling %v published redacted fixed text", id)
+		}
+	}
 	mode := clitest.RootCommand().Flag("--mode").Value()
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"--mode"},

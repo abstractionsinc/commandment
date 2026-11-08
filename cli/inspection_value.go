@@ -60,7 +60,7 @@ func projectValueAnalysis(result *Inspection, model *effectiveModel, analysis va
 	projection := prepareInspectionCandidateProjection(analysis)
 	complete := !analysis.Unsupported
 	for destination, resolved := range analysis.Destinations {
-		value, present, projected := projectDestinationValue(model, destination, resolved, projection.id)
+		value, present, projected := projectDestinationValue(model, destination, resolved)
 		if !present {
 			complete = false
 			continue
@@ -68,6 +68,7 @@ func projectValueAnalysis(result *Inspection, model *effectiveModel, analysis va
 		if !projected {
 			complete = false
 		}
+		projectDestinationCandidateReferences(&value, resolved, projection.id)
 		result.Values[value.ID] = value
 	}
 
@@ -86,7 +87,7 @@ func projectValueAnalysis(result *Inspection, model *effectiveModel, analysis va
 // resolved destination. present reports whether enough semantic declaration
 // state exists to name the value; complete reports whether every observable
 // value fact could be represented without approximation.
-func projectDestinationValue(model *effectiveModel, destination ValueID, resolved destinationResolution, candidateID func(valueCandidateRef) ValueCandidateID) (ValueInspection, bool, bool) {
+func projectDestinationValue(model *effectiveModel, destination ValueID, resolved destinationResolution) (ValueInspection, bool, bool) {
 	record, ok := model.Destination(destination)
 	if !ok {
 		return ValueInspection{}, false, false
@@ -106,11 +107,7 @@ func projectDestinationValue(model *effectiveModel, destination ValueID, resolve
 		HasType:   hasType,
 		State:     publicResolutionState(resolved.State),
 		Sensitive: record.sensitive || resolved.Sensitive,
-		BlockedBy: publicDestinationIDs(resolved.BlockedBy),
-	}
-	if candidateID != nil {
-		value.Candidates = publicValueCandidateIDs(resolved.Candidates, candidateID)
-		value.Contributors = publicValueCandidateIDs(resolved.Contributors, candidateID)
+		BlockedBy: slices.Clone(resolved.BlockedBy),
 	}
 	if hasType {
 		value.Type = semanticType
@@ -136,28 +133,34 @@ func projectDestinationValue(model *effectiveModel, destination ValueID, resolve
 		} else {
 			value.Representation = representation
 		}
-	case destinationKindSequence:
-		if candidateID != nil {
-			for _, ref := range resolved.Elements {
-				value.Elements = append(value.Elements, ValueElementReference{
-					Candidate: candidateID(ref.Candidate),
-					Index:     ref.Index,
-				})
-			}
-		}
-	case destinationKindKeyed:
-		if candidateID != nil {
-			for _, ref := range resolved.Entries {
-				value.Entries = append(value.Entries, ValueEntryReference{
-					Candidate: candidateID(ref.Candidate),
-					Index:     ref.Index,
-				})
-			}
-		}
+	case destinationKindSequence, destinationKindKeyed:
 	default:
 		complete = false
 	}
 	return value, true, complete
+}
+
+// projectDestinationCandidateReferences adds the Inspection-only candidate graph
+// to the destination value; the ValueState snapshot retains its own private
+// candidate identities rather than projecting these public IDs.
+func projectDestinationCandidateReferences(value *ValueInspection, resolved destinationResolution, candidateID func(valueCandidateRef) ValueCandidateID) {
+	value.Candidates = publicValueCandidateIDs(resolved.Candidates, candidateID)
+	value.Contributors = publicValueCandidateIDs(resolved.Contributors, candidateID)
+	if resolved.State != destinationStateResolved {
+		return
+	}
+	for _, ref := range resolved.Elements {
+		value.Elements = append(value.Elements, ValueElementReference{
+			Candidate: candidateID(ref.Candidate),
+			Index:     ref.Index,
+		})
+	}
+	for _, ref := range resolved.Entries {
+		value.Entries = append(value.Entries, ValueEntryReference{
+			Candidate: candidateID(ref.Candidate),
+			Index:     ref.Index,
+		})
+	}
 }
 
 func projectObservedValueCandidate(model *effectiveModel, observed valueCandidateObservation, candidateID func(valueCandidateRef) ValueCandidateID) (ValueCandidateInspection, bool) {
@@ -196,9 +199,9 @@ func projectValueProducer(producer producerObservation) ValueProducerInspection 
 		Tier:         producer.Tier,
 		Outcome:      publicProducerOutcome(producer.Outcome),
 		Sensitive:    producer.Sensitive,
-		Origins:      publicOriginIDs(producer.Origins),
-		Dependencies: publicDestinationIDs(producer.Dependencies),
-		BlockedBy:    publicDestinationIDs(producer.BlockedBy),
+		Origins:      slices.Clone(producer.Origins),
+		Dependencies: slices.Clone(producer.Dependencies),
+		BlockedBy:    slices.Clone(producer.BlockedBy),
 	}
 
 	return valueProducerInspection
@@ -213,7 +216,7 @@ func projectValueCandidate(record destinationRecord, definition destinationDefin
 		Disposition:   meta.Disposition,
 		Contribution:  publicCandidateContribution(meta.Shape),
 		Declaration:   publicCandidateDeclaration(observed.Declaration),
-		Origins:       publicOriginIDs(meta.Origins),
+		Origins:       slices.Clone(meta.Origins),
 		Sensitive:     sensitive,
 		Suppression:   meta.Suppression,
 	}
@@ -261,19 +264,11 @@ func projectValueCandidate(record destinationRecord, definition destinationDefin
 			return ValueCandidateInspection{}, false
 		}
 		for _, observedEntry := range observed.Entries {
-			key, ok := projectValueComponent(
-				language.Key(),
-				observedEntry.Key,
-				record.sensitive || observedEntry.Key.Sensitive,
-			)
+			key, ok := projectValueComponent(language.Key(), observedEntry.Key, record.sensitive || observedEntry.Key.Sensitive)
 			if !ok {
 				return ValueCandidateInspection{}, false
 			}
-			value, ok := projectValueComponent(
-				language.Value(),
-				observedEntry.Value,
-				record.sensitive || observedEntry.Value.Sensitive,
-			)
+			value, ok := projectValueComponent(language.Value(), observedEntry.Value, record.sensitive || observedEntry.Value.Sensitive)
 			if !ok {
 				return ValueCandidateInspection{}, false
 			}
@@ -290,7 +285,7 @@ func projectValueCandidate(record destinationRecord, definition destinationDefin
 
 func projectValueComponent(language valueLanguage, observed valueCandidateComponentObservation, sensitive bool) (ValueComponentInspection, bool) {
 	component := ValueComponentInspection{
-		Origins:   publicOriginIDs(observed.Origins),
+		Origins:   slices.Clone(observed.Origins),
 		Sensitive: sensitive,
 	}
 	if observed.HasInput {
@@ -375,34 +370,7 @@ func projectValueInput(text string, sensitive bool) *ValueInputInspection {
 }
 
 func publicCandidateDeclaration(declaration valueCandidateDeclaration) DeclarationIdentity {
-	switch {
-	case declaration.FlagSpelling.present():
-		identity := DeclarationIdentity{
-			Kind:         DeclarationKindFlagSpelling,
-			FlagSpelling: declaration.FlagSpelling,
-		}
-		return identity
-	case declaration.Flag.present():
-		identity := DeclarationIdentity{
-			Kind: DeclarationKindFlag,
-			Flag: declaration.Flag,
-		}
-		return identity
-	case declaration.ArgumentTerm.present():
-		identity := DeclarationIdentity{
-			Kind:         DeclarationKindArgumentTerm,
-			ArgumentTerm: declaration.ArgumentTerm,
-		}
-		return identity
-	case declaration.EnvironmentInput.present():
-		identity := DeclarationIdentity{
-			Kind:             DeclarationKindEnvironmentInput,
-			EnvironmentInput: declaration.EnvironmentInput,
-		}
-		return identity
-	default:
-		return DeclarationIdentity{}
-	}
+	return diagnosticDeclarationIdentity(privateCandidateDiagnosticDeclaration(declaration))
 }
 
 func diagnosticDeclarationSubject(model *effectiveModel, identity DeclarationIdentity) string {
@@ -532,14 +500,6 @@ func publicValueCandidateIDs(refs []valueCandidateRef, project func(valueCandida
 	return result
 }
 
-func publicDestinationIDs(ids []ValueID) []ValueID {
-	return slices.Clone(ids)
-}
-
-func publicOriginIDs(ids []InputOriginID) []InputOriginID {
-	return slices.Clone(ids)
-}
-
 func applyValueDiagnostics(result *Inspection, operation *invocation, model *effectiveModel, analysis valueAnalysis) ([]Diagnostic, bool) {
 	projection := prepareInspectionCandidateProjection(analysis)
 	var diagnostics []Diagnostic
@@ -548,11 +508,7 @@ func applyValueDiagnostics(result *Inspection, operation *invocation, model *eff
 			continue
 		}
 		issueDiagnostics, candidateRef := publicValueIssueDiagnostics(operation, model, analysis, issue)
-		retained, truncated := diagnosticRetention(
-			operation.DiagnosticLimit(),
-			len(result.Diagnostics)+len(diagnostics),
-			len(issueDiagnostics),
-		)
+		retained, truncated := diagnosticRetention(operation.DiagnosticLimit(), len(result.Diagnostics)+len(diagnostics), len(issueDiagnostics))
 		valueID := issue.Destination
 		for _, diagnostic := range issueDiagnostics[:retained] {
 			index := len(result.Diagnostics) + len(diagnostics)
@@ -595,10 +551,7 @@ func attachValueCandidateDiagnostic(result *Inspection, valueID ValueID, candida
 	if !ok || candidate.ProducerIndex >= len(value.Producers) {
 		return
 	}
-	value.Producers[candidate.ProducerIndex].DiagnosticIndexes = append(
-		value.Producers[candidate.ProducerIndex].DiagnosticIndexes,
-		index,
-	)
+	value.Producers[candidate.ProducerIndex].DiagnosticIndexes = append(value.Producers[candidate.ProducerIndex].DiagnosticIndexes, index)
 	result.Values[valueID] = value
 }
 
@@ -693,7 +646,7 @@ func publicValueIssueDiagnostic(model *effectiveModel, analysis valueAnalysis, i
 		Code:    DiagnosticInvalidValue,
 		Subject: destinationDiagnosticSubject(model, issue.Destination),
 		Command: record.command,
-		Origins: publicOriginIDs(issue.Origins),
+		Origins: slices.Clone(issue.Origins),
 	}
 	candidate, candidateRef, found := rejectedValueCandidate(analysis, issue.Destination)
 	applyRejectedValueCandidateDiagnostic(model, &diagnostic, record, candidate, found)
@@ -744,7 +697,7 @@ func applyRejectedValueCandidateDiagnostic(model *effectiveModel, diagnostic *Di
 	diagnostic.Tier = candidate.Meta.Tier
 	diagnostic.Disposition = candidate.Meta.Disposition
 	if len(diagnostic.Origins) == 0 {
-		diagnostic.Origins = publicOriginIDs(candidate.Meta.Origins)
+		diagnostic.Origins = slices.Clone(candidate.Meta.Origins)
 	}
 	sensitive := record.sensitive || candidate.Meta.Sensitive
 	if sensitive {
@@ -979,7 +932,7 @@ func valueDiagnosticPresentationExpected(model *effectiveModel, destination Valu
 		}
 		for _, id := range domain.Entries() {
 			entry, ok := model.DomainEntry(id)
-			if !ok || entry.kind != domainEntryKindCanonical || entry.hidden {
+			if !ok || entry.Kind() != domainEntryKindCanonical || entry.hidden {
 				continue
 			}
 			state, err := evaluateLifecycle(model.Application().release, entry.lifecycle, "")
@@ -1062,34 +1015,24 @@ func valueIssueFailure(analysis valueAnalysis) error {
 }
 
 func privateCandidateDiagnosticDeclaration(declaration valueCandidateDeclaration) analysisDiagnosticDeclarationIdentity {
-	switch {
-	case declaration.FlagSpelling.present():
-		identity := analysisDiagnosticDeclarationIdentity{
-			Kind:         diagnosticDeclarationFlagSpelling,
-			FlagSpelling: declaration.FlagSpelling,
+	var identity analysisDiagnosticDeclarationIdentity
+	switch value := declaration.(type) {
+	case candidateFlagDeclaration:
+		if value.spelling.present() {
+			identity.Kind = diagnosticDeclarationFlagSpelling
+			identity.FlagSpelling = value.spelling
+		} else {
+			identity.Kind = diagnosticDeclarationFlag
+			identity.Flag = value.flag
 		}
-		return identity
-	case declaration.Flag.present():
-		identity := analysisDiagnosticDeclarationIdentity{
-			Kind: diagnosticDeclarationFlag,
-			Flag: declaration.Flag,
-		}
-		return identity
-	case declaration.ArgumentTerm.present():
-		identity := analysisDiagnosticDeclarationIdentity{
-			Kind:         diagnosticDeclarationArgumentTerm,
-			ArgumentTerm: declaration.ArgumentTerm,
-		}
-		return identity
-	case declaration.EnvironmentInput.present():
-		identity := analysisDiagnosticDeclarationIdentity{
-			Kind:             diagnosticDeclarationEnvironmentInput,
-			EnvironmentInput: declaration.EnvironmentInput,
-		}
-		return identity
-	default:
-		return analysisDiagnosticDeclarationIdentity{}
+	case candidateArgumentDeclaration:
+		identity.Kind = diagnosticDeclarationArgumentTerm
+		identity.ArgumentTerm = value.term
+	case candidateEnvironmentDeclaration:
+		identity.Kind = diagnosticDeclarationEnvironmentInput
+		identity.EnvironmentInput = value.input
 	}
+	return identity
 }
 
 func privateDestinationCommand(model *effectiveModel, destination ValueID) CommandID {

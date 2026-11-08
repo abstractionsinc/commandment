@@ -9,7 +9,14 @@ import (
 // preserving the original error for errors.Is and errors.As. A nil error remains nil.
 // Application errors do not opt into exit policy through their own method sets.
 func WithExitCode(err error, code int) error {
-	return withExitCode(err, code)
+	if err == nil {
+		return nil
+	}
+	failure := &exitCodeError{
+		err:  err,
+		code: code,
+	}
+	return failure
 }
 
 // ExitCode selects the process status represented by err. Nil maps to 0; terminal
@@ -17,7 +24,13 @@ func WithExitCode(err error, code int) error {
 // otherwise a returned failure maps to 1. The host retains authority over
 // whether to exit the process.
 func ExitCode(err error) int {
-	return exitCode(err)
+	if err == nil {
+		return 0
+	}
+	if code, ok := findExitCode(err); ok {
+		return code
+	}
+	return genericFailureExitCode
 }
 
 type abortError struct {
@@ -82,27 +95,6 @@ func (err *exitCodeError) Unwrap() error {
 	return err.err
 }
 
-func withExitCode(err error, code int) error {
-	if err == nil {
-		return nil
-	}
-	failure := &exitCodeError{
-		err:  err,
-		code: code,
-	}
-	return failure
-}
-
-func exitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	if code, ok := findExitCode(err); ok {
-		return code
-	}
-	return genericFailureExitCode
-}
-
 func findExitCode(err error) (int, bool) {
 	if err == nil {
 		return 0, false
@@ -163,15 +155,4 @@ func signalActionErrorText(index int) string {
 
 func signalEndpointOverflowErrorText(capacity, buffered int) string {
 	return fmt.Sprintf("signal endpoint overflow: buffered %d exceeds capacity %d", buffered, capacity)
-}
-
-func signalCancellationErrorText(_ *SignalCancellation) string {
-	return "signal canceled primary execution"
-}
-
-func signalTerminationErrorText(err *SignalTermination) string {
-	if err == nil || !err.Signal.valid() {
-		return "execution terminated by signal"
-	}
-	return "execution terminated by signal"
 }

@@ -20,50 +20,46 @@ const (
 	singleByteMaxRune            = '\u00ff'
 )
 
-func render(ctx context.Context, document document, profile profile) (string, error) {
-	profile = normalizeProfile(profile)
+func render(ctx context.Context, document document, format TextFormat) (string, error) {
+	format = effectiveTextFormat(format)
 	var out strings.Builder
 	for _, block := range document.Blocks {
-		if err := ctx.Err(); err != nil {
-			return "", err //nolint:wrapcheck // Render preserves exact context cancellation identity.
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx) //nolint:wrapcheck // Render retains the originating cancellation cause.
 		}
-		renderBlock(&out, block, profile)
+		renderBlock(&out, block, format)
 	}
 	return out.String(), nil
 }
 
-func renderBlock(out *strings.Builder, block block, profile profile) {
-	switch block.Kind {
-	case blockParagraph:
-		writeWrapped(out, renderSpans(block.Spans, profile), profile.Width, "", "")
-	case blockSection:
+func renderBlock(out *strings.Builder, rendered block, format TextFormat) {
+	switch content := rendered.payload.(type) {
+	case paragraphBlock:
+		writeWrapped(out, renderSpans(content.Spans, format), format.Width, "", "")
+	case sectionBlock:
 		ensureSectionBreak(out)
-		out.WriteString(styleText(escapeTerminalInlineControls(block.Title), spanHeading, profile))
+		out.WriteString(styleText(escapeTerminalInlineControls(content.Title), spanHeading, format))
 		out.WriteString(":\n")
-	case blockUsageLines:
-		for _, line := range block.Lines {
-			text := styleText(escapeTerminalInlineControls(line), spanLiteral, profile)
-			writeWrapped(out, text, max(1, profile.Width-blockIndentWidth), "  ", "  ")
+	case usageLinesBlock:
+		for _, line := range content.Lines {
+			text := styleText(escapeTerminalInlineControls(line), spanLiteral, format)
+			writeWrapped(out, text, max(1, format.Width-blockIndentWidth), "  ", "  ")
 		}
-	case blockEntryList:
-		renderEntries(out, block.Entries, profile)
-	case blockBulletList:
-		for _, item := range block.Items {
-			writeWrapped(out, escapeTerminalControls(item), max(1, profile.Width-blockIndentWidth), "- ", "  ")
-		}
-	case blockDiagnosticGroup:
-		if block.Title != "" {
-			out.WriteString(styleText(escapeTerminalInlineControls(block.Title), spanError, profile))
+	case entryListBlock:
+		renderEntries(out, content.Entries, format)
+	case diagnosticGroupBlock:
+		if content.Title != "" {
+			out.WriteString(styleText(escapeTerminalInlineControls(content.Title), spanError, format))
 			out.WriteByte('\n')
 		}
-		for _, item := range block.Items {
-			writeWrapped(out, escapeTerminalControls(item), max(1, profile.Width-blockIndentWidth), "  ", "  ")
+		for _, item := range content.Items {
+			writeWrapped(out, escapeTerminalControls(item), max(1, format.Width-blockIndentWidth), "  ", "  ")
 		}
-	case blockHint:
-		writeWrapped(out, renderSpans(block.Spans, profile), profile.Width, "", "")
-	case blockLiteralLine:
-		for _, line := range block.Lines {
-			out.WriteString(styleText(escapeTerminalInlineControls(line), spanLiteral, profile))
+	case hintBlock:
+		writeWrapped(out, renderSpans(content.Spans, format), format.Width, "", "")
+	case literalLineBlock:
+		for _, line := range content.Lines {
+			out.WriteString(styleText(escapeTerminalInlineControls(line), spanLiteral, format))
 			out.WriteByte('\n')
 		}
 	}
@@ -82,51 +78,51 @@ func ensureSectionBreak(out *strings.Builder) {
 	}
 }
 
-func renderEntries(out *strings.Builder, entries []presentationEntry, profile profile) {
+func renderEntries(out *strings.Builder, entries []presentationEntry, format TextFormat) {
 	maxLabel := 0
 	for _, entry := range entries {
 		maxLabel = max(maxLabel, displayWidth(escapeTerminalInlineControls(entry.Label)))
 	}
 	leftCap := 0
 	switch {
-	case profile.Width >= wideEntryWidth:
+	case format.Width >= wideEntryWidth:
 		leftCap = wideEntryLabelCap
-	case profile.Width >= mediumEntryWidth:
+	case format.Width >= mediumEntryWidth:
 		leftCap = mediumEntryLabelCap
 	}
-	column := leftCap != 0 && maxLabel <= leftCap && profile.Width-maxLabel-entryDescriptionIndentWidth >= minimumEntryDescriptionWidth
+	column := leftCap != 0 && maxLabel <= leftCap && format.Width-maxLabel-entryDescriptionIndentWidth >= minimumEntryDescriptionWidth
 	for _, entry := range entries {
 		plainLabel := escapeTerminalInlineControls(entry.Label)
-		label := styleText(plainLabel, spanLiteral, profile)
+		label := styleText(plainLabel, spanLiteral, format)
 		description := escapeTerminalControls(entry.Description)
 		if !column || description == "" {
-			writeWrapped(out, label, max(1, profile.Width-blockIndentWidth), "  ", "  ")
+			writeWrapped(out, label, max(1, format.Width-blockIndentWidth), "  ", "  ")
 			listPrefix := strings.Repeat(" ", entryDescriptionIndentWidth)
 			if description != "" {
-				writeWrapped(out, description, max(1, profile.Width-entryDescriptionIndentWidth), listPrefix, listPrefix)
+				writeWrapped(out, description, max(1, format.Width-entryDescriptionIndentWidth), listPrefix, listPrefix)
 			}
-			renderEntryLists(out, entry.Lists, profile, listPrefix)
+			renderEntryLists(out, entry.Lists, format, listPrefix)
 			continue
 		}
 		padding := maxLabel - displayWidth(plainLabel)
 		prefix := "  " + label + strings.Repeat(" ", padding) + "  "
 		continuation := strings.Repeat(" ", maxLabel+entryDescriptionIndentWidth)
 		paragraphs := strings.Split(description, "\n")
-		writeWrapped(out, paragraphs[0], max(1, profile.Width-maxLabel-entryDescriptionIndentWidth), prefix, continuation)
+		writeWrapped(out, paragraphs[0], max(1, format.Width-maxLabel-entryDescriptionIndentWidth), prefix, continuation)
 		for _, paragraph := range paragraphs[1:] {
-			writeWrapped(out, paragraph, max(1, profile.Width-maxLabel-entryDescriptionIndentWidth), continuation, continuation)
+			writeWrapped(out, paragraph, max(1, format.Width-maxLabel-entryDescriptionIndentWidth), continuation, continuation)
 		}
-		renderEntryLists(out, entry.Lists, profile, continuation)
+		renderEntryLists(out, entry.Lists, format, continuation)
 	}
 }
 
-func renderEntryLists(out *strings.Builder, lists []presentationList, profile profile, prefix string) {
+func renderEntryLists(out *strings.Builder, lists []presentationList, format TextFormat, prefix string) {
 	if len(lists) == 0 {
 		return
 	}
-	width := max(1, profile.Width-displayWidth(prefix))
+	width := max(1, format.Width-displayWidth(prefix))
 	itemPrefix := prefix + strings.Repeat(" ", blockIndentWidth)
-	itemWidth := max(1, profile.Width-displayWidth(itemPrefix))
+	itemWidth := max(1, format.Width-displayWidth(itemPrefix))
 	for _, list := range lists {
 		if list.Label != "" {
 			writeWrapped(out, escapeTerminalControls(list.Label)+":", width, prefix, prefix)
@@ -135,7 +131,7 @@ func renderEntryLists(out *strings.Builder, lists []presentationList, profile pr
 			paragraphs := strings.Split(escapeTerminalControls(item), "\n")
 			writeWrapped(out, paragraphs[0], itemWidth, itemPrefix, itemPrefix)
 			metadataPrefix := itemPrefix + strings.Repeat(" ", blockIndentWidth)
-			metadataWidth := max(1, profile.Width-displayWidth(metadataPrefix))
+			metadataWidth := max(1, format.Width-displayWidth(metadataPrefix))
 			for _, paragraph := range paragraphs[1:] {
 				writeWrapped(out, paragraph, metadataWidth, metadataPrefix, metadataPrefix)
 			}
@@ -143,10 +139,10 @@ func renderEntryLists(out *strings.Builder, lists []presentationList, profile pr
 	}
 }
 
-func renderSpans(spans []presentationSpan, profile profile) string {
+func renderSpans(spans []presentationSpan, format TextFormat) string {
 	var out strings.Builder
 	for _, span := range spans {
-		out.WriteString(styleText(escapeTerminalControls(span.Text), span.Role, profile))
+		out.WriteString(styleText(escapeTerminalControls(span.Text), span.Role, format))
 	}
 	return out.String()
 }
@@ -174,8 +170,8 @@ func displayWidth(text string) int {
 	return runewidth.StringWidth(plain.String())
 }
 
-func styleText(text string, role spanRole, profile profile) string {
-	if !profile.Styled || text == "" {
+func styleText(text string, role spanRole, format TextFormat) string {
+	if !format.ANSI || text == "" {
 		return text
 	}
 	var code string

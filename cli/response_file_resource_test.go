@@ -103,10 +103,10 @@ func TestResponseFileCustomLoaderPositiveBudgetBeforeCopy(t *testing.T) {
 	t.Parallel()
 	payload := []byte("abcdef")
 	var calls int
-	access := ResponseFileAccess{Load: func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+	access := ResponseFileAccess{Load: func(_ context.Context, request ResponseFileRequest) (ResponseFile, error) {
 		calls++
-		if request.Path != "one" || request.Base != "/base" || ctx.Value(responseFileSourceBudget{}) != 5 {
-			t.Fatalf("request=%+v source budget=%v", request, ctx.Value(responseFileSourceBudget{}))
+		if request.Path != "one" || request.Base != "/base" {
+			t.Fatalf("request=%+v", request)
 		}
 		return ResponseFile{Key: "logical", Revision: Revision("rev"), Content: payload, Sensitive: true}, nil
 	}}
@@ -133,10 +133,7 @@ func TestResponseFileCustomLoaderPositiveBudgetBeforeCopy(t *testing.T) {
 
 func TestResponseFileZeroBudgetDoesNotAdoptLegacyDefaultForAcquisition(t *testing.T) {
 	t.Parallel()
-	access := ResponseFileAccess{Load: func(ctx context.Context, _ ResponseFileRequest) (ResponseFile, error) {
-		if ctx.Value(responseFileSourceBudget{}) != nil {
-			t.Fatalf("zero/default mode received an unapproved first-party budget: %v", ctx.Value(responseFileSourceBudget{}))
-		}
+	access := ResponseFileAccess{Load: func(_ context.Context, _ ResponseFileRequest) (ResponseFile, error) {
 		return ResponseFile{Key: "one", Content: []byte("abc")}, nil
 	}}
 	if _, err := responseFileLoad(access, 0)(context.Background(), "one", ""); err != nil {
@@ -183,7 +180,9 @@ func TestProcessResponseFileAcquisitionPositiveOverrides(t *testing.T) {
 			if err := os.WriteFile(path, tc.content, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			load := responseFileLoad(ResponseFileAccess{Load: processResponseFileLoad}, tc.limit)
+			load := responseFileLoad(ResponseFileAccess{Load: func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+				return processResponseFileLoadBounded(ctx, request, tc.limit)
+			}}, tc.limit)
 			snapshot, err := load(context.Background(), path, "")
 			if tc.wantError {
 				if !errors.Is(err, errResponseFileSourceBytesExceeded) || len(snapshot.Content) != 0 {

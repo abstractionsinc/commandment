@@ -6,6 +6,21 @@ import (
 	"time"
 )
 
+// Stateless action variants are immutable by use. Plan assembly receives a copy
+// before assigning delay or source-specific state to an action.
+var (
+	//nolint:gochecknoglobals // Immutable-by-use action value.
+	cancelSignalAction = authoringSignalAction{
+		kind:  signalActionKindCancel,
+		valid: true,
+	}
+	//nolint:gochecknoglobals // Immutable-by-use action value.
+	reraiseSignalAction = authoringSignalAction{
+		kind:  signalActionKindReraise,
+		valid: true,
+	}
+)
+
 // SignalActionPlan is an immutable declared action sequence for a matching signal policy. Its zero value
 // is not a valid committed plan, and immediate actions execute in deterministic declaration order.
 type SignalActionPlan[C any] interface {
@@ -78,7 +93,7 @@ func (actions signalActions[C]) Reraise() SignalActionPlan[C] { return signalRer
 
 // ThenCancel appends primary-command cancellation without ending the immediate action sequence.
 func (sequence signalSequence[C]) ThenCancel() signalSequence[C] {
-	return sequenceAppend(sequence, signalCancelAction())
+	return sequenceAppend(sequence, cancelSignalAction)
 }
 
 // ThenHandle appends an application signal handler after the preceding immediate actions.
@@ -116,7 +131,7 @@ func (sequence signalSequence[C]) ThenAbort(code int) SignalActionPlan[C] {
 // ThenReraise completes the plan with terminal host reraise after all preceding immediate actions
 // succeed.
 func (sequence signalSequence[C]) ThenReraise() SignalActionPlan[C] {
-	return sequenceTerminal(sequence, signalReraiseAction())
+	return sequenceTerminal(sequence, reraiseSignalAction)
 }
 
 // After schedules a delayed escalation only after all preceding immediate actions succeed; the
@@ -133,7 +148,7 @@ func (sequence signalSequence[C]) AfterFrom(delay Destination[C, time.Duration])
 
 // Cancel completes the delayed escalation with primary-command cancellation.
 func (escalation signalEscalation[C]) Cancel() SignalActionPlan[C] {
-	return escalationComplete(escalation, signalCancelAction())
+	return escalationComplete(escalation, cancelSignalAction)
 }
 
 // Handle completes the delayed escalation with an application signal handler.
@@ -164,7 +179,7 @@ func (escalation signalEscalation[C]) Abort(code int) SignalActionPlan[C] {
 
 // Reraise completes the delayed escalation with terminal host reraise.
 func (escalation signalEscalation[C]) Reraise() SignalActionPlan[C] {
-	return escalationComplete(escalation, signalReraiseAction())
+	return escalationComplete(escalation, reraiseSignalAction)
 }
 
 func newSignalActionPlan[C any](actions signalActions[C], action authoringSignalAction) *signalActionPlanState {
@@ -237,10 +252,7 @@ func signalIgnore[C any](actions signalActions[C]) SignalActionPlan[C] {
 }
 
 func signalCancel[C any](actions signalActions[C]) signalSequence[C] {
-	action := authoringSignalAction{
-		kind:  signalActionKindCancel,
-		valid: true,
-	}
+	action := cancelSignalAction
 	sequence := signalSequence[C]{
 		state: newSignalActionPlan(actions, action),
 	}
@@ -275,16 +287,10 @@ func signalSendFrom[C any](actions signalActions[C], target SignalTarget[C], sou
 			owner = draft.identity
 		})
 	}
+	destination := signalDestination(owner, source.handle)
+	action := signalTargetAction(signalActionKindSend, target, Signal{}, destination)
 	sequence := signalSequence[C]{
-		state: newSignalActionPlan(
-			actions,
-			signalTargetAction(
-				signalActionKindSend,
-				target,
-				Signal{},
-				signalDestination(owner, source.handle),
-			),
-		),
+		state: newSignalActionPlan(actions, action),
 	}
 	return sequence
 }
@@ -321,10 +327,7 @@ func signalAbort[C any](actions signalActions[C], code int) SignalActionPlan[C] 
 }
 
 func signalReraise[C any](actions signalActions[C]) SignalActionPlan[C] {
-	action := authoringSignalAction{
-		kind:  signalActionKindReraise,
-		valid: true,
-	}
+	action := reraiseSignalAction
 	plan := signalCompletePlan[C]{
 		state: newSignalActionPlan(actions, action),
 	}
@@ -477,31 +480,11 @@ func signalEndpointOverlapsDestination(draft *declarationDraft, binding configur
 		return false
 	}
 	for _, entry := range draft.destinations.entries {
-		if configurationBindingsOverlap(binding, entry.value.binding) {
+		if semanticConfigurationBindingsOverlap(binding, entry.value.binding) {
 			return true
 		}
 	}
 	return false
-}
-
-func configurationBindingsOverlap(left, right configurationBinding) bool {
-	leftOffset, leftSize, leftOK := left.StorageLocation()
-	rightOffset, rightSize, rightOK := right.StorageLocation()
-	if !leftOK || !rightOK {
-		return false
-	}
-	if leftSize == 0 || rightSize == 0 {
-		return leftOffset == rightOffset
-	}
-	return leftOffset < rightOffset+rightSize && rightOffset < leftOffset+leftSize
-}
-
-func signalCancelAction() authoringSignalAction {
-	action := authoringSignalAction{
-		kind:  signalActionKindCancel,
-		valid: true,
-	}
-	return action
 }
 
 func signalAbortAction(code int) authoringSignalAction {
@@ -511,14 +494,6 @@ func signalAbortAction(code int) authoringSignalAction {
 		valid:    true,
 	}
 
-	return action
-}
-
-func signalReraiseAction() authoringSignalAction {
-	action := authoringSignalAction{
-		kind:  signalActionKindReraise,
-		valid: true,
-	}
 	return action
 }
 
@@ -535,12 +510,7 @@ func signalSendFromAction[C any](state *signalActionPlanState, target SignalTarg
 	if state != nil {
 		owner = state.owner
 	}
-	return signalTargetAction(
-		signalActionKindSend,
-		target,
-		Signal{},
-		signalDestination(owner, source.handle),
-	)
+	return signalTargetAction(signalActionKindSend, target, Signal{}, signalDestination(owner, source.handle))
 }
 
 func signalEmitAction[C any](state *signalActionPlanState, endpoint SignalEndpointDeclaration[C]) authoringSignalAction {
@@ -608,10 +578,7 @@ func (compatibility signalPlanCompatibility) compatible() bool {
 }
 
 func buildSignalPlan(model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (signalPlan, bool) {
-	effective, ok := effectiveSignalPolicies(model, selection, selectedProfiles)
-	if !ok {
-		return signalPlan{}, false
-	}
+	effective := effectiveSignalPolicies(model, selection, selectedProfiles)
 	plan := signalPlan{
 		policies: make([]signalPlanPolicy, 0, len(effective)),
 	}
@@ -700,7 +667,7 @@ func validateProviderSignalSourcePolicies(declarations batchDeclarations, descri
 		}
 		reraise := false
 		for _, action := range policyValue.plan.actions {
-			if action.kind == signalActionKindReraise {
+			if _, ok := action.action.(signalReraiseAction); ok {
 				reraise = true
 				break
 			}
@@ -742,11 +709,7 @@ func validateProviderSignalSourcePolicies(declarations batchDeclarations, descri
 
 func validateReraiseSelector(description semanticSignalSourceDescription, selector signalSelectorDefinition) error {
 	resolved := resolveSignalSelector(description, selector)
-	requirement, err := acceptSignalRequirement(
-		resolved,
-		SignalSourceCapabilityReraise,
-		0,
-	)
+	requirement, err := acceptSignalRequirement(resolved, SignalSourceCapabilityReraise, 0)
 	if err != nil {
 		return errInvalidSignalSourceDeclaration
 	}
@@ -781,11 +744,7 @@ func resolveSignalPlan(description semanticSignalSourceDescription, plan signalP
 		}
 
 		item.resolvedSignals = resolveSignalSelector(description, policy.definition.Selector())
-		requirement, err := acceptSignalRequirement(
-			item.resolvedSignals,
-			policy.definition.RequiredSourceCapabilities(),
-			policy.definition.RequiredHostCapabilities(),
-		)
+		requirement, err := acceptSignalRequirement(item.resolvedSignals, policy.definition.RequiredSourceCapabilities(), policy.definition.RequiredHostCapabilities())
 		if err != nil {
 			return resolvedSignalPlan{}, err
 		}

@@ -59,23 +59,19 @@ func renderHelpUsageTerm(term HelpArgumentTerm) string {
 	return "<" + name + ">"
 }
 
-func renderDefaultHelp(ctx context.Context, page HelpPage, sections helpSectionSet) (string, error) {
-	if err := ctx.Err(); err != nil {
+func renderDefaultHelp(ctx context.Context, page HelpPage, format TextFormat, sections helpSectionSet) (string, error) {
+	if ctx.Err() != nil {
 		failure := &helpRenderingError{
-			cause: err,
+			cause: context.Cause(ctx),
 		}
 		return "", failure
 	}
-	page.Labels = helpLabelsWithFrameworkFallbacks(page.Labels)
 	document := buildHelpPresentationDocument(page, sections)
-	profile := profileFromContext(ctx, destinationStdoutInformational)
-	return render(ctx, document, profile)
+	return render(ctx, document, format)
 }
 
 func buildHelpPresentationDocument(page HelpPage, sections helpSectionSet) document {
-	document := document{
-		Destination: destinationStdoutInformational,
-	}
+	document := document{}
 	if sections.has(HelpSectionOverview) {
 		description := page.Description.Long
 		if description == "" {
@@ -83,31 +79,35 @@ func buildHelpPresentationDocument(page HelpPage, sections helpSectionSet) docum
 		}
 		if description != "" {
 			document.Blocks = append(document.Blocks, block{
-				Kind: blockParagraph,
-				Spans: []presentationSpan{{
-					Text: description,
-				}},
+				payload: paragraphBlock{
+					Spans: []presentationSpan{{
+						Text: description,
+					}},
+				},
 			})
 		}
 		if lifecycle := helpLifecycleAnnotation(page.Labels, page.Release, page.LifecycleState); lifecycle != "" {
 			document.Blocks = append(document.Blocks, block{
-				Kind: blockHint,
-				Spans: []presentationSpan{{
-					Text: lifecycle,
-					Role: spanWarning,
-				}},
+				payload: hintBlock{
+					Spans: []presentationSpan{{
+						Text: lifecycle,
+						Role: spanWarning,
+					}},
+				},
 			})
 		}
 	}
 	if sections.has(HelpSectionUsage) && len(page.Usage) != 0 {
 		document.Blocks = append(document.Blocks,
 			block{
-				Kind:  blockSection,
-				Title: page.Labels.Usage,
+				payload: sectionBlock{
+					Title: page.Labels.Usage,
+				},
 			},
 			block{
-				Kind:  blockUsageLines,
-				Lines: append([]string(nil), page.Usage...),
+				payload: usageLinesBlock{
+					Lines: append([]string(nil), page.Usage...),
+				},
 			},
 		)
 	}
@@ -122,21 +122,24 @@ func buildHelpPresentationDocument(page HelpPage, sections helpSectionSet) docum
 	}
 	if sections.has(HelpSectionExamples) && len(page.Examples) != 0 {
 		document.Blocks = append(document.Blocks, block{
-			Kind:  blockSection,
-			Title: page.Labels.Examples,
+			payload: sectionBlock{
+				Title: page.Labels.Examples,
+			},
 		})
 		for _, example := range page.Examples {
 			if example.Description != "" {
 				document.Blocks = append(document.Blocks, block{
-					Kind: blockParagraph,
-					Spans: []presentationSpan{{
-						Text: example.Description,
-					}},
+					payload: paragraphBlock{
+						Spans: []presentationSpan{{
+							Text: example.Description,
+						}},
+					},
 				})
 			}
 			document.Blocks = append(document.Blocks, block{
-				Kind:  blockLiteralLine,
-				Lines: []string{"  " + example.CommandLine},
+				payload: literalLineBlock{
+					Lines: []string{"  " + example.CommandLine},
+				},
 			})
 		}
 	}
@@ -169,11 +172,7 @@ func appendHelpCommandBlocks(document *document, page HelpPage) {
 			if command.Default {
 				annotations = append(annotations, page.Labels.Default)
 			}
-			if lifecycle := helpLifecycleAnnotation(
-				page.Labels,
-				command.Release,
-				command.LifecycleState,
-			); lifecycle != "" {
+			if lifecycle := helpLifecycleAnnotation(page.Labels, command.Release, command.LifecycleState); lifecycle != "" {
 				annotations = append(annotations, lifecycle)
 			}
 			entries = append(entries, presentationEntry{
@@ -183,12 +182,14 @@ func appendHelpCommandBlocks(document *document, page HelpPage) {
 		}
 		document.Blocks = append(document.Blocks,
 			block{
-				Kind:  blockSection,
-				Title: title,
+				payload: sectionBlock{
+					Title: title,
+				},
 			},
 			block{
-				Kind:    blockEntryList,
-				Entries: entries,
+				payload: entryListBlock{
+					Entries: entries,
+				},
 			},
 		)
 	}
@@ -220,11 +221,7 @@ func appendHelpFlagBlocks(document *document, page HelpPage) {
 			if flag.Required {
 				annotations = append(annotations, page.Labels.Required)
 			}
-			if lifecycle := helpLifecycleAnnotation(
-				page.Labels,
-				flag.Release,
-				flag.LifecycleState,
-			); lifecycle != "" {
+			if lifecycle := helpLifecycleAnnotation(page.Labels, flag.Release, flag.LifecycleState); lifecycle != "" {
 				annotations = append(annotations, lifecycle)
 			}
 			details := make([]string, 0, helpFlagDetailCapacity)
@@ -243,12 +240,14 @@ func appendHelpFlagBlocks(document *document, page HelpPage) {
 		}
 		document.Blocks = append(document.Blocks,
 			block{
-				Kind:  blockSection,
-				Title: title,
+				payload: sectionBlock{
+					Title: title,
+				},
 			},
 			block{
-				Kind:    blockEntryList,
-				Entries: entries,
+				payload: entryListBlock{
+					Entries: entries,
+				},
 			},
 		)
 	}
@@ -265,8 +264,9 @@ func appendHelpArgumentBlocks(document *document, page HelpPage) {
 		return
 	}
 	document.Blocks = append(document.Blocks, block{
-		Kind:  blockSection,
-		Title: page.Labels.Arguments,
+		payload: sectionBlock{
+			Title: page.Labels.Arguments,
+		},
 	})
 	formIndex := 0
 	for _, form := range page.ArgumentForms {
@@ -275,18 +275,15 @@ func appendHelpArgumentBlocks(document *document, page HelpPage) {
 		}
 		if nonemptyForms > 1 && len(form.Terms) > 1 {
 			document.Blocks = append(document.Blocks, block{
-				Kind:  blockUsageLines,
-				Lines: []string{helpArgumentFormUsage(form)},
+				payload: usageLinesBlock{
+					Lines: []string{helpArgumentFormUsage(form)},
+				},
 			})
 		}
 		entries := make([]presentationEntry, 0, len(form.Terms))
 		for _, term := range form.Terms {
 			var annotations []string
-			if lifecycle := helpLifecycleAnnotation(
-				page.Labels,
-				term.Release,
-				term.LifecycleState,
-			); lifecycle != "" {
+			if lifecycle := helpLifecycleAnnotation(page.Labels, term.Release, term.LifecycleState); lifecycle != "" {
 				annotations = append(annotations, lifecycle)
 			}
 			details := []string{term.Description, helpAnnotation(annotations)}
@@ -302,13 +299,14 @@ func appendHelpArgumentBlocks(document *document, page HelpPage) {
 			})
 		}
 		document.Blocks = append(document.Blocks, block{
-			Kind:    blockEntryList,
-			Entries: entries,
+			payload: entryListBlock{
+				Entries: entries,
+			},
 		})
 		formIndex++
 		if nonemptyForms > 1 && formIndex < nonemptyForms {
 			document.Blocks = append(document.Blocks, block{
-				Kind: blockParagraph,
+				payload: paragraphBlock{},
 			})
 		}
 	}
@@ -340,23 +338,19 @@ func helpFlagLabel(page HelpPage, flag HelpFlag) string {
 			continue
 		}
 		forms := helpFlagSpellingForms(node.Spelling, flag.ValueName)
-		for index := range forms {
-			var annotations []string
-			if lifecycle := helpLifecycleAnnotation(
-				page.Labels,
-				node.Release,
-				node.LifecycleState,
-			); lifecycle != "" {
-				annotations = append(annotations, lifecycle)
-			}
-			if node.Replacement != 0 {
-				if _, shown := visible[node.Replacement]; shown {
-					if replacement, exists := page.FlagSpellings[node.Replacement]; exists {
-						annotations = append(annotations, page.Labels.Use+" "+replacement.Spelling.Text)
-					}
+		var annotations []string
+		if lifecycle := helpLifecycleAnnotation(page.Labels, node.Release, node.LifecycleState); lifecycle != "" {
+			annotations = append(annotations, lifecycle)
+		}
+		if node.Replacement != 0 {
+			if _, shown := visible[node.Replacement]; shown {
+				if replacement, exists := page.FlagSpellings[node.Replacement]; exists {
+					annotations = append(annotations, page.Labels.Use+" "+replacement.Spelling.Text)
 				}
 			}
-			if annotation := helpAnnotation(annotations); annotation != "" {
+		}
+		if annotation := helpAnnotation(annotations); annotation != "" {
+			for index := range forms {
 				forms[index] += " " + annotation
 			}
 		}
@@ -475,11 +469,7 @@ func buildHelpValueDomainPresentation(page HelpPage, uses []HelpValueDomainUse, 
 				}
 			}
 			var annotations []string
-			if lifecycle := helpLifecycleAnnotation(
-				page.Labels,
-				entry.Release,
-				entry.LifecycleState,
-			); lifecycle != "" {
+			if lifecycle := helpLifecycleAnnotation(page.Labels, entry.Release, entry.LifecycleState); lifecycle != "" {
 				annotations = append(annotations, lifecycle)
 				hasMemberDetails = true
 			}

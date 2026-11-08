@@ -68,12 +68,6 @@ type ResponseFileLimits struct {
 	IncludeReferences int
 }
 
-// responseFileSourceBudget is private acquisition metadata for the first-party
-// process loader. It does not change the public ResponseFileRequest contract.
-// Only an application-selected positive source-acquisition bound is transported.
-// Zero never imposes a hidden library acquisition ceiling.
-type responseFileSourceBudget struct{}
-
 // responseFileAcquisitionLimit selects only application-positive acquisition
 // ceilings. TotalSourceBytes contributes its full value because an already
 // accepted logical source cannot be identified until after its callback returns.
@@ -90,21 +84,20 @@ func responseFileLoad(access ResponseFileAccess, sourceBytes int) analysisRespon
 		return nil
 	}
 	return func(ctx context.Context, path, base string) (responseFileSnapshot, error) {
-		loadCtx := ctx
-		if sourceBytes > 0 {
-			loadCtx = context.WithValue(ctx, responseFileSourceBudget{}, sourceBytes)
-		}
-		file, err := access.Load(loadCtx, ResponseFileRequest{
+		request := ResponseFileRequest{
 			Path: path,
 			Base: base,
-		})
+		}
+		var file ResponseFile
+		var err error
+		file, err = access.Load(ctx, request)
 		if err != nil {
 			return responseFileSnapshot{}, err
 		}
 		// The host owns acquisition. Check the full callback result before
 		// expansion snapshots a newly accepted logical source.
-		if err := ctx.Err(); err != nil {
-			return responseFileSnapshot{}, err //nolint:wrapcheck // Expansion translates context cancellation into its diagnostic.
+		if ctx.Err() != nil {
+			return responseFileSnapshot{}, context.Cause(ctx)
 		}
 		if sourceBytes > 0 && len(file.Content) > sourceBytes {
 			return responseFileSnapshot{}, errResponseFileSourceBytesExceeded

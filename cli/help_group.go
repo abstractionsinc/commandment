@@ -110,30 +110,28 @@ func publishHelpGroups(draft *declarationCandidate, order []helpGroupAcceptanceK
 		if group == nil {
 			panic("cli: accepted help group is unavailable")
 		}
+		record := helpGroupRecord{
+			command:  key.command,
+			profile:  key.profile,
+			title:    key.title,
+			order:    group.order,
+			position: group.position,
+		}
 		switch key.family {
 		case helpGroupFamilyCommand:
-			input := helpCommandGroupInput{
-				Command:  key.command,
-				Profile:  key.profile,
-				Title:    key.title,
-				Order:    group.order,
-				Entries:  group.entries,
-				Position: group.position,
+			mustCommand(key.command)
+			record.payload = commandHelpGroupPayload{
+				entries: append([]helpCommandGroupEntry(nil), group.entries...),
 			}
-			draft.HelpGroup(acceptHelpCommandGroupRecord(input))
 		case helpGroupFamilyFlag:
-			input := helpFlagGroupInput{
-				Command:  key.command,
-				Profile:  key.profile,
-				Title:    key.title,
-				Order:    group.order,
-				Flags:    group.flags,
-				Position: group.position,
+			mustCommand(key.command)
+			record.payload = flagHelpGroupPayload{
+				flags: append([]FlagID(nil), group.flags...),
 			}
-			draft.HelpGroup(acceptHelpFlagGroupRecord(input))
 		default:
 			panic("cli: accepted help group has invalid family")
 		}
+		draft.HelpGroup(record)
 	}
 }
 
@@ -269,142 +267,145 @@ func (order HelpGroupOrder) valid() bool {
 	return order == HelpGroupOrderDeclaration || order == HelpGroupOrderName
 }
 
-type helpCommandGroupEntry struct {
-	kind     HelpCommandGroupEntryKind
-	entry    CommandEntryID
-	provider CommandProviderID
-}
+type (
+	helpCommandGroupIdentity  interface{ isHelpCommandGroupIdentity() }
+	helpCommandEntryIdentity  struct{ id CommandEntryID }
+	helpProviderEntryIdentity struct{ id CommandProviderID }
+)
+
+func (helpCommandEntryIdentity) isHelpCommandGroupIdentity()  {}
+func (helpProviderEntryIdentity) isHelpCommandGroupIdentity() {}
+
+type helpCommandGroupEntry struct{ identity helpCommandGroupIdentity }
 
 func acceptHelpCommandEntry(entry CommandEntryID) helpCommandGroupEntry {
 	if !entry.present() {
 		panic("semantic: invalid help command-entry identity")
 	}
-	groupEntry := helpCommandGroupEntry{
-		kind:  HelpCommandGroupEntryCommandEntry,
-		entry: entry,
+	result := helpCommandGroupEntry{
+		identity: helpCommandEntryIdentity{
+			id: entry,
+		},
 	}
-	return groupEntry
+	return result
 }
 
 func acceptHelpProviderEntry(provider CommandProviderID) helpCommandGroupEntry {
 	if !provider.present() {
 		panic("semantic: invalid help provider identity")
 	}
-	entry := helpCommandGroupEntry{
-		kind:     HelpCommandGroupEntryCommandProvider,
-		provider: provider,
+	result := helpCommandGroupEntry{
+		identity: helpProviderEntryIdentity{
+			id: provider,
+		},
 	}
-	return entry
+	return result
 }
 
-func (entry helpCommandGroupEntry) Kind() HelpCommandGroupEntryKind { return entry.kind }
+func (entry helpCommandGroupEntry) Kind() HelpCommandGroupEntryKind {
+	switch entry.identity.(type) {
+	case helpCommandEntryIdentity:
+		return HelpCommandGroupEntryCommandEntry
+	case helpProviderEntryIdentity:
+		return HelpCommandGroupEntryCommandProvider
+	default:
+		return HelpCommandGroupEntryUnknown
+	}
+}
 
-func (entry helpCommandGroupEntry) CommandEntry() CommandEntryID { return entry.entry }
+func (entry helpCommandGroupEntry) CommandEntry() CommandEntryID {
+	value, ok := entry.identity.(helpCommandEntryIdentity)
+	if ok {
+		return value.id
+	}
+	return 0
+}
 
-func (entry helpCommandGroupEntry) Provider() CommandProviderID { return entry.provider }
+func (entry helpCommandGroupEntry) Provider() CommandProviderID {
+	value, ok := entry.identity.(helpProviderEntryIdentity)
+	if ok {
+		return value.id
+	}
+	return 0
+}
 
 func (entry helpCommandGroupEntry) Valid() bool {
-	switch entry.kind {
-	case HelpCommandGroupEntryCommandEntry:
-		return entry.entry.present() && !entry.provider.present()
-	case HelpCommandGroupEntryCommandProvider:
-		return entry.provider.present() && !entry.entry.present()
+	switch value := entry.identity.(type) {
+	case helpCommandEntryIdentity:
+		return value.id.present()
+	case helpProviderEntryIdentity:
+		return value.id.present()
 	default:
 		return false
 	}
 }
 
+// A published Help group has exactly one membership language. The authoring
+// accumulation state remains separate until group publication.
+type (
+	helpGroupPayload        interface{ isHelpGroupPayload() }
+	commandHelpGroupPayload struct{ entries []helpCommandGroupEntry }
+	flagHelpGroupPayload    struct{ flags []FlagID }
+)
+
+func (commandHelpGroupPayload) isHelpGroupPayload() {}
+func (flagHelpGroupPayload) isHelpGroupPayload()    {}
+
 type helpGroupRecord struct {
-	command        CommandID
-	profile        GrammarProfileID
-	family         helpGroupFamily
-	title          string
-	order          HelpGroupOrder
-	commandEntries []helpCommandGroupEntry
-	flags          []FlagID
-	position       declarationPosition
+	command  CommandID
+	profile  GrammarProfileID
+	title    string
+	order    HelpGroupOrder
+	payload  helpGroupPayload
+	position declarationPosition
 }
 
-// helpCommandGroupInput is the complete immutable payload of one command help group.
-type helpCommandGroupInput struct {
-	Command  CommandID
-	Profile  GrammarProfileID
-	Title    string
-	Order    HelpGroupOrder
-	Entries  []helpCommandGroupEntry
-	Position declarationPosition
-}
-
-func acceptHelpCommandGroupRecord(input helpCommandGroupInput) helpGroupRecord {
-	mustCommand(input.Command)
-	record := helpGroupRecord{
-		command:        input.Command,
-		profile:        input.Profile,
-		family:         helpGroupFamilyCommand,
-		title:          input.Title,
-		order:          input.Order,
-		commandEntries: append([]helpCommandGroupEntry(nil), input.Entries...),
-		position:       input.Position,
+func (record helpGroupRecord) Family() helpGroupFamily {
+	switch record.payload.(type) {
+	case commandHelpGroupPayload:
+		return helpGroupFamilyCommand
+	case flagHelpGroupPayload:
+		return helpGroupFamilyFlag
+	default:
+		return helpGroupFamilyUnknown
 	}
-
-	return record
-}
-
-// helpFlagGroupInput is the complete immutable payload of one flag help group.
-type helpFlagGroupInput struct {
-	Command  CommandID
-	Profile  GrammarProfileID
-	Title    string
-	Order    HelpGroupOrder
-	Flags    []FlagID
-	Position declarationPosition
-}
-
-func acceptHelpFlagGroupRecord(input helpFlagGroupInput) helpGroupRecord {
-	mustCommand(input.Command)
-	record := helpGroupRecord{
-		command:  input.Command,
-		profile:  input.Profile,
-		family:   helpGroupFamilyFlag,
-		title:    input.Title,
-		order:    input.Order,
-		flags:    append([]FlagID(nil), input.Flags...),
-		position: input.Position,
-	}
-
-	return record
 }
 
 func (record helpGroupRecord) Valid() bool {
-	if !record.command.present() || !record.family.Valid() || !record.order.valid() || record.title == "" {
+	if !record.command.present() || !record.Family().Valid() || !record.order.valid() || record.title == "" {
 		return false
 	}
-	if record.family == helpGroupFamilyCommand {
-		if len(record.flags) != 0 {
-			return false
-		}
-		for _, entry := range record.commandEntries {
+	switch payload := record.payload.(type) {
+	case commandHelpGroupPayload:
+		for _, entry := range payload.entries {
 			if !entry.Valid() {
 				return false
 			}
 		}
-		return true
-	}
-	if len(record.commandEntries) != 0 {
-		return false
-	}
-	for _, flag := range record.flags {
-		if !flag.present() {
-			return false
+	case flagHelpGroupPayload:
+		for _, flag := range payload.flags {
+			if !flag.present() {
+				return false
+			}
 		}
+	default:
+		return false
 	}
 	return true
 }
 
 func (record helpGroupRecord) CommandEntries() []helpCommandGroupEntry {
-	return append([]helpCommandGroupEntry(nil), record.commandEntries...)
+	payload, ok := record.payload.(commandHelpGroupPayload)
+	if !ok {
+		return nil
+	}
+	return append([]helpCommandGroupEntry(nil), payload.entries...)
 }
 
 func (record helpGroupRecord) Flags() []FlagID {
-	return append([]FlagID(nil), record.flags...)
+	payload, ok := record.payload.(flagHelpGroupPayload)
+	if !ok {
+		return nil
+	}
+	return append([]FlagID(nil), payload.flags...)
 }

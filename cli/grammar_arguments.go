@@ -115,9 +115,8 @@ func (scanner *grammarScanner) allocateArgumentFrontier(valueLanguages grammarVa
 		allocation := argumentPathAllocation(selected, scanner.argumentFrontier.indices)
 		if ambiguous {
 			evaluations = append(evaluations, argumentFormEvaluation{
-				Form:       form.id,
-				Status:     argumentFormEvaluationAmbiguousAllocation,
-				Allocation: cloneTermAllocations(allocation),
+				Form:   form.id,
+				Status: argumentFormEvaluationAmbiguousAllocation,
 			})
 			continue
 		}
@@ -134,10 +133,8 @@ func (scanner *grammarScanner) allocateArgumentFrontier(valueLanguages grammarVa
 	for _, match := range matches {
 		status, rejectionTerm, err := scanner.operation.evaluateArgumentForm(scanner.ctx, scanner.result, valueLanguages, match.form, match.allocation, scanner.args)
 		evaluations = append(evaluations, argumentFormEvaluation{
-			Form:       match.form.id,
-			Status:     status,
-			Allocation: cloneTermAllocations(match.allocation),
-			Err:        err,
+			Form:   match.form.id,
+			Status: status,
 		})
 		classifications = append(classifications, argumentFormClassification{
 			form:          match.form.id,
@@ -227,7 +224,7 @@ func uniquelyMissingArgumentTerm(forms []argumentFormGrammar, args []string, ind
 			}
 			var literalMatches int
 			for _, candidateTerm := range form.Terms() {
-				if candidateTerm.Enabled() && candidateTerm.kind == ArgumentTermLiteral && candidateTerm.id != term.id {
+				if candidateTerm.Enabled() && candidateTerm.Kind() == ArgumentTermLiteral && candidateTerm.id != term.id {
 					literalMatches++
 				}
 			}
@@ -282,7 +279,7 @@ func (operation *invocation) evaluateArgumentForm(ctx context.Context, grammar g
 			}
 			texts[i] = args[index]
 		}
-		switch term.kind {
+		switch term.Kind() {
 		case ArgumentTermLiteral,
 			ArgumentTermRemainder,
 			ArgumentTermPassThrough:
@@ -323,9 +320,7 @@ func (operation *invocation) evaluateArgumentForm(ctx context.Context, grammar g
 			if !ok {
 				continue
 			}
-			language, ready, materializationErr := operation.materializeArgumentValueLanguage(
-				ctx, analysis, grammar, valueLanguages, destination, language,
-			)
+			language, ready, materializationErr := operation.materializeArgumentValueLanguage(ctx, analysis, grammar, valueLanguages, destination, language)
 			if materializationErr != nil {
 				if failure == nil {
 					failure = materializationErr
@@ -488,7 +483,6 @@ func (frontier *argumentFrontier) rebuild(forms []argumentFormGrammar, args []st
 }
 
 type argumentPathTransition struct {
-	source argumentStructuralPath
 	term   argumentTermGrammar
 	target argumentStructuralPath
 }
@@ -556,16 +550,15 @@ func argumentVariantTokenTransition(candidate argumentStructuralPath, deficient 
 	if !argumentTermMayConsumeAt(candidate, argumentIndex, genericEndOfOptions) {
 		return argumentPathTransition{}, false
 	}
-	if term.kind == ArgumentTermLiteral && args[argumentIndex] != term.literal {
+	if term.Kind() == ArgumentTermLiteral && args[argumentIndex] != term.Literal() {
 		return argumentPathTransition{}, false
 	}
 	next := cloneArgumentPath(candidate)
 	next.counts[next.term]++
-	if term.kind == ArgumentTermLiteral {
+	if term.Kind() == ArgumentTermLiteral {
 		next.term++
 	}
 	transition := argumentPathTransition{
-		source: candidate,
 		term:   term,
 		target: next,
 	}
@@ -662,7 +655,7 @@ func argumentPathCompletionVariants(path argumentStructuralPath, deficient Argum
 			continue
 		}
 		term := candidate.terms[candidate.term]
-		if term.kind != ArgumentTermRemainder && term.kind != ArgumentTermPassThrough {
+		if term.Kind() != ArgumentTermRemainder && term.Kind() != ArgumentTermPassThrough {
 			continue
 		}
 		minimum, _, _ := argumentTermCountBounds(term, deficient)
@@ -682,7 +675,7 @@ func argumentPathVariants(path argumentStructuralPath, deficient ArgumentTermID)
 	for current.term < len(current.terms) {
 		term := current.terms[current.term]
 		minimum, _, _ := argumentTermCountBounds(term, deficient)
-		if term.kind == ArgumentTermRemainder || term.kind == ArgumentTermPassThrough || current.counts[current.term] < minimum {
+		if term.Kind() == ArgumentTermRemainder || term.Kind() == ArgumentTermPassThrough || current.counts[current.term] < minimum {
 			break
 		}
 		current = cloneArgumentPath(current)
@@ -697,7 +690,7 @@ func consumeArgumentPath(path argumentStructuralPath, deficient ArgumentTermID, 
 }
 
 func argumentTermCountBounds(term argumentTermGrammar, deficient ArgumentTermID) (int, int, bool) {
-	if term.kind == ArgumentTermLiteral && term.id == deficient {
+	if term.Kind() == ArgumentTermLiteral && term.id == deficient {
 		return 0, 0, true
 	}
 	minimum := term.count.Minimum()
@@ -718,7 +711,7 @@ func argumentTermMayConsumeAt(path argumentStructuralPath, argumentIndex int, ge
 	var passThrough int
 	var hasPassThrough bool
 	for index, term := range path.terms {
-		if term.kind == ArgumentTermPassThrough {
+		if term.Kind() == ArgumentTermPassThrough {
 			passThrough = index
 			hasPassThrough = true
 			break
@@ -872,7 +865,7 @@ func argumentPathTransferred(path argumentStructuralPath) bool {
 		if path.counts[index] == 0 {
 			continue
 		}
-		if term.endOfOptions || term.kind == ArgumentTermRemainder {
+		if term.EndOfOptions() || term.Kind() == ArgumentTermRemainder {
 			return true
 		}
 	}
@@ -897,10 +890,10 @@ func claimArgumentAllocation(result *grammarResult, model grammarView, allocatio
 	for _, termAllocation := range allocation.Terms {
 		term := termByID[termAllocation.Term]
 		role := tokenRolePositional
-		switch term.kind {
+		switch term.Kind() {
 		case ArgumentTermLiteral:
 			role = tokenRoleLiteral
-			if term.endOfOptions {
+			if term.EndOfOptions() {
 				role = tokenRoleEndOfOptions
 			}
 		case ArgumentTermTokens:

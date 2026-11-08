@@ -41,11 +41,11 @@ func prepareDynamicValueDomain(draft *declarationCandidate, domain *dynamicDomai
 		return valueDomainRef{}, errInvalidValueDomainDeclaration
 	}
 	callback := func(ctx context.Context, configuration, rawDependencies, output any) error {
-		ctx = contextWithValueStateKeyAliases(ctx, resolved.keys)
 		dependencies, ok := rawDependencies.(Dependencies)
 		if !ok {
 			return errInvalidValueDomainDeclaration
 		}
+		dependencies = dependencies.withStateAliases(resolved.keys)
 		evaluation, ok := output.(*dynamicDomainEvaluation)
 		if !ok || evaluation == nil {
 			return errInvalidValueDomainDeclaration
@@ -181,10 +181,6 @@ func prepareDestinationDomains(draft *declarationCandidate, state *staticAccepta
 		draft.ValueDomainUse(domain, destination, use.kind, position)
 	}
 	return nil
-}
-
-func prepareEffectiveDomainValueLanguage(state *valueDomainState, scheme ReleaseScheme) (valueLanguage, bool) {
-	return eraseEffectiveDomainValueLanguage(state, scheme)
 }
 
 // validEffectiveDomainContribution validates the portions of a statically known
@@ -477,36 +473,33 @@ func snapshotDomainEntries[T any](state *valueDomainState) ([]domainLanguageEntr
 
 func eraseDomainValueLanguage[T any](state *valueDomainState) (valueLanguage, bool) {
 	if validValueDomainState(state) && state.dynamic != nil {
-		return acceptDynamicDomainValueLanguage(), true
+		return dynamicDomainValueLanguage, true
 	}
 	entries, ok := snapshotDomainEntries[T](state)
 	if !ok {
 		return valueLanguage{}, false
 	}
-	language := acceptValueLanguage(
-		valueLanguageKindDomain,
-		"",
-		func(text string) (any, error) {
-			for _, entry := range entries {
-				if entry.name == text {
-					return entry.value, nil
-				}
+	parse := func(text string) (any, error) {
+		for _, entry := range entries {
+			if entry.name == text {
+				return entry.value, nil
 			}
-			return nil, errInvalidValueLanguage
-		},
-		func(value any) (string, bool) {
-			typed, ok := value.(T)
-			if !ok {
-				return "", false
-			}
-			for _, entry := range entries {
-				if entry.canonical && state.equal.Equal(entry.value, typed) {
-					return entry.name, true
-				}
-			}
+		}
+		return nil, errInvalidValueLanguage
+	}
+	format := func(value any) (string, bool) {
+		typed, ok := value.(T)
+		if !ok {
 			return "", false
-		},
-	)
+		}
+		for _, entry := range entries {
+			if entry.canonical && state.equal.Equal(entry.value, typed) {
+				return entry.name, true
+			}
+		}
+		return "", false
+	}
+	language := acceptValueLanguage(valueLanguageKindDomain, "", parse, format)
 	if state.snapshot == nil {
 		return valueLanguage{}, false
 	}
@@ -871,11 +864,11 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 		}
 	}
 	for _, entry := range entries {
-		if entry.kind == domainEntryKindAlias {
-			canonical, ok := entryByID[entry.canonical]
+		if entry.Kind() == domainEntryKindAlias {
+			canonical, ok := entryByID[entry.Canonical()]
 			entryDomain, entryMember := membership[entry.meta.id]
-			canonicalDomain, canonicalMember := membership[entry.canonical]
-			if !ok || canonical.kind != domainEntryKindCanonical || !entryMember || !canonicalMember ||
+			canonicalDomain, canonicalMember := membership[entry.Canonical()]
+			if !ok || canonical.Kind() != domainEntryKindCanonical || !entryMember || !canonicalMember ||
 				canonicalDomain != entryDomain {
 				rejections = append(rejections, semanticRejection(entry.meta.position))
 			}
@@ -931,23 +924,26 @@ const (
 	domainEntryKindAlias
 )
 
-type domainEntryRecord struct {
-	meta        recordMeta[ValueDomainEntryID]
-	kind        domainEntryKind
-	name        string
-	canonical   ValueDomainEntryID
+// Domain entries are accepted as either canonical values or aliases. Their
+// common identity, lifecycle and replacement relationship remain one record.
+type domainEntryPayload interface{ isDomainEntryPayload() }
+
+type canonicalDomainEntry struct {
 	value       any
 	description string
+}
+type aliasDomainEntry struct{ target ValueDomainEntryID }
+
+func (canonicalDomainEntry) isDomainEntryPayload() {}
+func (aliasDomainEntry) isDomainEntryPayload()     {}
+
+type domainEntryRecord struct {
+	meta        recordMeta[ValueDomainEntryID]
+	name        string
+	payload     domainEntryPayload
 	hidden      bool
 	lifecycle   ReleaseLifecycle
 	replacement ValueDomainEntryID
-}
-
-func acceptDomainEntryRecord(id ValueDomainEntryID, position declarationPosition) domainEntryRecord {
-	record := domainEntryRecord{
-		meta: acceptRecordMeta(id, position),
-	}
-	return record
 }
 
 // domainValueInput is the complete immutable payload of one canonical domain value.
@@ -962,17 +958,17 @@ type domainValueInput struct {
 }
 
 func acceptDomainValueRecord(input domainValueInput) domainEntryRecord {
-	record := domainEntryRecord{
-		meta:        acceptRecordMeta(input.ID, input.Position),
-		kind:        domainEntryKindCanonical,
-		name:        input.Name,
-		canonical:   input.ID,
+	payload := canonicalDomainEntry{
 		value:       input.Value,
 		description: input.Description,
-		hidden:      input.Hidden,
-		lifecycle:   input.Lifecycle,
 	}
-
+	record := domainEntryRecord{
+		meta:      acceptRecordMeta(input.ID, input.Position),
+		name:      input.Name,
+		payload:   payload,
+		hidden:    input.Hidden,
+		lifecycle: input.Lifecycle,
+	}
 	return record
 }
 
@@ -990,20 +986,53 @@ func acceptDomainAliasRecord(input domainAliasInput) domainEntryRecord {
 	if !input.Canonical.present() {
 		panic("semantic: invalid canonical domain entry")
 	}
+	payload := aliasDomainEntry{
+		target: input.Canonical,
+	}
 	record := domainEntryRecord{
 		meta:      acceptRecordMeta(input.ID, input.Position),
-		kind:      domainEntryKindAlias,
 		name:      input.Name,
-		canonical: input.Canonical,
+		payload:   payload,
 		hidden:    input.Hidden,
 		lifecycle: input.Lifecycle,
 	}
-
 	return record
 }
 
+func (record domainEntryRecord) Kind() domainEntryKind {
+	switch record.payload.(type) {
+	case canonicalDomainEntry:
+		return domainEntryKindCanonical
+	case aliasDomainEntry:
+		return domainEntryKindAlias
+	default:
+		return domainEntryKindUnknown
+	}
+}
+
+func (record domainEntryRecord) Canonical() ValueDomainEntryID {
+	if alias, ok := record.payload.(aliasDomainEntry); ok {
+		return alias.target
+	}
+	if record.Kind() == domainEntryKindCanonical {
+		return record.meta.id
+	}
+	return 0
+}
+
+func (record domainEntryRecord) Description() string {
+	if canonical, ok := record.payload.(canonicalDomainEntry); ok {
+		return canonical.description
+	}
+	return ""
+}
+
 func (record domainEntryRecord) Value() (any, bool) {
-	return record.value, record.kind == domainEntryKindCanonical
+	canonical, ok := record.payload.(canonicalDomainEntry)
+	if !ok {
+		return nil, false
+	}
+	return canonical.value, true
 }
 
 func (record domainEntryRecord) Replacement() (ValueDomainEntryID, bool) {
@@ -1032,10 +1061,23 @@ func acceptValueDomainUseRecord(destination ValueID, kind ValueDomainUseKind) va
 	return record
 }
 
+// Published static and dynamic domains are distinct accepted sources. A dynamic
+// domain may legitimately contain a materialized entry snapshot after publish.
+type (
+	valueDomainPayload   interface{ isValueDomainPayload() }
+	staticDomainPayload  struct{ entries []ValueDomainEntryID }
+	dynamicDomainPayload struct {
+		definition dynamicDomainDefinition
+		entries    []ValueDomainEntryID
+	}
+)
+
+func (staticDomainPayload) isValueDomainPayload()  {}
+func (dynamicDomainPayload) isValueDomainPayload() {}
+
 type valueDomainRecord struct {
-	entries []ValueDomainEntryID
+	payload valueDomainPayload
 	uses    []valueDomainUseRecord
-	dynamic dynamicDomainDefinition
 }
 
 func acceptDynamicValueDomainRecord(definition dynamicDomainDefinition, uses []valueDomainUseRecord) valueDomainRecord {
@@ -1043,7 +1085,9 @@ func acceptDynamicValueDomainRecord(definition dynamicDomainDefinition, uses []v
 		panic("semantic: invalid dynamic value domain")
 	}
 	record := acceptValueDomainRecord(nil, uses)
-	record.dynamic = definition
+	record.payload = dynamicDomainPayload{
+		definition: definition,
+	}
 	return record
 }
 
@@ -1059,18 +1103,53 @@ func acceptValueDomainRecord(entries []ValueDomainEntryID, uses []valueDomainUse
 		}
 	}
 	record := valueDomainRecord{
-		entries: append([]ValueDomainEntryID(nil), entries...),
-		uses:    append([]valueDomainUseRecord(nil), uses...),
+		payload: staticDomainPayload{
+			entries: append([]ValueDomainEntryID(nil), entries...),
+		},
+		uses: append([]valueDomainUseRecord(nil), uses...),
+	}
+	return record
+}
+
+// WithEntries returns the same domain source after its currently accepted
+// materialized-entry view changes. It never converts its source kind.
+func (record valueDomainRecord) WithEntries(entries []ValueDomainEntryID) valueDomainRecord {
+	for _, entry := range entries {
+		if !entry.present() {
+			panic("semantic: invalid value domain entry")
+		}
+	}
+	copied := append([]ValueDomainEntryID(nil), entries...)
+	switch payload := record.payload.(type) {
+	case staticDomainPayload:
+		payload.entries = copied
+		record.payload = payload
+	case dynamicDomainPayload:
+		payload.entries = copied
+		record.payload = payload
+	default:
+		panic("semantic: invalid domain payload")
 	}
 	return record
 }
 
 func (record valueDomainRecord) Entries() []ValueDomainEntryID {
-	return append([]ValueDomainEntryID(nil), record.entries...)
+	switch payload := record.payload.(type) {
+	case staticDomainPayload:
+		return append([]ValueDomainEntryID(nil), payload.entries...)
+	case dynamicDomainPayload:
+		return append([]ValueDomainEntryID(nil), payload.entries...)
+	default:
+		return nil
+	}
 }
 
 func (record valueDomainRecord) DynamicDefinition() (dynamicDomainDefinition, bool) {
-	return record.dynamic, record.dynamic.Valid()
+	payload, ok := record.payload.(dynamicDomainPayload)
+	if !ok {
+		return dynamicDomainDefinition{}, false
+	}
+	return payload.definition, payload.definition.Valid()
 }
 
 func (record valueDomainRecord) Uses() []valueDomainUseRecord {

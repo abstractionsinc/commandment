@@ -6,45 +6,7 @@ import (
 	"slices"
 )
 
-type referenceSource struct {
-	*staticArtifactSource
-}
-
-func prepareReferenceSource(valid bool, application applicationMetadata, records staticRecords, grammar grammarView) (*referenceSource, error) {
-	source, err := prepareStaticArtifactSource(
-		valid,
-		application,
-		records,
-		grammar,
-		analyzeRecordReachability(records),
-	)
-	if err != nil {
-		return nil, err
-	}
-	reference := &referenceSource{
-		staticArtifactSource: source,
-	}
-	return reference, nil
-}
-
-func prepareApplicationReferenceSource(model staticProgram, grammar grammarView) (*referenceSource, error) {
-	records := model.Records()
-	return prepareReferenceSource(model.Valid(), model.Application(), records, grammar)
-}
-
-func prepareEffectiveReferenceSource(model *effectiveModel) (*referenceSource, grammarView, error) {
-	records, grammar, available := model.schemaSnapshot()
-	if !available {
-		return nil, nil, errInvalidModelTopology
-	}
-	source, err := prepareReferenceSource(model.Valid(), model.Application(), records, grammar)
-	if err != nil {
-		return nil, nil, err
-	}
-	return source, grammar, nil
-}
-
-func referenceCommandPath(source *referenceSource, ancestor, target CommandID) ([]canonicalCommandPathStep, error) {
+func referenceCommandPath(source *staticArtifactSource, ancestor, target CommandID) ([]canonicalCommandPathStep, error) {
 	if source == nil || !ancestor.present() || !target.present() {
 		return nil, errInvalidModelTopology
 	}
@@ -90,7 +52,7 @@ func referenceCommandPath(source *referenceSource, ancestor, target CommandID) (
 	return reverseCanonicalCommandPath(reversed), nil
 }
 
-func effectiveReferenceCommandPathProjection(model *effectiveModel, source *referenceSource, scheme ReleaseScheme, command CommandID, visibility ReferenceVisibility) (commandPathProjectionState, error) {
+func effectiveReferenceCommandPathProjection(model *effectiveModel, source *staticArtifactSource, scheme ReleaseScheme, command CommandID, visibility ReferenceVisibility) (commandPathProjectionState, error) {
 	root := source.root
 	rootRecord, ok := source.command(root)
 	if !ok {
@@ -115,7 +77,7 @@ func effectiveReferenceCommandPathProjection(model *effectiveModel, source *refe
 	return projectCommandPathState(lifecycle, visibility, rootRecord, records), nil
 }
 
-func effectiveReferenceCommandEntryProjection(model *effectiveModel, source *referenceSource, scheme ReleaseScheme, release string, visibility ReferenceVisibility, id CommandEntryID) (commandEntryProjectionState, error) {
+func effectiveReferenceCommandEntryProjection(model *effectiveModel, source *staticArtifactSource, scheme ReleaseScheme, release string, visibility ReferenceVisibility, id CommandEntryID) (commandEntryProjectionState, error) {
 	record, ok := source.commandEntry(id)
 	if !ok {
 		return commandEntryProjectionState{}, errInvalidModelTopology
@@ -139,105 +101,23 @@ func effectiveReferenceCommandEntryProjection(model *effectiveModel, source *ref
 	return projectCommandEntryState(scheme, release, visibility, record, parent, target)
 }
 
-type effectiveReferenceProjector struct {
-	referenceProjectionState
-
-	model   *effectiveModel
-	grammar grammarView
-}
-
-func projectEffectiveReference(model *effectiveModel, options ReferenceOptions, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (referenceProjection, error) {
-	source, grammar, err := prepareEffectiveReferenceSource(model)
+func projectEffectiveReference(model *effectiveModel, options ReferenceOptions, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (Reference, error) {
+	records, grammar, available := model.schemaSnapshot()
+	if !available {
+		return Reference{}, errInvalidModelTopology
+	}
+	source, err := prepareStaticArtifactSource(model.Valid(), model.Application(), records, grammar, analyzeRecordReachability(records))
 	if err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
 	state, err := prepareApplicationReferenceProjectionState(options, source, model.Application(), providerLocalization, providerEntryLocalization)
 	if err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
-	projector := effectiveReferenceProjector{
-		model:                    model,
-		grammar:                  grammar,
-		referenceProjectionState: state,
+	state.projectCommandEntry = func(id CommandEntryID) (commandEntryProjectionState, error) {
+		return effectiveReferenceCommandEntryProjection(model, source, state.scheme, state.release, state.options.Visibility, id)
 	}
-
-	return projector.project()
-}
-
-func (p *effectiveReferenceProjector) project() (referenceProjection, error) {
-	if err := p.projectCommands(); err != nil {
-		return referenceProjection{}, err
-	}
-	for _, id := range p.source.commandOrder {
-		p.commandIsAvailable(id)
-		p.visibleCommand(id)
-	}
-	p.result.CommandOrder = p.projectCommandTopology()
-	if err := p.projectDeclarations(); err != nil {
-		return referenceProjection{}, err
-	}
-	if err := p.projectValuesAndSignals(); err != nil {
-		return referenceProjection{}, err
-	}
-	return p.result, nil
-}
-
-func (p *effectiveReferenceProjector) localizationForCommand(command CommandID) localizationSnapshot {
-	private := command
-	if p.providerLocalization != nil {
-		if localization := p.providerLocalization(private); localization.Enabled() {
-			return localization
-		}
-	}
-	return p.applicationLocalization
-}
-
-func (p *effectiveReferenceProjector) localizationForEntry(entry CommandEntryID, parent CommandID) localizationSnapshot {
-	if p.providerEntryLocalization != nil {
-		if localization := p.providerEntryLocalization(entry); localization.Enabled() {
-			return localization
-		}
-	}
-	return p.localizationForCommand(parent)
-}
-
-func (p *effectiveReferenceProjector) projectCommands() error {
-	return p.referenceProjectionState.projectCommands(p.localizationForCommand)
-}
-
-func (p *effectiveReferenceProjector) projectCommandTopology() []CommandID {
-	return p.referenceProjectionState.projectCommandTopology(p.commandEntryVisible, p.helpForCommand, p.commandOrder)
-}
-
-func (p *effectiveReferenceProjector) projectDeclarations() error {
-	projectCommandEntry := func(id CommandEntryID) (commandEntryProjectionState, error) {
-		return effectiveReferenceCommandEntryProjection(p.model, p.source, p.scheme, p.release, p.options.Visibility, id)
-	}
-	return p.referenceProjectionState.projectDeclarations(projectCommandEntry, p.localizationForEntry, p.localizationForCommand)
-}
-
-func (p *effectiveReferenceProjector) projectValuesAndSignals() error {
-	return p.referenceProjectionState.projectValuesAndSignals(p.localizationForCommand)
-}
-
-func (p *effectiveReferenceProjector) helpForCommand(commandID CommandID) HelpSchema {
-	return projectReferenceCommandHelp(p.source, p.localizationForCommand(commandID), p.locale, commandID, p.visibleCommand, p.commandEntryVisible, p.flagVisible)
-}
-
-func (p *effectiveReferenceProjector) commandOrder() []CommandID {
-	return referenceCommandOrder(p.source, p.visibleCommand, p.options.Order)
-}
-
-func (p *effectiveReferenceProjector) commandEntryVisible(id CommandEntryID) bool {
-	state, err := effectiveReferenceCommandEntryProjection(
-		p.model,
-		p.source,
-		p.scheme,
-		p.release,
-		p.options.Visibility,
-		id,
-	)
-	return err == nil && state.visible
+	return state.project()
 }
 
 var errInvalidStaticProjectionInput = errors.New("cli: invalid reference options")
@@ -247,70 +127,27 @@ func projectApplicationReference(model staticProgram, options ReferenceOptions) 
 	if err != nil {
 		return Reference{}, err
 	}
-	return projection.public(), nil
+	return projection, nil
 }
 
 func projectOperationReference(operation *invocation, options ReferenceOptions) (Reference, error) {
-	projection, err := projectOperationReferenceProjection(operation, options)
-	if err != nil {
-		return Reference{}, err
-	}
-	return projection.public(), nil
-}
-
-func projectOperationReferenceProjection(operation *invocation, options ReferenceOptions) (referenceProjection, error) {
 	if operation == nil {
-		return referenceProjection{}, errInvalidStaticProjectionInput
+		return Reference{}, errInvalidStaticProjectionInput
 	}
-	return projectEffectiveReference(
-		operation.analysis.effectiveModel,
-		options,
-		operation.LocalizationForCommand,
-		operation.LocalizationForCommandEntry,
-	)
-}
-
-type referenceProjection struct {
-	Locale           Locale
-	EvaluatedRelease string
-
-	Root         CommandID
-	CommandOrder []CommandID
-	Commands     map[CommandID]CommandReference
-
-	CommandEntries   map[CommandEntryID]CommandEntryReference
-	ActionEntries    map[ActionEntryID]ActionEntryReference
-	CommandDefaults  map[CommandDefaultID]CommandDefaultReference
-	CommandProviders map[CommandProviderID]CommandProviderReference
-
-	Flags              map[FlagID]FlagReference
-	FlagSpellings      map[FlagSpellingID]FlagSpellingReference
-	ArgumentForms      map[ArgumentFormID]ArgumentFormReference
-	ArgumentTerms      map[ArgumentTermID]ArgumentTermReference
-	Values             map[ValueID]ValueReference
-	Facts              map[ValueID]FactReference
-	EnvironmentInputs  map[EnvironmentInputID]EnvironmentInputReference
-	ValueDomains       []ValueDomainReference
-	ValueDomainEntries map[ValueDomainEntryID]ValueDomainEntryReference
-
-	SignalPolicies  map[SignalPolicyID]SignalPolicyReference
-	SignalEndpoints map[SignalEndpointID]SignalEndpoint
-}
-
-func (p referenceProjection) public() Reference {
-	return Reference(p)
+	return projectEffectiveReference(operation.analysis.effectiveModel, options, operation.LocalizationForCommand, operation.LocalizationForCommandEntry)
 }
 
 type referenceProjectionState struct {
 	options                   ReferenceOptions
-	source                    *referenceSource
+	source                    *staticArtifactSource
 	scheme                    ReleaseScheme
 	release                   string
 	locale                    string
 	providerLocalization      func(CommandID) localizationSnapshot
 	providerEntryLocalization func(CommandEntryID) localizationSnapshot
 	applicationLocalization   localizationSnapshot
-	result                    referenceProjection
+	projectCommandEntry       func(CommandEntryID) (commandEntryProjectionState, error)
+	result                    Reference
 	ownCommandAvailable       map[CommandID]bool
 	commandAvailable          map[CommandID]bool
 	commandVisible            map[CommandID]bool
@@ -405,13 +242,6 @@ func (p *referenceProjectionState) argumentTermVisible(id ArgumentTermID) bool {
 		(p.options.Visibility == ReferenceVisibilityAll || !record.presentation.hidden)
 }
 
-type referenceProjector struct {
-	referenceProjectionState
-
-	model   staticProgram
-	grammar grammarView
-}
-
 func validateReferenceOptions(options ReferenceOptions) error {
 	if options.Visibility != ReferenceVisibilityPublic && options.Visibility != ReferenceVisibilityAll {
 		return errInvalidStaticProjectionInput
@@ -441,9 +271,9 @@ func selectReferenceLocale(options ReferenceOptions, localization localizationSn
 	return locale, nil
 }
 
-func prepareReferenceProjectionResult(locale, release string, source *referenceSource) referenceProjection {
+func prepareReferenceProjectionResult(locale, release string, source *staticArtifactSource) Reference {
 	records := source.records
-	result := referenceProjection{
+	result := Reference{
 		Locale:             Locale(locale),
 		EvaluatedRelease:   release,
 		Root:               source.root,
@@ -467,25 +297,7 @@ func prepareReferenceProjectionResult(locale, release string, source *referenceS
 	return result
 }
 
-func prepareReferenceProjectionState(options ReferenceOptions, source *referenceSource, scheme ReleaseScheme, release, locale string, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot, applicationLocalization localizationSnapshot) referenceProjectionState {
-	state := referenceProjectionState{
-		options:                   options,
-		source:                    source,
-		scheme:                    scheme,
-		release:                   release,
-		locale:                    locale,
-		providerLocalization:      providerLocalization,
-		providerEntryLocalization: providerEntryLocalization,
-		applicationLocalization:   applicationLocalization,
-		result:                    prepareReferenceProjectionResult(locale, release, source),
-		ownCommandAvailable:       make(map[CommandID]bool, len(source.records.commands)),
-		commandAvailable:          make(map[CommandID]bool, len(source.records.commands)),
-		commandVisible:            make(map[CommandID]bool, len(source.records.commands)),
-	}
-	return state
-}
-
-func prepareApplicationReferenceProjectionState(options ReferenceOptions, source *referenceSource, application applicationMetadata, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (referenceProjectionState, error) {
+func prepareApplicationReferenceProjectionState(options ReferenceOptions, source *staticArtifactSource, application applicationMetadata, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (referenceProjectionState, error) {
 	if err := validateReferenceOptions(options); err != nil {
 		return referenceProjectionState{}, err
 	}
@@ -499,34 +311,46 @@ func prepareApplicationReferenceProjectionState(options ReferenceOptions, source
 	if err != nil {
 		return referenceProjectionState{}, err
 	}
-	state := prepareReferenceProjectionState(options, source, scheme, release, locale, providerLocalization, providerEntryLocalization, localization)
+	state := referenceProjectionState{
+		options:                   options,
+		source:                    source,
+		scheme:                    scheme,
+		release:                   release,
+		locale:                    locale,
+		providerLocalization:      providerLocalization,
+		providerEntryLocalization: providerEntryLocalization,
+		applicationLocalization:   localization,
+		result:                    prepareReferenceProjectionResult(locale, release, source),
+		ownCommandAvailable:       make(map[CommandID]bool, len(source.records.commands)),
+		commandAvailable:          make(map[CommandID]bool, len(source.records.commands)),
+		commandVisible:            make(map[CommandID]bool, len(source.records.commands)),
+	}
 	return state, nil
 }
 
-func projectReference(model staticProgram, options ReferenceOptions, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (referenceProjection, error) {
+func projectReference(model staticProgram, options ReferenceOptions, providerLocalization func(CommandID) localizationSnapshot, providerEntryLocalization func(CommandEntryID) localizationSnapshot) (Reference, error) {
 	grammar, available := model.EffectiveGrammar()
 	if !available {
-		return referenceProjection{}, errInvalidModelTopology
+		return Reference{}, errInvalidModelTopology
 	}
-	source, err := prepareApplicationReferenceSource(model, grammar)
+	records := model.Records()
+	source, err := prepareStaticArtifactSource(model.Valid(), model.Application(), records, grammar, analyzeRecordReachability(records))
 	if err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
 	state, err := prepareApplicationReferenceProjectionState(options, source, model.Application(), providerLocalization, providerEntryLocalization)
 	if err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
-	projector := referenceProjector{
-		model:                    model,
-		grammar:                  grammar,
-		referenceProjectionState: state,
+	state.projectCommandEntry = func(id CommandEntryID) (commandEntryProjectionState, error) {
+		return staticReferenceCommandEntryProjection(model, source, state.scheme, state.release, state.options.Visibility, id)
 	}
-	return projector.project()
+	return state.project()
 }
 
-func (p *referenceProjector) project() (referenceProjection, error) {
+func (p *referenceProjectionState) project() (Reference, error) {
 	if err := p.projectCommands(); err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
 	for _, id := range p.source.commandOrder {
 		p.commandIsAvailable(id)
@@ -534,25 +358,27 @@ func (p *referenceProjector) project() (referenceProjection, error) {
 	}
 	p.result.CommandOrder = p.projectCommandTopology()
 	if err := p.projectDeclarations(); err != nil {
-		return referenceProjection{}, err
+		return Reference{}, err
 	}
-	if err := p.projectValuesAndSignals(); err != nil {
-		return referenceProjection{}, err
+	if err := p.projectValueCatalog(); err != nil {
+		return Reference{}, err
+	}
+	if err := p.projectSignalCatalog(); err != nil {
+		return Reference{}, err
 	}
 	return p.result, nil
 }
 
-func (p *referenceProjector) localizationForCommand(command CommandID) localizationSnapshot {
-	private := command
+func (p *referenceProjectionState) localizationForCommand(command CommandID) localizationSnapshot {
 	if p.providerLocalization != nil {
-		if localization := p.providerLocalization(private); localization.Enabled() {
+		if localization := p.providerLocalization(command); localization.Enabled() {
 			return localization
 		}
 	}
 	return p.applicationLocalization
 }
 
-func (p *referenceProjector) localizationForEntry(entry CommandEntryID, parent CommandID) localizationSnapshot {
+func (p *referenceProjectionState) localizationForEntry(entry CommandEntryID, parent CommandID) localizationSnapshot {
 	if p.providerEntryLocalization != nil {
 		if localization := p.providerEntryLocalization(entry); localization.Enabled() {
 			return localization
@@ -561,8 +387,86 @@ func (p *referenceProjector) localizationForEntry(entry CommandEntryID, parent C
 	return p.localizationForCommand(parent)
 }
 
-func (p *referenceProjector) projectCommands() error {
-	return p.referenceProjectionState.projectCommands(p.localizationForCommand)
+func (p *referenceProjectionState) helpForCommand(commandID CommandID) HelpSchema {
+	localization := p.localizationForCommand(commandID)
+	help := p.source.projectHelp(commandID)
+	out := HelpSchema{}
+	for _, group := range help.CommandGroups {
+		projected := group
+		projected.Title = referenceText(localization, p.locale, group.Title)
+		projected.Entries = nil
+		for _, entry := range group.Entries {
+			keep := false
+			switch entry.Kind {
+			case HelpCommandGroupEntryCommandEntry:
+				if record, ok := p.source.commandEntry(entry.CommandEntry); ok {
+					keep = p.visibleCommand(record.parent) && p.commandEntryVisible(entry.CommandEntry)
+				}
+			case HelpCommandGroupEntryCommandProvider:
+				_, keep = p.source.providers[entry.Provider]
+			case HelpCommandGroupEntryUnknown:
+			}
+			if keep {
+				projected.Entries = append(projected.Entries, entry)
+			}
+		}
+		out.CommandGroups = append(out.CommandGroups, projected)
+	}
+	for _, group := range help.FlagGroups {
+		projected := group
+		projected.Title = referenceText(localization, p.locale, group.Title)
+		projected.Flags = filterFlagIDs(group.Flags, func(id FlagID) bool {
+			flag, ok := p.source.flag(id)
+			return ok && p.visibleCommand(flag.command) && p.flagVisible(id)
+		})
+		out.FlagGroups = append(out.FlagGroups, projected)
+	}
+	return out
+}
+
+func (p *referenceProjectionState) commandOrder() []CommandID {
+	if p.source.root == 0 || !p.visibleCommand(p.source.root) {
+		return nil
+	}
+	if p.options.Order == ReferenceOrderDeclaration {
+		out := make([]CommandID, 0, len(p.source.commandOrder))
+		for _, id := range p.source.commandOrder {
+			if p.visibleCommand(id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	name := func(id CommandID) string {
+		if id == p.source.root {
+			return p.source.application.name
+		}
+		entryID, ok := p.source.canonicalEntries[id]
+		if !ok {
+			return ""
+		}
+		return p.source.entryGrammar[entryID].name
+	}
+	out := make([]CommandID, 0, len(p.source.commandOrder))
+	var visit func(CommandID)
+	visit = func(id CommandID) {
+		if !p.visibleCommand(id) {
+			return
+		}
+		out = append(out, id)
+		children := append([]CommandID(nil), p.source.childrenByCommand[id]...)
+		slices.SortStableFunc(children, func(left, right CommandID) int { return cmp.Compare(name(left), name(right)) })
+		for _, child := range children {
+			visit(child)
+		}
+	}
+	visit(p.source.root)
+	return out
+}
+
+func (p *referenceProjectionState) commandEntryVisible(id CommandEntryID) bool {
+	state, err := p.projectCommandEntry(id)
+	return err == nil && state.visible
 }
 
 func (p *staticArtifactSource) genericReplacement(source declarationReplacementIdentity) (*DeclarationReplacement, bool, error) {
@@ -583,13 +487,9 @@ func (p *staticArtifactSource) genericReplacement(source declarationReplacementI
 			return nil, false, err
 		}
 		replacement := &DeclarationReplacement{
-			Target:       target,
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				sourceLifecycle,
-				targetLifecycle,
-			),
+			Target:                          target,
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, sourceLifecycle, targetLifecycle),
 		}
 		return replacement, true, nil
 	}
@@ -611,13 +511,9 @@ func (p *staticArtifactSource) commandEntryReplacement(record commandEntryRecord
 			CommandEntry: targetID,
 		}
 		replacement := &DeclarationReplacement{
-			Target:       identity,
-			Presentation: presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-				p.application.release,
-				record.lifecycle,
-				target.lifecycle,
-			),
+			Target:                          identity,
+			Presentation:                    presentation,
+			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 		}
 		return replacement, true, nil
 	}
@@ -642,13 +538,9 @@ func (p *staticArtifactSource) actionEntryReplacement(record actionEntryRecord) 
 		ActionEntry: targetID,
 	}
 	replacement := &DeclarationReplacement{
-		Target:       identity,
-		Presentation: presentation,
-		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-			p.application.release,
-			record.lifecycle,
-			target.lifecycle,
-		),
+		Target:                          identity,
+		Presentation:                    presentation,
+		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 	}
 	return replacement, true, nil
 }
@@ -671,18 +563,14 @@ func (p *staticArtifactSource) domainEntryReplacement(record domainEntryRecord) 
 		ValueDomainEntry: targetID,
 	}
 	replacement := &DeclarationReplacement{
-		Target:       identity,
-		Presentation: presentation,
-		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(
-			p.application.release,
-			record.lifecycle,
-			target.lifecycle,
-		),
+		Target:                          identity,
+		Presentation:                    presentation,
+		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
 	}
 	return replacement, true, nil
 }
 
-func (p *referenceSource) referenceCommandPolicies(commandID CommandID) ([]ConditionSchema, []RuleSchema, []AdvisorySchema, []NoticeSuppressionSchema, error) {
+func (p *staticArtifactSource) referenceCommandPolicies(commandID CommandID) ([]ConditionSchema, []RuleSchema, []AdvisorySchema, []NoticeSuppressionSchema, error) {
 	conditions := make([]ConditionSchema, 0, len(p.conditionPoliciesByCommand[commandID]))
 	for _, position := range p.conditionPoliciesByCommand[commandID] {
 		record := p.records.conditionPolicies[position]
@@ -759,7 +647,7 @@ func (p *referenceSource) referenceCommandPolicies(commandID CommandID) ([]Condi
 	return conditions, rules, advisories, suppressions, nil
 }
 
-func (p *referenceProjectionState) projectCommands(localizationForCommand func(CommandID) localizationSnapshot) error {
+func (p *referenceProjectionState) projectCommands() error {
 	for _, id := range p.source.commandOrder {
 		var facts, values []ValueID
 		for _, destinationID := range p.source.destinationsByCommand[id] {
@@ -778,14 +666,14 @@ func (p *referenceProjectionState) projectCommands(localizationForCommand func(C
 				values = append(values, destination.meta.id)
 			}
 		}
-		if err := p.projectCommand(localizationForCommand, id, facts, values); err != nil {
+		if err := p.projectCommand(id, facts, values); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *referenceProjectionState) projectCommand(localizationForCommand func(CommandID) localizationSnapshot, id CommandID, facts, values []ValueID) error {
+func (p *referenceProjectionState) projectCommand(id CommandID, facts, values []ValueID) error {
 	record, _ := p.source.command(id)
 	path, err := p.source.commandPath(id)
 	if err != nil {
@@ -832,7 +720,7 @@ func (p *referenceProjectionState) projectCommand(localizationForCommand func(Co
 		return err
 	}
 	presentation := record.presentation
-	localization := localizationForCommand(id)
+	localization := p.localizationForCommand(id)
 	p.result.Commands[id] = CommandReference{
 		ID:                 id,
 		CanonicalEntry:     canonicalEntry,
@@ -862,11 +750,7 @@ func (p *referenceProjectionState) projectCommand(localizationForCommand func(Co
 	return nil
 }
 
-func (p *referenceProjector) projectCommandTopology() []CommandID {
-	return p.referenceProjectionState.projectCommandTopology(p.commandEntryVisible, p.helpForCommand, p.commandOrder)
-}
-
-func (p *referenceProjectionState) projectCommandTopology(commandEntryVisible func(CommandEntryID) bool, helpForCommand func(CommandID) HelpSchema, commandOrder func() []CommandID) []CommandID {
+func (p *referenceProjectionState) projectCommandTopology() []CommandID {
 	for id, command := range p.result.Commands {
 		var flags []FlagID
 		for _, flagID := range p.source.flagsByCommand[id] {
@@ -876,16 +760,16 @@ func (p *referenceProjectionState) projectCommandTopology(commandEntryVisible fu
 		}
 		var entries []CommandEntryID
 		for _, entryID := range p.source.entriesByParent[id] {
-			if commandEntryVisible(entryID) && p.visibleCommand(id) {
+			if p.commandEntryVisible(entryID) && p.visibleCommand(id) {
 				entries = append(entries, entryID)
 			}
 		}
-		p.projectCommandTopologyRecord(helpForCommand, id, command, flags, entries)
+		p.projectCommandTopologyRecord(id, command, flags, entries)
 	}
-	return commandOrder()
+	return p.commandOrder()
 }
 
-func (p *referenceProjectionState) projectCommandTopologyRecord(helpForCommand func(CommandID) HelpSchema, id CommandID, command CommandReference, flags []FlagID, entries []CommandEntryID) {
+func (p *referenceProjectionState) projectCommandTopologyRecord(id CommandID, command CommandReference, flags []FlagID, entries []CommandEntryID) {
 	for _, child := range p.source.childrenByCommand[id] {
 		if p.visibleCommand(child) {
 			command.Children = append(command.Children, child)
@@ -908,11 +792,11 @@ func (p *referenceProjectionState) projectCommandTopologyRecord(helpForCommand f
 		position, ok := p.source.defaults[defaultID]
 		return ok && p.visibleCommand(p.source.records.defaults[position].target)
 	})
-	command.Help = helpForCommand(id)
+	command.Help = p.helpForCommand(id)
 	p.result.Commands[id] = command
 }
 
-func staticReferenceCommandPathProjection(model staticProgram, source *referenceSource, scheme ReleaseScheme, command CommandID, visibility ReferenceVisibility) (commandPathProjectionState, error) {
+func staticReferenceCommandPathProjection(model staticProgram, source *staticArtifactSource, scheme ReleaseScheme, command CommandID, visibility ReferenceVisibility) (commandPathProjectionState, error) {
 	root := source.root
 	rootRecord, ok := source.command(root)
 	if !ok {
@@ -937,7 +821,7 @@ func staticReferenceCommandPathProjection(model staticProgram, source *reference
 	return projectCommandPathState(lifecycle, visibility, rootRecord, records), nil
 }
 
-func staticReferenceCommandEntryProjection(model staticProgram, source *referenceSource, scheme ReleaseScheme, release string, visibility ReferenceVisibility, id CommandEntryID) (commandEntryProjectionState, error) {
+func staticReferenceCommandEntryProjection(model staticProgram, source *staticArtifactSource, scheme ReleaseScheme, release string, visibility ReferenceVisibility, id CommandEntryID) (commandEntryProjectionState, error) {
 	record, ok := source.commandEntry(id)
 	if !ok {
 		return commandEntryProjectionState{}, errInvalidModelTopology
@@ -961,17 +845,10 @@ func staticReferenceCommandEntryProjection(model staticProgram, source *referenc
 	return projectCommandEntryState(scheme, release, visibility, record, parent, target)
 }
 
-func (p *referenceProjector) projectDeclarations() error {
-	projectCommandEntry := func(id CommandEntryID) (commandEntryProjectionState, error) {
-		return staticReferenceCommandEntryProjection(p.model, p.source, p.scheme, p.release, p.options.Visibility, id)
-	}
-	return p.referenceProjectionState.projectDeclarations(projectCommandEntry, p.localizationForEntry, p.localizationForCommand)
-}
-
-func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(CommandEntryID) (commandEntryProjectionState, error), localizationForEntry func(CommandEntryID, CommandID) localizationSnapshot, localizationForCommand func(CommandID) localizationSnapshot) error {
+func (p *referenceProjectionState) projectDeclarations() error {
 	for _, record := range p.source.records.commandEntries {
 		id := record.meta.id
-		projection, err := projectCommandEntry(id)
+		projection, err := p.projectCommandEntry(id)
 		if err != nil {
 			return errInvalidStaticProjectionInput
 		}
@@ -984,14 +861,14 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			return errInvalidModelTopology
 		}
 		description := record.presentation.description
-		descriptionLocalization := localizationForEntry(id, record.parent)
+		descriptionLocalization := p.localizationForEntry(id, record.parent)
 		if (grammar.kind == CommandEntryAlias || grammar.kind == CommandEntryShortcut) && description == (Description{}) {
 			target, ok := p.source.command(record.target)
 			if !ok {
 				return errInvalidModelTopology
 			}
 			description = target.presentation.description
-			descriptionLocalization = localizationForCommand(record.target)
+			descriptionLocalization = p.localizationForCommand(record.target)
 		}
 		replacement, _, err := p.source.commandEntryReplacement(record)
 		if err != nil {
@@ -1007,11 +884,11 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Name:             grammar.name,
 			TargetPath:       targetPath,
 			Description:      referenceDescription(descriptionLocalization, p.locale, description),
-			Examples:         referenceExamples(localizationForEntry(id, record.parent), p.locale, record.presentation.Examples()),
+			Examples:         referenceExamples(p.localizationForEntry(id, record.parent), p.locale, record.presentation.Examples()),
 			Hidden:           record.presentation.hidden,
 			Available:        projection.available,
 			Visible:          projection.visible,
-			Release:          releaseLifecycle(record.lifecycle),
+			Release:          record.lifecycle,
 			LifecycleState:   projection.lifecycle,
 			Replacement:      replacement,
 		}
@@ -1038,10 +915,10 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Parent:           record.parent,
 			Origin:           record.origin,
 			DeclarationIndex: int(record.meta.position),
-			Description:      referenceDescription(localizationForCommand(record.parent), p.locale, record.presentation.description),
+			Description:      referenceDescription(p.localizationForCommand(record.parent), p.locale, record.presentation.description),
 			Hidden:           record.presentation.hidden,
 			Available:        referenceAvailable(state) && p.commandIsAvailable(record.parent),
-			Release:          releaseLifecycle(record.lifecycle),
+			Release:          record.lifecycle,
 			LifecycleState:   state,
 		}
 		entry.Visible = entry.Available && p.visibleCommand(record.parent) &&
@@ -1147,7 +1024,7 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Destination:         record.destination,
 			Spellings:           filterFlagSpellingIDs(p.source.spellingsByFlag[id], p.flagSpellingVisible),
 			ValueName:           record.valueName,
-			Description:         referenceText(localizationForCommand(record.command), p.locale, record.presentation.description.Short),
+			Description:         referenceText(p.localizationForCommand(record.command), p.locale, record.presentation.description.Short),
 			Type:                valueType,
 			Occurrences:         countRange(grammar.occurrences),
 			ValuesPerOccurrence: countRange(grammar.valuesPerOccurrence),
@@ -1159,7 +1036,7 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Completion:          publicCompletion,
 			Available:           available,
 			Visible:             visible,
-			Release:             releaseLifecycle(record.lifecycle),
+			Release:             record.lifecycle,
 			LifecycleState:      state,
 			Replacement:         replacement,
 		}
@@ -1218,7 +1095,7 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Hidden:         record.hidden,
 			Available:      available,
 			Visible:        visible,
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 			Replacement:    replacement,
 		}
@@ -1243,7 +1120,7 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			Terms:          filterArgumentTermIDs(p.source.termsByForm[id], p.argumentTermVisible),
 			Available:      available,
 			Visible:        available && p.visibleCommand(record.command),
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 			Replacement:    replacement,
 			Reachability:   p.source.analysis.ArgumentForm(id),
@@ -1269,19 +1146,19 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 			ID:              id,
 			Form:            record.form,
 			Origin:          p.source.declarationOrigin(form.command),
-			Kind:            grammar.kind,
+			Kind:            grammar.Kind(),
 			Name:            record.name,
-			Literal:         grammar.literal,
-			Description:     referenceText(localizationForCommand(form.command), p.locale, record.presentation.description.Short),
+			Literal:         grammar.Literal(),
+			Description:     referenceText(p.localizationForCommand(form.command), p.locale, record.presentation.description.Short),
 			Count:           countRange(grammar.count),
 			Optional:        grammar.count.Minimum() == 0,
 			Greedy:          grammar.allocation == semanticArgumentAllocationGreedy,
 			Minimal:         grammar.allocation == semanticArgumentAllocationMinimal,
-			EndOfOptions:    grammar.endOfOptions,
+			EndOfOptions:    grammar.EndOfOptions(),
 			Hidden:          record.presentation.hidden,
 			SourceSensitive: record.sourceSensitive,
-			HyphenValues:    grammar.hyphenValues,
-			Release:         releaseLifecycle(record.lifecycle),
+			HyphenValues:    grammar.HyphenValues(),
+			Release:         record.lifecycle,
 			LifecycleState:  state,
 		}
 		if destinationID, present := record.Destination(); present {
@@ -1298,7 +1175,7 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 				item.Kind = ArgumentTermSequence
 			}
 		}
-		if grammar.tokenName != "" {
+		if grammar.TokenName() != "" {
 			item.TokenLanguage = &TokenLanguageSyntax{
 				Fragments: grammar.TokenSyntax(),
 			}
@@ -1321,11 +1198,9 @@ func (p *referenceProjectionState) projectDeclarations(projectCommandEntry func(
 	return nil
 }
 
-func (p *referenceProjector) projectValuesAndSignals() error {
-	return p.referenceProjectionState.projectValuesAndSignals(p.localizationForCommand)
-}
-
-func (p *referenceProjectionState) projectValuesAndSignals(localizationForCommand func(CommandID) localizationSnapshot) error {
+// Value, environment and domain catalogs share destination membership
+// topology and are projected before independent signal policy/endpoints.
+func (p *referenceProjectionState) projectValueCatalog() error {
 	for _, record := range p.source.records.destinations {
 		value, fact, isFact, err := projectDestinationSchemaRecord(record, p.source.environmentByDestination[record.meta.id], p.source.declarationOrigin(record.command))
 		if err != nil {
@@ -1372,7 +1247,7 @@ func (p *referenceProjectionState) projectValuesAndSignals(localizationForComman
 			Contribution:   contribution,
 			Delimiter:      record.delimiter,
 			Sensitive:      record.sensitive,
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: artifactState,
 			Replacement:    replacement,
 		}
@@ -1426,23 +1301,23 @@ func (p *referenceProjectionState) projectValuesAndSignals(localizationForComman
 		localization := p.applicationLocalization
 		origin := DeclarationOriginApplication
 		if owner, ok := domainEntryCommands[id]; ok {
-			localization = localizationForCommand(owner)
+			localization = p.localizationForCommand(owner)
 			origin = p.source.declarationOrigin(owner)
 		}
 		available := referenceAvailable(state)
 		p.result.ValueDomainEntries[id] = ValueDomainEntryReference{
 			ID:        id,
-			Kind:      valueDomainEntryKind(record.kind),
+			Kind:      valueDomainEntryKind(record.Kind()),
 			Origin:    origin,
 			Name:      record.name,
-			Canonical: record.canonical,
+			Canonical: record.Canonical(),
 			Description: referenceDescription(localization, p.locale, Description{
-				Short: record.description,
+				Short: record.Description(),
 			}),
 			Hidden:         record.hidden,
 			Available:      available,
 			Visible:        available && (p.options.Visibility == ReferenceVisibilityAll || !record.hidden),
-			Release:        releaseLifecycle(record.lifecycle),
+			Release:        record.lifecycle,
 			LifecycleState: state,
 			Replacement:    replacement,
 		}
@@ -1455,6 +1330,12 @@ func (p *referenceProjectionState) projectValuesAndSignals(localizationForComman
 		}
 	}
 
+	return nil
+}
+
+// Signal policy and endpoint references have their own accepted ownership and
+// never inherit a value-domain catalog stage merely because both are static.
+func (p *referenceProjectionState) projectSignalCatalog() error {
 	for _, record := range p.source.records.signalPolicies {
 		definition, present := record.Definition()
 		if !present || !definition.Valid() {
@@ -1464,7 +1345,7 @@ func (p *referenceProjectionState) projectValuesAndSignals(localizationForComman
 		if err != nil {
 			return err
 		}
-		policy.Hint = referenceText(localizationForCommand(record.command), p.locale, policy.Hint)
+		policy.Hint = referenceText(p.localizationForCommand(record.command), p.locale, policy.Hint)
 		p.result.SignalPolicies[record.meta.id] = SignalPolicyReference{
 			SignalPolicySchema: policy,
 			Available:          p.commandIsAvailable(record.command),
@@ -1591,102 +1472,6 @@ func referenceHelp(localization localizationSnapshot, locale string, source Help
 		out.FlagGroups[i].Flags = append([]FlagID(nil), group.Flags...)
 	}
 	return out
-}
-
-func projectReferenceCommandHelp(source *referenceSource, localization localizationSnapshot, locale string, commandID CommandID, commandVisible func(CommandID) bool, commandEntryVisible func(CommandEntryID) bool, flagVisible func(FlagID) bool) HelpSchema {
-	help := source.projectHelp(commandID)
-	out := HelpSchema{}
-	for _, group := range help.CommandGroups {
-		projected := group
-		projected.Title = referenceText(localization, locale, group.Title)
-		projected.Entries = nil
-		for _, entry := range group.Entries {
-			keep := false
-			switch entry.Kind {
-			case HelpCommandGroupEntryCommandEntry:
-				if record, ok := source.commandEntry(entry.CommandEntry); ok {
-					keep = commandVisible(record.parent) && commandEntryVisible(entry.CommandEntry)
-				}
-			case HelpCommandGroupEntryCommandProvider:
-				_, keep = source.providers[entry.Provider]
-			case HelpCommandGroupEntryUnknown:
-			}
-			if keep {
-				projected.Entries = append(projected.Entries, entry)
-			}
-		}
-		out.CommandGroups = append(out.CommandGroups, projected)
-	}
-	for _, group := range help.FlagGroups {
-		projected := group
-		projected.Title = referenceText(localization, locale, group.Title)
-		projected.Flags = filterFlagIDs(group.Flags, func(id FlagID) bool {
-			flag, ok := source.flag(id)
-			return ok && commandVisible(flag.command) && flagVisible(id)
-		})
-		out.FlagGroups = append(out.FlagGroups, projected)
-	}
-	return out
-}
-
-func referenceCommandOrder(source *referenceSource, visible func(CommandID) bool, order ReferenceOrder) []CommandID {
-	if source.root == 0 || !visible(source.root) {
-		return nil
-	}
-	if order == ReferenceOrderDeclaration {
-		out := make([]CommandID, 0, len(source.commandOrder))
-		for _, id := range source.commandOrder {
-			if visible(id) {
-				out = append(out, id)
-			}
-		}
-		return out
-	}
-	name := func(id CommandID) string {
-		if id == source.root {
-			return source.application.name
-		}
-		entryID, ok := source.canonicalEntries[id]
-		if !ok {
-			return ""
-		}
-		return source.entryGrammar[entryID].name
-	}
-	out := make([]CommandID, 0, len(source.commandOrder))
-	var visit func(CommandID)
-	visit = func(id CommandID) {
-		if !visible(id) {
-			return
-		}
-		out = append(out, id)
-		children := append([]CommandID(nil), source.childrenByCommand[id]...)
-		slices.SortStableFunc(children, func(left, right CommandID) int { return cmp.Compare(name(left), name(right)) })
-		for _, child := range children {
-			visit(child)
-		}
-	}
-	visit(source.root)
-	return out
-}
-
-func (p *referenceProjector) helpForCommand(commandID CommandID) HelpSchema {
-	return projectReferenceCommandHelp(p.source, p.localizationForCommand(commandID), p.locale, commandID, p.visibleCommand, p.commandEntryVisible, p.flagVisible)
-}
-
-func (p *referenceProjector) commandOrder() []CommandID {
-	return referenceCommandOrder(p.source, p.visibleCommand, p.options.Order)
-}
-
-func (p *referenceProjector) commandEntryVisible(id CommandEntryID) bool {
-	state, err := staticReferenceCommandEntryProjection(
-		p.model,
-		p.source,
-		p.scheme,
-		p.release,
-		p.options.Visibility,
-		id,
-	)
-	return err == nil && state.visible
 }
 
 func filterFlagIDs(in []FlagID, keep func(FlagID) bool) []FlagID {

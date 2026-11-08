@@ -232,7 +232,7 @@ func newStaticCommandEntryProjectionFixture(t *testing.T, targetHidden bool, tar
 		Name:    "tool",
 		Release: cli.Release.SemVer("2.0.0"),
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},
@@ -503,7 +503,7 @@ func newProviderCommandEntryProjectionFixture(t *testing.T, parentHidden bool, p
 		Name:    "tool",
 		Release: cli.Release.SemVer("2.0.0"),
 		Help: cli.HelpConfig{
-			Renderer: func(_ context.Context, got cli.HelpPage) (string, error) {
+			Renderer: func(_ context.Context, got cli.HelpPage, _ cli.TextFormat) (string, error) {
 				page = got
 				return "help\n", nil
 			},

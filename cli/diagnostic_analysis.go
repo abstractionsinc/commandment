@@ -654,7 +654,7 @@ func validateDiagnosticMetadata(diagnostic diagnostic) error {
 		action := diagnostic.SignalAction.Action
 		if !diagnostic.SignalAction.PolicyID.present() || diagnostic.SignalAction.Index < 0 ||
 			!diagnostic.SignalAction.Phase.valid() || !event.Phase.valid() || !event.Origin.valid() ||
-			(action.Signal.valid() && !validDiagnosticSignal(action.Signal)) || !validDiagnosticSignal(event.Signal) ||
+			!event.Signal.valid() ||
 			event.FirstOccurrence < 0 || event.LastOccurrence < 0 || event.BatchSize < 0 ||
 			!validDiagnosticSignalActionKind(action.Kind) {
 			return errDiagnosticInvalidSignalActionFailure
@@ -720,8 +720,6 @@ func validDiagnosticValueType(value analysisDiagnosticValueType) bool {
 		return false
 	}
 }
-
-func validDiagnosticSignal(signal Signal) bool { return signal.valid() }
 
 func validDiagnosticSignalActionKind(kind diagnosticSignalActionKind) bool {
 	switch kind {

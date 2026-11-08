@@ -416,7 +416,7 @@ func structuralPresentationNeedsValues(model *effectiveModel, grammar grammarRes
 			continue
 		}
 		owner := structuralConditionOwner(model, record.target)
-		if structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
+		if grammarProfileApplies(grammar.SelectedProfiles, owner, record.profile) {
 			return true
 		}
 	}
@@ -449,7 +449,7 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 			continue
 		}
 		owner := structuralConditionOwner(model, record.target)
-		if !structuralProfileActive(grammar.SelectedProfiles, owner, record.profile) {
+		if !grammarProfileApplies(grammar.SelectedProfiles, owner, record.profile) {
 			continue
 		}
 		var materialization grammarConditionMaterialization
@@ -506,8 +506,7 @@ func applyStructuralReferenceTargetState(reference *Reference, target conditionT
 	switch target.Kind() {
 	case conditionTargetCommand:
 		id := target.Command()
-		command, ok := reference.Commands[id]
-		if !ok {
+		if _, ok := reference.Commands[id]; !ok {
 			return
 		}
 		// CommandReference does not carry explicit Available/Visible booleans;
@@ -523,7 +522,6 @@ func applyStructuralReferenceTargetState(reference *Reference, target conditionT
 			entry.Visible = false
 			reference.CommandEntries[entryID] = entry
 		}
-		_ = command
 	case conditionTargetFlag:
 		id := target.Flag()
 		flag, ok := reference.Flags[id]

@@ -3,9 +3,9 @@ package cli
 import "context"
 
 // HelpRenderer renders an already-structured HelpPage. The page contains resolved presentation and
-// semantic distinctions; a renderer does not select locales, perform translation lookup, or
-// recover semantics by parsing formatted text.
-type HelpRenderer func(context.Context, HelpPage) (string, error)
+// semantic distinctions; TextFormat describes the effective publication writer. A renderer
+// does not select locales, perform translation lookup, or recover semantics by parsing text.
+type HelpRenderer func(context.Context, HelpPage, TextFormat) (string, error)
 
 // HelpSection identifies one configurable section of Commandment's built-in Help presentation.
 type HelpSection uint8
@@ -35,7 +35,7 @@ func helpSections(config DefaultHelpConfig) helpSectionSet {
 		return helpSectionSet((1 << standardHelpSectionCount) - 1)
 	}
 	var result helpSectionSet
-	for _, section := range append([]HelpSection(nil), config.Sections...) {
+	for _, section := range config.Sections {
 		if section >= HelpSectionOverview && section <= HelpSectionExamples {
 			result |= 1 << (section - 1)
 		}
@@ -54,8 +54,8 @@ func (set helpSectionSet) has(section HelpSection) bool {
 // snapshotted when the renderer is constructed.
 func DefaultHelp(config DefaultHelpConfig) HelpRenderer {
 	sections := helpSections(config)
-	return func(ctx context.Context, page HelpPage) (string, error) {
-		return renderDefaultHelp(requireContext(ctx), page, sections)
+	return func(ctx context.Context, page HelpPage, format TextFormat) (string, error) {
+		return renderDefaultHelp(requireContext(ctx), page, format, sections)
 	}
 }
 

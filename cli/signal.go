@@ -111,15 +111,6 @@ var (
 	errInvalidSignalRequirement        = errors.New("semantic: invalid signal requirement")
 )
 
-func acceptSignalSender(processID, userID, code int) SignalSender {
-	sender := SignalSender{
-		ProcessID: processID,
-		UserID:    userID,
-		Code:      code,
-	}
-	return sender
-}
-
 type signalNotification struct {
 	signal     Signal
 	origin     SignalOrigin
@@ -128,7 +119,7 @@ type signalNotification struct {
 }
 
 func acceptSignalNotification(signal Signal, origin SignalOrigin, sender *SignalSender, observedAt time.Time) (signalNotification, error) {
-	if !validSignal(signal) || !origin.valid() {
+	if !signal.valid() || !origin.valid() {
 		return signalNotification{}, errInvalidSignalNotification
 	}
 	var copiedSender *SignalSender
@@ -146,7 +137,7 @@ func acceptSignalNotification(signal Signal, origin SignalOrigin, sender *Signal
 }
 
 func (notification signalNotification) Valid() bool {
-	return validSignal(notification.signal) && notification.origin.valid()
+	return notification.signal.valid() && notification.origin.valid()
 }
 
 // Signal returns the semantic signal identity carried by the notification.
@@ -490,8 +481,8 @@ type SignalCancellation struct {
 }
 
 // Error returns the Commandment signal-cancellation description.
-func (err *SignalCancellation) Error() string {
-	return signalCancellationErrorText(err)
+func (*SignalCancellation) Error() string {
+	return "signal canceled primary execution"
 }
 
 // SignalTermination records the signal selected as the operation's terminal reraised
@@ -504,8 +495,8 @@ type SignalTermination struct {
 }
 
 // Error returns the Commandment signal-termination description.
-func (err *SignalTermination) Error() string {
-	return signalTerminationErrorText(err)
+func (*SignalTermination) Error() string {
+	return "execution terminated by signal"
 }
 
 // TerminatedBy returns a SignalTermination carrying signal. It is the public error

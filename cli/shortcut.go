@@ -131,28 +131,14 @@ func settleNextCommittedShortcut(ctx context.Context, operation *invocation, exp
 
 		prependStart := selection.selectorIndex + 1
 		prependStop := prependStart + len(prepend)
-		settledPrependStop, err := settleResponseRange(
-			ctx,
-			operation,
-			operation.analysis,
-			prependStart,
-			prependStop,
-			grammarTokenIndex{},
-		)
+		settledPrependStop, err := settleResponseRange(ctx, operation, operation.analysis, prependStart, prependStop, grammarTokenIndex{})
 		if err != nil {
 			return false, trailingAppend, err
 		}
 		prependDelta := settledPrependStop - prependStop
 		appendStart := residualEnd + len(prepend) + prependDelta
 		appendStop := appendStart + len(appendArgs)
-		settledAppendStop, err := settleResponseRange(
-			ctx,
-			operation,
-			operation.analysis,
-			appendStart,
-			appendStop,
-			grammarTokenIndex{},
-		)
+		settledAppendStop, err := settleResponseRange(ctx, operation, operation.analysis, appendStart, appendStop, grammarTokenIndex{})
 		if err != nil {
 			return false, trailingAppend, err
 		}
@@ -205,10 +191,7 @@ func shortcutHelpActionFlags(operation *invocation, prefix grammarPrefixResult) 
 	if !ok {
 		return nil, dialect{}, false
 	}
-	view := grammarOperationSource{
-		operation: operation,
-		analysis:  operation.analysis,
-	}.effectiveScope(base, prefix.Grammar.SelectedProfiles)
+	view := effectiveGrammarScope(operation, operation.analysis, base, prefix.Grammar.SelectedProfiles)
 	selectedDialect, ok := view.Dialect(prefix.Current)
 	if !ok {
 		return nil, dialect{}, false
@@ -257,14 +240,7 @@ func (operation *invocation) ApplyShortcut(selection selectedShortcut, residualE
 			return 0, errInvalidShortcutDefault
 		}
 	}
-	inserted, err := operation.spliceShortcutArguments(
-		selection.selectorIndex,
-		residualEnd,
-		entry,
-		selection.definition.Args(),
-		selection.definition.AppendArgs(),
-		selection.definition.Source().Sensitive(),
-	)
+	inserted, err := operation.spliceShortcutArguments(selection.selectorIndex, residualEnd, entry, selection.definition.Args(), selection.definition.AppendArgs(), selection.definition.Source().Sensitive())
 	if err != nil {
 		return 0, err
 	}
@@ -294,13 +270,13 @@ func (operation *invocation) spliceShortcutArguments(selectorIndex, residualEnd 
 	source := operation.addShortcutSource(entry, tokens, sensitive)
 	origins := make([]originRef, len(tokens))
 	for i, token := range tokens {
-		spanRefValue := spanRef{
+		span := spanRef{
 			Source: source,
 			Entry:  i,
 			Start:  0,
 			End:    len(token),
 		}
-		origins[i] = operation.addOrigin(spanRefValue, []originRef{parent}, sensitive)
+		origins[i] = operation.addOrigin(span, []originRef{parent}, sensitive)
 	}
 
 	prependOrigins := origins[:len(prepend)]
@@ -573,10 +549,7 @@ func stageStaticShortcuts(draft *declarationCandidate, input declarationPlan, so
 			if !ok {
 				return errStaticDeclarationRejected
 			}
-			defaults[shortcutIndex] = append(
-				defaults[shortcutIndex],
-				acceptShortcutDestinationDefault(id, directive.value, source),
-			)
+			defaults[shortcutIndex] = append(defaults[shortcutIndex], acceptShortcutDestinationDefault(id, directive.value, source))
 		case commandShortcutDirectiveReplacement:
 			targetIndex, indexed := input.indexes.shortcuts[directive.replacement]
 			if !indexed {
@@ -604,12 +577,7 @@ func stageStaticShortcuts(draft *declarationCandidate, input declarationPlan, so
 		if !entry.ID().present() {
 			panic("cli: accepted shortcut entry identity is unavailable")
 		}
-		definition := acceptShortcutDefinition(
-			source.shortcuts.entries[record.familyIndex].value.args,
-			source.shortcuts.entries[record.familyIndex].value.appendArgs,
-			defaults[index],
-			snapshotProducerSource(nil, false),
-		)
+		definition := acceptShortcutDefinition(source.shortcuts.entries[record.familyIndex].value.args, source.shortcuts.entries[record.familyIndex].value.appendArgs, defaults[index], snapshotProducerSource(nil, false))
 		if !definition.HasContribution() {
 			return errStaticDeclarationRejected
 		}
@@ -634,24 +602,35 @@ const (
 	shortcutDefaultKindFlag
 )
 
-type shortcutDefault struct {
-	kind        shortcutDefaultKind
+type shortcutDefaultPayload interface{ isShortcutDefault() }
+
+type shortcutDestinationDefault struct {
 	destination ValueID
 	value       any
-	spelling    string
-	values      []string
-	source      semanticProducerSource
+}
+type shortcutFlagDefault struct {
+	spelling string
+	values   []string
+}
+
+func (shortcutDestinationDefault) isShortcutDefault() {}
+func (shortcutFlagDefault) isShortcutDefault()        {}
+
+type shortcutDefault struct {
+	payload shortcutDefaultPayload
+	source  semanticProducerSource
 }
 
 func acceptShortcutDestinationDefault(destination ValueID, value any, source semanticProducerSource) shortcutDefault {
 	mustDestination(destination)
-	result := shortcutDefault{
-		kind:        shortcutDefaultKindDestination,
+	payload := shortcutDestinationDefault{
 		destination: destination,
 		value:       value,
-		source:      source,
 	}
-
+	result := shortcutDefault{
+		payload: payload,
+		source:  source,
+	}
 	return result
 }
 
@@ -659,36 +638,70 @@ func acceptShortcutFlagDefault(spelling string, values []string, source semantic
 	if spelling == "" || len(values) == 0 {
 		panic("semantic: invalid shortcut flag default")
 	}
-	result := shortcutDefault{
-		kind:     shortcutDefaultKindFlag,
+	payload := shortcutFlagDefault{
 		spelling: spelling,
 		values:   append([]string(nil), values...),
-		source:   source,
 	}
-
+	result := shortcutDefault{
+		payload: payload,
+		source:  source,
+	}
 	return result
 }
 
 func (value shortcutDefault) Valid() bool {
-	switch value.kind {
-	case shortcutDefaultKindDestination:
-		return value.destination.present() && value.spelling == "" && len(value.values) == 0
-	case shortcutDefaultKindFlag:
-		return !value.destination.present() && value.spelling != "" && len(value.values) != 0
+	switch payload := value.payload.(type) {
+	case shortcutDestinationDefault:
+		return payload.destination.present()
+	case shortcutFlagDefault:
+		return payload.spelling != "" && len(payload.values) != 0
 	default:
 		return false
 	}
 }
 
-func (value shortcutDefault) Kind() shortcutDefaultKind { return value.kind }
+func (value shortcutDefault) Kind() shortcutDefaultKind {
+	switch value.payload.(type) {
+	case shortcutDestinationDefault:
+		return shortcutDefaultKindDestination
+	case shortcutFlagDefault:
+		return shortcutDefaultKindFlag
+	default:
+		return shortcutDefaultKindUnknown
+	}
+}
 
-func (value shortcutDefault) Destination() ValueID { return value.destination }
+func (value shortcutDefault) Destination() ValueID {
+	payload, _ := value.payload.(shortcutDestinationDefault)
+	return payload.destination
+}
 
-func (value shortcutDefault) Value() any { return value.value }
+func (value shortcutDefault) Value() any {
+	payload, _ := value.payload.(shortcutDestinationDefault)
+	return payload.value
+}
 
-func (value shortcutDefault) Spelling() string { return value.spelling }
+func (value shortcutDefault) Spelling() string {
+	payload, _ := value.payload.(shortcutFlagDefault)
+	return payload.spelling
+}
 
-func (value shortcutDefault) Values() []string { return append([]string(nil), value.values...) }
+func (value shortcutDefault) Values() []string {
+	payload, _ := value.payload.(shortcutFlagDefault)
+	return append([]string(nil), payload.values...)
+}
+
+func (value shortcutDefault) snapshot() shortcutDefault {
+	switch payload := value.payload.(type) {
+	case shortcutDestinationDefault:
+		payload.value = snapshotMutableValue(payload.value)
+		value.payload = payload
+	case shortcutFlagDefault:
+		payload.values = append([]string(nil), payload.values...)
+		value.payload = payload
+	}
+	return value
+}
 
 func (value shortcutDefault) Source() semanticProducerSource {
 	return snapshotProducerSource(value.source.Annotations(), value.source.Sensitive())

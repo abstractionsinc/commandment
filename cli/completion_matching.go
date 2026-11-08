@@ -91,15 +91,12 @@ func (matcher completionMatcher) matchCandidate(candidate CompletionCandidate, s
 			Edits:      edits,
 		}
 		if matcher.matchRanges {
-			switch kind {
-			case CompletionMatchKindFuzzy:
+			if kind == CompletionMatchKindFuzzy {
 				positions, fuzzyOK := comparisonSubsequencePositions(scratch.units, matcher.queryKeys)
 				if fuzzyOK {
 					match.Ranges = comparisonPositionRanges(scratch.units, positions)
 				}
-			case CompletionMatchKindApproximate:
-				match.Ranges = comparisonWindowRanges(scratch.units, start, end, text)
-			default:
+			} else {
 				match.Ranges = comparisonWindowRanges(scratch.units, start, end, text)
 			}
 		}
@@ -203,12 +200,12 @@ func completionComparisonUnits(text string, caseMode CompletionCaseMode, ignoreD
 	for offset := 0; offset < len(text); {
 		r, size := utf8.DecodeRuneInString(text[offset:])
 		if r == utf8.RuneError && size == 1 {
-			completionComparisonUnitValue := completionComparisonUnit{
+			unit := completionComparisonUnit{
 				key:   int64(utf8.MaxRune) + 1 + int64(text[offset]),
 				start: offset,
 				end:   offset + 1,
 			}
-			units = append(units, completionComparisonUnitValue)
+			units = append(units, unit)
 			offset++
 			continue
 		}
@@ -224,12 +221,12 @@ func completionComparisonUnits(text string, caseMode CompletionCaseMode, ignoreD
 			if caseMode == CompletionCaseInsensitive {
 				unitRune = simpleFoldRepresentative(unitRune)
 			}
-			completionComparisonUnitValue2 := completionComparisonUnit{
+			unit := completionComparisonUnit{
 				key:   int64(unitRune),
 				start: start,
 				end:   end,
 			}
-			units = append(units, completionComparisonUnitValue2)
+			units = append(units, unit)
 		}
 		offset = end
 	}
@@ -473,10 +470,11 @@ func comparisonWindowRanges(units []completionComparisonUnit, start, end int, te
 		if start < len(units) {
 			byteOffset = units[start].start
 		}
-		return []CompletionRange{{
+		rangeAtCursor := CompletionRange{
 			Start: byteOffset,
 			End:   byteOffset,
-		}}
+		}
+		return []CompletionRange{rangeAtCursor}
 	}
 	ranges := make([]CompletionRange, 0, end-start)
 	for i := start; i < end; i++ {

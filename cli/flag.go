@@ -168,9 +168,10 @@ func (declaration FlagDeclaration[C, T]) AvailableWhen(condition Condition) Flag
 	if !declaration.flag.valid() {
 		panicBuilderMisuse()
 	}
-	stageAvailabilityCondition(declaration.state, grammarProfileCaseRef{}, authoringFlagConditionTarget{
+	target := authoringFlagConditionTarget{
 		reference: declaration.flag,
-	}, condition)
+	}
+	stageAvailabilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
 	return declaration
 }
 
@@ -578,7 +579,7 @@ func declareCountFlag[C any](flags *Flags[C], storage *int) FlagDeclaration[C, i
 		kind:               destinationDeclarationOpaque,
 		storage:            storage,
 		binding:            binding,
-		definition:         acceptCountDestinationDefinition(),
+		definition:         countDestinationDefinition,
 		definitionComplete: true,
 		valid:              storage != nil && bindingOK,
 	}
@@ -986,23 +987,33 @@ const (
 	semanticArgumentAllocationMinimal
 )
 
+// A spelling's accepted fixed and implicit values are exclusive variants;
+// the grammar's ordinary token forms remain common to both.
+type flagSpellingValue interface{ isFlagSpellingValue() }
+
+type flagSpellingValuePayload struct {
+	value     any
+	sensitive bool
+	snapshot  func(any) (any, bool)
+}
+type (
+	fixedFlagSpellingValue    flagSpellingValuePayload
+	implicitFlagSpellingValue flagSpellingValuePayload
+)
+
+func (fixedFlagSpellingValue) isFlagSpellingValue()    {}
+func (implicitFlagSpellingValue) isFlagSpellingValue() {}
+
 type flagSpellingGrammar struct {
-	id                FlagSpellingID
-	flag              FlagID
-	kind              FlagSpellingKind
-	text              string
-	forms             []flagValueForm
-	mode              FlagValueMode
-	sensitive         bool
-	fixedValue        any
-	hasFixedValue     bool
-	fixedSensitive    bool
-	fixedSnapshot     func(any) (any, bool)
-	implicitValue     any
-	hasImplicitValue  bool
-	implicitSensitive bool
-	implicitSnapshot  func(any) (any, bool)
-	position          declarationPosition
+	id        FlagSpellingID
+	flag      FlagID
+	kind      FlagSpellingKind
+	text      string
+	forms     []flagValueForm
+	mode      FlagValueMode
+	sensitive bool
+	value     flagSpellingValue
+	position  declarationPosition
 }
 
 // flagSpellingGrammarInput is the complete immutable payload of one flag spelling grammar.
@@ -1090,26 +1101,42 @@ func (spelling flagSpellingGrammar) Forms() []flagValueForm {
 }
 
 func (spelling flagSpellingGrammar) FixedValue() (any, bool, bool) {
-	if !spelling.hasFixedValue || spelling.fixedSnapshot == nil {
-		return nil, false, spelling.fixedSensitive
+	payload, ok := spelling.value.(fixedFlagSpellingValue)
+	if !ok || payload.snapshot == nil {
+		return nil, false, false
 	}
-	value, ok := spelling.fixedSnapshot(spelling.fixedValue)
-	return value, ok, spelling.fixedSensitive
+	value, accepted := payload.snapshot(payload.value)
+	return value, accepted, payload.sensitive
 }
 
 func (spelling flagSpellingGrammar) ImplicitValue() (any, bool, bool) {
-	if !spelling.hasImplicitValue || spelling.implicitSnapshot == nil {
-		return nil, false, spelling.implicitSensitive
+	payload, ok := spelling.value.(implicitFlagSpellingValue)
+	if !ok || payload.snapshot == nil {
+		return nil, false, false
 	}
-	value, ok := spelling.implicitSnapshot(spelling.implicitValue)
-	return value, ok, spelling.implicitSensitive
+	value, accepted := payload.snapshot(payload.value)
+	return value, accepted, payload.sensitive
 }
 
-// WithFixedValue returns spelling with one already-typed fixed value captured
-// through the destination's snapshot policy.
+func (spelling flagSpellingGrammar) withFixedValue(value any, sensitive bool, snapshot func(any) (any, bool)) flagSpellingGrammar {
+	payload := fixedFlagSpellingValue{
+		value:     value,
+		sensitive: sensitive,
+		snapshot:  snapshot,
+	}
+	spelling.value = payload
+	return spelling
+}
 
-// WithImplicitValue returns spelling with one already-typed implicit value
-// captured through the destination's snapshot policy.
+func (spelling flagSpellingGrammar) withImplicitValue(value any, sensitive bool, snapshot func(any) (any, bool)) flagSpellingGrammar {
+	payload := implicitFlagSpellingValue{
+		value:     value,
+		sensitive: sensitive,
+		snapshot:  snapshot,
+	}
+	spelling.value = payload
+	return spelling
+}
 
 func (spelling flagSpellingGrammar) Allows(form flagValueForm) bool {
 	return slices.Contains(spelling.forms, form)

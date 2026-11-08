@@ -1,5 +1,7 @@
 package cli
 
+import "slices"
+
 func projectEffectiveSignalAction(model *effectiveModel, action signalActionDefinition) (SignalAction, error) {
 	result, err := projectSignalActionBase(action)
 	if err != nil {
@@ -53,8 +55,8 @@ func projectSignalSelector(selector signalSelectorDefinition) (SignalSelector, e
 	}
 	result := SignalSelector{
 		Kind:            kind,
-		Signals:         projectSemanticSignals(selector.Signals()),
-		ExcludedSignals: projectSemanticSignals(selector.ExcludedSignals()),
+		Signals:         slices.Clone(selector.Signals()),
+		ExcludedSignals: slices.Clone(selector.ExcludedSignals()),
 		ExcludedSender:  selector.ExcludedSender(),
 	}
 	for _, origin := range selector.Origins() {

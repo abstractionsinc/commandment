@@ -66,7 +66,11 @@ func shellCompletionAdapterJSONRequestError(err error) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, errInvalidShellCompletionAdapter) || errors.As(err, &syntax) {
 		return errInvalidShellCompletionAdapter
 	}
-	return &shellCompletionAdapterError{detail: "read request", cause: err}
+	failure := &shellCompletionAdapterError{
+		detail: "read request",
+		cause:  err,
+	}
+	return failure
 }
 
 func readShellCompletionAdapterJSONRequest(decoder *jsontext.Decoder) (shellCompletionAdapterJSONRequest, error) {
@@ -213,7 +217,11 @@ func readShellCompletionAdapterJSONStrings(decoder *jsontext.Decoder) ([]string,
 func readShellCompletionAdapterJSONObject(decoder *jsontext.Decoder, field func(string) error) error {
 	token, err := decoder.ReadToken()
 	if err != nil {
-		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return failure
 	}
 	if token.Kind() != jsontext.KindBeginObject {
 		return errInvalidShellCompletionAdapter
@@ -221,7 +229,11 @@ func readShellCompletionAdapterJSONObject(decoder *jsontext.Decoder, field func(
 	for decoder.PeekKind() != jsontext.KindEndObject {
 		name, err := decoder.ReadToken()
 		if err != nil {
-			return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+			failure := &shellCompletionAdapterReadError{
+				subject: shellCompletionAdapterJSONReadSubject,
+				cause:   err,
+			}
+			return failure
 		}
 		if name.Kind() != jsontext.KindString {
 			return errInvalidShellCompletionAdapter
@@ -231,7 +243,11 @@ func readShellCompletionAdapterJSONObject(decoder *jsontext.Decoder, field func(
 		}
 	}
 	if _, err := decoder.ReadToken(); err != nil {
-		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return failure
 	}
 	return nil
 }
@@ -239,7 +255,11 @@ func readShellCompletionAdapterJSONObject(decoder *jsontext.Decoder, field func(
 func readShellCompletionAdapterJSONArray(decoder *jsontext.Decoder, element func() error) error {
 	token, err := decoder.ReadToken()
 	if err != nil {
-		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return failure
 	}
 	if token.Kind() != jsontext.KindBeginArray {
 		return errInvalidShellCompletionAdapter
@@ -250,7 +270,11 @@ func readShellCompletionAdapterJSONArray(decoder *jsontext.Decoder, element func
 		}
 	}
 	if _, err := decoder.ReadToken(); err != nil {
-		return &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return failure
 	}
 	return nil
 }
@@ -258,7 +282,11 @@ func readShellCompletionAdapterJSONArray(decoder *jsontext.Decoder, element func
 func readShellCompletionAdapterJSONString(decoder *jsontext.Decoder) (string, error) {
 	token, err := decoder.ReadToken()
 	if err != nil {
-		return "", &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return "", failure
 	}
 	if token.Kind() != jsontext.KindString {
 		return "", errInvalidShellCompletionAdapter
@@ -269,7 +297,11 @@ func readShellCompletionAdapterJSONString(decoder *jsontext.Decoder) (string, er
 func readShellCompletionAdapterJSONInt(decoder *jsontext.Decoder) (int, error) {
 	token, err := decoder.ReadToken()
 	if err != nil {
-		return 0, &shellCompletionAdapterReadError{subject: shellCompletionAdapterJSONReadSubject, cause: err}
+		failure := &shellCompletionAdapterReadError{
+			subject: shellCompletionAdapterJSONReadSubject,
+			cause:   err,
+		}
+		return 0, failure
 	}
 	if token.Kind() != jsontext.KindNumber || !canonicalShellCompletionAdapterDecimal(token.String()) {
 		return 0, errInvalidShellCompletionAdapter

@@ -97,8 +97,7 @@ func stageGrammarProfileDefaultCase[C any, T comparable](cases *GrammarProfileCa
 	contribution := draft.beginContribution()
 	defer contribution.rollback()
 
-	var zero T
-	profile, valid := stageDefaultProfileCaseOnDraft(draft, command, cases.switchRef, zero, declare != nil)
+	profile, valid := stageDefaultProfileCaseOnDraft(draft, command, cases.switchRef, declare != nil)
 	if !valid || declare == nil {
 		return
 	}
@@ -155,11 +154,10 @@ func stageProfileCaseOnDraft(draft *declarationDraft, command commandRef, switch
 	return stageGrammarProfileCaseRecord(draft, record, callbackPresent)
 }
 
-func stageDefaultProfileCaseOnDraft(draft *declarationDraft, command commandRef, switchRef grammarProfileSwitchRef, value any, callbackPresent bool) (grammarProfileCaseRef, bool) {
+func stageDefaultProfileCaseOnDraft(draft *declarationDraft, command commandRef, switchRef grammarProfileSwitchRef, callbackPresent bool) (grammarProfileCaseRef, bool) {
 	record := grammarProfileCaseDraft{
 		command:     command,
 		switchRef:   switchRef,
-		value:       value,
 		defaultCase: true,
 	}
 	return stageGrammarProfileCaseRecord(draft, record, callbackPresent)
@@ -210,7 +208,7 @@ func stageStaticGrammarProfiles(input declarationPlan, source *declarationDraft,
 				base, ok = state.rootDialect, true
 			} else {
 				ownerSlot := state.mustSlot(record.commandIndex)
-				base, ok = ownerSlot.dialect, validSemanticDialectInput(ownerSlot.dialect)
+				base, ok = ownerSlot.dialect, validDialectInput(ownerSlot.dialect)
 			}
 			if !ok {
 				panic("cli: static grammar profile owner has invalid dialect")
@@ -228,12 +226,12 @@ func stageStaticGrammarProfiles(input declarationPlan, source *declarationDraft,
 			switch {
 			case record.profileIndex >= 0:
 				profileSlot := state.mustSlot(record.profileIndex)
-				base, ok = profileSlot.dialect, validSemanticDialectInput(profileSlot.dialect)
+				base, ok = profileSlot.dialect, validDialectInput(profileSlot.dialect)
 			case record.commandIndex == -1:
 				base, ok = state.rootDialect, true
 			default:
 				parentSlot := state.mustSlot(record.commandIndex)
-				base, ok = parentSlot.dialect, validSemanticDialectInput(parentSlot.dialect)
+				base, ok = parentSlot.dialect, validDialectInput(parentSlot.dialect)
 			}
 			if !ok {
 				panic("cli: static command has invalid inherited dialect")
@@ -492,7 +490,6 @@ type replacementSubject struct {
 	termKind  ArgumentTermKind
 	profile   GrammarProfileID
 	lifecycle ReleaseLifecycle
-	position  declarationPosition
 }
 
 func validReplacementProfile(source, target GrammarProfileID) bool {
