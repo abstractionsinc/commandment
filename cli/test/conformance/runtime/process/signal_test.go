@@ -1671,13 +1671,11 @@ func TestOrdinarySignalSourceRunsAndReraisesNativeDomainValue(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got := <-control.Reraises():
-		if got != "reload" {
-			t.Fatalf("Reraise native value = %q, want reload", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("source-native Reraise was not observed")
+	observeCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	got, ok, observeErr := control.Reraises(observeCtx, 0)
+	cancel()
+	if observeErr != nil || !ok || got != "reload" {
+		t.Fatalf("source-native Reraise = %q, %t, %v; want reload", got, ok, observeErr)
 	}
 	err := <-done
 	var termination *cli.SignalTermination
@@ -1717,11 +1715,11 @@ func TestAdvancedSignalSourceUsesTypedWatchAndSameReraiseLaw(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	done := make(chan error, 1)
 	go func() { done <- app.Run(t.Context(), cli.RunRequest{}) }()
-	var watch clitest.SignalWatchState[string]
-	select {
-	case watch = <-control.WatchStates():
-	case <-time.After(2 * time.Second):
-		t.Fatal("advanced signal source did not subscribe")
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 2*time.Second)
+	watch, present, watchErr := control.WatchStates(watchCtx, 0)
+	cancelWatch()
+	if watchErr != nil || !present {
+		t.Fatalf("advanced signal source did not subscribe: %t, %v", present, watchErr)
 	}
 	if watch.Revision == 0 || !slices.Equal(watch.Signals, []string{signalSignalNativeTerminate}) {
 		t.Fatalf("initial watch = %#v", watch)
@@ -1734,16 +1732,11 @@ func TestAdvancedSignalSourceUsesTypedWatchAndSameReraiseLaw(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got, ok := <-control.Reraises():
-		if !ok {
-			t.Fatal("Reraise history closed without value")
-		}
-		if got != signalSignalNativeTerminate {
-			t.Fatalf("Reraise native value = %q", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("advanced source-native Reraise was not observed")
+	observeCtx, cancelObserve := context.WithTimeout(t.Context(), 2*time.Second)
+	got, ok, observeErr := control.Reraises(observeCtx, 0)
+	cancelObserve()
+	if observeErr != nil || !ok || got != signalSignalNativeTerminate {
+		t.Fatalf("advanced source-native Reraise = %q, %t, %v", got, ok, observeErr)
 	}
 	err := <-done
 	var termination *cli.SignalTermination

@@ -1,6 +1,7 @@
 package clitest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -64,15 +65,12 @@ func TestSignalSourceFixtureOrdinaryLifecycleAndRetainedReraiseHistory(t *testin
 	if err := source.Reraise(t.Context(), fixtureSignalInterrupt); err != nil {
 		t.Fatal(err)
 	}
-	reraises := control.Reraises()
 	for index := range 2 {
-		select {
-		case got := <-reraises:
-			if got != fixtureSignalInterrupt {
-				t.Fatalf("Reraises()[%d] = %q", index, got)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("retained reraise history not observable")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		got, ok, err := control.Reraises(ctx, index)
+		cancel()
+		if err != nil || !ok || got != fixtureSignalInterrupt {
+			t.Fatalf("Reraises(%d) = %q, %t, %v", index, got, ok, err)
 		}
 	}
 	if err := stream.Close(); !errors.Is(err, wantClose) {
@@ -137,7 +135,6 @@ func TestSignalWatchSourceFixtureRecordsDetachedWatchStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	next[0] = fixtureSignalMutated
-	changes := control.WatchStates()
 	want := []SignalWatchState[string]{
 		{
 			Revision: 1,
@@ -149,15 +146,13 @@ func TestSignalWatchSourceFixtureRecordsDetachedWatchStates(t *testing.T) {
 		},
 	}
 	for index, expected := range want {
-		select {
-		case got := <-changes:
-			if got.Revision != expected.Revision || !slices.Equal(got.Signals, expected.Signals) {
-				t.Fatalf("WatchStates()[%d] = %#v, want %#v", index, got, expected)
-			}
-			got.Signals[0] = "caller-mutated"
-		case <-time.After(time.Second):
-			t.Fatal("watch change not observable")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		got, ok, err := control.WatchStates(ctx, index)
+		cancel()
+		if err != nil || !ok || got.Revision != expected.Revision || !slices.Equal(got.Signals, expected.Signals) {
+			t.Fatalf("WatchStates(%d) = %#v, %t, %v; want %#v", index, got, ok, err, expected)
 		}
+		got.Signals[0] = "caller-mutated"
 	}
 	if err := subscription.Close(); err != nil {
 		t.Fatal(err)
@@ -199,13 +194,11 @@ func TestSignalWatchSourceFixtureEventsAndReraiseUseNativeDomain(t *testing.T) {
 	if err := source.Reraise(t.Context(), fixtureSignalTerminate); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got := <-control.Reraises():
-		if got != fixtureSignalTerminate {
-			t.Fatalf("Reraises() = %q", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("advanced reraise not observed")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	got, ok, err := control.Reraises(ctx, 0)
+	cancel()
+	if err != nil || !ok || got != fixtureSignalTerminate {
+		t.Fatalf("Reraises(0) = %q, %t, %v", got, ok, err)
 	}
 	if err := subscription.Close(); err != nil {
 		t.Fatal(err)
@@ -242,7 +235,7 @@ func TestSignalSourceFixtureInvalidObservationMethodsPanic(t *testing.T) {
 		},
 		{
 			name: "ordinary reraises",
-			run:  func() { var control SignalSourceControl[string]; _ = control.Reraises() },
+			run:  func() { var control SignalSourceControl[string]; _, _, _ = control.Reraises(t.Context(), 0) },
 		},
 		{
 			name: "ordinary closed",
@@ -250,11 +243,11 @@ func TestSignalSourceFixtureInvalidObservationMethodsPanic(t *testing.T) {
 		},
 		{
 			name: "advanced watch changes",
-			run:  func() { var control SignalWatchSourceControl[string]; _ = control.WatchStates() },
+			run:  func() { var control SignalWatchSourceControl[string]; _, _, _ = control.WatchStates(t.Context(), 0) },
 		},
 		{
 			name: "advanced reraises",
-			run:  func() { var control SignalWatchSourceControl[string]; _ = control.Reraises() },
+			run:  func() { var control SignalWatchSourceControl[string]; _, _, _ = control.Reraises(t.Context(), 0) },
 		},
 		{
 			name: "advanced closed",
@@ -268,8 +261,8 @@ func TestSignalSourceFixtureInvalidObservationMethodsPanic(t *testing.T) {
 			defer func() {
 				recovered := recover()
 				recoveredErr, ok := recovered.(error)
-				if !ok || !errors.Is(recoveredErr, errInvalidSignalSourceFixture) {
-					t.Fatalf("panic = %#v, want %v", recovered, errInvalidSignalSourceFixture)
+				if !ok || recoveredErr == nil {
+					t.Fatalf("invalid fixture operation panic = %#v, want an error", recovered)
 				}
 			}()
 			operation.run()

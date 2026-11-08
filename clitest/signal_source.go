@@ -49,23 +49,27 @@ type SignalWatchState[K comparable] struct {
 // Definition code should receive only the returned cli.SignalSource value.
 func SignalSource[K comparable](options SignalSourceOptions[K]) (cli.SignalSource[K], *SignalSourceControl[K]) {
 	state := &ordinarySignalFixtureState[K]{
-		openErr:     options.OpenError,
-		closeErr:    options.CloseError,
-		reraiseErr:  options.ReraiseError,
-		wake:        make(chan struct{}, 1),
-		opened:      make(chan struct{}),
-		closed:      make(chan struct{}),
-		reraiseWake: make(chan struct{}, 1),
+		openErr:    options.OpenError,
+		closeErr:   options.CloseError,
+		reraiseErr: options.ReraiseError,
+		wake:       make(chan struct{}, 1),
+		opened:     make(chan struct{}),
+		closed:     make(chan struct{}),
+		reraises:   newSignalFixtureHistory[K](),
 	}
 	control := &SignalSourceControl[K]{
 		state: state,
 	}
 	signals := append([]cli.SignalDescriptor[K](nil), options.Signals...)
+	state.reraisable = signalDescriptorsReraisable(signals)
+	if !state.reraisable {
+		state.reraises.finish()
+	}
 	source := cli.SignalSource[K]{
 		Signals: signals,
 		Open:    state.open,
 	}
-	if signalDescriptorsReraisable(signals) {
+	if state.reraisable {
 		source.Reraise = state.reraise
 	}
 	return source, control
@@ -79,27 +83,31 @@ func SignalWatchSource[K comparable](options SignalWatchSourceOptions[K]) (cli.S
 		closeErr:     options.CloseError,
 		reraiseErr:   options.ReraiseError,
 		eventWake:    make(chan struct{}, 1),
-		watchWake:    make(chan struct{}, 1),
-		reraiseWake:  make(chan struct{}, 1),
+		watches:      newSignalFixtureHistory[SignalWatchState[K]](),
+		reraises:     newSignalFixtureHistory[K](),
 		closed:       make(chan struct{}),
 	}
 	control := &SignalWatchSourceControl[K]{
 		state: state,
 	}
 	signals := append([]cli.SignalDescriptor[K](nil), options.Signals...)
+	state.reraisable = signalDescriptorsReraisable(signals)
+	if !state.reraisable {
+		state.reraises.finish()
+	}
 	source := cli.SignalWatchSource[K]{
 		Signals:   signals,
 		Subscribe: state.subscribe,
 	}
-	if signalDescriptorsReraisable(signals) {
+	if state.reraisable {
 		source.Reraise = state.reraise
 	}
 	return source, control
 }
 
 // Opened closes after the fixture's Open callback succeeds.
-func (control *SignalSourceControl[K]) Opened() <-chan struct{} {
-	state, err := control.ordinaryState()
+func (c *SignalSourceControl[K]) Opened() <-chan struct{} {
+	state, err := c.ordinaryState()
 	if err != nil {
 		panic(err)
 	}
@@ -107,8 +115,8 @@ func (control *SignalSourceControl[K]) Opened() <-chan struct{} {
 }
 
 // Notify appends one source-local notification for the established stream.
-func (control *SignalSourceControl[K]) Notify(notification cli.SignalNotification[K]) error {
-	state, err := control.ordinaryState()
+func (c *SignalSourceControl[K]) Notify(notification cli.SignalNotification[K]) error {
+	state, err := c.ordinaryState()
 	if err != nil {
 		return err
 	}
@@ -119,11 +127,11 @@ func (control *SignalSourceControl[K]) Notify(notification cli.SignalNotificatio
 }
 
 // Fail terminates the live source with failure after all previously accepted notifications.
-func (control *SignalSourceControl[K]) Fail(failure error) error {
+func (c *SignalSourceControl[K]) Fail(failure error) error {
 	if failure == nil {
 		return errSignalSourceFailureRequired
 	}
-	state, err := control.ordinaryState()
+	state, err := c.ordinaryState()
 	if err != nil {
 		return err
 	}
@@ -133,35 +141,37 @@ func (control *SignalSourceControl[K]) Fail(failure error) error {
 	return state.enqueue(record)
 }
 
-// Reraises returns a retained-history observation stream of source-native reraises.
-// Observation never controls or blocks the production Reraise callback.
-func (control *SignalSourceControl[K]) Reraises() <-chan K {
-	state, err := control.ordinaryState()
+// Reraises observes a zero-based retained native Reraise record at index.
+// The caller owns any wait and may cancel it through ctx. A false result with
+// no error proves no native capability; source Close cannot exhaust a capable
+// source because accepted native callbacks may arrive afterward.
+func (c *SignalSourceControl[K]) Reraises(ctx context.Context, index int) (K, bool, error) {
+	state, err := c.ordinaryState()
 	if err != nil {
 		panic(err)
 	}
-	return state.reraises()
+	return state.reraises.observe(ctx, index)
 }
 
 // Closed closes after the established stream's Close callback is invoked.
-func (control *SignalSourceControl[K]) Closed() <-chan struct{} {
-	state, err := control.ordinaryState()
+func (c *SignalSourceControl[K]) Closed() <-chan struct{} {
+	state, err := c.ordinaryState()
 	if err != nil {
 		panic(err)
 	}
 	return state.closed
 }
 
-func (control *SignalSourceControl[K]) ordinaryState() (*ordinarySignalFixtureState[K], error) {
-	if control == nil || control.state == nil {
+func (c *SignalSourceControl[K]) ordinaryState() (*ordinarySignalFixtureState[K], error) {
+	if c == nil || c.state == nil {
 		return nil, errInvalidSignalSourceFixture
 	}
-	return control.state, nil
+	return c.state, nil
 }
 
 // Notify appends a notification under the currently accepted watch revision.
-func (control *SignalWatchSourceControl[K]) Notify(notification cli.SignalNotification[K]) error {
-	state, err := control.advancedState()
+func (c *SignalWatchSourceControl[K]) Notify(notification cli.SignalNotification[K]) error {
+	state, err := c.advancedState()
 	if err != nil {
 		return err
 	}
@@ -173,11 +183,11 @@ func (control *SignalWatchSourceControl[K]) Notify(notification cli.SignalNotifi
 }
 
 // Fail appends the terminal source failure under the currently accepted watch revision.
-func (control *SignalWatchSourceControl[K]) Fail(failure error) error {
+func (c *SignalWatchSourceControl[K]) Fail(failure error) error {
 	if failure == nil {
 		return errSignalSourceFailureRequired
 	}
-	state, err := control.advancedState()
+	state, err := c.advancedState()
 	if err != nil {
 		return err
 	}
@@ -188,38 +198,45 @@ func (control *SignalWatchSourceControl[K]) Fail(failure error) error {
 	return state.enqueueEvent(event)
 }
 
-// WatchStates returns retained detached snapshots of successful Subscribe/SetWatch transitions.
-func (control *SignalWatchSourceControl[K]) WatchStates() <-chan SignalWatchState[K] {
-	state, err := control.advancedState()
+// WatchStates observes one zero-based retained Subscribe/SetWatch revision.
+// The caller owns any wait. After Close, a missing index is definitely exhausted.
+// Returned Signals are detached from fixture history and previous observations.
+func (c *SignalWatchSourceControl[K]) WatchStates(ctx context.Context, index int) (SignalWatchState[K], bool, error) {
+	state, err := c.advancedState()
 	if err != nil {
 		panic(err)
 	}
-	return state.watchStates()
+	watch, ok, err := state.watches.observe(ctx, index)
+	if !ok || err != nil {
+		return SignalWatchState[K]{}, ok, err
+	}
+	return cloneSignalWatchState(watch), true, nil
 }
 
-// Reraises returns retained-history observations of source-native reraises.
-func (control *SignalWatchSourceControl[K]) Reraises() <-chan K {
-	state, err := control.advancedState()
+// Reraises observes the indexed native Reraise history without a detached worker.
+// Source Close does not exhaust native callback history on a capable source.
+func (c *SignalWatchSourceControl[K]) Reraises(ctx context.Context, index int) (K, bool, error) {
+	state, err := c.advancedState()
 	if err != nil {
 		panic(err)
 	}
-	return state.reraises()
+	return state.reraises.observe(ctx, index)
 }
 
 // Closed closes after the advanced subscription Close callback is invoked.
-func (control *SignalWatchSourceControl[K]) Closed() <-chan struct{} {
-	state, err := control.advancedState()
+func (c *SignalWatchSourceControl[K]) Closed() <-chan struct{} {
+	state, err := c.advancedState()
 	if err != nil {
 		panic(err)
 	}
 	return state.closed
 }
 
-func (control *SignalWatchSourceControl[K]) advancedState() (*advancedSignalFixtureState[K], error) {
-	if control == nil || control.state == nil {
+func (c *SignalWatchSourceControl[K]) advancedState() (*advancedSignalFixtureState[K], error) {
+	if c == nil || c.state == nil {
 		return nil, errInvalidSignalSourceFixture
 	}
-	return control.state, nil
+	return c.state, nil
 }
 
 type signalFixtureContextError struct {
@@ -237,6 +254,7 @@ var (
 	errSignalSourceTerminal             = errors.New("clitest: signal source fixture is terminal")
 	errSignalSourceNotEstablished       = errors.New("clitest: signal source fixture is not established")
 	errSignalSourceFailureRequired      = errors.New("clitest: signal source fixture failure is nil")
+	errSignalFixtureInvalidHistoryIndex = errors.New("clitest: signal source fixture history index is negative")
 )
 
 type ordinarySignalRecord[K comparable] struct {
@@ -258,10 +276,8 @@ type ordinarySignalFixtureState[K comparable] struct {
 	opened      chan struct{}
 	closed      chan struct{}
 
-	reraiseHistory []K
-	reraiseWake    chan struct{}
-	reraiseOut     chan K
-	reraiseStarted bool
+	reraisable bool
+	reraises   *signalFixtureHistory[K]
 }
 
 type advancedSignalFixtureState[K comparable] struct {
@@ -280,17 +296,76 @@ type advancedSignalFixtureState[K comparable] struct {
 	eventWake    chan struct{}
 	events       chan cli.SignalSubscriptionEvent[K]
 
-	watchHistory []SignalWatchState[K]
-	watchWake    chan struct{}
-	watchOut     chan SignalWatchState[K]
-	watchStarted bool
+	watches *signalFixtureHistory[SignalWatchState[K]]
 
-	reraiseHistory []K
-	reraiseWake    chan struct{}
-	reraiseOut     chan K
-	reraiseStarted bool
+	reraisable bool
+	reraises   *signalFixtureHistory[K]
 
 	closed chan struct{}
+}
+
+// signalFixtureHistory owns ordered retained observations and wake generations.
+// The producer never waits for a consumer. Observe waits only in the calling
+// goroutine, so abandoning a completed call leaves no fixture-side work.
+type signalFixtureHistory[T any] struct {
+	mu        sync.Mutex
+	records   []T
+	changed   chan struct{}
+	exhausted bool
+}
+
+func newSignalFixtureHistory[T any]() *signalFixtureHistory[T] {
+	history := &signalFixtureHistory[T]{
+		changed: make(chan struct{}),
+	}
+	return history
+}
+
+func (history *signalFixtureHistory[T]) record(value T) {
+	history.mu.Lock()
+	history.records = append(history.records, value)
+	close(history.changed)
+	history.changed = make(chan struct{})
+	history.mu.Unlock()
+}
+
+func (history *signalFixtureHistory[T]) finish() {
+	history.mu.Lock()
+	if !history.exhausted {
+		history.exhausted = true
+		close(history.changed)
+	}
+	history.mu.Unlock()
+}
+
+func (history *signalFixtureHistory[T]) observe(ctx context.Context, index int) (T, bool, error) {
+	var zero T
+	if index < 0 {
+		return zero, false, errSignalFixtureInvalidHistoryIndex
+	}
+	for {
+		history.mu.Lock()
+		if index < len(history.records) {
+			value := history.records[index]
+			history.mu.Unlock()
+			return value, true, nil
+		}
+		if history.exhausted {
+			history.mu.Unlock()
+			return zero, false, nil
+		}
+		changed := history.changed
+		history.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			failure := signalFixtureContextError{
+				operation: "observe",
+				cause:     context.Cause(ctx),
+			}
+			return zero, false, failure
+		case <-changed:
+		}
+	}
 }
 
 func signalFixtureWake(wake chan struct{}) {
@@ -424,7 +499,6 @@ func (state *ordinarySignalFixtureState[K]) close() error {
 		state.closedState = true
 		close(state.closed)
 		signalFixtureWake(state.wake)
-		signalFixtureWake(state.reraiseWake)
 	}
 	err := state.closeErr
 	state.mu.Unlock()
@@ -440,45 +514,10 @@ func (state *ordinarySignalFixtureState[K]) reraise(ctx context.Context, signal 
 		return failure
 	}
 	state.mu.Lock()
-	state.reraiseHistory = append(state.reraiseHistory, signal)
+	state.reraises.record(signal)
 	err := state.reraiseErr
-	signalFixtureWake(state.reraiseWake)
 	state.mu.Unlock()
 	return err
-}
-
-func (state *ordinarySignalFixtureState[K]) reraises() <-chan K {
-	state.mu.Lock()
-	if !state.reraiseStarted {
-		state.reraiseStarted = true
-		state.reraiseOut = make(chan K)
-		go state.runReraiseStream()
-	}
-	result := state.reraiseOut
-	state.mu.Unlock()
-	return result
-}
-
-func (state *ordinarySignalFixtureState[K]) runReraiseStream() {
-	defer close(state.reraiseOut)
-	for index := 0; ; {
-		state.mu.Lock()
-		if index < len(state.reraiseHistory) {
-			signal := state.reraiseHistory[index]
-			index++
-			out := state.reraiseOut
-			state.mu.Unlock()
-			out <- signal
-			continue
-		}
-		if state.closedState {
-			state.mu.Unlock()
-			return
-		}
-		wake := state.reraiseWake
-		state.mu.Unlock()
-		<-wake
-	}
 }
 
 func (state *advancedSignalFixtureState[K]) subscribe(ctx context.Context, revision cli.SignalWatchRevision, signals []K) (cli.SignalSubscription[K], error) {
@@ -576,7 +615,11 @@ func (state *advancedSignalFixtureState[K]) runEventStream() {
 			index++
 			out := state.events
 			state.mu.Unlock()
-			out <- event
+			select {
+			case out <- event:
+			case <-state.closed:
+				return
+			}
 			continue
 		}
 		if state.closedState || state.terminal {
@@ -595,8 +638,7 @@ func (state *advancedSignalFixtureState[K]) close() error {
 		state.closedState = true
 		close(state.closed)
 		signalFixtureWake(state.eventWake)
-		signalFixtureWake(state.watchWake)
-		signalFixtureWake(state.reraiseWake)
+		state.watches.finish()
 	}
 	err := state.closeErr
 	state.mu.Unlock()
@@ -608,43 +650,7 @@ func (state *advancedSignalFixtureState[K]) recordWatchLocked(revision cli.Signa
 		Revision: revision,
 		Signals:  append([]K(nil), signals...),
 	}
-	state.watchHistory = append(state.watchHistory, watchState)
-	signalFixtureWake(state.watchWake)
-}
-
-func (state *advancedSignalFixtureState[K]) watchStates() <-chan SignalWatchState[K] {
-	state.mu.Lock()
-	if !state.watchStarted {
-		state.watchStarted = true
-		state.watchOut = make(chan SignalWatchState[K])
-		go state.runWatchStream()
-	}
-	result := state.watchOut
-	state.mu.Unlock()
-	return result
-}
-
-func (state *advancedSignalFixtureState[K]) runWatchStream() {
-	defer close(state.watchOut)
-	index := 0
-	for {
-		state.mu.Lock()
-		if index < len(state.watchHistory) {
-			watchState := cloneSignalWatchState(state.watchHistory[index])
-			index++
-			out := state.watchOut
-			state.mu.Unlock()
-			out <- watchState
-			continue
-		}
-		if state.closedState {
-			state.mu.Unlock()
-			return
-		}
-		wake := state.watchWake
-		state.mu.Unlock()
-		<-wake
-	}
+	state.watches.record(watchState)
 }
 
 func (state *advancedSignalFixtureState[K]) reraise(ctx context.Context, signal K) error {
@@ -656,43 +662,8 @@ func (state *advancedSignalFixtureState[K]) reraise(ctx context.Context, signal 
 		return failure
 	}
 	state.mu.Lock()
-	state.reraiseHistory = append(state.reraiseHistory, signal)
+	state.reraises.record(signal)
 	err := state.reraiseErr
-	signalFixtureWake(state.reraiseWake)
 	state.mu.Unlock()
 	return err
-}
-
-func (state *advancedSignalFixtureState[K]) reraises() <-chan K {
-	state.mu.Lock()
-	if !state.reraiseStarted {
-		state.reraiseStarted = true
-		state.reraiseOut = make(chan K)
-		go state.runReraiseStream()
-	}
-	result := state.reraiseOut
-	state.mu.Unlock()
-	return result
-}
-
-func (state *advancedSignalFixtureState[K]) runReraiseStream() {
-	defer close(state.reraiseOut)
-	for index := 0; ; {
-		state.mu.Lock()
-		if index < len(state.reraiseHistory) {
-			signal := state.reraiseHistory[index]
-			index++
-			out := state.reraiseOut
-			state.mu.Unlock()
-			out <- signal
-			continue
-		}
-		if state.closedState {
-			state.mu.Unlock()
-			return
-		}
-		wake := state.reraiseWake
-		state.mu.Unlock()
-		<-wake
-	}
 }
