@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a Commandment capability or improvement.
+title: "feature: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case
+      description: Describe the application you are building and what cannot be expressed or achieved today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Explain the user-visible behavior and show a short Go example when useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and compatibility
+      description: Describe existing workarounds and any compatibility implications you know of.
+    validations:
+      required: false

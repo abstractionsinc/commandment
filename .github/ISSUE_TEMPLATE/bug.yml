@@ -1,0 +1,50 @@
+name: Bug report
+description: Report incorrect behavior in Commandment.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not publish vulnerabilities or sensitive data here. See [SECURITY.md](https://github.com/abstractionsinc/commandment/blob/main/SECURITY.md) for private reporting.
+  - type: input
+    id: version
+    attributes:
+      label: Commandment version
+      description: Specify the module version or Git commit.
+      placeholder: v1.0.0-rc.2
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Go version and environment
+      description: Include Go version, operating system, and shell if relevant.
+      placeholder: Go 1.27.1, Linux amd64
+    validations:
+      required: true
+  - type: input
+    id: affected
+    attributes:
+      label: Affected package or API (if known)
+      placeholder: cli, clitest, shelltest, or a public function
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Provide source, commands, and input sufficient to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
