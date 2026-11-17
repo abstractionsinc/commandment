@@ -19,6 +19,14 @@ Commandment requires Go 1.27.1. Clone the repository, then run `make` to see the
 
 Before submitting a change, run the commands that are relevant to the files and behavior you changed. Changes that affect concurrency should include appropriate race evidence; during iteration that may begin with a focused package race run before the broad `make test-race` campaign. Performance-sensitive changes may use `make bench` for broad screening; consequential performance conclusions should use the focused protocol appropriate to the decision.
 
+## Contributions and reporting
+
+Use [GitHub Issues](https://github.com/abstractionsinc/commandment/issues)
+for bugs and feature proposals. Report suspected vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md). The community standards are in
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and the project maintainers are
+listed in [MAINTAINERS.md](MAINTAINERS.md).
+
 ## Public API changes
 
 Commandment follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Within a stable major line, public API and behavioral contracts that Commandment promises to preserve for that major version remain backward compatible unless a change is explicitly being developed for the next major version. The minimum supported Go version follows the separate release-significance rule below. Other declared consumer environment and build-mode support is part of the stable compatibility contract unless an already-published support policy explicitly permits that support window to evolve within the major line. Pre-release iterations may change before their target release, but the eventual stable release must satisfy the compatibility rules of its version.
@@ -468,4 +476,52 @@ Do not force every pull request into one commit. Preserve independently useful c
 | A release requires an actual repository change | Classify the commit by the change itself. |
 | A change exists only because a release is near | That timing does not change its type or scope. |
 
-Releases are represented by Git tags. There is deliberately no `release` type or scope. Release-significance rules classify changes relative to an existing stable release; the initial `v1.0.0` publication establishes the baseline and is not derived from the root commit's `feat` signal.
+Releases are represented by Git tags. A published release tag is immutable: do not move, delete and recreate, or force-update it to absorb later source, documentation, or release corrections; publish a subsequent version instead. An unpublished local tag may be replaced before publication when necessary to make it name the intended release commit.
+
+There is deliberately no `release` type or scope. Release-significance rules classify changes relative to an existing stable release; the initial `v1.0.0` publication establishes the baseline and is not derived from the root commit's `feat` signal.
+
+## Publishing a release
+
+Maintain [CHANGELOG.md](CHANGELOG.md) as the source of release notes. Add one
+`## [vX.Y.Z] - YYYY-MM-DD` section with substantive change bullets for the
+chosen version before publication. Select its version using the release-significance
+rules above; do not infer it automatically from commit subjects. Before
+preparing, update the README installation command and release badge to the
+selected version. Commit those edits with the changelog entry on `main`.
+
+From a clean `main` checkout at the exact Git commit published as the official
+`upstream/main`, with Go 1.27.1, Git, the GitHub CLI (`gh`), and appropriate
+GitHub credentials:
+
+```sh
+make prepare-release VERSION=v1.0.0-rc.3
+make publish-release VERSION=v1.0.0-rc.3
+make verify-release VERSION=v1.0.0-rc.3
+```
+
+Preparation validates the main module, tooling dependency integrity, lint,
+ordinary tests, race tests, versioning, source identity, changelog, and README
+release references. On success, it creates a local annotated tag at the
+verified commit, without pushing it. `tools.mod` is a pinned alternate modfile;
+normal `go mod tidy` cannot check it without rewriting intentional pins.
+Publication requires that local tag, verifies the exact source and notes,
+then pushes the tag and creates the GitHub Release. It does not rerun product
+tests or change `main`. A failed GitHub publication can be retried using the
+same immutable tag; conflicting tag identities or release notes stop the
+operation. A local tag identifies the prepared commit but does not independently
+prove the checks were run; the release operator must use the preparation step.
+
+Verification checks the remote tag, GitHub Release metadata and notes, and
+whether Go can download the module through the public Go proxy with an empty
+module cache. Proxy indexing may lag after publishing; retry verification
+without altering the published tag.
+
+The default Git remote is `upstream`. Set `RELEASE_REMOTE=origin` for a clone
+whose `origin` pushes directly to `abstractionsinc/commandment`. The script
+refuses any other publication destination. A future CI workflow can invoke the
+same noninteractive Make targets with equivalent GitHub credentials; the
+repository does not define a CI release workflow.
+
+Git tags identify immutable Go module versions; GitHub Releases carry their
+curated public notes. README release references are part of the tagged source,
+so update them before preparing the release.

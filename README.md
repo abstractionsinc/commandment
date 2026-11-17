@@ -11,7 +11,8 @@
   <a href="docs/README.md">Documentation</a> &middot;
   <a href="examples/README.md">Examples</a> &middot;
   <a href="https://pkg.go.dev/github.com/abstractionsinc/commandment">GoDoc</a> &middot;
-  <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="CONTRIBUTING.md">Contribute</a> &middot;
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
@@ -24,7 +25,7 @@ Commandment compiles one Go declaration into an immutable application. The same 
 
 ## Install
 
-Commandment RC2 requires Go 1.27.1.
+Commandment requires Go 1.27.1.
 
 ```sh
 go get github.com/abstractionsinc/commandment@v1.0.0-rc.2
@@ -1976,7 +1977,7 @@ Commandment stops at the CLI boundary. Persistence, network clients, databases, 
 
 ## Start building
 
-Commandment RC2 is `v1.0.0-rc.2` and requires Go 1.27.1. The stable `v1.0.0` compatibility baseline has not been published yet.
+Commandment is in prerelease development. The stable `v1.0.0` compatibility baseline has not been published yet.
 
 Start with [`Getting Started`](docs/01-getting-started.md) for the complete cold-start path.
 

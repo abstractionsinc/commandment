@@ -3,6 +3,7 @@
 GOLANGCI_LINT := go tool -modfile=tools.mod golangci-lint
 LINT_REVIEW_LINTERS := cyclop,funlen,gocognit,maintidx
 COMPLETION_TEST_TIMEOUT ?= 5m
+RELEASE_REMOTE ?= upstream
 
 .PHONY: help
 help:
@@ -18,6 +19,9 @@ help:
 	@echo tidy - tidy the main and tooling modules
 	@echo prepare-shell-runtimes - prepare repository-managed shell runtimes
 	@echo test-shell-completion - run real-shell completion integration tests
+	@echo prepare-release VERSION=vX.Y.Z - validate a release and run required quality checks
+	@echo publish-release VERSION=vX.Y.Z - publish the verified main commit as a tag and GitHub Release
+	@echo verify-release VERSION=vX.Y.Z - inspect the published tag, GitHub Release, and public Go module
 
 .PHONY: fmt lint lint-review
 fmt:
@@ -71,3 +75,13 @@ prepare-shell-runtimes:
 
 test-shell-completion:
 	go test -count=1 -timeout=$(COMPLETION_TEST_TIMEOUT) ./cli/test/integration/completion -args -integration $(if $(CASE),-case=$(CASE))
+
+.PHONY: prepare-release publish-release verify-release
+prepare-release:
+	@VERSION="$(VERSION)" RELEASE_REMOTE="$(RELEASE_REMOTE)" ./scripts/release.sh prepare
+
+publish-release:
+	@VERSION="$(VERSION)" RELEASE_REMOTE="$(RELEASE_REMOTE)" ./scripts/release.sh publish
+
+verify-release:
+	@VERSION="$(VERSION)" RELEASE_REMOTE="$(RELEASE_REMOTE)" ./scripts/release.sh verify
