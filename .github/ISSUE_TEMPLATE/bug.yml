@@ -19,7 +19,7 @@ body:
     attributes:
       label: Go version and environment
       description: Include Go version, operating system, and shell if relevant.
-      placeholder: Go 1.27.1, Linux amd64
+      placeholder: Go 1.27.4, Linux amd64
     validations:
       required: true
   - type: input

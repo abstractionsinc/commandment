@@ -132,8 +132,8 @@ check_readme() {
 
 check_product() {
     require_command go
-    [[ "$(go env GOVERSION)" == go1.27.1 ]] ||
-        fail 'Go 1.27.1 is required for release preparation'
+    [[ "$(go env GOVERSION)" == go1.27.4 ]] ||
+        fail 'Go 1.27.4 is required for release preparation'
     printf 'release: checking main-module tidiness and tooling-module integrity\n'
     GOWORK=off go mod tidy -diff
     # tools.mod is an alternate modfile with pinned tool dependencies, not a

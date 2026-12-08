@@ -4,7 +4,7 @@ Thanks for contributing to Commandment.
 
 ## Development setup
 
-Commandment requires Go 1.27.1. Clone the repository, then run `make` to see the available development targets. The normal quality and module-hygiene targets are:
+Commandment requires Go 1.27.4. Clone the repository, then run `make` to see the available development targets. The normal quality and module-hygiene targets are:
 
 | Command | Purpose |
 | --- | --- |
@@ -490,7 +490,7 @@ preparing, update the README installation command and release badge to the
 selected version. Commit those edits with the changelog entry on `main`.
 
 From a clean `main` checkout at the exact Git commit published as the official
-`upstream/main`, with Go 1.27.1, Git, the GitHub CLI (`gh`), and appropriate
+`upstream/main`, with Go 1.27.4, Git, the GitHub CLI (`gh`), and appropriate
 GitHub credentials:
 
 ```sh
