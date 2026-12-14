@@ -10,62 +10,75 @@ import (
 // CommandDefaultLocator identifies one command-default declaration for clitest
 // semantic expectation. Its zero value is invalid.
 type CommandDefaultLocator struct {
-	_     [0]func()
-	state *commandDefaultLocatorState
+	_          [0]func()
+	coordinate commandDefaultCoordinate
 }
 
 // CommandDefaultByID returns a locator for the exact public CommandDefaultID in the
 // observation being evaluated.
 func CommandDefaultByID(id cli.CommandDefaultID) CommandDefaultLocator {
-	return commandDefaultIDLocator(id)
+	coordinate := commandDefaultExactID{
+		id: id,
+	}
+	state := CommandDefaultLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // DefaultAt returns a locator for the command default at index in the located command's
 // authoritative public default order.
-func (locator CommandLocator) DefaultAt(index int) CommandDefaultLocator {
-	return commandDefaultIndexLocator(locator, index)
+func (l CommandLocator) DefaultAt(index int) CommandDefaultLocator {
+	coordinate := commandDefaultInCommand{
+		command: l,
+		index:   index,
+	}
+	state := CommandDefaultLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // DefaultsExactly returns an expectation that checks the located command's command defaults are
 // exactly the supplied locators in authoritative public order. Exactness is not inferred from an
 // incomplete observation.
-func (locator CommandLocator) DefaultsExactly(values ...CommandDefaultLocator) DeclarationExpectation {
-	expectation := commandDefaultsExpectation{
-		command: locator.state,
-		items:   commandDefaultLocatorStates(values),
+func (l CommandLocator) DefaultsExactly(values ...CommandDefaultLocator) DeclarationExpectation {
+	states := slices.Clone(values)
+	expectation := commandDefaults{
+		command: l,
+		items:   states,
 	}
 	return expectation
 }
 
 // DefaultGrammarProfile returns a static declaration expectation that checks the command's
 // default grammar-profile relationship resolves to the expected public profile identity.
-func (locator CommandLocator) DefaultGrammarProfile(expected GrammarProfileLocator) StaticDeclarationExpectation {
-	expectation := commandDefaultGrammarProfileExpectation{
-		command: locator.state,
-		profile: expected.state,
+func (l CommandLocator) DefaultGrammarProfile(expected GrammarProfileLocator) StaticDeclarationExpectation {
+	expectation := commandDefaultGrammarProfile{
+		command: l,
+		profile: expected,
 	}
 	return expectation
 }
 
 // Condition returns a locator that follows the public condition relationship from the located
 // command default. The returned locator carries locator coordinates, not observed state.
-func (locator CommandDefaultLocator) Condition() ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode:           conditionExpressionLocatorCommandDefault,
-		commandDefault: locator.state,
+func (l CommandDefaultLocator) Condition() ConditionExpressionLocator {
+	state := &expressionFromDefault{
+		commandDefault: l,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // Origin also applies to public declaration families that are not represented
 // by DeclarationIdentity but still expose framework-established origin in the
 // public Schema/Reference/Inspection model.
-func (locator CommandDefaultLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
-	value := commandDefaultOriginExpectationValue{
-		locator:  locator.state,
+func (l CommandDefaultLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
+	value := commandDefaultOrigin{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -75,39 +88,39 @@ func (CommandDefaultLocator) diagnosticSubject() {}
 
 // Exists returns an expectation that checks the located command default exists in the relevant
 // public declaration observation.
-func (locator CommandDefaultLocator) Exists() DeclarationExpectation {
-	value := commandDefaultExistenceExpectationValue{
-		locator:  locator.state,
+func (l CommandDefaultLocator) Exists() DeclarationExpectation {
+	e := commandDefaultExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located command default is absent from a
 // complete relevant public declaration domain; incomplete observation cannot manufacture
 // absence.
-func (locator CommandDefaultLocator) DoesNotExist() DeclarationExpectation {
-	value := commandDefaultExistenceExpectationValue{
-		locator:  locator.state,
+func (l CommandDefaultLocator) DoesNotExist() DeclarationExpectation {
+	e := commandDefaultExistence{
+		locator:  l,
 		expected: false,
 	}
-	return value
+	return e
 }
 
 // Target returns an expectation that checks the command default targets the requested
 // canonical command.
-func (locator CommandDefaultLocator) Target(v CommandLocator) DeclarationExpectation {
-	value := commandDefaultTargetExpectationValue{
-		locator: locator.state,
-		target:  v.state,
+func (l CommandDefaultLocator) Target(v CommandLocator) DeclarationExpectation {
+	value := commandDefaultTarget{
+		locator: l,
+		target:  v,
 	}
 	return value
 }
 
 // Reachability returns an expectation that checks the declared command-default reachability.
-func (locator CommandDefaultLocator) Reachability(v cli.Reachability) DeclarationExpectation {
-	value := commandDefaultReachabilityExpectationValue{
-		locator:  locator.state,
+func (l CommandDefaultLocator) Reachability(v cli.Reachability) DeclarationExpectation {
+	value := commandDefaultReachability{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -115,622 +128,665 @@ func (locator CommandDefaultLocator) Reachability(v cli.Reachability) Declaratio
 
 // ConditionOutcome returns an expectation that checks the command default's invocation-time
 // condition evaluation outcome.
-func (locator CommandDefaultLocator) ConditionOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return commandDefaultConditionOutcomeExpectation(locator, outcome)
+func (l CommandDefaultLocator) ConditionOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := commandDefaultCondition{
+		locator: l,
+		outcome: outcome,
+	}
+	return value
 }
 
-type commandDefaultsExpectation struct {
-	command *commandLocatorState
-	items   []*commandDefaultLocatorState
+type commandDefaults struct {
+	command CommandLocator
+	items   []CommandDefaultLocator
 }
 
-type commandDefaultLocatorMode uint8
+type commandDefaultCoordinate interface{ commandDefaultCoordinate() }
 
-const (
-	commandDefaultLocatorInvalid commandDefaultLocatorMode = iota
-	commandDefaultLocatorID
-	commandDefaultLocatorIndex
-)
+type commandDefaultExactID struct{ id cli.CommandDefaultID }
 
-type commandDefaultLocatorState struct {
-	mode commandDefaultLocatorMode
-	id   cli.CommandDefaultID
-
-	command *commandLocatorState
+type commandDefaultInCommand struct {
+	command CommandLocator
 	index   int
 }
 
-type commandDefaultExistenceExpectationValue struct {
-	locator  *commandDefaultLocatorState
-	expected bool
-}
+func (commandDefaultExactID) commandDefaultCoordinate()   {}
+func (commandDefaultInCommand) commandDefaultCoordinate() {}
 
-type commandDefaultReachabilityExpectationValue struct {
-	locator  *commandDefaultLocatorState
+type commandDefaultReachability struct {
+	locator  CommandDefaultLocator
 	expected cli.Reachability
 }
 
-type commandDefaultTargetExpectationValue struct {
-	locator *commandDefaultLocatorState
-	target  *commandLocatorState
+type commandDefaultTarget struct {
+	locator CommandDefaultLocator
+	target  CommandLocator
 }
 
-type commandDefaultOriginExpectationValue struct {
-	locator  *commandDefaultLocatorState
+type commandDefaultOrigin struct {
+	locator  CommandDefaultLocator
 	expected cli.DeclarationOrigin
 }
 
-func commandDefaultIDLocator(id cli.CommandDefaultID) CommandDefaultLocator {
-	state := &commandDefaultLocatorState{
-		mode: commandDefaultLocatorID,
-		id:   id,
+func (l CommandDefaultLocator) valid() bool {
+	if l.coordinate == nil {
+		return false
 	}
-	locator := CommandDefaultLocator{
-		state: state,
-	}
-	return locator
-}
-
-func commandDefaultLocatorLabel(state *commandDefaultLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectCommandDefault
-	}
-	switch state.mode {
-	case commandDefaultLocatorID:
-		return evaluationText(fmt.Sprintf("command default id %d", state.id))
-	case commandDefaultLocatorIndex:
-		return qualifySubject(commandLocatorLabel(state.command), subjectAt(semanticSubjectCommandDefault, state.index))
+	switch coordinate := l.coordinate.(type) {
+	case commandDefaultExactID:
+		return coordinate.id != 0
+	case commandDefaultInCommand:
+		return coordinate.index >= 0 && coordinate.command.valid()
 	default:
-		return semanticSubjectCommandDefault
+		return false
 	}
 }
 
-func resolveInspectionCommandDefaultLocator(state *commandDefaultLocatorState, inspection cli.Inspection) locatorResolution[cli.CommandDefaultInspection] {
-	var resolution locatorResolution[cli.CommandDefaultInspection]
-	label := commandDefaultLocatorLabel(state)
-	if state == nil || state.mode == commandDefaultLocatorInvalid {
-		resolution = locatorResolution[cli.CommandDefaultInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
-		}
-		return resolution
+func (l CommandDefaultLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectCommandDefault
 	}
+	switch coordinate := l.coordinate.(type) {
+	case commandDefaultExactID:
+		field := locatorIDField{
+			noun:   subjectCommandDefault,
+			prefix: "command default id",
+			value:  uint64(coordinate.id),
+		}
+		return field
+	case commandDefaultInCommand:
+		command := coordinate.command.label()
+		return indexedSubject(subjectCommandDefault, coordinate.index, command)
+	default:
+		return subjectCommandDefault
+	}
+}
+
+func (l CommandDefaultLocator) inspection(inspection cli.Inspection) resolution[cli.CommandDefaultInspection] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.CommandDefaultInspection]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	return l.inspectionMember(inspection)
+}
+
+func (l CommandDefaultLocator) inspectionMember(inspection cli.Inspection) resolution[cli.CommandDefaultInspection] {
+	label := l.label()
 	var id cli.CommandDefaultID
-	switch state.mode {
-	case commandDefaultLocatorID:
-		id = state.id
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.CommandDefaultInspection]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
-			}
-			return resolution
+	switch coordinate := l.coordinate.(type) {
+	case commandDefaultExactID:
+		id = coordinate.id
+	case commandDefaultInCommand:
+		command := coordinate.command.inspectionRecord(inspection)
+		if command.status != resolutionFound {
+			return command.project(cli.CommandDefaultInspection{}, label)
 		}
-		command := resolveInspectionCommandLocator(state.command, inspection)
-		if command.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.CommandDefaultInspection]{
-				status:  command.status,
-				subject: label,
-				detail:  command.detail,
-			}
-			return resolution
-		}
-		if state.index >= len(command.value.CommandDefaults) {
-			if detail, incomplete := policyInspectionNamespaceIncomplete(command.value, inspection); incomplete {
-				resolution = locatorResolution[cli.CommandDefaultInspection]{
-					status:  locatorResolutionNotProvable,
+		if coordinate.index >= len(command.value.CommandDefaults) {
+			if !bodyRetained(command.value.ID, inspection) {
+				detail := evaluationText("command is not an effective owner of the default collection")
+				r := resolution[cli.CommandDefaultInspection]{
+					status:  resolutionNotProvable,
 					subject: label,
 					detail:  detail,
 				}
-				return resolution
+				return r
 			}
-			resolution = locatorResolution[cli.CommandDefaultInspection]{
-				status:  locatorResolutionAbsent,
+			detail := observed(subjectCommandDefault, observationAbsent)
+			r := resolution[cli.CommandDefaultInspection]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationAbsent),
+				detail:  detail,
 			}
-			return resolution
+			return r
 		}
-		id = command.value.CommandDefaults[state.index]
-	default:
-		resolution = locatorResolution[cli.CommandDefaultInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
-		}
-		return resolution
+		id = command.value.CommandDefaults[coordinate.index]
 	}
-	value, ok := inspection.CommandDefaults[id]
-	if ok {
-		resolution = locatorResolution[cli.CommandDefaultInspection]{
-			status:  locatorResolutionFound,
+	if id == 0 {
+		detail := observed(subjectCommandDefault, observationInvalidLocator)
+		r := resolution[cli.CommandDefaultInspection]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  detail,
+		}
+		return r
+	}
+	if value, ok := inspection.CommandDefaults[id]; ok {
+		r := resolution[cli.CommandDefaultInspection]{
+			status:  resolutionFound,
+			subject: label,
 			value:   value,
-			subject: label,
 		}
-		return resolution
+		return r
 	}
-	if inspection.Truncated {
-		resolution = locatorResolution[cli.CommandDefaultInspection]{
-			status:  locatorResolutionNotProvable,
+	if _, exact := l.coordinate.(commandDefaultExactID); !exact {
+		detail := evaluationText("relationship points to missing detail")
+		r := resolution[cli.CommandDefaultInspection]{
+			status:  resolutionNotProvable,
 			subject: label,
-			detail:  observed(semanticSubjectInspection, observationTruncated),
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.CommandDefaultInspection]{
-		status:  locatorResolutionAbsent,
+	if detail := catalogGap(inspection); detail != nil {
+		r := resolution[cli.CommandDefaultInspection]{
+			status:  resolutionNotProvable,
+			subject: label,
+			detail:  detail,
+		}
+		return r
+	}
+	detail := observed(subjectCommandDefault, observationAbsent)
+	r := resolution[cli.CommandDefaultInspection]{
+		status:  resolutionAbsent,
 		subject: label,
-		detail:  observed(semanticSubjectCommandDefault, observationAbsent),
+		detail:  detail,
 	}
-	return resolution
+	return r
 }
 
-//nolint:dupl // Distinct typed policy families intentionally retain direct resolution logic.
-func resolveSchemaCommandDefaultLocator(state *commandDefaultLocatorState, schema *cli.Schema) locatorResolution[cli.CommandDefaultSchema] {
-	var resolution locatorResolution[cli.CommandDefaultSchema]
-	label := commandDefaultLocatorLabel(state)
-	if schema == nil || state == nil || state.mode == commandDefaultLocatorInvalid {
-		resolution = locatorResolution[cli.CommandDefaultSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
+func (l CommandDefaultLocator) schema(schema *cli.Schema) resolution[cli.CommandDefaultSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.CommandDefaultSchema]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
+	}
+	return l.schemaMember(schema)
+}
+
+//nolint:dupl // Same typed declaration-record lookup over independent public artifact families; a generic adapter would erase artifact roles.
+func (l CommandDefaultLocator) schemaMember(schema *cli.Schema) resolution[cli.CommandDefaultSchema] {
+	label := l.label()
+	if schema == nil {
+		detail := observed(subjectCommandDefault, observationInvalidLocator)
+		r := resolution[cli.CommandDefaultSchema]{
+			subject: label,
+			detail:  detail,
+		}
+		return r
 	}
 	var id cli.CommandDefaultID
-	switch state.mode {
-	case commandDefaultLocatorID:
-		id = state.id
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.CommandDefaultSchema]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
-			}
-			return resolution
+	switch coordinate := l.coordinate.(type) {
+	case commandDefaultExactID:
+		id = coordinate.id
+	case commandDefaultInCommand:
+		command := coordinate.command.schemaRecord(schema)
+		if command.status != resolutionFound {
+			return command.project(cli.CommandDefaultSchema{}, label)
 		}
-		command := resolveSchemaCommandLocator(state.command, schema)
-		if command.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.CommandDefaultSchema]{
-				status:  command.status,
+		if coordinate.index >= len(command.value.CommandDefaults) {
+			detail := observed(subjectCommandDefault, observationAbsent)
+			r := resolution[cli.CommandDefaultSchema]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  command.detail,
+				detail:  detail,
 			}
-			return resolution
+			return r
 		}
-		if state.index >= len(command.value.CommandDefaults) {
-			resolution = locatorResolution[cli.CommandDefaultSchema]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationAbsent),
-			}
-			return resolution
-		}
-		id = command.value.CommandDefaults[state.index]
-	default:
-		resolution = locatorResolution[cli.CommandDefaultSchema]{
-			status:  locatorResolutionInvalid,
+		id = command.value.CommandDefaults[coordinate.index]
+	}
+	if id == 0 {
+		detail := observed(subjectCommandDefault, observationInvalidLocator)
+		r := resolution[cli.CommandDefaultSchema]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	value, ok := schema.CommandDefaults[id]
-	if !ok {
-		resolution = locatorResolution[cli.CommandDefaultSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.CommandDefaultSchema]{
-		status:  locatorResolutionFound,
-		value:   value,
-		subject: label,
-	}
-	return resolution
+	return declaredRecord(schema.CommandDefaults, id, label, subjectCommandDefault)
 }
 
-//nolint:dupl // Distinct typed policy families intentionally retain direct resolution logic.
-func resolveReferenceCommandDefaultLocator(state *commandDefaultLocatorState, reference cli.Reference) locatorResolution[cli.CommandDefaultReference] {
-	var resolution locatorResolution[cli.CommandDefaultReference]
-	label := commandDefaultLocatorLabel(state)
-	if state == nil || state.mode == commandDefaultLocatorInvalid {
-		resolution = locatorResolution[cli.CommandDefaultReference]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
+func (l CommandDefaultLocator) reference(reference cli.Reference) resolution[cli.CommandDefaultReference] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.CommandDefaultReference]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
+	return l.referenceMember(reference)
+}
+
+func (l CommandDefaultLocator) referenceMember(reference cli.Reference) resolution[cli.CommandDefaultReference] {
+	label := l.label()
 	var id cli.CommandDefaultID
-	switch state.mode {
-	case commandDefaultLocatorID:
-		id = state.id
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.CommandDefaultReference]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
-			}
-			return resolution
+	switch coordinate := l.coordinate.(type) {
+	case commandDefaultExactID:
+		id = coordinate.id
+	case commandDefaultInCommand:
+		command := coordinate.command.referenceRecord(reference)
+		if command.status != resolutionFound {
+			return command.project(cli.CommandDefaultReference{}, label)
 		}
-		command := resolveReferenceCommandLocator(state.command, reference)
-		if command.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.CommandDefaultReference]{
-				status:  command.status,
+		if coordinate.index >= len(command.value.CommandDefaults) {
+			detail := observed(subjectCommandDefault, observationAbsent)
+			r := resolution[cli.CommandDefaultReference]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  command.detail,
+				detail:  detail,
 			}
-			return resolution
+			return r
 		}
-		if state.index >= len(command.value.CommandDefaults) {
-			resolution = locatorResolution[cli.CommandDefaultReference]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectCommandDefault, observationAbsent),
-			}
-			return resolution
-		}
-		id = command.value.CommandDefaults[state.index]
-	default:
-		resolution = locatorResolution[cli.CommandDefaultReference]{
-			status:  locatorResolutionInvalid,
+		id = command.value.CommandDefaults[coordinate.index]
+	}
+	if id == 0 {
+		detail := observed(subjectCommandDefault, observationInvalidLocator)
+		r := resolution[cli.CommandDefaultReference]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationInvalidLocator),
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	value, ok := reference.CommandDefaults[id]
-	if !ok {
-		resolution = locatorResolution[cli.CommandDefaultReference]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectCommandDefault, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.CommandDefaultReference]{
-		status:  locatorResolutionFound,
-		value:   value,
-		subject: label,
-	}
-	return resolution
+	return declaredRecord(reference.CommandDefaults, id, label, subjectCommandDefault)
 }
 
-func commandDefaultLocatorStates(values []CommandDefaultLocator) []*commandDefaultLocatorState {
-	states := make([]*commandDefaultLocatorState, len(values))
-	for index, value := range values {
-		states[index] = value.state
+func (l CommandDefaultLocator) schemaID(s *cli.Schema) resolution[cli.CommandDefaultID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	if s == nil {
+		detail := observed(subjectCommandDefault, observationInvalidLocator)
+		r := resolution[cli.CommandDefaultID]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
 	}
-	return states
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func expectedSchemaCommandDefaultID(state *commandDefaultLocatorState, schema *cli.Schema) (cli.CommandDefaultID, locatorResolutionStatus, evaluationField) {
-	if schema == nil || state == nil || state.mode == commandDefaultLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
-	}
-	switch state.mode {
-	case commandDefaultLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+	switch c := l.coordinate.(type) {
+	case commandDefaultExactID:
+		r := resolution[cli.CommandDefaultID]{
+			status:  resolutionFound,
+			value:   c.id,
+			subject: subject,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
-		}
-		command := resolveSchemaCommandLocator(state.command, schema)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
-		}
-		if state.index >= len(command.value.CommandDefaults) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectCommandDefault, observationAbsent)
-		}
-		return command.value.CommandDefaults[state.index], locatorResolutionFound, evaluationText("")
+		return r
+	case commandDefaultInCommand:
+		command := c.command.schemaRecord(s)
+		defaults := command.project(command.value.CommandDefaults, subject)
+		absent := observed(subjectCommandDefault, observationAbsent)
+		return selectAt(defaults, c.index, absent)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+		panic("clitest: invalid admitted command member coordinate")
 	}
 }
 
-func expectedReferenceCommandDefaultID(state *commandDefaultLocatorState, reference cli.Reference) (cli.CommandDefaultID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == commandDefaultLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
-	}
-	switch state.mode {
-	case commandDefaultLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+func (l CommandDefaultLocator) referenceID(ref cli.Reference) resolution[cli.CommandDefaultID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	switch c := l.coordinate.(type) {
+	case commandDefaultExactID:
+		r := resolution[cli.CommandDefaultID]{
+			status:  resolutionFound,
+			value:   c.id,
+			subject: subject,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
-		}
-		command := resolveReferenceCommandLocator(state.command, reference)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
-		}
-		if state.index >= len(command.value.CommandDefaults) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectCommandDefault, observationAbsent)
-		}
-		return command.value.CommandDefaults[state.index], locatorResolutionFound, evaluationText("")
+		return r
+	case commandDefaultInCommand:
+		command := c.command.referenceRecord(ref)
+		defaults := command.project(command.value.CommandDefaults, subject)
+		absent := observed(subjectCommandDefault, observationAbsent)
+		return selectAt(defaults, c.index, absent)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+		panic("clitest: invalid admitted command member coordinate")
 	}
 }
 
-func expectedInspectionCommandDefaultID(state *commandDefaultLocatorState, inspection cli.Inspection) (cli.CommandDefaultID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == commandDefaultLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
-	}
-	switch state.mode {
-	case commandDefaultLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+//nolint:dupl // CommandDefault and CommandProvider have distinct typed identity domains.
+func (l CommandDefaultLocator) inspectionID(i cli.Inspection) resolution[cli.CommandDefaultID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	switch c := l.coordinate.(type) {
+	case commandDefaultExactID:
+		r := resolution[cli.CommandDefaultID]{
+			status:  resolutionFound,
+			value:   c.id,
+			subject: subject,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case commandDefaultLocatorIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+		return r
+	case commandDefaultInCommand:
+		command := c.command.inspectionRecord(i)
+		if command.status != resolutionFound {
+			return command.project(cli.CommandDefaultID(0), subject)
 		}
-		command := resolveInspectionCommandLocator(state.command, inspection)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
+		defaults := command.project(command.value.CommandDefaults, subject)
+		absent := observed(subjectCommandDefault, observationAbsent)
+		selected := selectAt(defaults, c.index, absent)
+		if selected.status == resolutionAbsent {
+			if !bodyRetained(command.value.ID, i) {
+				selected.status = resolutionNotProvable
+				selected.detail = evaluationText("command-default collection is not closed")
+			}
 		}
-		if state.index < len(command.value.CommandDefaults) {
-			return command.value.CommandDefaults[state.index], locatorResolutionFound, evaluationText("")
-		}
-		if inspection.Truncated || command.value.NamespaceCompleteness != cli.CommandNamespaceComplete {
-			return 0, locatorResolutionNotProvable, evaluationText("command-default collection is not closed")
-		}
-		return 0, locatorResolutionAbsent, observed(semanticSubjectCommandDefault, observationAbsent)
+		return selected
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectCommandDefault, observationInvalidLocator)
+		panic("clitest: invalid admitted command member coordinate")
 	}
 }
 
-func commandDefaultIndexLocator(command CommandLocator, index int) CommandDefaultLocator {
-	state := &commandDefaultLocatorState{
-		mode:    commandDefaultLocatorIndex,
-		command: command.state,
-		index:   index,
-	}
+func (commandDefaultGrammarProfile) schemaExpectation() {}
 
-	locator := CommandDefaultLocator{
-		state: state,
-	}
-	return locator
-}
+func (commandDefaultGrammarProfile) referenceExpectation() {}
 
-func (commandDefaultGrammarProfileExpectation) schemaExpectation() {}
-
-func (commandDefaultGrammarProfileExpectation) referenceExpectation() {}
-
-func (expectation commandDefaultGrammarProfileExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.command, schema)
-	if command.status != locatorResolutionFound {
-		return missingResult(evaluationText("command"), evaluationText("default grammar profile"), command.detail, false)
+func (e commandDefaultGrammarProfile) evaluateSchema(schema *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		requirement := evaluationText("default grammar profile")
+		return command.failure(requirement)
 	}
 	if command.value.Profiles == nil {
-		return missingResult(evaluationText("command"), evaluationText("default grammar profile"), evaluationText("grammar profiles absent"), false)
+		requirement := evaluationText("default grammar profile")
+		actual := evaluationText("grammar profiles absent")
+		return missingResult(command.subject, requirement, actual)
 	}
-	profileID, status, detail := expectedSchemaGrammarProfileID(expectation.profile, schema)
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText("command"), evaluationText("default grammar profile"), detail)
+	profile := e.profile.schemaID(schema)
+	name := evaluationText("default grammar profile")
+	value := e.profile.safeLabel()
+	expected := property(name, value)
+	if profile.status != resolutionFound {
+		profile.subject = command.subject
+		return profile.failure(expected)
 	}
-	if status != locatorResolutionFound {
-		return relationLocatorFailureOutcome("command", "default grammar profile", "expected grammar-profile locator", status)
+	if command.value.Profiles.Default == profile.value {
+		return provedResult
 	}
-	if command.value.Profiles.Default == profileID {
-		return provedResult()
-	}
-	return disprovedResult(evaluationText("command"), evaluationText("default grammar profile matches expected identity"), evaluationText("default grammar profile has different identity"))
+	actual := evaluationText("default grammar profile has different identity")
+	return disprovedResult(command.subject, expected, actual)
 }
 
-func (expectation commandDefaultGrammarProfileExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.command, reference)
-	if command.status != locatorResolutionFound {
-		return missingResult(evaluationText("command"), evaluationText("default grammar profile"), command.detail, false)
+func (e commandDefaultGrammarProfile) evaluateReference(reference cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		requirement := evaluationText("default grammar profile")
+		return command.failure(requirement)
 	}
 	if command.value.Profiles == nil {
-		return missingResult(evaluationText("command"), evaluationText("default grammar profile"), evaluationText("grammar profiles absent"), false)
+		requirement := evaluationText("default grammar profile")
+		actual := evaluationText("grammar profiles absent")
+		return missingResult(command.subject, requirement, actual)
 	}
-	profileID, status, detail := expectedReferenceGrammarProfileID(expectation.profile, reference)
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText("command"), evaluationText("default grammar profile"), detail)
+	profile := e.profile.referenceID(reference)
+	name := evaluationText("default grammar profile")
+	value := e.profile.safeLabel()
+	expected := property(name, value)
+	if profile.status != resolutionFound {
+		profile.subject = command.subject
+		return profile.failure(expected)
 	}
-	if status != locatorResolutionFound {
-		return relationLocatorFailureOutcome("command", "default grammar profile", "expected grammar-profile locator", status)
+	if command.value.Profiles.Default == profile.value {
+		return provedResult
 	}
-	if command.value.Profiles.Default == profileID {
-		return provedResult()
-	}
-	return disprovedResult(evaluationText("command"), evaluationText("default grammar profile matches expected identity"), evaluationText("default grammar profile has different identity"))
+	actual := evaluationText("default grammar profile has different identity")
+	return disprovedResult(command.subject, expected, actual)
 }
 
-func (commandDefaultsExpectation) schemaExpectation() {}
+func (commandDefaults) schemaExpectation() {}
 
-func (commandDefaultsExpectation) referenceExpectation() {}
+func (commandDefaults) referenceExpectation() {}
 
-func (commandDefaultsExpectation) inspectionExpectation() {}
+func (commandDefaults) inspectionExpectation() {}
 
-func (expectation commandDefaultsExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.command, schema)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("defaults exactly"), command.detail)
+func (e commandDefaults) evaluateSchema(schema *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		expected := evaluationText("defaults exactly")
+		return command.failure(expected)
 	}
-	label := qualifySubject(command.subject, evaluationText("defaults"))
-	expected := make([]cli.CommandDefaultID, len(expectation.items))
-	for index, state := range expectation.items {
-		id, status, detail := expectedSchemaCommandDefaultID(state, schema)
-		if outcome, failed := collectionResolutionFailure(label, "defaults", index, status, detail); failed {
-			return outcome
-		}
-		expected[index] = id
+	defaults := evaluationText("defaults")
+	label := qualifySubject(command.subject, defaults)
+	resolve := func(l CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+		return l.schemaID(schema)
 	}
-	if slices.Equal(command.value.CommandDefaults, expected) {
-		return provedResult()
-	}
-	return orderedCollectionMismatch(label, "defaults", expected, command.value.CommandDefaults)
+	comparison := compareOrder(command.value.CommandDefaults, e.items, resolve)
+	return comparison.result(label, "defaults")
 }
 
-func (expectation commandDefaultsExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.command, reference)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("defaults exactly"), command.detail)
+func (e commandDefaults) evaluateReference(reference cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		expected := evaluationText("defaults exactly")
+		return command.failure(expected)
 	}
-	label := qualifySubject(command.subject, evaluationText("defaults"))
-	expected := make([]cli.CommandDefaultID, len(expectation.items))
-	for index, state := range expectation.items {
-		id, status, detail := expectedReferenceCommandDefaultID(state, reference)
-		if outcome, failed := collectionResolutionFailure(label, "defaults", index, status, detail); failed {
-			return outcome
-		}
-		expected[index] = id
+	defaults := evaluationText("defaults")
+	label := qualifySubject(command.subject, defaults)
+	resolve := func(l CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+		return l.referenceID(reference)
 	}
-	if slices.Equal(command.value.CommandDefaults, expected) {
-		return provedResult()
-	}
-	return orderedCollectionMismatch(label, "defaults", expected, command.value.CommandDefaults)
+	comparison := compareOrder(command.value.CommandDefaults, e.items, resolve)
+	return comparison.result(label, "defaults")
 }
 
-func (expectation commandDefaultsExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.command, inspection)
-	label, failure, ok := exactPolicyCollectionInspection(command, inspection, "defaults")
-	if !ok {
+func (e commandDefaults) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	c := e.command.localCollection(inspection, "defaults")
+	if failure, failed := c.failure(); failed {
 		return failure
 	}
-	expected := make([]cli.CommandDefaultID, len(expectation.items))
-	for index, state := range expectation.items {
-		id, status, detail := expectedInspectionCommandDefaultID(state, inspection)
-		if outcome, failed := collectionResolutionFailure(label, "defaults", index, status, detail); failed {
-			return outcome
+	resolve := func(l CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+		return l.inspectionID(inspection)
+	}
+	comparison := compareOrder(c.command.value.CommandDefaults, e.items, resolve)
+	subject := c.subject()
+	return comparison.result(subject, c.name)
+}
+
+func (e commandDefaults) invalid() (evaluationResult, bool) {
+	return e.command.collectionFailure("defaults", subjectCommandDefault, e.items)
+}
+
+func (commandDefaultReachability) schemaExpectation() {}
+
+func (commandDefaultReachability) referenceExpectation() {}
+
+func (commandDefaultReachability) inspectionExpectation() {}
+
+func (e commandDefaultReachability) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e commandDefaultReachability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e commandDefaultReachability) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e commandDefaultReachability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (commandDefaultTarget) schemaExpectation() {}
+
+func (commandDefaultTarget) referenceExpectation() {}
+
+func (commandDefaultTarget) inspectionExpectation() {}
+
+func (e commandDefaultTarget) evaluateSchema(schema *cli.Schema) evaluationResult {
+	subject := e.locator.schemaMember(schema)
+	target := e.target.schemaRecord(schema)
+	actualID := subject.value.Target
+	actual := subject.project(actualID, subject.subject)
+	expected := target.project(target.value.ID, target.subject)
+	return compareTarget(actual, expected)
+}
+
+func (e commandDefaultTarget) evaluateReference(reference cli.Reference) evaluationResult {
+	subject := e.locator.referenceMember(reference)
+	target := e.target.referenceRecord(reference)
+	actualID := subject.value.Target
+	actual := subject.project(actualID, subject.subject)
+	expected := target.project(target.value.ID, target.subject)
+	return compareTarget(actual, expected)
+}
+
+func (e commandDefaultTarget) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	subject := e.locator.inspectionMember(inspection)
+	target := e.target.admittedID(inspection)
+	actualID := subject.value.Target
+	actual := subject.project(actualID, subject.subject)
+	return compareTarget(actual, target)
+}
+
+func (commandDefaultOrigin) schemaExpectation() {}
+
+func (commandDefaultOrigin) referenceExpectation() {}
+
+func (commandDefaultOrigin) inspectionExpectation() {}
+
+func (e commandDefaultOrigin) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e commandDefaultOrigin) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e commandDefaultOrigin) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e commandDefaultOrigin) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (commandDefaultSelected) inspectionExpectation() {}
+
+func (commandDefaultSelected) completionExpectation() {}
+
+func (e commandDefaultSelected) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	if e.locator.coordinate == nil {
+		subject := evaluationText("command default")
+		requirement := selectionPresenceWord(e.selected)
+		want := evaluationText(requirement)
+		actual := evaluationText("invalid command-default locator")
+		return disprovedResult(subject, want, actual)
+	}
+	exact, byID := e.locator.coordinate.(commandDefaultExactID)
+	id := exact.id
+	if !byID {
+		resolved := e.locator.inspection(inspection)
+		if resolved.status != resolutionFound {
+			resolved.subject = evaluationText("command default")
+			text := selectionPresenceWord(e.selected)
+			expected := evaluationText(text)
+			return resolved.failure(expected)
 		}
-		expected[index] = id
+		id = resolved.value.ID
 	}
-	if slices.Equal(command.value.CommandDefaults, expected) {
-		return provedResult()
+	lookup := inspectionSelection{
+		value: inspection,
 	}
-	return orderedCollectionMismatch(label, "defaults", expected, command.value.CommandDefaults)
+	return evaluateCommandDefaultSelection(id, e.selected, lookup)
 }
 
-func (commandDefaultExistenceExpectationValue) schemaExpectation() {}
-
-func (commandDefaultExistenceExpectationValue) referenceExpectation() {}
-
-func (commandDefaultExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation commandDefaultExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaCommandDefaultLocator(expectation.locator, schema), expectation.expected)
-}
-
-func (expectation commandDefaultExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceCommandDefaultLocator(expectation.locator, reference), expectation.expected)
-}
-
-func (expectation commandDefaultExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionCommandDefaultLocator(expectation.locator, inspection), expectation.expected)
-}
-
-func (commandDefaultReachabilityExpectationValue) schemaExpectation() {}
-
-func (commandDefaultReachabilityExpectationValue) referenceExpectation() {}
-
-func (commandDefaultReachabilityExpectationValue) inspectionExpectation() {}
-
-func (expectation commandDefaultReachabilityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaCommandDefaultLocator(expectation.locator, schema)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation commandDefaultReachabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceCommandDefaultLocator(expectation.locator, reference)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation commandDefaultReachabilityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionCommandDefaultLocator(expectation.locator, inspection)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (commandDefaultTargetExpectationValue) schemaExpectation() {}
-
-func (commandDefaultTargetExpectationValue) referenceExpectation() {}
-
-func (commandDefaultTargetExpectationValue) inspectionExpectation() {}
-
-func (expectation commandDefaultTargetExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	subject := resolveSchemaCommandDefaultLocator(expectation.locator, schema)
-	target := resolveSchemaCommandLocator(expectation.target, schema)
-	return relatedCommandResult(subject.status, subject.subject, subject.detail, target, subject.value.Target)
-}
-
-func (expectation commandDefaultTargetExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	subject := resolveReferenceCommandDefaultLocator(expectation.locator, reference)
-	target := resolveReferenceCommandLocator(expectation.target, reference)
-	return relatedReferenceCommandResult(subject.status, subject.subject, subject.detail, target, subject.value.Target)
-}
-
-func (expectation commandDefaultTargetExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	subject := resolveInspectionCommandDefaultLocator(expectation.locator, inspection)
-	target := resolveInspectionCommandLocator(expectation.target, inspection)
-	return relatedInspectionCommandResult(subject.status, subject.subject, subject.detail, target, subject.value.Target)
-}
-
-func (commandDefaultOriginExpectationValue) schemaExpectation() {}
-
-func (commandDefaultOriginExpectationValue) referenceExpectation() {}
-
-func (commandDefaultOriginExpectationValue) inspectionExpectation() {}
-
-func (expectation commandDefaultOriginExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaCommandDefaultLocator(expectation.locator, schema)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
-}
-
-func (expectation commandDefaultOriginExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceCommandDefaultLocator(expectation.locator, reference)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
-}
-
-func (expectation commandDefaultOriginExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionCommandDefaultLocator(expectation.locator, inspection)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
-}
-
-func (commandDefaultSelectedExpectationValue) inspectionExpectation() {}
-
-func (commandDefaultSelectedExpectationValue) completionExpectation() {}
-
-func (expectation commandDefaultSelectedExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return evaluateCommandDefaultSelection(expectation.locator, expectation.selected, inspection.Selection.Command)
-}
-
-func (expectation commandDefaultSelectedExpectationValue) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	return evaluateCommandDefaultSelection(expectation.locator, expectation.selected, result.Selection)
-}
-
-func (commandDefaultConditionExpectationValue) inspectionExpectation() {}
-
-func (expectation commandDefaultConditionExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	expect := fmt.Sprintf("result %v", expectation.outcome)
-	resolved := resolveInspectionCommandDefaultLocator(expectation.locator, inspection)
-	if resolved.status != locatorResolutionFound {
-		return outcomeForValueStatus(resolved.status, evaluationText("command default condition"), evaluationText(expect), resolved.detail)
+func (e commandDefaultSelected) evaluateCompletion(result cli.Completion) evaluationResult {
+	if !e.locator.valid() {
+		subject := evaluationText("command default")
+		text := selectionPresenceWord(e.selected)
+		requirement := evaluationText(text)
+		actual := observed(subjectCommandDefault, observationInvalidLocator)
+		return disprovedResult(subject, requirement, actual)
 	}
-	if resolved.value.ConditionOutcome == expectation.outcome {
-		return provedResult()
+	coordinate, byID := e.locator.coordinate.(commandDefaultExactID)
+	if !byID {
+		subject := evaluationText("command default")
+		text := selectionPresenceWord(e.selected)
+		requirement := evaluationText(text)
+		actual := evaluationText("completion does not expose the command-default lookup domain")
+		return notProvableResult(subject, requirement, actual)
 	}
-	return disprovedResult(evaluationText("command default condition"), evaluationText(expect), evaluationText(fmt.Sprintf("result %v", resolved.value.ConditionOutcome)))
+	lookup := completionSelection{
+		value: result,
+	}
+	return evaluateCommandDefaultSelection(coordinate.id, e.selected, lookup)
+}
+
+func (commandDefaultCondition) inspectionExpectation() {}
+
+func (e commandDefaultCondition) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	expect := fmt.Sprintf("result %v", e.outcome)
+	resolved := e.locator.inspection(inspection)
+	if resolved.status != resolutionFound {
+		resolved.subject = evaluationText("command default condition")
+		expected := evaluationText(expect)
+		return resolved.failure(expected)
+	}
+	if resolved.value.ConditionOutcome == e.outcome {
+		return provedResult
+	}
+	subject := evaluationText("command default condition")
+	requirement := evaluationText(expect)
+	seen := fmt.Sprintf("result %v", resolved.value.ConditionOutcome)
+	actual := evaluationText(seen)
+	return disprovedResult(subject, requirement, actual)
+}
+
+func (e commandDefaultTarget) invalid() (evaluationResult, bool) {
+	subject := e.locator.label()
+	requirement := evaluationText("resolvable target command")
+	missing := observed(subjectCommandDefault, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.locator); invalid {
+		return outcome, true
+	}
+	detail := observed(subjectCommand, observationInvalidLocator)
+	return operandFailure(subject, requirement, detail, e.target)
+}
+
+func (l CommandDefaultLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	label := l.label()
+	detail := observed(subjectCommandDefault, observationInvalidLocator)
+	return label, detail
+}
+
+type commandDefaultExistence struct {
+	locator  CommandDefaultLocator
+	expected bool
+}
+
+func (commandDefaultExistence) schemaExpectation() {}
+
+func (commandDefaultExistence) referenceExpectation() {}
+
+func (commandDefaultExistence) inspectionExpectation() {}
+
+func (e commandDefaultExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schemaMember(schema)
+	return r.existence(e.expected)
+}
+
+func (e commandDefaultExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.referenceMember(reference)
+	return r.existence(e.expected)
+}
+
+func (e commandDefaultExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspectionMember(inspection)
+	return r.existence(e.expected)
+}
+
+func (e commandDefaultExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
 }

@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 const (
 	fixtureSignalInterrupt = "interrupt"
 	fixtureSignalMutated   = "mutated"
 	fixtureSignalTerminate = "terminate"
-	fixtureSignalReload    = "reload"
 )
 
 func fixtureDescriptor(signal string, reraisable bool) cli.SignalDescriptor[string] {
@@ -35,12 +35,13 @@ func TestSignalSourceFixtureOrdinaryLifecycleAndRetainedReraiseHistory(t *testin
 	t.Parallel()
 	wantClose := fmt.Errorf("close: %w", errors.ErrUnsupported)
 	descriptor := fixtureDescriptor(fixtureSignalInterrupt, true)
-	options := SignalSourceOptions[string]{
+	options := clitest.SignalSourceOptions[string]{
 		Signals:    []cli.SignalDescriptor[string]{descriptor},
 		CloseError: wantClose,
 	}
-	source, control := SignalSource(options)
-	stream, err := source.Open(t.Context())
+	source, control := clitest.SignalSource(options)
+	testCtx := t.Context()
+	stream, err := source.Open(testCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,22 +56,33 @@ func TestSignalSourceFixtureOrdinaryLifecycleAndRetainedReraiseHistory(t *testin
 	if err := control.Notify(sentNotification); err != nil {
 		t.Fatal(err)
 	}
-	notification, err := stream.Receive(t.Context())
-	if err != nil || notification.Signal != fixtureSignalInterrupt {
-		t.Fatalf("Receive() = %#v, %v", notification, err)
+	notification, err := stream.Receive(testCtx)
+	if err != nil {
+		t.Fatal("Receive() (check 1): err is non-nil, want nil")
 	}
-	if err := source.Reraise(t.Context(), fixtureSignalInterrupt); err != nil {
+	if notification.Signal != fixtureSignalInterrupt {
+		t.Fatal("Receive() (check 2): notification.Signal != fixtureSignalInterrupt = true, want false")
+	}
+
+	if err := source.Reraise(testCtx, fixtureSignalInterrupt); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.Reraise(t.Context(), fixtureSignalInterrupt); err != nil {
+	if err := source.Reraise(testCtx, fixtureSignalInterrupt); err != nil {
 		t.Fatal(err)
 	}
 	for index := range 2 {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		testCtx := t.Context()
+		ctx, cancel := context.WithTimeout(testCtx, time.Second)
 		got, ok, err := control.Reraises(ctx, index)
 		cancel()
-		if err != nil || !ok || got != fixtureSignalInterrupt {
-			t.Fatalf("Reraises(%d) = %q, %t, %v", index, got, ok, err)
+		if err != nil {
+			t.Fatal("Reraises( (check 1): err is non-nil, want nil")
+		}
+		if !ok {
+			t.Fatal("Reraises( (check 2): ok = false, want true")
+		}
+		if got != fixtureSignalInterrupt {
+			t.Fatal("Reraises( (check 3): got != fixtureSignalInterrupt = true, want false")
 		}
 	}
 	if err := stream.Close(); !errors.Is(err, wantClose) {
@@ -83,15 +95,67 @@ func TestSignalSourceFixtureOrdinaryLifecycleAndRetainedReraiseHistory(t *testin
 	}
 }
 
+func TestSignalSourceFixtureReceiveAcknowledgesExactCancellation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		queued bool
+	}{
+		{
+			name:   "canceled-empty",
+			queued: false,
+		},
+		{
+			name:   "queued-failure",
+			queued: true,
+		},
+	}
+	for _, scenario := range cases {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			options := clitest.SignalSourceOptions[string]{
+				Signals: []cli.SignalDescriptor[string]{fixtureDescriptor(fixtureSignalInterrupt, false)},
+			}
+			source, control := clitest.SignalSource(options)
+			testCtx := t.Context()
+			stream, err := source.Open(testCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("receive cancellation")
+			live := errors.New("independent live source failure")
+			if scenario.queued {
+				if err := control.Fail(live); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancelCause(testCtx)
+			cancel(cause)
+			_, err = stream.Receive(ctx)
+			want := cause
+			if scenario.queued {
+				want = live
+			}
+			if err != want { //nolint:errorlint,err113 // The fixture owns the exact acknowledgment or injected failure.
+				t.Fatalf("queued=%t: Receive error=%v, want exact %v", scenario.queued, err, want)
+			}
+			if err := stream.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSignalSourceFixtureOrdinaryFailureIsOrderedAfterNotifications(t *testing.T) {
 	t.Parallel()
 	wantFailure := fmt.Errorf("source failed: %w", errors.ErrUnsupported)
 	descriptor := fixtureDescriptor(fixtureSignalInterrupt, false)
-	options := SignalSourceOptions[string]{
+	options := clitest.SignalSourceOptions[string]{
 		Signals: []cli.SignalDescriptor[string]{descriptor},
 	}
-	source, control := SignalSource(options)
-	stream, err := source.Open(t.Context())
+	source, control := clitest.SignalSource(options)
+	ctx := t.Context()
+	stream, err := source.Open(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,11 +168,15 @@ func TestSignalSourceFixtureOrdinaryFailureIsOrderedAfterNotifications(t *testin
 	if err := control.Fail(wantFailure); err != nil {
 		t.Fatal(err)
 	}
-	got, err := stream.Receive(t.Context())
-	if err != nil || got.Signal != fixtureSignalInterrupt {
-		t.Fatalf("first Receive() = %#v, %v", got, err)
+	got, err := stream.Receive(ctx)
+	if err != nil {
+		t.Fatal("first Receive() (check 1): err is non-nil, want nil")
 	}
-	if _, err := stream.Receive(t.Context()); !errors.Is(err, wantFailure) {
+	if got.Signal != fixtureSignalInterrupt {
+		t.Fatal("first Receive() (check 2): got.Signal != fixtureSignalInterrupt = true, want false")
+	}
+
+	if _, err := stream.Receive(ctx); !errors.Is(err, wantFailure) {
 		t.Fatalf("second Receive() = %v, want %v", err, wantFailure)
 	}
 	_ = stream.Close()
@@ -120,22 +188,23 @@ func TestSignalWatchSourceFixtureRecordsDetachedWatchStates(t *testing.T) {
 		fixtureDescriptor(fixtureSignalInterrupt, false),
 		fixtureDescriptor(fixtureSignalTerminate, false),
 	}
-	options := SignalWatchSourceOptions[string]{
+	options := clitest.SignalWatchSourceOptions[string]{
 		Signals: descriptors,
 	}
-	source, control := SignalWatchSource(options)
+	source, control := clitest.SignalWatchSource(options)
 	initial := []string{fixtureSignalInterrupt}
-	subscription, err := source.Subscribe(t.Context(), 1, initial)
+	testCtx := t.Context()
+	subscription, err := source.Subscribe(testCtx, 1, initial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	initial[0] = fixtureSignalMutated
 	next := []string{fixtureSignalTerminate}
-	if err := subscription.SetWatch(t.Context(), 2, next); err != nil {
+	if err := subscription.SetWatch(testCtx, 2, next); err != nil {
 		t.Fatal(err)
 	}
 	next[0] = fixtureSignalMutated
-	want := []SignalWatchState[string]{
+	want := []clitest.SignalWatchState[string]{
 		{
 			Revision: 1,
 			Signals:  []string{fixtureSignalInterrupt},
@@ -146,12 +215,23 @@ func TestSignalWatchSourceFixtureRecordsDetachedWatchStates(t *testing.T) {
 		},
 	}
 	for index, expected := range want {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		testCtx := t.Context()
+		ctx, cancel := context.WithTimeout(testCtx, time.Second)
 		got, ok, err := control.WatchStates(ctx, index)
 		cancel()
-		if err != nil || !ok || got.Revision != expected.Revision || !slices.Equal(got.Signals, expected.Signals) {
-			t.Fatalf("WatchStates(%d) = %#v, %t, %v; want %#v", index, got, ok, err, expected)
+		if err != nil {
+			t.Fatal("WatchStates( (check 1): err is non-nil, want nil")
 		}
+		if !ok {
+			t.Fatal("WatchStates( (check 2): ok = false, want true")
+		}
+		if got.Revision != expected.Revision {
+			t.Fatal("WatchStates( (check 3): got.Revision != expected.Revision = true, want false")
+		}
+		if !slices.Equal(got.Signals, expected.Signals) {
+			t.Fatal("WatchStates( (check 4): !slices.Equal(got.Signals, expected.Signals) = true, want false")
+		}
+
 		got.Signals[0] = "caller-mutated"
 	}
 	if err := subscription.Close(); err != nil {
@@ -167,12 +247,13 @@ func TestSignalWatchSourceFixtureRecordsDetachedWatchStates(t *testing.T) {
 func TestSignalWatchSourceFixtureEventsAndReraiseUseNativeDomain(t *testing.T) {
 	t.Parallel()
 	descriptor := fixtureDescriptor(fixtureSignalTerminate, true)
-	options := SignalWatchSourceOptions[string]{
+	options := clitest.SignalWatchSourceOptions[string]{
 		Signals: []cli.SignalDescriptor[string]{descriptor},
 	}
-	source, control := SignalWatchSource(options)
+	source, control := clitest.SignalWatchSource(options)
 	initial := []string{fixtureSignalTerminate}
-	subscription, err := source.Subscribe(t.Context(), 1, initial)
+	testCtx := t.Context()
+	subscription, err := source.Subscribe(testCtx, 1, initial)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,22 +265,35 @@ func TestSignalWatchSourceFixtureEventsAndReraiseUseNativeDomain(t *testing.T) {
 	}
 	select {
 	case event := <-subscription.Events:
-		if event.Kind != cli.SignalSubscriptionEventNotification || event.Revision != 1 ||
-			event.Notification.Signal != fixtureSignalTerminate {
-			t.Fatalf("event = %#v", event)
+		if event.Kind != cli.SignalSubscriptionEventNotification {
+			t.Fatalf("event (check 1): event.Kind = %v, want %v", event.Kind, cli.SignalSubscriptionEventNotification)
 		}
+		if event.Revision != 1 {
+			t.Fatalf("event (check 2): event.Revision = %v, want %v", event.Revision, 1)
+		}
+		if event.Notification.Signal != fixtureSignalTerminate {
+			t.Fatal("event (check 3): event.Notification.Signal != fixtureSignalTerminate = true, want false")
+		}
+
 	case <-time.After(time.Second):
 		t.Fatal("advanced notification not delivered")
 	}
-	if err := source.Reraise(t.Context(), fixtureSignalTerminate); err != nil {
+	if err := source.Reraise(testCtx, fixtureSignalTerminate); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(testCtx, time.Second)
 	got, ok, err := control.Reraises(ctx, 0)
 	cancel()
-	if err != nil || !ok || got != fixtureSignalTerminate {
-		t.Fatalf("Reraises(0) = %q, %t, %v", got, ok, err)
+	if err != nil {
+		t.Fatal("Reraises(0) (check 1): err is non-nil, want nil")
 	}
+	if !ok {
+		t.Fatal("Reraises(0) (check 2): ok = false, want true")
+	}
+	if got != fixtureSignalTerminate {
+		t.Fatal("Reraises(0) (check 3): got != fixtureSignalTerminate = true, want false")
+	}
+
 	if err := subscription.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -208,17 +302,20 @@ func TestSignalWatchSourceFixtureEventsAndReraiseUseNativeDomain(t *testing.T) {
 func TestSignalSourceFixtureConstructorsSnapshotDescriptors(t *testing.T) {
 	t.Parallel()
 	descriptors := []cli.SignalDescriptor[string]{fixtureDescriptor(fixtureSignalInterrupt, false)}
-	ordinaryOptions := SignalSourceOptions[string]{
+	ordinaryOptions := clitest.SignalSourceOptions[string]{
 		Signals: descriptors,
 	}
-	advancedOptions := SignalWatchSourceOptions[string]{
+	advancedOptions := clitest.SignalWatchSourceOptions[string]{
 		Signals: descriptors,
 	}
-	ordinary, _ := SignalSource(ordinaryOptions)
-	advanced, _ := SignalWatchSource(advancedOptions)
+	ordinary, _ := clitest.SignalSource(ordinaryOptions)
+	advanced, _ := clitest.SignalWatchSource(advancedOptions)
 	descriptors[0].Signal = fixtureSignalMutated
-	if ordinary.Signals[0].Signal != fixtureSignalInterrupt || advanced.Signals[0].Signal != fixtureSignalInterrupt {
-		t.Fatalf("fixture constructors did not snapshot descriptors: %#v %#v", ordinary.Signals, advanced.Signals)
+	if ordinary.Signals[0].Signal != fixtureSignalInterrupt {
+		t.Fatal("fixture constructors did not snapshot descriptors (check 1): ordinary.Signals[0].Signal != fixtureSignalInterrupt = true, want false")
+	}
+	if advanced.Signals[0].Signal != fixtureSignalInterrupt {
+		t.Fatal("fixture constructors did not snapshot descriptors (check 2): advanced.Signals[0].Signal != fixtureSignalInterrupt = true, want false")
 	}
 }
 
@@ -231,27 +328,39 @@ func TestSignalSourceFixtureInvalidObservationMethodsPanic(t *testing.T) {
 	}{
 		{
 			name: "ordinary opened",
-			run:  func() { var control SignalSourceControl[string]; _ = control.Opened() },
+			run:  func() { var control clitest.SignalSourceControl[string]; _ = control.Opened() },
 		},
 		{
 			name: "ordinary reraises",
-			run:  func() { var control SignalSourceControl[string]; _, _, _ = control.Reraises(t.Context(), 0) },
+			run: func() {
+				var control clitest.SignalSourceControl[string]
+				ctx := t.Context()
+				_, _, _ = control.Reraises(ctx, 0)
+			},
 		},
 		{
 			name: "ordinary closed",
-			run:  func() { var control SignalSourceControl[string]; _ = control.Closed() },
+			run:  func() { var control clitest.SignalSourceControl[string]; _ = control.Closed() },
 		},
 		{
 			name: "advanced watch changes",
-			run:  func() { var control SignalWatchSourceControl[string]; _, _, _ = control.WatchStates(t.Context(), 0) },
+			run: func() {
+				var control clitest.SignalWatchSourceControl[string]
+				ctx := t.Context()
+				_, _, _ = control.WatchStates(ctx, 0)
+			},
 		},
 		{
 			name: "advanced reraises",
-			run:  func() { var control SignalWatchSourceControl[string]; _, _, _ = control.Reraises(t.Context(), 0) },
+			run: func() {
+				var control clitest.SignalWatchSourceControl[string]
+				ctx := t.Context()
+				_, _, _ = control.Reraises(ctx, 0)
+			},
 		},
 		{
 			name: "advanced closed",
-			run:  func() { var control SignalWatchSourceControl[string]; _ = control.Closed() },
+			run:  func() { var control clitest.SignalWatchSourceControl[string]; _ = control.Closed() },
 		},
 	}
 
@@ -273,24 +382,40 @@ func TestSignalSourceFixtureInvalidObservationMethodsPanic(t *testing.T) {
 func TestSignalSourceFixtureDescriptorSnapshotOwnsReraiseCapability(t *testing.T) {
 	t.Parallel()
 
-	for _, reraisable := range []bool{false, true} {
-		descriptors := []cli.SignalDescriptor[string]{fixtureDescriptor(fixtureSignalInterrupt, reraisable)}
-		ordinaryOptions := SignalSourceOptions[string]{
-			Signals: descriptors,
-		}
-		advancedOptions := SignalWatchSourceOptions[string]{
-			Signals: descriptors,
-		}
-		ordinary, _ := SignalSource(ordinaryOptions)
-		advanced, _ := SignalWatchSource(advancedOptions)
+	cases := []struct {
+		name       string
+		reraisable bool
+	}{
+		{
+			name:       "without-native-reraise",
+			reraisable: false,
+		},
+		{
+			name:       "with-native-reraise",
+			reraisable: true,
+		},
+	}
+	for _, scenario := range cases {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			descriptors := []cli.SignalDescriptor[string]{fixtureDescriptor(fixtureSignalInterrupt, scenario.reraisable)}
+			ordinaryOptions := clitest.SignalSourceOptions[string]{
+				Signals: descriptors,
+			}
+			advancedOptions := clitest.SignalWatchSourceOptions[string]{
+				Signals: descriptors,
+			}
+			ordinary, _ := clitest.SignalSource(ordinaryOptions)
+			advanced, _ := clitest.SignalWatchSource(advancedOptions)
 
-		want := ordinary.Signals[0].Capabilities&cli.SignalSourceCapabilityReraise != 0
-		if (ordinary.Reraise != nil) != want {
-			t.Fatalf("ordinary Reraise presence = %t, snapshot capability = %t", ordinary.Reraise != nil, want)
-		}
-		want = advanced.Signals[0].Capabilities&cli.SignalSourceCapabilityReraise != 0
-		if (advanced.Reraise != nil) != want {
-			t.Fatalf("advanced Reraise presence = %t, snapshot capability = %t", advanced.Reraise != nil, want)
-		}
+			want := scenario.reraisable
+			if (ordinary.Reraise != nil) != want {
+				t.Fatalf("ordinary Reraise presence = %t, snapshot capability = %t", ordinary.Reraise != nil, want)
+			}
+
+			if (advanced.Reraise != nil) != want {
+				t.Fatalf("advanced Reraise presence = %t, snapshot capability = %t", advanced.Reraise != nil, want)
+			}
+		})
 	}
 }

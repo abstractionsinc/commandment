@@ -9,7 +9,7 @@ import (
 
 func TestCompileReturnsRealApplicationAndRunsDeclarationOnce(t *testing.T) {
 	t.Parallel()
-	calls := 0
+	var calls int
 	definition := cli.Definition[struct{}]{
 		Name: "compile-success",
 		Declare: func(_ *cli.CommandBuilder[struct{}]) {
@@ -20,12 +20,13 @@ func TestCompileReturnsRealApplicationAndRunsDeclarationOnce(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("declaration calls = %d, want 1", calls)
 	}
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists())
+	schema := clitest.Schema(app)
+	schema.Require(t, clitest.RootCommand().Exists())
 }
 
 func TestCompileFailsReturnsDiagnosticsResultAndRunsDeclarationOnce(t *testing.T) {
 	t.Parallel()
-	calls := 0
+	var calls int
 	definition := cli.Definition[struct{}]{
 		Name: "compile-rejection",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
@@ -33,9 +34,11 @@ func TestCompileFailsReturnsDiagnosticsResultAndRunsDeclarationOnce(t *testing.T
 			root.Arguments.Form(nil)
 		},
 	}
-	clitest.CompileFails(t, definition).Require(t,
+	proof := clitest.CompileFails(t, definition)
+	diagnosticReportExpectations := []clitest.DiagnosticReportExpectation{
 		clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present(),
-	)
+	}
+	proof.Require(t, diagnosticReportExpectations...)
 	if calls != 1 {
 		t.Fatalf("declaration calls = %d, want 1", calls)
 	}

@@ -2,30 +2,10 @@ package clitest
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
-
-type inspectionResultState struct {
-	observation cli.Inspection
-	err         error
-}
-
-type completionResultState struct {
-	observation cli.Completion
-	err         error
-}
-
-type schemaResultState struct{ observation cli.Schema }
-
-type referenceResultState struct {
-	observation cli.Reference
-	err         error
-}
-
-type diagnosticsResultState struct{ observation cli.DiagnosticReport }
 
 type evaluationStatus uint8
 
@@ -37,93 +17,93 @@ const (
 )
 
 const (
-	semanticNameCandidate                  = "candidate"
-	semanticNameDependencies               = "dependencies"
-	semanticNameEnvironment                = "environment"
-	semanticNameExamples                   = "examples"
-	semanticNameHelpCommandGroupEntries    = "help command-group entries"
-	semanticNameMatchesValueDomainIndexes  = "matches value-domain indexes"
-	semanticNameMatchesAdvisoryCodeIndexes = "matches advisory-code indexes"
+	candidateLabel                         = "candidate"
+	dependenciesLabel                      = "dependencies"
+	environmentLabel                       = "environment"
+	examplesLabel                          = "examples"
+	commandGroupEntriesLabel               = "help command-group entry order"
+	domainMatchesLabel                     = "matches value-domain indexes"
+	advisoryMatchesLabel                   = "matches advisory-code indexes"
 	semanticNameMatchesRuleCodeRecords     = "matches rule-code records"
 	semanticNameMatchesAdvisoryCodeRecords = "matches advisory-code records"
-	semanticNameOriginIDs                  = "origin IDs"
-	semanticLabelBlocked                   = "blocked"
-	semanticLabelNotice                    = "notice"
+	originIDsLabel                         = "origin IDs"
+	blockedLabel                           = "blocked"
+	noticeLabel                            = "notice"
 )
 
 type semanticSubject uint8
 
 const (
-	semanticSubjectInvalid semanticSubject = iota
-	semanticSubjectArgumentForm
-	semanticSubjectDelegation
-	semanticSubjectDeclaration
-	semanticSubjectValue
-	semanticSubjectFlagSpelling
-	semanticSubjectCommandDefault
-	semanticSubjectCondition
-	semanticSubjectRule
-	semanticSubjectAdvisory
-	semanticSubjectNoticeSuppression
-	semanticSubjectSignalPolicy
-	semanticSubjectConditionChild
-	semanticSubjectValueOperand
-	semanticSubjectValueOperandLiteral
-	semanticSubjectFixedValue
-	semanticSubjectKeyedEntry
-	semanticSubjectRuleOperand
-	semanticSubjectRuleOperandLiteral
-	semanticSubjectSignalAction
-	semanticSubjectActionEntry
-	semanticSubjectCommandEntry
-	semanticSubjectShortcutDefault
-	semanticSubjectShortcutDefaultValue
-	semanticSubjectValueDomainUse
-	semanticSubjectTokenLanguage
-	semanticSubjectCompletionParent
-	semanticSubjectCommand
-	semanticSubjectDiagnostic
-	semanticSubjectSignalActionFailure
-	semanticSubjectRepairSource
-	semanticSubjectDiagnosticReport
-	semanticSubjectDiagnosticSpanSource
-	semanticSubjectDiagnosticSpan
-	semanticSubjectInputSource
-	semanticSubjectInputOrigin
-	semanticSubjectHelpCommandGroup
-	semanticSubjectLocator
-	semanticSubjectStaticLiteral
-	semanticSubjectHelpFlagGroup
-	semanticSubjectArgumentTerm
-	semanticSubjectValueDomainEntry
-	semanticSubjectInspection
-	semanticSubjectSignalEndpoint
-	semanticSubjectRawInput
-	semanticSubjectNotice
-	semanticSubjectCommandProvider
-	semanticSubjectStructuredFailureDetail
-	semanticSubjectGrammarProfileSet
-	semanticSubjectGrammarProfile
-	semanticSubjectFlag
-	semanticSubjectEnvironmentInput
-	semanticSubjectValueDomain
-	semanticSubjectParentCommand
-	semanticSubjectChildCommand
-	semanticSubjectFact
-	semanticSubjectRelatedSignalEndpoint
-	semanticSubjectOrigin
+	subjectInvalid semanticSubject = iota
+	subjectArgumentForm
+	subjectDelegation
+	subjectDeclaration
+	subjectValue
+	subjectFlagSpelling
+	subjectCommandDefault
+	subjectCondition
+	subjectRule
+	subjectAdvisory
+	subjectNoticeSuppression
+	subjectSignalPolicy
+	subjectConditionChild
+	subjectValueOperand
+	subjectValueOperandLiteral
+	subjectFixedValue
+	subjectKeyedEntry
+	subjectRuleOperand
+	subjectRuleOperandLiteral
+	subjectSignalAction
+	subjectActionEntry
+	subjectCommandEntry
+	subjectShortcutDefault
+	subjectShortcutDefaultValue
+	subjectValueDomainUse
+	subjectTokenLanguage
+	subjectCompletionParent
+	subjectCommand
+	subjectDiagnostic
+	subjectSignalActionFailure
+	subjectRepairSource
+	subjectDiagnosticReport
+	subjectDiagnosticSpanSource
+	subjectDiagnosticSpan
+	subjectInputSource
+	subjectInputOrigin
+	subjectHelpCommandGroup
+	subjectLocator
+	subjectStaticLiteral
+	subjectHelpFlagGroup
+	subjectArgumentTerm
+	subjectValueDomainEntry
+	subjectInspection
+	subjectSignalEndpoint
+	subjectRawInput
+	subjectNotice
+	subjectCommandProvider
+	subjectStructuredFailureDetail
+	subjectGrammarProfileSet
+	subjectGrammarProfile
+	subjectFlag
+	subjectEnvironmentInput
+	subjectValueDomain
+	subjectParentCommand
+	subjectChildCommand
+	subjectFact
+	subjectRelatedSignalEndpoint
+	subjectOrigin
 )
 
 type semanticRequirement uint8
 
 const (
-	semanticRequirementInvalid semanticRequirement = iota
-	semanticRequirementSensitive
-	semanticRequirementAbsent
-	semanticRequirementRequestedReplacement
-	semanticRequirementNoCanonicalRepresentation
-	semanticRequirementExactCanonicalTokens
-	semanticRequirementExactOrigins
+	requirementInvalid semanticRequirement = iota
+	requirementSensitive
+	requirementAbsent
+	requirementRequestedReplacement
+	requirementNoCanonicalRepresentation
+	requirementExactCanonicalTokens
+	requirementExactOrigins
 )
 
 type observationCondition uint8
@@ -159,62 +139,116 @@ type quotedTextField string
 
 type evaluationBool bool
 
-type releaseLifecycleField struct{ value cli.ReleaseLifecycle }
+type releaseLifecycleField cli.ReleaseLifecycle
 
-type descriptionField struct{ value cli.Description }
+type descriptionField cli.Description
 
-type helpLabelsField struct{ value cli.HelpLabels }
+type helpLabelsField cli.HelpLabels
 
-type valueTypeField struct{ value cli.ValueType }
+type valueTypeField cli.ValueType
 
 type countRangeField struct{ value cli.CountRange }
 
-type flagSpellingField struct{ value cli.FlagSpelling }
+type stringsField []string
 
-type stringCollectionField struct{ values []string }
-
-type collectionCardinalityField struct {
+type cardinalityField struct {
 	name  string
 	count int
 }
 
-type orderedCollectionField struct {
-	name          string
-	length        int
-	mismatchIndex int
-	expected      bool
+type expectedOrderField struct {
+	name     string
+	length   int
+	mismatch *int
 }
 
-type declarationIdentityField struct{ value cli.DeclarationIdentity }
+type observedOrderField struct {
+	name     string
+	length   int
+	mismatch *int
+}
 
-type completionRangeCollectionField struct{ values []cli.CompletionRange }
+type completionRangesField []cli.CompletionRange
 
-type runeCollectionField struct{ values []rune }
+type runesField []rune
 
 type completionMessageField struct {
 	index int
 	value cli.CompletionMessage
 }
 
-type diagnosticCodeCollectionField struct{ values []cli.DiagnosticCode }
+type resolutionStatesField []cli.ResolutionState
 
-type resolutionStateCollectionField struct{ values []cli.ResolutionState }
+type completionCursorField cli.CompletionCursor
 
-type completionCursorField struct{ value cli.CompletionCursor }
+type commandPathField []string
 
-type commandPathField struct{ values []string }
+type commandIDField cli.CommandID
 
-type commandIDField struct{ value cli.CommandID }
+// A typed coordinate retains the difference between an opaque identity and
+// public text or an ordinal. Its numeric value is for direct-subject display,
+// never for comparing relationships.
+type locatorIDField struct {
+	noun   evaluationField
+	prefix string
+	value  uint64
+}
 
-type inputSpanField struct{ value cli.InputSpan }
+func (locatorIDField) evaluationField() {}
 
-type completionSpanField struct{ value cli.CompletionSpan }
+// The relation owner explicitly selects the safe coordinate witness before
+// giving it to the report writer. The writer has no proof or role decision.
+func relationCoordinate(field evaluationField) evaluationField {
+	switch f := field.(type) {
+	case locatorIDField:
+		return f.noun
+	case commandIDField:
+		return subjectCommand
+	case qualifiedSubject:
+		base := relationCoordinate(f.base)
+		qualifier := relationCoordinate(f.qualifier)
+		return qualifySubject(base, qualifier)
+	case namedSubject:
+		base := relationCoordinate(f.base)
+		return subjectNamed(base, f.name)
+	case indexedSubjectField:
+		base := relationCoordinate(f.base)
+		return subjectAt(base, f.index)
+	case indexedRelationSubject:
+		noun := relationCoordinate(f.noun)
+		parent := relationCoordinate(f.parent)
+		return indexedSubject(noun, f.index, parent)
+	default:
+		return field
+	}
+}
 
-type signalSenderField struct{ value cli.SignalSender }
+// Keep the validity diagnosis first. Add a coordinate only when it carries
+// public path/name/ordinal detail beyond the already named invalid kind.
+func operandDetail(subject, detail evaluationField) evaluationField {
+	subject = relationCoordinate(subject)
+	switch subject.(type) {
+	case qualifiedSubject, namedSubject, indexedSubjectField, indexedRelationSubject, commandPathField:
+		field := comparisonField{
+			name:      detail,
+			separator: "; expected coordinate: ",
+			value:     subject,
+		}
+		return field
+	default:
+		return detail
+	}
+}
+
+type inputSpanField cli.InputSpan
+
+type completionSpanField cli.CompletionSpan
+
+type signalSenderField cli.SignalSender
 
 type timeField struct{ value time.Time }
 
-type noticeMatchField struct{ value cli.NoticeMatch }
+type noticeMatchField cli.NoticeMatch
 
 type semanticProperty struct {
 	name  evaluationField
@@ -253,8 +287,12 @@ type comparisonField struct {
 	value     evaluationField
 }
 
+// evaluationSummary retains the reportable prefix of failures and the verdict
+// and count of all failures. A proved outcome needs no retained evidence.
 type evaluationSummary struct {
-	outcomes []evaluationResult
+	failures  []evaluationResult
+	total     int
+	disproved bool
 }
 
 type evaluationResult struct {
@@ -264,54 +302,158 @@ type evaluationResult struct {
 	observed evaluationField
 }
 
-type inspectionEvaluator interface {
-	evaluateInspection(inspection cli.Inspection, err error) evaluationResult
-}
-
-type completionEvaluator interface {
-	evaluateCompletion(completion cli.Completion, err error) evaluationResult
-}
-
-type schemaEvaluator interface {
-	evaluateSchema(schema *cli.Schema) evaluationResult
-}
-
-type referenceEvaluator interface {
-	evaluateReference(reference cli.Reference, err error) evaluationResult
-}
-
-type diagnosticEvaluator interface {
-	evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult
-}
-
-type diagnosticLocation struct {
-	diagnostic cli.Diagnostic
-	index      int
-	count      int
-	subject    string
-}
-
-type diagnosticsTruncatedExpectation struct{}
-
-type diagnosticsExactlyExpectationValue struct {
-	locators []*diagnosticLocatorState
-}
-
-type locatorResolutionStatus uint8
+type resolutionStatus uint8
 
 const (
-	locatorResolutionInvalid locatorResolutionStatus = iota
-	locatorResolutionFound
-	locatorResolutionAbsent
-	locatorResolutionNotProvable
-	locatorResolutionAmbiguous
+	resolutionInvalid resolutionStatus = iota
+	resolutionFound
+	resolutionAbsent
+	resolutionNotProvable
+	resolutionAmbiguous
 )
 
-type locatorResolution[T any] struct {
-	status  locatorResolutionStatus
+type row[T any] struct {
+	index  int
+	record T
+}
+
+type resolution[T any] struct {
+	status  resolutionStatus
 	value   T
 	subject evaluationField
 	detail  evaluationField
+}
+
+// compareEnum compares a scalar enum with the established unqualified
+// "name value" witness. The caller selects the actual semantic property.
+func compareEnum[T comparable](r resolution[T], name string, expected T) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	text := fmt.Sprintf("%s %v", name, expected)
+	want := evaluationText(text)
+	if r.status != resolutionFound {
+		return r.failure(want)
+	}
+	text = fmt.Sprintf("%s %v", name, r.value)
+	seen := evaluationText(text)
+	return disprovedResult(r.subject, want, seen)
+}
+
+// A raw Boolean observation can have a distinct authored requirement.
+func (r resolution[T]) boolValue(expectedField evaluationField, expected, actual bool) evaluationResult {
+	if r.status == resolutionFound && actual == expected {
+		return provedResult
+	}
+	if r.status != resolutionFound {
+		return r.failure(expectedField)
+	}
+	observed := evaluationBool(actual)
+	return disprovedResult(r.subject, expectedField, observed)
+}
+
+func compareCode[T ~string](r resolution[T], code T) evaluationResult {
+	if r.status == resolutionFound && r.value == code {
+		return provedResult
+	}
+	name := evaluationText("code")
+	expected := subjectNamed(name, string(code))
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := subjectNamed(name, string(r.value))
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func compareRange(r resolution[cli.CountRange], name evaluationField, expected cli.CountRange) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	want := countRangeField{
+		value: expected,
+	}
+	if r.status != resolutionFound {
+		requirement := property(name, want)
+		return r.failure(requirement)
+	}
+	seen := countRangeField{
+		value: r.value,
+	}
+	return propertyMismatch(r.subject, name, want, seen)
+}
+
+func compareQuoted(r resolution[string], name evaluationField, expected string) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	want := quotedTextField(expected)
+	if r.status != resolutionFound {
+		requirement := property(name, want)
+		return r.failure(requirement)
+	}
+	seen := quotedTextField(r.value)
+	return propertyMismatch(r.subject, name, want, seen)
+}
+
+// compareNamed compares public scalar properties whose witnesses use the
+// common property field grammar and Go's ordinary value formatting.
+func compareNamed[T comparable](r resolution[T], name evaluationField, expected T) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	text := fmt.Sprint(expected)
+	want := evaluationText(text)
+	if r.status != resolutionFound {
+		requirement := property(name, want)
+		return r.failure(requirement)
+	}
+	text = fmt.Sprint(r.value)
+	seen := evaluationText(text)
+	return propertyMismatch(r.subject, name, want, seen)
+}
+
+// compareQualified compares the published scalar under its own subject,
+// without qualifying the expected and observed fields a second time.
+func compareQualified[T comparable](r resolution[T], name evaluationField, expected T) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	r.subject = qualifySubject(r.subject, name)
+	text := fmt.Sprint(expected)
+	want := evaluationText(text)
+	if r.status != resolutionFound {
+		return r.failure(want)
+	}
+	text = fmt.Sprint(r.value)
+	seen := evaluationText(text)
+	return disprovedResult(r.subject, want, seen)
+}
+
+func existenceRequirement(expected bool) evaluationField {
+	text := fmt.Sprintf("exists=%t", expected)
+	return evaluationText(text)
+}
+
+func (r resolution[T]) failure(expected evaluationField) evaluationResult {
+	return r.status.failure(r.subject, expected, r.detail)
+}
+
+func (r resolution[T]) existence(expected bool) evaluationResult {
+	requirement := existenceRequirement(expected)
+	switch r.status {
+	case resolutionFound:
+		if expected {
+			return provedResult
+		}
+		actual := evaluationText("exists=true")
+		return disprovedResult(r.subject, requirement, actual)
+	case resolutionAbsent:
+		if !expected {
+			return provedResult
+		}
+	case resolutionInvalid, resolutionNotProvable, resolutionAmbiguous:
+	}
+	return r.failure(requirement)
 }
 
 func observed(subject semanticSubject, condition observationCondition) semanticObservation {
@@ -388,11 +530,12 @@ func comparison(name, value evaluationField) comparisonField {
 	return field
 }
 
-func provedResult() evaluationResult {
-	result := evaluationResult{
-		status: evaluationProved,
-	}
-	return result
+// provedResult is safe to share: evaluation results are immutable values, and
+// success has no attached diagnostic payload or identity.
+//
+//nolint:gochecknoglobals // The package's one immutable success value is static semantic data.
+var provedResult = evaluationResult{
+	status: evaluationProved,
 }
 
 func disprovedResult(subject, expect, actual evaluationField) evaluationResult {
@@ -415,297 +558,105 @@ func notProvableResult(subject, expect, actual evaluationField) evaluationResult
 	return result
 }
 
-func expectsOperationFailure[T any](expectations []T) bool {
-	for _, expectation := range expectations {
-		if _, ok := any(expectation).(explicitFailureExpectation); ok {
-			return true
-		}
+func (s *evaluationSummary) add(outcome evaluationResult) {
+	switch outcome.status {
+	case evaluationProved:
+		return
+	case evaluationDisproved:
+		s.disproved = true
+	case evaluationNotProvable:
+	default:
+		panic("clitest: invalid evaluation status")
 	}
-
-	return false
+	s.total++
+	if len(s.failures) < reportMaxOutcomes {
+		s.failures = append(s.failures, outcome)
+	}
 }
 
-func diagnosticByCode(code cli.DiagnosticCode) DiagnosticLocator {
-	state := &diagnosticLocatorState{
-		mode: diagnosticLocatorCode,
-		code: code,
+func (s *evaluationSummary) status() evaluationStatus {
+	if s.disproved {
+		return evaluationDisproved
 	}
-	locator := DiagnosticLocator{
-		state: state,
+	if s.total != 0 {
+		return evaluationNotProvable
 	}
-	return locator
+	return evaluationProved
 }
 
-func diagnosticByIndex(index int) DiagnosticLocator {
-	state := &diagnosticLocatorState{
-		mode:  diagnosticLocatorIndex,
-		index: index,
-	}
-	locator := DiagnosticLocator{
-		state: state,
-	}
-	return locator
-}
-
-func diagnosticRule(locator DiagnosticLocator, code cli.RuleCode) DiagnosticLocator {
-	if locator.state == nil {
-		return DiagnosticLocator{}
-	}
-	state := *locator.state
-	state.ruleSet = true
-	state.rule = code
-	diagnosticLocator := DiagnosticLocator{
-		state: &state,
-	}
-	return diagnosticLocator
-}
-
-func diagnosticAdvisory(locator DiagnosticLocator, code cli.AdvisoryCode) DiagnosticLocator {
-	if locator.state == nil {
-		return DiagnosticLocator{}
-	}
-	state := *locator.state
-	state.advisorySet = true
-	state.advisory = code
-	diagnosticLocator := DiagnosticLocator{
-		state: &state,
-	}
-	return diagnosticLocator
-}
-
-func diagnosticOn(locator DiagnosticLocator, subject DiagnosticSubject) DiagnosticLocator {
-	if locator.state == nil {
-		return DiagnosticLocator{}
-	}
-	state := *locator.state
-	state.subjectSet = true
-	state.subject = subject
-	diagnosticLocator := DiagnosticLocator{
-		state: &state,
-	}
-	return diagnosticLocator
-}
-
-func diagnosticRepairAt(diagnostic DiagnosticLocator, index int) RepairLocator {
-	state := &repairLocatorState{
-		mode:       repairLocatorDiagnosticIndex,
-		diagnostic: diagnostic.state,
-		index:      index,
-	}
-	locator := RepairLocator{
-		state: state,
-	}
-	return locator
-}
-
-func diagnosticAmbiguityActual(location diagnosticLocation) string {
-	return fmt.Sprintf(
-		"locator matched %d diagnostics; refine with public subject identity or DiagnosticAt",
-		location.count,
-	)
-}
-
-func diagnosticPresentExpectation(locator DiagnosticLocator) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyPresent,
-	}
-	return expectation
-}
-
-func diagnosticAbsentExpectation(locator DiagnosticLocator) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyAbsent,
-	}
-	return expectation
-}
-
-func diagnosticCodeExpectation(locator DiagnosticLocator, code cli.DiagnosticCode) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyCode,
-		code:     code,
-	}
-	return expectation
-}
-
-func diagnosticViolationExpectation(locator DiagnosticLocator, kind cli.ViolationKind) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:   locator.state,
-		property:  diagnosticPropertyViolation,
-		violation: kind,
-	}
-	return expectation
-}
-
-func diagnosticProducerKindExpectation(locator DiagnosticLocator, kind cli.ValueProducerKind) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:      locator.state,
-		property:     diagnosticPropertyProducerKind,
-		producerKind: kind,
-	}
-	return expectation
-}
-
-func diagnosticTierExpectation(locator DiagnosticLocator, tier cli.ResolutionTier) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyTier,
-		tier:     tier,
-	}
-	return expectation
-}
-
-func diagnosticDispositionExpectation(locator DiagnosticLocator, disposition cli.ValueCandidateDisposition) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:     locator.state,
-		property:    diagnosticPropertyDisposition,
-		disposition: disposition,
-	}
-	return expectation
-}
-
-func diagnosticExitCodeExpectation(locator DiagnosticLocator, code int) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyExitCode,
-		integer:  code,
-	}
-	return expectation
-}
-
-func diagnosticSensitiveExpectation(locator DiagnosticLocator) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertySensitive,
-	}
-	return expectation
-}
-
-func diagnosticInputRedactedExpectation(locator DiagnosticLocator) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyInputRedacted,
-	}
-	return expectation
-}
-
-func diagnosticSpanExpectation(locator DiagnosticLocator, span cli.InputSpan) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertySpan,
-		span:     span,
-	}
-	return expectation
-}
-
-func diagnosticRepairCountExpectation(locator DiagnosticLocator, count int) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:  locator.state,
-		property: diagnosticPropertyRepairCount,
-		integer:  count,
-	}
-	return expectation
-}
-
-func diagnosticSignalActionFailureExpectation(locator DiagnosticLocator, failure cli.SignalActionFailure) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:             locator.state,
-		property:            diagnosticPropertySignalActionFailure,
-		signalActionFailure: cloneSignalActionFailure(failure),
-	}
-	return expectation
-}
-
-func diagnosticSignalOverflowFailureExpectation(locator DiagnosticLocator, failure cli.SignalOverflowFailure) OutcomeExpectation {
-	expectation := diagnosticExpectation{
-		locator:               locator.state,
-		property:              diagnosticPropertySignalOverflowFailure,
-		signalOverflowFailure: failure,
-	}
-	return expectation
-}
-
-func diagnosticNoticeDeliveryFailureExpectation(locator DiagnosticLocator, failure cli.NoticeDeliveryFailure) OutcomeExpectation {
-	expected := failure
-	expected.CommandPath = slices.Clone(failure.CommandPath)
-	expectation := diagnosticExpectation{
-		locator:               locator.state,
-		property:              diagnosticPropertyNoticeDeliveryFailure,
-		noticeDeliveryFailure: expected,
-	}
-	return expectation
-}
-
-func cloneSignalActionFailure(input cli.SignalActionFailure) cli.SignalActionFailure {
-	clone := input
-	clone.CommandPath = slices.Clone(input.CommandPath)
-	if input.Event.Sender != nil {
-		clone.Event.Sender = new(*input.Event.Sender)
-	}
-	return clone
-}
-
-func equalSignalActionFailure(actual, expected cli.SignalActionFailure) bool {
-	if !slices.Equal(actual.CommandPath, expected.CommandPath) ||
-		actual.PolicyID != expected.PolicyID || actual.Index != expected.Index || actual.Phase != expected.Phase {
-		return false
-	}
-
-	actualAction, expectedAction := actual.Action, expected.Action
-	actualActionSignal, expectedActionSignal := actualAction.Signal, expectedAction.Signal
-	actualAction.Signal, expectedAction.Signal = cli.Signal{}, cli.Signal{}
-	if actualAction != expectedAction ||
-		!equalSignalIdentity(actualActionSignal, expectedActionSignal) {
-		return false
-	}
-
-	actualEvent, expectedEvent := actual.Event, expected.Event
-	actualEventSignal, expectedEventSignal := actualEvent.Signal, expectedEvent.Signal
-	actualSender, expectedSender := actualEvent.Sender, expectedEvent.Sender
-	actualEvent.Signal, expectedEvent.Signal = cli.Signal{}, cli.Signal{}
-	actualEvent.Sender, expectedEvent.Sender = nil, nil
-	if actualEvent != expectedEvent || !equalSignalIdentity(actualEventSignal, expectedEventSignal) {
-		return false
-	}
-	if actualSender == nil || expectedSender == nil {
-		return actualSender == nil && expectedSender == nil
-	}
-	return *actualSender == *expectedSender
-}
-
-func equalSignalIdentity(actual, expected cli.Signal) bool { return actual == expected }
-
-func diagnosticsExactlyExpectation(locators []DiagnosticLocator) OutcomeExpectation {
-	states := make([]*diagnosticLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := diagnosticsExactlyExpectationValue{
-		locators: states,
-	}
-	return value
-}
-
-func summarizeOutcomes(outcomes []evaluationResult) evaluationField {
-	summary := evaluationSummary{
-		outcomes: slices.Clone(outcomes),
+func summarizeOutcomes(outcomes []evaluationResult) evaluationSummary {
+	var summary evaluationSummary
+	for _, outcome := range outcomes {
+		summary.add(outcome)
 	}
 	return summary
 }
 
-func declarationMissing(status locatorResolutionStatus, label, expected, detail evaluationField, truncated bool) evaluationResult {
-	if status == locatorResolutionNotProvable || (status == locatorResolutionAbsent && truncated) {
-		if emptyEvaluationField(detail) {
-			detail = evaluationText("observation is incomplete")
+func compareSequence[T comparable](subject evaluationField, name string, expected, observed []T) evaluationResult {
+	for index := range min(len(expected), len(observed)) {
+		if expected[index] != observed[index] {
+			mismatch := new(index)
+			return orderDifference(subject, name, len(expected), len(observed), mismatch)
 		}
-		return notProvableResult(label, expected, detail)
 	}
-	if emptyEvaluationField(detail) {
-		detail = evaluationText("declaration is absent")
+	if len(expected) == len(observed) {
+		return provedResult
 	}
-	return disprovedResult(label, expected, detail)
+	return orderDifference(subject, name, len(expected), len(observed), nil)
+}
+
+// Callers must establish public disclosure authority before using this
+// helper. A bounded byte witness distinguishes even a difference after a long
+// equal prefix and escapes partial or invalid UTF-8 rather than emitting raw bytes.
+func publicTextMismatch(subject evaluationField, name, expected, actual string) evaluationResult {
+	const (
+		wholeTextLimit = 96
+		contextBytes   = 16
+	)
+	var index int
+	for index < min(len(expected), len(actual)) && expected[index] == actual[index] {
+		index++
+	}
+	field := func(text string) evaluationField {
+		at := "end of text"
+		if index < len(text) {
+			at = fmt.Sprintf("byte=0x%02x", text[index])
+		}
+		start, end := 0, len(text)
+		if len(text) > wholeTextLimit {
+			start = max(0, index-contextBytes)
+			end = min(len(text), index+contextBytes+1)
+		}
+		// Keep the raw bounded excerpt typed until the shared literal writer.
+		prefix := fmt.Sprintf("length=%d; %s; bytes [%d:%d]=", len(text), at, start, end)
+		excerpt := quotedTextField(text[start:end])
+		return withDetail(prefix, excerpt)
+	}
+	text := fmt.Sprintf("%s first differing byte %d", name, index)
+	label := evaluationText(text)
+	want := field(expected)
+	seen := field(actual)
+	expectedField := property(label, want)
+	actualField := property(label, seen)
+	return disprovedResult(subject, expectedField, actualField)
+}
+
+func orderDifference(subject evaluationField, name string, expectedLength, observedLength int, mismatch *int) evaluationResult {
+	expected := expectedOrderField{
+		name:     name,
+		length:   expectedLength,
+		mismatch: mismatch,
+	}
+	observedName := name
+	if limit := min(expectedLength, observedLength); mismatch == nil && limit > 0 {
+		observedName = fmt.Sprintf("%s; common prefix length=%d", name, limit)
+	}
+	actual := observedOrderField{
+		name:     observedName,
+		length:   observedLength,
+		mismatch: mismatch,
+	}
+	return disprovedResult(subject, expected, actual)
 }
 
 func nonempty(value, fallback evaluationField) evaluationField {
@@ -715,27 +666,28 @@ func nonempty(value, fallback evaluationField) evaluationField {
 	return fallback
 }
 
-func resolveUniqueObserved[T any](matches []T, complete bool, subject, absentDetail, incompleteDetail, ambiguousDetail evaluationField) locatorResolution[T] {
-	resolution := locatorResolution[T]{
+// retainedMatch accepts a positive retained match. A miss requires closure.
+func retainedMatch[T any](first T, count int, subject, absentDetail, gap, ambiguousDetail evaluationField) resolution[T] {
+	r := resolution[T]{
 		subject: subject,
 	}
 
 	switch {
-	case len(matches) == 1:
-		resolution.status = locatorResolutionFound
-		resolution.value = matches[0]
-	case len(matches) > 1:
-		resolution.status = locatorResolutionAmbiguous
-		resolution.detail = ambiguousDetail
-	case complete:
-		resolution.status = locatorResolutionAbsent
-		resolution.detail = absentDetail
+	case count == 1:
+		r.status = resolutionFound
+		r.value = first
+	case count > 1:
+		r.status = resolutionAmbiguous
+		r.detail = ambiguousDetail
+	case gap != nil:
+		r.status = resolutionNotProvable
+		r.detail = gap
 	default:
-		resolution.status = locatorResolutionNotProvable
-		resolution.detail = incompleteDetail
+		r.status = resolutionAbsent
+		r.detail = absentDetail
 	}
 
-	return resolution
+	return r
 }
 
 func (semanticSubject) evaluationField() {}
@@ -754,19 +706,33 @@ func (releaseLifecycleField) evaluationField() {}
 
 func (descriptionField) evaluationField() {}
 
+func (helpLabelsField) evaluationField() {}
+
+func (valueTypeField) evaluationField() {}
+
 func (countRangeField) evaluationField() {}
 
-func (stringCollectionField) evaluationField() {}
+func (stringsField) evaluationField() {}
 
-func (collectionCardinalityField) evaluationField() {}
+func (cardinalityField) evaluationField() {}
 
-func (orderedCollectionField) evaluationField() {}
+func (expectedOrderField) evaluationField() {}
 
-func (runeCollectionField) evaluationField() {}
+func (observedOrderField) evaluationField() {}
 
-func (resolutionStateCollectionField) evaluationField() {}
+func (completionRangesField) evaluationField() {}
+
+func (runesField) evaluationField() {}
+
+func (completionMessageField) evaluationField() {}
+
+func (resolutionStatesField) evaluationField() {}
+
+func (completionCursorField) evaluationField() {}
 
 func (inputSpanField) evaluationField() {}
+
+func (completionSpanField) evaluationField() {}
 
 func (signalSenderField) evaluationField() {}
 
@@ -786,4 +752,448 @@ func (prefixedDetail) evaluationField() {}
 
 func (comparisonField) evaluationField() {}
 
-func (evaluationSummary) evaluationField() {}
+func (*evaluationSummary) evaluationField() {}
+
+func collectionClosureFailure(label evaluationField, name string, detail evaluationField) evaluationResult {
+	expected := evaluationText("closed exact ordered " + name + " collection")
+	return notProvableResult(label, expected, detail)
+}
+
+// relationshipDetailGap reports the first retained relationship whose record
+// is unavailable. The semantic owner establishes the collection's authority.
+func relationshipDetailGap[ID comparable, R any](actual []ID, records map[ID]R) evaluationField {
+	for _, id := range actual {
+		if _, ok := records[id]; !ok {
+			text := fmt.Sprintf("relationship references missing detail %v", id)
+			return evaluationText(text)
+		}
+	}
+	return nil
+}
+
+// declaredRecord resolves exact membership in a closed static declaration catalog.
+func declaredRecord[ID comparable, R any](records map[ID]R, id ID, subject evaluationField, kind semanticSubject) resolution[R] {
+	value, found := records[id]
+	r := resolution[R]{
+		subject: subject,
+	}
+	if found {
+		r.status = resolutionFound
+		r.value = value
+	} else {
+		r.status = resolutionAbsent
+		r.detail = observed(kind, observationAbsent)
+	}
+	return r
+}
+
+// ordinal establishes membership in an ordered relationship. A miss requires
+// closure; the presence of a retained element does not.
+func ordinal[ID any](ids []ID, index int, subject evaluationField, kind semanticSubject, gap evaluationField) resolution[ID] {
+	r := resolution[ID]{
+		subject: subject,
+	}
+	switch {
+	case index < len(ids):
+		r.status = resolutionFound
+		r.value = ids[index]
+	case gap == nil:
+		r.status = resolutionAbsent
+		r.detail = observed(kind, observationAbsent)
+	default:
+		r.status = resolutionNotProvable
+		r.detail = gap
+	}
+	return r
+}
+
+// relatedRecord resolves detail required by an already published relationship.
+func relatedRecord[ID comparable, R any](records map[ID]R, selected resolution[ID], missing evaluationField) resolution[R] {
+	var zero R
+	if selected.status != resolutionFound {
+		return selected.project(zero, selected.subject)
+	}
+	value, found := records[selected.value]
+	r := resolution[R]{
+		subject: selected.subject,
+	}
+	if found {
+		r.status = resolutionFound
+		r.value = value
+	} else {
+		r.status = resolutionNotProvable
+		r.detail = missing
+	}
+	return r
+}
+
+// identity projects a resolved record to the identity required for an
+// ordered relation, preserving its resolution and role-safe coordinate.
+func (r resolution[T]) identity[ID comparable](id ID) resolution[ID] {
+	subject := relationCoordinate(r.subject)
+	return r.project(id, subject)
+}
+
+func (r resolution[T]) project[V any](value V, subject evaluationField) resolution[V] {
+	result := resolution[V]{
+		status:  r.status,
+		subject: subject,
+		detail:  r.detail,
+	}
+	if r.status == resolutionFound {
+		result.value = value
+	}
+	return result
+}
+
+// Retained record order requires observed detail before comparing admitted expected identities.
+// The collection owner establishes actual authority before entering this operation.
+func proveRetainedOrder[L authoredCoordinate, ID comparable, R any](label evaluationField, name string, actual []ID, records map[ID]R, locators []L, resolve func(L) resolution[ID]) evaluationResult {
+	if detail := relationshipDetailGap(actual, records); detail != nil {
+		return collectionClosureFailure(label, name, detail)
+	}
+	comparison := compareOrder(actual, locators, resolve)
+	return comparison.result(label, name)
+}
+
+type (
+	orderMismatch[ID comparable] struct {
+		index    int
+		resolved ID
+	}
+
+	orderFailure[ID comparable] struct {
+		index   int
+		operand resolution[ID]
+	}
+
+	// orderedComparison carries only the first difference and the first
+	// unresolved expected locator. The caller owns the proof's presentation.
+	orderedComparison[ID comparable] struct {
+		expectedCount int
+		actualCount   int
+		mismatch      *orderMismatch[ID]
+		unresolved    *orderFailure[ID]
+	}
+)
+
+func (c orderedComparison[ID]) matches() bool {
+	if c.unresolved != nil {
+		return false
+	}
+	if c.mismatch != nil {
+		return false
+	}
+	return c.expectedCount == c.actualCount
+}
+
+func (f orderFailure[ID]) result(subject, requirement evaluationField) evaluationResult {
+	if !emptyEvaluationField(f.operand.subject) {
+		requirement = qualifySubject(requirement, f.operand.subject)
+	}
+	prefix := fmt.Sprintf("item %d: ", f.index)
+	detail := prefixedDetail{
+		prefix: prefix,
+		detail: f.operand.detail,
+	}
+	if f.operand.status == resolutionNotProvable {
+		return notProvableResult(subject, requirement, detail)
+	}
+	return disprovedResult(subject, requirement, detail)
+}
+
+func (c orderedComparison[ID]) compareAs(subject, requirement evaluationField, name string) evaluationResult {
+	if c.unresolved != nil {
+		return c.unresolved.result(subject, requirement)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	return c.difference(subject, name)
+}
+
+func (c orderedComparison[ID]) result(subject evaluationField, name string) evaluationResult {
+	if c.unresolved != nil {
+		requirement := evaluationText("resolvable ordered " + name + " locators")
+		return c.unresolved.result(subject, requirement)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	return c.difference(subject, name)
+}
+
+func (c orderedComparison[ID]) difference(subject evaluationField, name string) evaluationResult {
+	var index *int
+	if c.mismatch != nil {
+		index = &c.mismatch.index
+	}
+	return orderDifference(subject, name, c.expectedCount, c.actualCount, index)
+}
+
+// The actual sequence can own explicit IDs or implicit ordinal identities.
+// All independently authored coordinates must have passed admission before entry.
+func compareAdmitted[L authoredCoordinate, ID comparable](count int, locators []L, resolve func(L) resolution[ID], at func(int) ID) orderedComparison[ID] {
+	c := orderedComparison[ID]{
+		expectedCount: len(locators),
+		actualCount:   count,
+	}
+	for index, locator := range locators {
+		r := resolve(locator)
+		if r.status != resolutionFound {
+			c.unresolved = &orderFailure[ID]{
+				index:   index,
+				operand: r,
+			}
+			return c
+		}
+		// Resolve every expected locator before reporting a collection mismatch.
+		if c.mismatch != nil {
+			continue
+		}
+		if index >= count {
+			continue
+		}
+		id := at(index)
+		if id != r.value {
+			c.mismatch = &orderMismatch[ID]{
+				index:    index,
+				resolved: r.value,
+			}
+		}
+	}
+	return c
+}
+
+// compareOrder is the typed record-identity path for admitted expectations.
+// Collection authority and required observed detail belong to the caller.
+func compareOrder[L authoredCoordinate, ID comparable](actual []ID, locators []L, resolve func(L) resolution[ID]) orderedComparison[ID] {
+	at := func(index int) ID {
+		return actual[index]
+	}
+	return compareAdmitted(len(actual), locators, resolve, at)
+}
+
+func compareOrdinals[L authoredCoordinate](count int, locators []L, resolve func(L) resolution[int]) orderedComparison[int] {
+	at := func(index int) int {
+		return index
+	}
+	return compareAdmitted(count, locators, resolve, at)
+}
+
+// boolean compares the published state and renders both operands with the same
+// property name. The expectation chooses the property; resolution owns failure.
+func (r resolution[T]) boolean(name string, expected, actual bool) evaluationResult {
+	if r.status == resolutionFound && actual == expected {
+		return provedResult
+	}
+	requirement := booleanField(name, expected)
+	if r.status != resolutionFound {
+		return r.failure(requirement)
+	}
+	observed := booleanField(name, actual)
+	return disprovedResult(r.subject, requirement, observed)
+}
+
+func booleanField(name string, value bool) evaluationField {
+	text := fmt.Sprintf("%s=%t", name, value)
+	return evaluationText(text)
+}
+
+// policyPosition is the owner-local identity of a retained member. It is
+// never used to compare different policy families or artifact operations.
+type policyPosition struct {
+	command cli.CommandID
+	index   int
+}
+
+func selectPolicyIndex(index, count int, kind semanticSubject) resolution[int] {
+	if index >= count {
+		detail := observed(kind, observationAbsent)
+		r := resolution[int]{
+			status: resolutionAbsent,
+			detail: detail,
+		}
+		return r
+	}
+	r := resolution[int]{
+		status: resolutionFound,
+		value:  index,
+	}
+	return r
+}
+
+func selectPolicyCode[C comparable](code C, count int, codeAt func(int) C, kind semanticSubject, matchesName string) resolution[int] {
+	var index int
+	var matches int
+	for i := range count {
+		if codeAt(i) == code {
+			index = i
+			matches++
+		}
+	}
+	if matches == 1 {
+		r := resolution[int]{
+			status: resolutionFound,
+			value:  index,
+		}
+		return r
+	}
+	if matches > 1 {
+		detail := cardinalityField{
+			name:  matchesName,
+			count: matches,
+		}
+		r := resolution[int]{
+			status: resolutionAmbiguous,
+			detail: detail,
+		}
+		return r
+	}
+	detail := observed(kind, observationAbsent)
+	r := resolution[int]{
+		status: resolutionAbsent,
+		detail: detail,
+	}
+	return r
+}
+
+func policyBodyGap(owner cli.CommandID, inspection cli.Inspection) evaluationField {
+	if !bodyRetained(owner, inspection) {
+		return evaluationText("command is not an effective owner of the policy collection")
+	}
+	return nil
+}
+
+// effectivePosition preserves a retained member and qualifies an owner-local miss.
+func effectivePosition(position resolution[int], owner cli.CommandID, inspection cli.Inspection) resolution[int] {
+	if position.status == resolutionAbsent {
+		if detail := policyBodyGap(owner, inspection); detail != nil {
+			position.status = resolutionNotProvable
+			position.detail = detail
+		}
+	}
+	return position
+}
+
+type policyRecord[T any] struct {
+	position policyPosition
+	record   T
+}
+
+func selectPolicyRecord[T any](owner cli.CommandID, position resolution[int], subject evaluationField, members []T) resolution[policyRecord[T]] {
+	if position.status != resolutionFound {
+		return position.project(policyRecord[T]{}, subject)
+	}
+	id := policyPosition{
+		command: owner,
+		index:   position.value,
+	}
+	record := policyRecord[T]{
+		position: id,
+		record:   members[position.value],
+	}
+	return position.project(record, subject)
+}
+
+func comparePolicyPositions[L authoredCoordinate](owner cli.CommandID, count int, states []L, label evaluationField, name string, resolve func(L) resolution[policyPosition]) evaluationResult {
+	at := func(index int) policyPosition {
+		position := policyPosition{
+			command: owner,
+			index:   index,
+		}
+		return position
+	}
+	comparison := compareAdmitted(count, states, resolve, at)
+	return comparison.result(label, name)
+}
+
+// failure preserves the distinction between a known failed
+// coordinate and an incomplete observation. A found coordinate requires
+// the caller's actual property or relationship proof.
+func (s resolutionStatus) failure(subject, expected, detail evaluationField) evaluationResult {
+	switch s {
+	case resolutionNotProvable:
+		return notProvableResult(subject, expected, detail)
+	case resolutionAbsent, resolutionAmbiguous, resolutionInvalid:
+		return disprovedResult(subject, expected, detail)
+	case resolutionFound:
+		panic("clitest: found locator passed to resolution failure")
+	default:
+		panic("clitest: invalid locator resolution status")
+	}
+}
+
+func compareDescription(subject evaluationField, expected, actual cli.Description) evaluationResult {
+	if actual.Short != expected.Short {
+		name := evaluationText("short")
+		subject := qualifySubject(subject, name)
+		want := evaluationText(expected.Short)
+		seen := evaluationText(actual.Short)
+		return disprovedResult(subject, want, seen)
+	}
+	if actual.Long != expected.Long {
+		name := evaluationText("long")
+		subject := qualifySubject(subject, name)
+		want := evaluationText(expected.Long)
+		seen := evaluationText(actual.Long)
+		return disprovedResult(subject, want, seen)
+	}
+	return provedResult
+}
+
+// selectAt selects an intrinsically admitted ordinal from an established collection.
+func selectAt[T any](r resolution[[]T], index int, absent evaluationField) resolution[T] {
+	var zero T
+	if r.status != resolutionFound {
+		return r.project(zero, r.subject)
+	}
+	if index >= len(r.value) {
+		result := resolution[T]{
+			status:  resolutionAbsent,
+			subject: r.subject,
+			detail:  absent,
+		}
+		return result
+	}
+	return r.project(r.value[index], r.subject)
+}
+
+func (r resolution[T]) declarationFailure(expected evaluationField) evaluationResult {
+	fallback := evaluationText("declaration is absent")
+	if r.status == resolutionNotProvable {
+		fallback = evaluationText("observation is incomplete")
+	}
+	r.detail = nonempty(r.detail, fallback)
+	return r.failure(expected)
+}
+
+func propertyMismatch(subject, name, expected, actual evaluationField) evaluationResult {
+	want := property(name, expected)
+	seen := property(name, actual)
+	return disprovedResult(subject, want, seen)
+}
+
+func compareNamedBool(r resolution[bool], name evaluationField, expected bool) evaluationResult {
+	if r.status == resolutionFound && r.value == expected {
+		return provedResult
+	}
+	want := evaluationBool(expected)
+	if r.status != resolutionFound {
+		requirement := property(name, want)
+		return r.failure(requirement)
+	}
+	seen := evaluationBool(r.value)
+	return propertyMismatch(r.subject, name, want, seen)
+}
+
+func invocationPresence[T any](r resolution[T], inspection cli.Inspection, expected, present bool) evaluationResult {
+	requirement := booleanField("present", expected)
+	if r.status == resolutionFound && !present {
+		if inspection.Status != cli.InspectionStatusReady && !allocationReached(inspection) {
+			actual := evaluationText("invocation presence is not settled")
+			return notProvableResult(r.subject, requirement, actual)
+		}
+	}
+	return r.boolValue(requirement, expected, present)
+}

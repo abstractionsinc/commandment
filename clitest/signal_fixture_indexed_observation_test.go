@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 func indexedReraiseDescriptor() cli.SignalDescriptor[int] {
@@ -22,7 +23,6 @@ func indexedReraiseDescriptor() cli.SignalDescriptor[int] {
 
 // No fixture-owned observation goroutine is started. Every one of these
 // callers returns on cancellation even if no native callback will ever run.
-// The old channel API had no cancellation ownership for 128 abandoned fixtures.
 func TestIndexedNativeObservationCancelManyAbandonedCallers(t *testing.T) {
 	t.Parallel()
 	for _, advanced := range []bool{false, true} {
@@ -32,23 +32,26 @@ func TestIndexedNativeObservationCancelManyAbandonedCallers(t *testing.T) {
 			for i := range abandoned {
 				var observe func(context.Context, int) (int, bool, error)
 				if advanced {
-					source, control := SignalWatchSource(SignalWatchSourceOptions[int]{
+					options := clitest.SignalWatchSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{indexedReraiseDescriptor()},
-					})
+					}
+					source, control := clitest.SignalWatchSource(options)
 					if source.Reraise == nil {
 						t.Fatal("native callback capability missing")
 					}
 					observe = control.Reraises
 				} else {
-					source, control := SignalSource(SignalSourceOptions[int]{
+					options := clitest.SignalSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{indexedReraiseDescriptor()},
-					})
+					}
+					source, control := clitest.SignalSource(options)
 					if source.Reraise == nil {
 						t.Fatal("native callback capability missing")
 					}
 					observe = control.Reraises
 				}
-				ctx, cancel := context.WithCancelCause(t.Context())
+				testCtx := t.Context()
+				ctx, cancel := context.WithCancelCause(testCtx)
 				cause := fmt.Errorf("abandoned caller %d", i)
 				settled := make(chan error, 1)
 				go func() {
@@ -77,14 +80,15 @@ func TestIndexedNativeObservationCancelManyAbandonedCallers(t *testing.T) {
 // This schedule also disproves bounded buffers and producer-side backpressure.
 func TestIndexedWatchAbandonRetainsAllRevisionsAndDetachedCursors(t *testing.T) {
 	t.Parallel()
-	source, control := SignalWatchSource(SignalWatchSourceOptions[int]{})
+	source, control := clitest.SignalWatchSource(clitest.SignalWatchSourceOptions[int]{})
 	initial := []int{17, 18}
-	subscription, err := source.Subscribe(t.Context(), 1, initial)
+	testCtx := t.Context()
+	subscription, err := source.Subscribe(testCtx, 1, initial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	initial[0] = -1
-	ctx, cancel := context.WithCancelCause(t.Context())
+	ctx, cancel := context.WithCancelCause(testCtx)
 	cause := errors.New("watch reader abandoned before Close")
 	settled := make(chan error, 1)
 	go func() {
@@ -107,7 +111,8 @@ func TestIndexedWatchAbandonRetainsAllRevisionsAndDetachedCursors(t *testing.T) 
 	assertFixtureOperationCompletes(t, func() error {
 		for revision := 2; revision <= 301; revision++ {
 			watch := []int{revision, revision + 1000}
-			if err := subscription.SetWatch(t.Context(), cli.SignalWatchRevision(revision), watch); err != nil {
+			testCtx := t.Context()
+			if err := subscription.SetWatch(testCtx, cli.SignalWatchRevision(revision), watch); err != nil {
 				return fmt.Errorf("set watch revision %d: %w", revision, err)
 			}
 			watch[0] = -1
@@ -115,10 +120,15 @@ func TestIndexedWatchAbandonRetainsAllRevisionsAndDetachedCursors(t *testing.T) 
 		return subscription.Close()
 	})
 	for index := range 301 {
-		watch, ok, err := control.WatchStates(t.Context(), index)
-		if err != nil || !ok {
-			t.Fatalf("watch[%d] unavailable: %t, %v", index, ok, err)
+		testCtx := t.Context()
+		watch, ok, err := control.WatchStates(testCtx, index)
+		if err != nil {
+			t.Fatal("watch[ (check 1): err is non-nil, want nil")
 		}
+		if !ok {
+			t.Fatal("watch[ (check 2): ok = false, want true")
+		}
+
 		wantRevision := cli.SignalWatchRevision(index + 1)
 		if watch.Revision != wantRevision {
 			t.Fatalf("watch[%d] revision = %d, want %d", index, watch.Revision, wantRevision)
@@ -132,84 +142,143 @@ func TestIndexedWatchAbandonRetainsAllRevisionsAndDetachedCursors(t *testing.T) 
 		}
 		watch.Signals[0] = -77
 	}
-	first, ok, err := control.WatchStates(t.Context(), 0)
-	if err != nil || !ok || !slices.Equal(first.Signals, []int{17, 18}) {
-		t.Fatalf("independent replay after mutation = %#v, %t, %v", first, ok, err)
+	first, ok, err := control.WatchStates(testCtx, 0)
+	if err != nil {
+		t.Fatal("independent replay after mutation (check 1): err is non-nil, want nil")
 	}
-	_, ok, err = control.WatchStates(t.Context(), 301)
-	if err != nil || ok {
-		t.Fatalf("exhausted watch index = %t, %v; want definite absence", ok, err)
+	if !ok {
+		t.Fatal("independent replay after mutation (check 2): ok = false, want true")
+	}
+	if !slices.Equal(first.Signals, []int{17, 18}) {
+		t.Fatal("independent replay after mutation (check 3): !slices.Equal(first.Signals, []int{17, 18}) = true, want false")
+	}
+
+	controlCtx := t.Context()
+	_, ok, err = control.WatchStates(controlCtx, 301)
+	if err != nil {
+		t.Fatal("exhausted watch index (check 1): err is non-nil, want nil")
+	}
+	if ok {
+		t.Fatal("exhausted watch index (check 2): ok = true, want false")
 	}
 }
 
 func TestIndexedObservationCancelCauseIndexAndAbsenceDistinctions(t *testing.T) {
 	t.Parallel()
-	ordinary, ordinaryControl := SignalSource(SignalSourceOptions[int]{
+	options := clitest.SignalSourceOptions[int]{
 		Signals: []cli.SignalDescriptor[int]{indexedReraiseDescriptor()},
-	})
-	advanced, advancedControl := SignalWatchSource(SignalWatchSourceOptions[int]{
+	}
+	ordinary, ordinaryControl := clitest.SignalSource(options)
+	advancedOptions := clitest.SignalWatchSourceOptions[int]{
 		Signals: []cli.SignalDescriptor[int]{indexedReraiseDescriptor()},
-	})
+	}
+	advanced, advancedControl := clitest.SignalWatchSource(advancedOptions)
 	for _, observe := range []struct {
 		name string
 		read func(context.Context, int) (int, bool, error)
 	}{
-		{name: "ordinary", read: ordinaryControl.Reraises},
-		{name: "advanced", read: advancedControl.Reraises},
+		{
+			name: "ordinary",
+			read: ordinaryControl.Reraises,
+		},
+		{
+			name: "advanced",
+			read: advancedControl.Reraises,
+		},
 	} {
 		t.Run(observe.name, func(t *testing.T) {
 			t.Parallel()
-			if _, ok, err := observe.read(t.Context(), -1); ok || err == nil {
+			testCtx := t.Context()
+			if _, ok, err := observe.read(testCtx, -1); ok || err == nil {
 				t.Fatalf("negative index = %t, %v", ok, err)
 			}
-			ctx, cancel := context.WithCancelCause(t.Context())
+			ctx, cancel := context.WithCancelCause(testCtx)
 			cause := errors.New("observation canceled")
 			cancel(cause)
-			if _, ok, err := observe.read(ctx, 0); ok || !errors.Is(err, cause) {
-				t.Fatalf("canceled unavailable index = %t, %v; want incomplete", ok, err)
+			{
+				_, ok, err := observe.read(ctx, 0)
+				if ok {
+					t.Fatal("canceled unavailable index (check 1): ok = true, want false")
+				}
+				if !errors.Is(err, cause) {
+					t.Fatal("canceled unavailable index (check 2): !errors.Is(err, cause) = true, want false")
+				}
 			}
 		})
 	}
-	stream, err := ordinary.Open(t.Context())
+	testCtx := t.Context()
+	stream, err := ordinary.Open(testCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := stream.Close(); err != nil {
 		t.Fatal(err)
 	}
-	subscription, err := advanced.Subscribe(t.Context(), 1, nil)
+	subscription, err := advanced.Subscribe(testCtx, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := subscription.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancelCause(t.Context())
+	ctx, cancel := context.WithCancelCause(testCtx)
 	cause := errors.New("not native EOF")
 	cancel(cause)
-	if _, ok, err := ordinaryControl.Reraises(ctx, 0); ok || !errors.Is(err, cause) {
-		t.Fatalf("ordinary Close implied Reraise EOF: %t, %v", ok, err)
+	{
+		_, ok, err := ordinaryControl.Reraises(ctx, 0)
+		if ok {
+			t.Fatal("ordinary Close implied Reraise EOF (check 1): ok = true, want false")
+		}
+		if !errors.Is(err, cause) {
+			t.Fatal("ordinary Close implied Reraise EOF (check 2): !errors.Is(err, cause) = true, want false")
+		}
 	}
-	if _, ok, err := advancedControl.Reraises(ctx, 0); ok || !errors.Is(err, cause) {
-		t.Fatalf("advanced Close implied Reraise EOF: %t, %v", ok, err)
+
+	{
+		_, ok, err := advancedControl.Reraises(ctx, 0)
+		if ok {
+			t.Fatal("advanced Close implied Reraise EOF (check 1): ok = true, want false")
+		}
+		if !errors.Is(err, cause) {
+			t.Fatal("advanced Close implied Reraise EOF (check 2): !errors.Is(err, cause) = true, want false")
+		}
 	}
-	if _, ok, err := advancedControl.WatchStates(t.Context(), -1); ok || err == nil {
+
+	if _, ok, err := advancedControl.WatchStates(testCtx, -1); ok || err == nil {
 		t.Fatalf("negative watch index = %t, %v", ok, err)
 	}
-	watch, ok, err := advancedControl.WatchStates(t.Context(), 0)
-	if err != nil || !ok || watch.Revision != 1 {
-		t.Fatalf("initial watch after Close = %#v, %t, %v", watch, ok, err)
+	watch, ok, err := advancedControl.WatchStates(testCtx, 0)
+	if err != nil {
+		t.Fatal("initial watch after Close (check 1): err is non-nil, want nil")
 	}
-	_, ok, err = advancedControl.WatchStates(t.Context(), 1)
-	if err != nil || ok {
-		t.Fatalf("exhausted watch = %t, %v", ok, err)
+	if !ok {
+		t.Fatal("initial watch after Close (check 2): ok = false, want true")
 	}
-	noNative, noNativeControl := SignalSource(SignalSourceOptions[int]{})
+	if watch.Revision != 1 {
+		t.Fatalf("initial watch after Close (check 3): watch.Revision = %v, want %v", watch.Revision, 1)
+	}
+
+	observedCtx := t.Context()
+	_, ok, err = advancedControl.WatchStates(observedCtx, 1)
+	if err != nil {
+		t.Fatal("exhausted watch (check 1): err is non-nil, want nil")
+	}
+	if ok {
+		t.Fatal("exhausted watch (check 2): ok = true, want false")
+	}
+
+	noNative, noNativeControl := clitest.SignalSource(clitest.SignalSourceOptions[int]{})
 	if noNative.Reraise != nil {
 		t.Fatal("noncapable fixture unexpectedly exported native callback")
 	}
-	if _, ok, err := noNativeControl.Reraises(t.Context(), 0); err != nil || ok {
-		t.Fatalf("no-native absence = %t, %v", ok, err)
+	{
+		_, ok, err := noNativeControl.Reraises(testCtx, 0)
+		if err != nil {
+			t.Fatal("no-native absence (check 1): err is non-nil, want nil")
+		}
+		if ok {
+			t.Fatal("no-native absence (check 2): ok = true, want false")
+		}
 	}
 }
 
@@ -218,14 +287,16 @@ func TestIndexedObservationCancelCauseIndexAndAbsenceDistinctions(t *testing.T) 
 func TestIndexedObservationConcurrentPublicationAndWaiting(t *testing.T) {
 	t.Parallel()
 	for iteration := range 128 {
-		source, control := SignalWatchSource(SignalWatchSourceOptions[int]{
+		options := clitest.SignalWatchSourceOptions[int]{
 			Signals: []cli.SignalDescriptor[int]{indexedReraiseDescriptor()},
-		})
-		subscription, err := source.Subscribe(t.Context(), 1, []int{1})
+		}
+		source, control := clitest.SignalWatchSource(options)
+		testCtx := t.Context()
+		subscription, err := source.Subscribe(testCtx, 1, []int{1})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(testCtx, 3*time.Second)
 		out := make(chan error, 2)
 		go func() {
 			watch, ok, err := control.WatchStates(ctx, 1)
@@ -241,10 +312,10 @@ func TestIndexedObservationConcurrentPublicationAndWaiting(t *testing.T) {
 			}
 			out <- err
 		}()
-		if err := subscription.SetWatch(t.Context(), 2, []int{2}); err != nil {
+		if err := subscription.SetWatch(testCtx, 2, []int{2}); err != nil {
 			t.Fatal(err)
 		}
-		if err := source.Reraise(t.Context(), iteration); err != nil {
+		if err := source.Reraise(testCtx, iteration); err != nil {
 			t.Fatal(err)
 		}
 		for range 2 {

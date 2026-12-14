@@ -52,3 +52,5 @@
 // subject to the concurrency contracts of the underlying cli operation and
 // caller-owned collaborators.
 package clitest
+
+//go:generate go run -modfile=../tools.mod snapshotgen.go -dir=. -out=generated_snapshot.go

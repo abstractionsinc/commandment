@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 // Without a native callback capability there is no producer that could ever
@@ -40,17 +41,19 @@ func TestSignalFixtureWithoutNativeReraiseReturnsDefiniteAbsence(t *testing.T) {
 				t.Parallel()
 				var observe func(context.Context, int) (int, bool, error)
 				if advanced {
-					source, control := SignalWatchSource(SignalWatchSourceOptions[int]{
+					options := clitest.SignalWatchSourceOptions[int]{
 						Signals: descriptors.signals,
-					})
+					}
+					source, control := clitest.SignalWatchSource(options)
 					if source.Reraise != nil {
 						t.Fatal("advanced fixture exposed unsupported native Reraise")
 					}
 					observe = control.Reraises
 				} else {
-					source, control := SignalSource(SignalSourceOptions[int]{
+					options := clitest.SignalSourceOptions[int]{
 						Signals: descriptors.signals,
-					})
+					}
+					source, control := clitest.SignalSource(options)
 					if source.Reraise != nil {
 						t.Fatal("ordinary fixture exposed unsupported native Reraise")
 					}
@@ -59,9 +62,16 @@ func TestSignalFixtureWithoutNativeReraiseReturnsDefiniteAbsence(t *testing.T) {
 				// A fixture without native capability must establish absence
 				// synchronously, without a waiting observation worker.
 				for _, index := range []int{0, 7} {
-					got, ok, err := observe(t.Context(), index)
-					if got != 0 || ok || err != nil {
-						t.Fatalf("unsupported Reraises(%d) = %d, %t, %v", index, got, ok, err)
+					ctx := t.Context()
+					got, ok, err := observe(ctx, index)
+					if got != 0 {
+						t.Fatal("unsupported Reraises( (check 1): got != 0 = true, want false")
+					}
+					if ok {
+						t.Fatal("unsupported Reraises( (check 2): ok = true, want false")
+					}
+					if err != nil {
+						t.Fatal("unsupported Reraises( (check 3): err is non-nil, want nil")
 					}
 				}
 			})

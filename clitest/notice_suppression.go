@@ -1,7 +1,7 @@
 package clitest
 
 import (
-	"fmt"
+	"slices"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
@@ -9,45 +9,52 @@ import (
 // NoticeSuppressionLocator identifies one Notice-suppression declaration for
 // clitest semantic expectation. Its zero value is invalid.
 type NoticeSuppressionLocator struct {
-	_     [0]func()
-	state *noticeSuppressionLocatorState
+	_          [0]func()
+	coordinate *noticeSuppressionCoordinate
 }
 
 // NoticeSuppressionAt returns a locator for the notice suppression at index in the located
 // command's authoritative public suppression order.
 func (l CommandLocator) NoticeSuppressionAt(index int) NoticeSuppressionLocator {
-	return noticeSuppressionIndexLocator(l, index)
+	coordinate := &noticeSuppressionCoordinate{
+		command: l,
+		index:   index,
+	}
+	state := NoticeSuppressionLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // NoticeSuppressionsExactly returns an expectation that checks the located command's notice
 // suppressions are exactly the supplied locators in authoritative public order. Exactness is not
 // inferred from an incomplete observation.
 func (l CommandLocator) NoticeSuppressionsExactly(values ...NoticeSuppressionLocator) DeclarationExpectation {
-	expectation := commandNoticeSuppressionsExpectation{
-		command: l.state,
-		items:   noticeSuppressionLocatorStates(values),
+	states := slices.Clone(values)
+	expectation := commandNoticeSuppressions{
+		command: l,
+		items:   states,
 	}
 	return expectation
 }
 
 // ConditionExpression returns a reusable expectation that checks the public condition
 // expression exposed by the located Notice suppression.
-func (locator NoticeSuppressionLocator) ConditionExpression() ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode:              conditionExpressionLocatorNoticeSuppression,
-		noticeSuppression: locator.state,
+func (l NoticeSuppressionLocator) ConditionExpression() ConditionExpressionLocator {
+	state := &expressionFromSuppression{
+		noticeSuppression: l,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // Origin returns an expectation that checks the located notice suppression has the
 // framework-established DeclarationOrigin expected.
-func (locator NoticeSuppressionLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
-	value := noticeSuppressionOriginExpectationValue{
-		locator:  locator.state,
+func (l NoticeSuppressionLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
+	value := noticeSuppressionOrigin{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -55,30 +62,30 @@ func (locator NoticeSuppressionLocator) Origin(expected cli.DeclarationOrigin) D
 
 // Exists returns an expectation that checks the located Notice suppression exists in the
 // relevant public declaration observation.
-func (locator NoticeSuppressionLocator) Exists() DeclarationExpectation {
-	value := noticeSuppressionExistenceExpectationValue{
-		locator:  locator.state,
+func (l NoticeSuppressionLocator) Exists() DeclarationExpectation {
+	e := noticeSuppressionExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located Notice suppression is absent
 // from a complete relevant public declaration domain; incomplete observation cannot
 // manufacture absence.
-func (locator NoticeSuppressionLocator) DoesNotExist() DeclarationExpectation {
-	value := noticeSuppressionExistenceExpectationValue{
-		locator:  locator.state,
+func (l NoticeSuppressionLocator) DoesNotExist() DeclarationExpectation {
+	e := noticeSuppressionExistence{
+		locator:  l,
 		expected: false,
 	}
-	return value
+	return e
 }
 
 // Reachability returns an expectation that checks the Notice suppression has the requested
 // declared reachability.
-func (locator NoticeSuppressionLocator) Reachability(v cli.Reachability) DeclarationExpectation {
-	value := noticeSuppressionReachabilityExpectationValue{
-		locator:  locator.state,
+func (l NoticeSuppressionLocator) Reachability(v cli.Reachability) DeclarationExpectation {
+	value := noticeSuppressionReachability{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -86,346 +93,363 @@ func (locator NoticeSuppressionLocator) Reachability(v cli.Reachability) Declara
 
 // ConditionOutcome returns an expectation that checks the Notice suppression's invocation-time
 // condition evaluation outcome.
-func (locator NoticeSuppressionLocator) ConditionOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return noticeSuppressionConditionOutcomeExpectation(locator, outcome)
-}
-
-// Match returns an expectation that checks the Notice suppression has exactly the requested
-// public NoticeMatch.
-func (locator NoticeSuppressionLocator) Match(v cli.NoticeMatch) DeclarationExpectation {
-	value := noticeSuppressionMatchExpectationValue{
-		locator:  locator.state,
-		expected: v,
-	}
-	return value
-}
-
-type commandNoticeSuppressionsExpectation struct {
-	command *commandLocatorState
-	items   []*noticeSuppressionLocatorState
-}
-
-type noticeSuppressionLocatorState struct {
-	command *commandLocatorState
-	index   int
-}
-
-type noticeSuppressionExistenceExpectationValue struct {
-	locator  *noticeSuppressionLocatorState
-	expected bool
-}
-
-type noticeSuppressionReachabilityExpectationValue struct {
-	locator  *noticeSuppressionLocatorState
-	expected cli.Reachability
-}
-
-type noticeSuppressionMatchExpectationValue struct {
-	locator  *noticeSuppressionLocatorState
-	expected cli.NoticeMatch
-}
-
-type noticeSuppressionOriginExpectationValue struct {
-	locator  *noticeSuppressionLocatorState
-	expected cli.DeclarationOrigin
-}
-
-type noticeSuppressionConditionOutcomeExpectationValue struct {
-	locator  *noticeSuppressionLocatorState
-	expected cli.EvaluationOutcome
-}
-
-func noticeSuppressionLocatorLabel(state *noticeSuppressionLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectNoticeSuppression
-	}
-	return qualifySubject(commandLocatorLabel(state.command), subjectAt(semanticSubjectNoticeSuppression, state.index))
-}
-
-//nolint:dupl // Distinct typed policy families intentionally retain direct resolution logic.
-func resolveInspectionNoticeSuppressionLocator(state *noticeSuppressionLocatorState, inspection cli.Inspection) locatorResolution[cli.NoticeSuppressionInspection] {
-	var resolution locatorResolution[cli.NoticeSuppressionInspection]
-	label := noticeSuppressionLocatorLabel(state)
-	if state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.NoticeSuppressionInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectNoticeSuppression, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveInspectionCommandLocator(state.command, inspection)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.NoticeSuppressionInspection]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index < len(command.value.NoticeSuppressions) {
-		resolution = locatorResolution[cli.NoticeSuppressionInspection]{
-			status:  locatorResolutionFound,
-			value:   command.value.NoticeSuppressions[state.index],
-			subject: label,
-		}
-		return resolution
-	}
-	if detail, incomplete := policyInspectionNamespaceIncomplete(command.value, inspection); incomplete {
-		resolution = locatorResolution[cli.NoticeSuppressionInspection]{
-			status:  locatorResolutionNotProvable,
-			subject: label,
-			detail:  detail,
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.NoticeSuppressionInspection]{
-		status:  locatorResolutionAbsent,
-		subject: label,
-		detail:  observed(semanticSubjectNoticeSuppression, observationAbsent),
-	}
-	return resolution
-}
-
-func resolveSchemaNoticeSuppressionLocator(state *noticeSuppressionLocatorState, schema *cli.Schema) locatorResolution[cli.NoticeSuppressionSchema] {
-	var resolution locatorResolution[cli.NoticeSuppressionSchema]
-	label := noticeSuppressionLocatorLabel(state)
-	if schema == nil || state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectNoticeSuppression, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveSchemaCommandLocator(state.command, schema)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index >= len(command.value.NoticeSuppressions) {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectNoticeSuppression, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-		status:  locatorResolutionFound,
-		value:   command.value.NoticeSuppressions[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func resolveReferenceNoticeSuppressionLocator(state *noticeSuppressionLocatorState, reference cli.Reference) locatorResolution[cli.NoticeSuppressionSchema] {
-	var resolution locatorResolution[cli.NoticeSuppressionSchema]
-	label := noticeSuppressionLocatorLabel(state)
-	if state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectNoticeSuppression, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveReferenceCommandLocator(state.command, reference)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index >= len(command.value.NoticeSuppressions) {
-		resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectNoticeSuppression, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.NoticeSuppressionSchema]{
-		status:  locatorResolutionFound,
-		value:   command.value.NoticeSuppressions[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func noticeSuppressionLocatorStates(values []NoticeSuppressionLocator) []*noticeSuppressionLocatorState {
-	states := make([]*noticeSuppressionLocatorState, len(values))
-	for index, value := range values {
-		states[index] = value.state
-	}
-	return states
-}
-
-func noticeSuppressionIndexLocator(command CommandLocator, index int) NoticeSuppressionLocator {
-	state := &noticeSuppressionLocatorState{
-		command: command.state,
-		index:   index,
-	}
-
-	locator := NoticeSuppressionLocator{
-		state: state,
-	}
-	return locator
-}
-
-func noticeSuppressionConditionOutcomeExpectation(locator NoticeSuppressionLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := noticeSuppressionConditionOutcomeExpectationValue{
-		locator:  locator.state,
+func (l NoticeSuppressionLocator) ConditionOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := noticeSuppressionConditionOutcome{
+		locator:  l,
 		expected: outcome,
 	}
 	return value
 }
 
-func (commandNoticeSuppressionsExpectation) schemaExpectation() {}
-
-func (commandNoticeSuppressionsExpectation) referenceExpectation() {}
-
-func (commandNoticeSuppressionsExpectation) inspectionExpectation() {}
-
-func (expectation commandNoticeSuppressionsExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.command, schema)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("notice suppressions exactly"), command.detail)
+// Match returns an expectation that checks the Notice suppression has exactly the requested
+// public NoticeMatch.
+func (l NoticeSuppressionLocator) Match(v cli.NoticeMatch) DeclarationExpectation {
+	value := noticeSuppressionMatch{
+		locator:  l,
+		expected: v,
 	}
-	return compareSuppressionStatesSchema(command.value, expectation.items, schema, qualifySubject(command.subject, evaluationText("notice suppressions")))
+	return value
 }
 
-func (expectation commandNoticeSuppressionsExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.command, reference)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("notice suppressions exactly"), command.detail)
-	}
-	return compareSuppressionStatesReference(command.value, expectation.items, reference, qualifySubject(command.subject, evaluationText("notice suppressions")))
+type commandNoticeSuppressions struct {
+	command CommandLocator
+	items   []NoticeSuppressionLocator
 }
 
-func (expectation commandNoticeSuppressionsExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.command, inspection)
-	label, failure, ok := exactPolicyCollectionInspection(command, inspection, "notice suppressions")
-	if !ok {
+type noticeSuppressionCoordinate struct {
+	command CommandLocator
+	index   int
+}
+
+type noticeSuppressionReachability struct {
+	locator  NoticeSuppressionLocator
+	expected cli.Reachability
+}
+
+type noticeSuppressionMatch struct {
+	locator  NoticeSuppressionLocator
+	expected cli.NoticeMatch
+}
+
+type noticeSuppressionOrigin struct {
+	locator  NoticeSuppressionLocator
+	expected cli.DeclarationOrigin
+}
+
+type noticeSuppressionConditionOutcome struct {
+	locator  NoticeSuppressionLocator
+	expected cli.EvaluationOutcome
+}
+
+func (l NoticeSuppressionLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectNoticeSuppression
+	}
+	command := l.coordinate.command.label()
+	suppression := subjectAt(subjectNoticeSuppression, l.coordinate.index)
+	return qualifySubject(command, suppression)
+}
+
+func (l NoticeSuppressionLocator) inspectionMember(i cli.Inspection) resolution[policyRecord[cli.NoticeSuppressionInspection]] {
+	label := l.label()
+	command := l.coordinate.command.inspectionRecord(i)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.NoticeSuppressionInspection]{}, label)
+	}
+	position := selectPolicyIndex(l.coordinate.index, len(command.value.NoticeSuppressions), subjectNoticeSuppression)
+	position = effectivePosition(position, command.value.ID, i)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.NoticeSuppressions)
+}
+
+func (l NoticeSuppressionLocator) inspection(i cli.Inspection) resolution[cli.NoticeSuppressionInspection] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.NoticeSuppressionInspection]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	r := l.inspectionMember(i)
+	return r.project(r.value.record, r.subject)
+}
+
+func (l NoticeSuppressionLocator) schemaMember(s *cli.Schema) resolution[policyRecord[cli.NoticeSuppressionSchema]] {
+	label := l.label()
+	command := l.coordinate.command.schemaRecord(s)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.NoticeSuppressionSchema]{}, label)
+	}
+	position := selectPolicyIndex(l.coordinate.index, len(command.value.NoticeSuppressions), subjectNoticeSuppression)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.NoticeSuppressions)
+}
+
+func (l NoticeSuppressionLocator) schema(s *cli.Schema) resolution[cli.NoticeSuppressionSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.NoticeSuppressionSchema]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	r := l.schemaMember(s)
+	return r.project(r.value.record, r.subject)
+}
+
+func (l NoticeSuppressionLocator) referenceMember(ref cli.Reference) resolution[policyRecord[cli.NoticeSuppressionSchema]] {
+	label := l.label()
+	command := l.coordinate.command.referenceRecord(ref)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.NoticeSuppressionSchema]{}, label)
+	}
+	position := selectPolicyIndex(l.coordinate.index, len(command.value.NoticeSuppressions), subjectNoticeSuppression)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.NoticeSuppressions)
+}
+
+func (l NoticeSuppressionLocator) reference(ref cli.Reference) resolution[cli.NoticeSuppressionSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.NoticeSuppressionSchema]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	r := l.referenceMember(ref)
+	return r.project(r.value.record, r.subject)
+}
+
+func (commandNoticeSuppressions) schemaExpectation() {}
+
+func (commandNoticeSuppressions) referenceExpectation() {}
+
+func (commandNoticeSuppressions) inspectionExpectation() {}
+
+func (e commandNoticeSuppressions) evaluateSchema(schema *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		requirement := evaluationText("notice suppressions exactly")
+		return command.failure(requirement)
+	}
+	name := evaluationText("notice suppressions")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator NoticeSuppressionLocator) resolution[policyPosition] {
+		r := locator.schemaMember(schema)
+		return r.identity(r.value.position)
+	}
+	return comparePolicyPositions(command.value.ID, len(command.value.NoticeSuppressions), e.items, label, "notice suppressions", resolve)
+}
+
+func (e commandNoticeSuppressions) evaluateReference(reference cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		requirement := evaluationText("notice suppressions exactly")
+		return command.failure(requirement)
+	}
+	name := evaluationText("notice suppressions")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator NoticeSuppressionLocator) resolution[policyPosition] {
+		r := locator.referenceMember(reference)
+		return r.identity(r.value.position)
+	}
+	return comparePolicyPositions(command.value.ID, len(command.value.NoticeSuppressions), e.items, label, "notice suppressions", resolve)
+}
+
+func (e commandNoticeSuppressions) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	c := e.command.localCollection(inspection, "notice suppressions")
+	if failure, failed := c.failure(); failed {
 		return failure
 	}
-	return compareSuppressionStatesInspection(command.value, expectation.items, inspection, label)
-}
-
-func (noticeSuppressionExistenceExpectationValue) schemaExpectation() {}
-
-func (noticeSuppressionExistenceExpectationValue) referenceExpectation() {}
-
-func (noticeSuppressionExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation noticeSuppressionExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaNoticeSuppressionLocator(expectation.locator, schema), expectation.expected)
-}
-
-func (expectation noticeSuppressionExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceNoticeSuppressionLocator(expectation.locator, reference), expectation.expected)
-}
-
-func (expectation noticeSuppressionExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionNoticeSuppressionLocator(expectation.locator, inspection), expectation.expected)
-}
-
-func (noticeSuppressionReachabilityExpectationValue) schemaExpectation() {}
-
-func (noticeSuppressionReachabilityExpectationValue) referenceExpectation() {}
-
-func (noticeSuppressionReachabilityExpectationValue) inspectionExpectation() {}
-
-func (expectation noticeSuppressionReachabilityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaNoticeSuppressionLocator(expectation.locator, schema)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation noticeSuppressionReachabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceNoticeSuppressionLocator(expectation.locator, reference)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation noticeSuppressionReachabilityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionNoticeSuppressionLocator(expectation.locator, inspection)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (noticeSuppressionMatchExpectationValue) schemaExpectation() {}
-
-func (noticeSuppressionMatchExpectationValue) referenceExpectation() {}
-
-func (noticeSuppressionMatchExpectationValue) inspectionExpectation() {}
-
-func (expectation noticeSuppressionMatchExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaNoticeSuppressionLocator(expectation.locator, schema)
-	actual := resolution.value.Match
-	field := noticeMatchField{
-		value: expectation.expected,
+	resolve := func(locator NoticeSuppressionLocator) resolution[policyPosition] {
+		r := locator.inspectionMember(inspection)
+		return r.identity(r.value.position)
 	}
-	observedField := noticeMatchField{
-		value: actual,
+	count := len(c.command.value.NoticeSuppressions)
+	label := c.subject()
+	return comparePolicyPositions(c.command.value.ID, count, e.items, label, c.name, resolve)
+}
+
+func (e commandNoticeSuppressions) invalid() (evaluationResult, bool) {
+	return e.command.collectionFailure("notice suppressions", subjectNoticeSuppression, e.items)
+}
+
+func (noticeSuppressionReachability) schemaExpectation() {}
+
+func (noticeSuppressionReachability) referenceExpectation() {}
+
+func (noticeSuppressionReachability) inspectionExpectation() {}
+
+func (e noticeSuppressionReachability) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e noticeSuppressionReachability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e noticeSuppressionReachability) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e noticeSuppressionReachability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (noticeSuppressionMatch) schemaExpectation() {}
+
+func (noticeSuppressionMatch) referenceExpectation() {}
+
+func (noticeSuppressionMatch) inspectionExpectation() {}
+
+func (e noticeSuppressionMatch) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	actual := r.value.Match
+	if r.status == resolutionFound && actual == e.expected {
+		return provedResult
 	}
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, property(evaluationText("match"), field), property(evaluationText("match"), observedField), actual == expectation.expected)
-}
-
-func (expectation noticeSuppressionMatchExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceNoticeSuppressionLocator(expectation.locator, reference)
-	actual := resolution.value.Match
-	field := noticeMatchField{
-		value: expectation.expected,
+	name := evaluationText("match")
+	field := noticeMatchField(e.expected)
+	observedField := noticeMatchField(actual)
+	if r.status != resolutionFound {
+		requirement := property(name, field)
+		return r.failure(requirement)
 	}
-	observedField := noticeMatchField{
-		value: actual,
+	return propertyMismatch(r.subject, name, field, observedField)
+}
+
+func (e noticeSuppressionMatch) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	actual := r.value.Match
+	if r.status == resolutionFound && actual == e.expected {
+		return provedResult
 	}
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, property(evaluationText("match"), field), property(evaluationText("match"), observedField), actual == expectation.expected)
-}
-
-func (expectation noticeSuppressionMatchExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionNoticeSuppressionLocator(expectation.locator, inspection)
-	actual := resolution.value.Match
-	field := noticeMatchField{
-		value: expectation.expected,
+	name := evaluationText("match")
+	field := noticeMatchField(e.expected)
+	observedField := noticeMatchField(actual)
+	if r.status != resolutionFound {
+		requirement := property(name, field)
+		return r.failure(requirement)
 	}
-	observedField := noticeMatchField{
-		value: actual,
+	return propertyMismatch(r.subject, name, field, observedField)
+}
+
+func (e noticeSuppressionMatch) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	actual := r.value.Match
+	if r.status == resolutionFound && actual == e.expected {
+		return provedResult
 	}
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, property(evaluationText("match"), field), property(evaluationText("match"), observedField), actual == expectation.expected)
+	name := evaluationText("match")
+	field := noticeMatchField(e.expected)
+	observedField := noticeMatchField(actual)
+	if r.status != resolutionFound {
+		requirement := property(name, field)
+		return r.failure(requirement)
+	}
+	return propertyMismatch(r.subject, name, field, observedField)
 }
 
-func (noticeSuppressionOriginExpectationValue) schemaExpectation() {}
-
-func (noticeSuppressionOriginExpectationValue) referenceExpectation() {}
-
-func (noticeSuppressionOriginExpectationValue) inspectionExpectation() {}
-
-func (expectation noticeSuppressionOriginExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaNoticeSuppressionLocator(expectation.locator, schema)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e noticeSuppressionMatch) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation noticeSuppressionOriginExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceNoticeSuppressionLocator(expectation.locator, reference)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (noticeSuppressionOrigin) schemaExpectation() {}
+
+func (noticeSuppressionOrigin) referenceExpectation() {}
+
+func (noticeSuppressionOrigin) inspectionExpectation() {}
+
+func (e noticeSuppressionOrigin) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
 }
 
-func (expectation noticeSuppressionOriginExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionNoticeSuppressionLocator(expectation.locator, inspection)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e noticeSuppressionOrigin) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
 }
 
-func (noticeSuppressionConditionOutcomeExpectationValue) inspectionExpectation() {}
+func (e noticeSuppressionOrigin) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("origin")
+	value := r.project(r.value.Origin, r.subject)
+	return compareQualified(value, name, e.expected)
+}
 
-func (expectation noticeSuppressionConditionOutcomeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionNoticeSuppressionLocator(expectation.locator, inspection)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("condition-outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.ConditionOutcome)), resolution.value.ConditionOutcome == expectation.expected)
+func (e noticeSuppressionOrigin) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (noticeSuppressionConditionOutcome) inspectionExpectation() {}
+
+func (e noticeSuppressionConditionOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("condition-outcome")
+	value := r.project(r.value.ConditionOutcome, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (l NoticeSuppressionLocator) valid() bool {
+	if l.coordinate == nil || l.coordinate.index < 0 {
+		return false
+	}
+	return l.coordinate.command.valid()
+}
+
+func (l NoticeSuppressionLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	subject := l.label()
+	detail := observed(subjectNoticeSuppression, observationInvalidLocator)
+	return subject, detail
+}
+
+func (e noticeSuppressionConditionOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+type noticeSuppressionExistence struct {
+	locator  NoticeSuppressionLocator
+	expected bool
+}
+
+func (noticeSuppressionExistence) schemaExpectation() {}
+
+func (noticeSuppressionExistence) referenceExpectation() {}
+
+func (noticeSuppressionExistence) inspectionExpectation() {}
+
+func (e noticeSuppressionExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	member := e.locator.schemaMember(schema)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e noticeSuppressionExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	member := e.locator.referenceMember(reference)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e noticeSuppressionExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	member := e.locator.inspectionMember(inspection)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e noticeSuppressionExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
 }

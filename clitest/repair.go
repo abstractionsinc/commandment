@@ -10,1018 +10,1108 @@ import (
 // RepairLocator identifies one structured repair for clitest semantic expectation. Its
 // zero value is invalid.
 type RepairLocator struct {
-	_     [0]func()
-	state *repairLocatorState
+	_          [0]func()
+	coordinate repairCoordinate
 }
 
 // RepairSourceLocator identifies one source referenced by a repair for clitest
 // semantic expectation. Its zero value is invalid.
 type RepairSourceLocator struct {
-	_     [0]func()
-	state *repairSourceLocatorState
+	_          [0]func()
+	coordinate repairSourceCoordinate
 }
 
 // RepairTextEditLocator identifies one text edit in a repair for clitest
 // semantic expectation. Its zero value is invalid.
 type RepairTextEditLocator struct {
-	_     [0]func()
-	state *repairTextEditLocatorState
+	_      [0]func()
+	source RepairSourceLocator
+	index  int
 }
 
 // RepairEntryEditLocator identifies one entry edit in a repair for clitest
 // semantic expectation. Its zero value is invalid.
 type RepairEntryEditLocator struct {
-	_     [0]func()
-	state *repairEntryEditLocatorState
+	_      [0]func()
+	source RepairSourceLocator
+	index  int
 }
 
 // RepairAt returns an expected coordinate for the repair at index in DiagnosticReport.Repairs authoritative order.
 // Truncation prevents an out-of-range coordinate from checking absence.
-func RepairAt(index int) RepairLocator { return repairByIndex(index) }
+func RepairAt(index int) RepairLocator {
+	state := &repairAtIndex{
+		index: index,
+	}
+	result := RepairLocator{
+		coordinate: state,
+	}
+	return result
+}
 
 // Source returns the repair-source relationship whose Source identity equals the input source selected by source in the
 // same diagnostic report.
-func (locator RepairLocator) Source(source InputSourceLocator) RepairSourceLocator {
-	return repairSourceBySource(locator, source)
+func (l RepairLocator) Source(source InputSourceLocator) RepairSourceLocator {
+	state := &repairSourceForInput{
+		repair: l,
+		source: source,
+	}
+	result := RepairSourceLocator{
+		coordinate: state,
+	}
+	return result
 }
 
 // SourceAt returns the repair source at index in the located repair's authoritative Sources order.
-func (locator RepairLocator) SourceAt(index int) RepairSourceLocator {
-	return repairSourceByIndex(locator, index)
+func (l RepairLocator) SourceAt(index int) RepairSourceLocator {
+	state := &repairSourceAtIndex{
+		repair: l,
+		index:  index,
+	}
+	result := RepairSourceLocator{
+		coordinate: state,
+	}
+	return result
 }
 
 // Present returns an outcome expectation that the repair coordinate resolves in the structured diagnostic report.
-func (locator RepairLocator) Present() OutcomeExpectation { return repairPresentExpectation(locator) }
+func (l RepairLocator) Present() OutcomeExpectation {
+	e := repairPresence{
+		repair: l,
+	}
+	return e
+}
 
 // PreservesMeaning returns an outcome expectation that the located repair is marked as preserving meaning.
-func (locator RepairLocator) PreservesMeaning() OutcomeExpectation {
-	return repairPreservesMeaningExpectation(locator)
+func (l RepairLocator) PreservesMeaning() OutcomeExpectation {
+	e := repairMeaning{
+		repair: l,
+	}
+	return e
 }
 
 // Sensitive returns an outcome expectation that the located repair is marked sensitive. Mismatch reporting for
 // sensitive repair data remains redacted.
-func (locator RepairLocator) Sensitive() OutcomeExpectation {
-	return repairSensitiveExpectation(locator)
+func (l RepairLocator) Sensitive() OutcomeExpectation {
+	e := repairSensitive{
+		repair: l,
+	}
+	return e
 }
 
 // ProducerKindsExactly returns an outcome expectation that the located repair's source relationships exactly equal sources in
 // authoritative order within the same diagnostic report.
-func (locator RepairLocator) ProducerKindsExactly(sources ...InputSourceLocator) OutcomeExpectation {
-	return repairSourcesExactlyExpectation(locator, sources)
+func (l RepairLocator) ProducerKindsExactly(sources ...InputSourceLocator) OutcomeExpectation {
+	sources = slices.Clone(sources)
+	e := repairSources{
+		repair:  l,
+		sources: sources,
+	}
+	return e
 }
 
 // TextEditAt returns the text edit at index in the located repair source's authoritative TextEdits order.
-func (locator RepairSourceLocator) TextEditAt(index int) RepairTextEditLocator {
-	return repairTextEditByIndex(locator, index)
+func (l RepairSourceLocator) TextEditAt(index int) RepairTextEditLocator {
+	editor := RepairTextEditLocator{
+		source: l,
+		index:  index,
+	}
+	return editor
 }
 
 // EntryEditAt returns the entry edit at index in the located repair source's authoritative EntryEdits order.
-func (locator RepairSourceLocator) EntryEditAt(index int) RepairEntryEditLocator {
-	return repairEntryEditByIndex(locator, index)
+func (l RepairSourceLocator) EntryEditAt(index int) RepairEntryEditLocator {
+	editor := RepairEntryEditLocator{
+		source: l,
+		index:  index,
+	}
+	return editor
 }
 
 // TextEditCount returns an outcome expectation that the located repair source carries exactly count text edits.
-func (locator RepairSourceLocator) TextEditCount(count int) OutcomeExpectation {
-	return repairSourceTextEditCountExpectation(locator, count)
+func (l RepairSourceLocator) TextEditCount(count int) OutcomeExpectation {
+	e := textEditCount{
+		source: l,
+		count:  count,
+	}
+	return e
 }
 
 // EntryEditCount returns an outcome expectation that the located repair source carries exactly count entry edits.
-func (locator RepairSourceLocator) EntryEditCount(count int) OutcomeExpectation {
-	return repairSourceEntryEditCountExpectation(locator, count)
+func (l RepairSourceLocator) EntryEditCount(count int) OutcomeExpectation {
+	e := entryEditCount{
+		source: l,
+		count:  count,
+	}
+	return e
 }
 
 // Span returns an outcome expectation that the located text edit has exactly span.
-func (locator RepairTextEditLocator) Span(span cli.InputSpan) OutcomeExpectation {
-	return repairTextEditSpanExpectation(locator, span)
+func (l RepairTextEditLocator) Span(span cli.InputSpan) OutcomeExpectation {
+	e := textEditSpan{
+		edit: l,
+		span: span,
+	}
+	return e
 }
 
 // Replacement returns an outcome expectation that the located text edit carries exactly replacement.
-func (locator RepairTextEditLocator) Replacement(replacement cli.InputReplacement) OutcomeExpectation {
-	return repairTextEditReplacementExpectation(locator, replacement)
+func (l RepairTextEditLocator) Replacement(replacement cli.InputReplacement) OutcomeExpectation {
+	replacement = snapshotInputReplacement(replacement)
+	e := textEditReplacement{
+		edit:        l,
+		replacement: replacement,
+	}
+	return e
 }
 
 // Range returns an outcome expectation that the located entry edit has exactly the half-open input range [start, end).
-func (locator RepairEntryEditLocator) Range(start, end int) OutcomeExpectation {
-	return repairEntryEditRangeExpectation(locator, start, end)
+func (l RepairEntryEditLocator) Range(start, end int) OutcomeExpectation {
+	e := entryEditRange{
+		edit:  l,
+		start: start,
+		end:   end,
+	}
+	return e
 }
 
 // EntriesExactly returns an outcome expectation that the located entry edit carries exactly entries in authoritative
 // order.
-func (locator RepairEntryEditLocator) EntriesExactly(entries ...cli.InputReplacement) OutcomeExpectation {
-	return repairEntryEditEntriesExpectation(locator, entries)
-}
-
-type repairResolution struct {
-	status locatorResolutionStatus
-	value  cli.InputRepair
-	index  int
-	label  evaluationField
-	actual evaluationField
-}
-
-type repairSourceResolution struct {
-	status locatorResolutionStatus
-	value  cli.InputRepairSource
-	index  int
-	label  evaluationField
-	actual evaluationField
-}
-
-type textEditResolution struct {
-	status locatorResolutionStatus
-	value  cli.InputTextEdit
-	label  evaluationField
-	actual evaluationField
-}
-
-type entryEditResolution struct {
-	status locatorResolutionStatus
-	value  cli.InputEntryEdit
-	label  evaluationField
-	actual evaluationField
-}
-
-type repairExpectationKind uint8
-
-const (
-	repairExpectationInvalid repairExpectationKind = iota
-	repairExpectationPresent
-	repairExpectationPreservesMeaning
-	repairExpectationSensitive
-	repairExpectationSourcesExactly
-)
-
-type repairExpectation struct {
-	locator *repairLocatorState
-	kind    repairExpectationKind
-	sources []*inputSourceLocatorState
-}
-
-type repairSourceExpectation struct {
-	locator *repairSourceLocatorState
-	text    bool
-	count   int
-}
-
-type textEditExpectationKind uint8
-
-const (
-	textEditExpectationInvalid textEditExpectationKind = iota
-	textEditExpectationSpan
-	textEditExpectationReplacement
-)
-
-type textEditExpectation struct {
-	locator     *repairTextEditLocatorState
-	kind        textEditExpectationKind
-	span        cli.InputSpan
-	replacement cli.InputReplacement
-}
-
-type entryEditExpectationKind uint8
-
-const (
-	entryEditExpectationInvalid entryEditExpectationKind = iota
-	entryEditExpectationRange
-	entryEditExpectationEntries
-)
-
-type entryEditExpectation struct {
-	locator    *repairEntryEditLocatorState
-	kind       entryEditExpectationKind
-	start, end int
-	entries    []cli.InputReplacement
-}
-
-type repairLocatorMode uint8
-
-const (
-	repairLocatorInvalid repairLocatorMode = iota
-	repairLocatorIndex
-	repairLocatorDiagnosticIndex
-	repairLocatorNoticeIndex
-)
-
-type repairLocatorState struct {
-	mode       repairLocatorMode
-	index      int
-	diagnostic *diagnosticLocatorState
-	notice     *noticeLocatorState
-}
-
-type repairSourceLocatorMode uint8
-
-const (
-	repairSourceLocatorInvalid repairSourceLocatorMode = iota
-	repairSourceLocatorIndex
-	repairSourceLocatorSource
-)
-
-type repairSourceLocatorState struct {
-	mode   repairSourceLocatorMode
-	repair *repairLocatorState
-	index  int
-	source *inputSourceLocatorState
-}
-
-type repairTextEditLocatorState struct {
-	source *repairSourceLocatorState
-	index  int
-}
-
-type repairEntryEditLocatorState struct {
-	source *repairSourceLocatorState
-	index  int
-}
-
-func repairByIndex(index int) RepairLocator {
-	state := &repairLocatorState{
-		mode:  repairLocatorIndex,
-		index: index,
-	}
-	locator := RepairLocator{
-		state: state,
-	}
-	return locator
-}
-
-func repairSourceBySource(repair RepairLocator, source InputSourceLocator) RepairSourceLocator {
-	state := &repairSourceLocatorState{
-		mode:   repairSourceLocatorSource,
-		repair: repair.state,
-		source: source.state,
-	}
-	locator := RepairSourceLocator{
-		state: state,
-	}
-	return locator
-}
-
-func repairSourceByIndex(repair RepairLocator, index int) RepairSourceLocator {
-	state := &repairSourceLocatorState{
-		mode:   repairSourceLocatorIndex,
-		repair: repair.state,
-		index:  index,
-	}
-	locator := RepairSourceLocator{
-		state: state,
-	}
-	return locator
-}
-
-func repairTextEditByIndex(source RepairSourceLocator, index int) RepairTextEditLocator {
-	state := &repairTextEditLocatorState{
-		source: source.state,
-		index:  index,
-	}
-	locator := RepairTextEditLocator{
-		state: state,
-	}
-	return locator
-}
-
-func repairEntryEditByIndex(source RepairSourceLocator, index int) RepairEntryEditLocator {
-	state := &repairEntryEditLocatorState{
-		source: source.state,
-		index:  index,
-	}
-	locator := RepairEntryEditLocator{
-		state: state,
-	}
-	return locator
-}
-
-func resolveRepair(state *repairLocatorState, report cli.DiagnosticReport) repairResolution {
-	return resolveRepairObservation(state, report, nil)
-}
-
-func resolveRepairInspection(state *repairLocatorState, inspection cli.Inspection) repairResolution {
-	report := diagnosticReportFromInspection(inspection)
-	return resolveRepairObservation(state, report, &inspection)
-}
-
-func resolveRepairObservation(state *repairLocatorState, report cli.DiagnosticReport, inspection *cli.Inspection) repairResolution {
-	var resolution repairResolution
-	invalid := repairResolution{
-		status: locatorResolutionInvalid,
-		label:  evaluationText("repair"),
-		actual: evaluationText("invalid repair locator"),
-	}
-	if state == nil || state.index < 0 {
-		return invalid
-	}
-
-	switch state.mode {
-	case repairLocatorIndex:
-		label := evaluationText(fmt.Sprintf("repair at index %d", state.index))
-		if state.index < len(report.Repairs) {
-			resolution = repairResolution{
-				status: locatorResolutionFound,
-				value:  report.Repairs[state.index],
-				index:  state.index,
-				label:  label,
-			}
-			return resolution
-		}
-		if report.Truncated {
-			resolution = repairResolution{
-				status: locatorResolutionNotProvable,
-				label:  label,
-				actual: observed(semanticSubjectDiagnosticReport, observationTruncated),
-			}
-			return resolution
-		}
-		resolution = repairResolution{
-			status: locatorResolutionAbsent,
-			label:  label,
-			actual: evaluationText("repair is absent"),
-		}
-		return resolution
-	case repairLocatorDiagnosticIndex:
-		if state.diagnostic == nil {
-			return invalid
-		}
-		var diagnostic locatorResolution[diagnosticLocation]
-		if inspection != nil {
-			diagnostic = resolveDiagnosticStateForInspection(state.diagnostic, *inspection)
-		} else {
-			diagnostic = resolveDiagnosticStateForReport(state.diagnostic, report)
-		}
-		label := qualifySubject(diagnostic.subject, evaluationText(fmt.Sprintf("repair %d", state.index)))
-		if diagnostic.status != locatorResolutionFound {
-			resolution = repairResolution{
-				status: diagnostic.status,
-				label:  label,
-				actual: diagnostic.detail,
-			}
-			return resolution
-		}
-		indexes := diagnostic.value.diagnostic.RepairIndexes
-		if state.index >= len(indexes) {
-			resolution = repairResolution{
-				status: locatorResolutionAbsent,
-				label:  label,
-				actual: evaluationText("diagnostic repair relationship is absent"),
-			}
-			return resolution
-		}
-		absolute := indexes[state.index]
-		if absolute < 0 || absolute >= len(report.Repairs) {
-			resolution = repairResolution{
-				status: locatorResolutionInvalid,
-				label:  label,
-				actual: evaluationText("diagnostic references an unavailable repair"),
-			}
-			return resolution
-		}
-		resolution = repairResolution{
-			status: locatorResolutionFound,
-			value:  report.Repairs[absolute],
-			index:  absolute,
-			label:  label,
-		}
-		return resolution
-	case repairLocatorNoticeIndex:
-		if inspection == nil || state.notice == nil {
-			return invalid
-		}
-		notice := resolveNotice(state.notice, *inspection)
-		label := qualifySubject(notice.label, evaluationText(fmt.Sprintf("repair %d", state.index)))
-		if notice.status != locatorResolutionFound {
-			resolution = repairResolution{
-				status: notice.status,
-				label:  label,
-				actual: notice.actual,
-			}
-			return resolution
-		}
-		if state.index >= len(notice.value.RepairIndexes) {
-			if inspection.Truncated {
-				resolution = repairResolution{
-					status: locatorResolutionNotProvable,
-					label:  label,
-					actual: observed(semanticSubjectInspection, observationTruncated),
-				}
-				return resolution
-			}
-			resolution = repairResolution{
-				status: locatorResolutionAbsent,
-				label:  label,
-				actual: evaluationText("notice repair relationship is absent"),
-			}
-			return resolution
-		}
-		absolute := notice.value.RepairIndexes[state.index]
-		if absolute < 0 || absolute >= len(report.Repairs) {
-			resolution = repairResolution{
-				status: locatorResolutionInvalid,
-				label:  label,
-				actual: evaluationText("notice references an unavailable repair"),
-			}
-			return resolution
-		}
-		resolution = repairResolution{
-			status: locatorResolutionFound,
-			value:  report.Repairs[absolute],
-			index:  absolute,
-			label:  label,
-		}
-		return resolution
-	default:
-		return invalid
-	}
-}
-
-func resolveRepairSource(state *repairSourceLocatorState, report cli.DiagnosticReport) repairSourceResolution {
-	return resolveRepairSourceObservation(state, report, nil)
-}
-
-func resolveRepairSourceInspection(state *repairSourceLocatorState, inspection cli.Inspection) repairSourceResolution {
-	report := diagnosticReportFromInspection(inspection)
-	return resolveRepairSourceObservation(state, report, &inspection)
-}
-
-func resolveRepairSourceObservation(state *repairSourceLocatorState, report cli.DiagnosticReport, inspection *cli.Inspection) repairSourceResolution {
-	var resolution repairSourceResolution
-	if state == nil || state.repair == nil {
-		resolution = repairSourceResolution{
-			status: locatorResolutionInvalid,
-			label:  semanticSubjectRepairSource,
-			actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-		}
-		return resolution
-	}
-	switch state.mode {
-	case repairSourceLocatorIndex:
-		if state.index < 0 {
-			resolution = repairSourceResolution{
-				status: locatorResolutionInvalid,
-				label:  semanticSubjectRepairSource,
-				actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-			}
-			return resolution
-		}
-	case repairSourceLocatorSource:
-		if state.source == nil {
-			resolution = repairSourceResolution{
-				status: locatorResolutionInvalid,
-				label:  semanticSubjectRepairSource,
-				actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-			}
-			return resolution
-		}
-	default:
-		resolution = repairSourceResolution{
-			status: locatorResolutionInvalid,
-			label:  semanticSubjectRepairSource,
-			actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var repair repairResolution
-	if inspection != nil {
-		repair = resolveRepairInspection(state.repair, *inspection)
-	} else {
-		repair = resolveRepair(state.repair, report)
-	}
-	var label evaluationField = qualifySubject(repair.label, evaluationText("source"))
-	if repair.status != locatorResolutionFound {
-		resolution = repairSourceResolution{
-			status: repair.status,
-			label:  label,
-			actual: repair.actual,
-		}
-		return resolution
-	}
-
-	switch state.mode {
-	case repairSourceLocatorIndex:
-		if state.index < 0 {
-			resolution = repairSourceResolution{
-				status: locatorResolutionInvalid,
-				label:  label,
-				actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-			}
-			return resolution
-		}
-		label = indexedSubject(evaluationText("source"), state.index, repair.label)
-		if state.index < len(repair.value.Sources) {
-			resolution = repairSourceResolution{
-				status: locatorResolutionFound,
-				value:  repair.value.Sources[state.index],
-				index:  state.index,
-				label:  label,
-			}
-			return resolution
-		}
-		resolution = repairSourceResolution{
-			status: locatorResolutionAbsent,
-			label:  label,
-			actual: evaluationText("repair source is absent"),
-		}
-		return resolution
-	case repairSourceLocatorSource:
-		if state.source == nil {
-			resolution = repairSourceResolution{
-				status: locatorResolutionInvalid,
-				label:  label,
-				actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-			}
-			return resolution
-		}
-		var source sourceResolution
-		if inspection != nil {
-			source = resolveSourceInspection(state.source, *inspection)
-		} else {
-			source = resolveSource(state.source, report)
-		}
-		if source.status != locatorResolutionFound {
-			resolution = repairSourceResolution{
-				status: source.status,
-				label:  label,
-				actual: withDetail("expected input-source locator could not be resolved: ", source.actual),
-			}
-			return resolution
-		}
-		matches := make([]int, 0, 1)
-		for index, repairSource := range repair.value.Sources {
-			if repairSource.Source == source.value.ID {
-				matches = append(matches, index)
-			}
-		}
-		switch len(matches) {
-		case 1:
-			index := matches[0]
-			resolution = repairSourceResolution{
-				status: locatorResolutionFound,
-				value:  repair.value.Sources[index],
-				index:  index,
-				label:  label,
-			}
-			return resolution
-		case 0:
-			resolution = repairSourceResolution{
-				status: locatorResolutionAbsent,
-				label:  label,
-				actual: evaluationText("repair source is absent"),
-			}
-			return resolution
-		default:
-			resolution = repairSourceResolution{
-				status: locatorResolutionAmbiguous,
-				label:  label,
-				actual: collectionCardinalityField{
-					name:  "matches repair source indexes",
-					count: len(matches),
-				},
-			}
-			return resolution
-		}
-	default:
-		resolution = repairSourceResolution{
-			status: locatorResolutionInvalid,
-			label:  label,
-			actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-		}
-		return resolution
-	}
-}
-
-func resolveTextEdit(state *repairTextEditLocatorState, report cli.DiagnosticReport) textEditResolution {
-	return resolveTextEditObservation(state, report, nil)
-}
-
-func resolveTextEditInspection(state *repairTextEditLocatorState, inspection cli.Inspection) textEditResolution {
-	return resolveTextEditObservation(state, diagnosticReportFromInspection(inspection), &inspection)
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveTextEditObservation(state *repairTextEditLocatorState, report cli.DiagnosticReport, inspection *cli.Inspection) textEditResolution {
-	var resolution textEditResolution
-	if state == nil || state.source == nil || state.index < 0 {
-		resolution = textEditResolution{
-			status: locatorResolutionInvalid,
-			label:  evaluationText("repair text edit"),
-			actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var source repairSourceResolution
-	if inspection != nil {
-		source = resolveRepairSourceInspection(state.source, *inspection)
-	} else {
-		source = resolveRepairSource(state.source, report)
-	}
-	label := indexedSubject(evaluationText("text edit"), state.index, source.label)
-	if source.status != locatorResolutionFound {
-		resolution = textEditResolution{
-			status: source.status,
-			label:  label,
-			actual: source.actual,
-		}
-		return resolution
-	}
-	if state.index < len(source.value.TextEdits) {
-		resolution = textEditResolution{
-			status: locatorResolutionFound,
-			value:  source.value.TextEdits[state.index],
-			label:  label,
-		}
-		return resolution
-	}
-	resolution = textEditResolution{
-		status: locatorResolutionAbsent,
-		label:  label,
-		actual: evaluationText("text edit is absent"),
-	}
-	return resolution
-}
-
-func resolveEntryEdit(state *repairEntryEditLocatorState, report cli.DiagnosticReport) entryEditResolution {
-	return resolveEntryEditObservation(state, report, nil)
-}
-
-func resolveEntryEditInspection(state *repairEntryEditLocatorState, inspection cli.Inspection) entryEditResolution {
-	return resolveEntryEditObservation(state, diagnosticReportFromInspection(inspection), &inspection)
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveEntryEditObservation(state *repairEntryEditLocatorState, report cli.DiagnosticReport, inspection *cli.Inspection) entryEditResolution {
-	var resolution entryEditResolution
-	if state == nil || state.source == nil || state.index < 0 {
-		resolution = entryEditResolution{
-			status: locatorResolutionInvalid,
-			label:  evaluationText("repair entry edit"),
-			actual: observed(semanticSubjectRepairSource, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var source repairSourceResolution
-	if inspection != nil {
-		source = resolveRepairSourceInspection(state.source, *inspection)
-	} else {
-		source = resolveRepairSource(state.source, report)
-	}
-	label := indexedSubject(evaluationText("entry edit"), state.index, source.label)
-	if source.status != locatorResolutionFound {
-		resolution = entryEditResolution{
-			status: source.status,
-			label:  label,
-			actual: source.actual,
-		}
-		return resolution
-	}
-	if state.index < len(source.value.EntryEdits) {
-		resolution = entryEditResolution{
-			status: locatorResolutionFound,
-			value:  source.value.EntryEdits[state.index],
-			label:  label,
-		}
-		return resolution
-	}
-	resolution = entryEditResolution{
-		status: locatorResolutionAbsent,
-		label:  label,
-		actual: evaluationText("entry edit is absent"),
-	}
-	return resolution
-}
-
-func repairPresentExpectation(locator RepairLocator) OutcomeExpectation {
-	expectation := repairExpectation{
-		locator: locator.state,
-		kind:    repairExpectationPresent,
-	}
-	return expectation
-}
-
-func repairPreservesMeaningExpectation(locator RepairLocator) OutcomeExpectation {
-	expectation := repairExpectation{
-		locator: locator.state,
-		kind:    repairExpectationPreservesMeaning,
-	}
-	return expectation
-}
-
-func repairSensitiveExpectation(locator RepairLocator) OutcomeExpectation {
-	expectation := repairExpectation{
-		locator: locator.state,
-		kind:    repairExpectationSensitive,
-	}
-	return expectation
-}
-
-func repairSourcesExactlyExpectation(locator RepairLocator, sources []InputSourceLocator) OutcomeExpectation {
-	states := make([]*inputSourceLocatorState, len(sources))
-	for index, source := range sources {
-		states[index] = source.state
-	}
-	expectation := repairExpectation{
-		locator: locator.state,
-		kind:    repairExpectationSourcesExactly,
-		sources: states,
-	}
-	return expectation
-}
-
-func repairSourceTextEditCountExpectation(locator RepairSourceLocator, count int) OutcomeExpectation {
-	expectation := repairSourceExpectation{
-		locator: locator.state,
-		text:    true,
-		count:   count,
-	}
-	return expectation
-}
-
-func repairSourceEntryEditCountExpectation(locator RepairSourceLocator, count int) OutcomeExpectation {
-	expectation := repairSourceExpectation{
-		locator: locator.state,
-		count:   count,
-	}
-	return expectation
-}
-
-func repairTextEditSpanExpectation(locator RepairTextEditLocator, span cli.InputSpan) OutcomeExpectation {
-	expectation := textEditExpectation{
-		locator: locator.state,
-		kind:    textEditExpectationSpan,
-		span:    span,
-	}
-	return expectation
-}
-
-func repairTextEditReplacementExpectation(locator RepairTextEditLocator, replacement cli.InputReplacement) OutcomeExpectation {
-	expectation := textEditExpectation{
-		locator:     locator.state,
-		kind:        textEditExpectationReplacement,
-		replacement: snapshotInputReplacement(replacement),
-	}
-	return expectation
-}
-
-func repairEntryEditRangeExpectation(locator RepairEntryEditLocator, start, end int) OutcomeExpectation {
-	expectation := entryEditExpectation{
-		locator: locator.state,
-		kind:    entryEditExpectationRange,
-		start:   start,
-		end:     end,
-	}
-	return expectation
-}
-
-func repairEntryEditEntriesExpectation(locator RepairEntryEditLocator, entries []cli.InputReplacement) OutcomeExpectation {
+func (l RepairEntryEditLocator) EntriesExactly(entries ...cli.InputReplacement) OutcomeExpectation {
 	snapshot := make([]cli.InputReplacement, len(entries))
 	for i, entry := range entries {
 		snapshot[i] = snapshotInputReplacement(entry)
 	}
-	expectation := entryEditExpectation{
-		locator: locator.state,
-		kind:    entryEditExpectationEntries,
+	e := entryEditEntries{
+		edit:    l,
 		entries: snapshot,
 	}
-	return expectation
+	return e
 }
 
-func (repairsExactlyExpectation) diagnosticReportExpectation() {}
-
-func (expectation repairsExactlyExpectation) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
-	if len(expectation.states) != len(report.Repairs) {
-		return disprovedResult(
-			evaluationText("diagnostic repairs"),
-			evaluationText(fmt.Sprintf("count=%d", len(expectation.states))),
-			evaluationText(fmt.Sprintf("count=%d", len(report.Repairs))),
-		)
-	}
-	for index, state := range expectation.states {
-		resolved := resolveRepair(state, report)
-		if resolved.status != locatorResolutionFound {
-			return disprovedResult(
-				evaluationText("diagnostic repairs"),
-				evaluationText(fmt.Sprintf("repair %d resolvable", index)),
-				resolved.actual,
-			)
-		}
-		if resolved.index != index {
-			return disprovedResult(
-				evaluationText("diagnostic repairs"),
-				evaluationText(fmt.Sprintf("repair-index[%d]=%d", index, index)),
-				evaluationText(fmt.Sprintf("repair-index[%d]=%d", index, resolved.index)),
-			)
-		}
-	}
-	return provedResult()
+type repairCoordinate interface {
+	repairCoordinate()
 }
 
-func (repairExpectation) inspectionExpectation() {}
+type repairAtIndex struct{ index int }
 
-func (repairExpectation) completionExpectation() {}
+func (*repairAtIndex) repairCoordinate() {}
 
-func (repairExpectation) diagnosticReportExpectation() {}
-
-func (expectation repairExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return expectation.evaluate(resolveRepairInspection(expectation.locator, inspection), diagnosticReportFromInspection(inspection), &inspection)
+type repairInDiagnostic struct {
+	diagnostic DiagnosticLocator
+	index      int
 }
 
-func (expectation repairExpectation) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	report := diagnosticReportFromCompletion(result)
-	return expectation.evaluate(resolveRepair(expectation.locator, report), report, nil)
+func (*repairInDiagnostic) repairCoordinate() {}
+
+type repairInNotice struct {
+	notice NoticeLocator
+	index  int
 }
 
-func (expectation repairExpectation) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
-	return expectation.evaluate(resolveRepair(expectation.locator, report), report, nil)
+func (*repairInNotice) repairCoordinate() {}
+
+type repairSourceCoordinate interface {
+	repairSourceCoordinate()
+	owner() RepairLocator
 }
 
-func (expectation repairExpectation) evaluate(resolved repairResolution, report cli.DiagnosticReport, inspection *cli.Inspection) evaluationResult {
-	var expected evaluationField = evaluationText("present")
-	switch expectation.kind {
-	case repairExpectationPreservesMeaning:
-		expected = evaluationText("preserves meaning")
-	case repairExpectationSensitive:
-		expected = semanticRequirementSensitive
-	case repairExpectationSourcesExactly:
-		expected = evaluationText("exact repair sources in authoritative order")
-	default:
-	}
-	if resolved.status != locatorResolutionFound {
-		return outcomeForValueStatus(resolved.status, resolved.label, expected, resolved.actual)
-	}
-	switch expectation.kind {
-	case repairExpectationPresent:
-		return provedResult()
-	case repairExpectationPreservesMeaning:
-		if resolved.value.PreservesMeaning {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expected, redactedOutcomeField(resolved.value.Sensitive, evaluationText("false")))
-	case repairExpectationSensitive:
-		if resolved.value.Sensitive {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expected, evaluationText("not sensitive"))
-	case repairExpectationSourcesExactly:
-		actual := make([]cli.InputSourceID, len(resolved.value.Sources))
-		for index, source := range resolved.value.Sources {
-			actual[index] = source.Source
-		}
-		expectedIDs := make([]cli.InputSourceID, len(expectation.sources))
-		for index, state := range expectation.sources {
-			var source sourceResolution
-			if inspection != nil {
-				source = resolveSourceInspection(state, *inspection)
-			} else {
-				source = resolveSource(state, report)
+type repairSourceAtIndex struct {
+	repair RepairLocator
+	index  int
+}
+
+func (*repairSourceAtIndex) repairSourceCoordinate() {}
+func (c *repairSourceAtIndex) owner() RepairLocator  { return c.repair }
+
+type repairSourceForInput struct {
+	repair RepairLocator
+	source InputSourceLocator
+}
+
+func (*repairSourceForInput) repairSourceCoordinate() {}
+func (c *repairSourceForInput) owner() RepairLocator  { return c.repair }
+
+func (l RepairLocator) resolve[A diagnosticArtifact](artifact A) resolution[row[cli.InputRepair]] {
+	report := diagnosticReport(artifact)
+	switch c := l.coordinate.(type) {
+	case *repairAtIndex:
+		text := fmt.Sprintf("repair at index %d", c.index)
+		subject := evaluationText(text)
+		if c.index < len(report.Repairs) {
+			repair := row[cli.InputRepair]{
+				index:  c.index,
+				record: report.Repairs[c.index],
 			}
-			if source.status != locatorResolutionFound {
-				return outcomeForValueStatus(source.status, source.label, expected, source.actual)
+			r := resolution[row[cli.InputRepair]]{
+				status:  resolutionFound,
+				value:   repair,
+				subject: subject,
 			}
-			expectedIDs[index] = source.value.ID
+			return r
 		}
-		if slices.Equal(actual, expectedIDs) {
-			return provedResult()
+		if report.Truncated {
+			detail := observed(subjectDiagnosticReport, observationTruncated)
+			r := resolution[row[cli.InputRepair]]{
+				status:  resolutionNotProvable,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
 		}
-		if resolved.value.Sensitive {
-			return disprovedResult(resolved.label, expected, evaluationText("value differs (redacted)"))
+		detail := evaluationText("repair is absent")
+		r := resolution[row[cli.InputRepair]]{
+			status:  resolutionAbsent,
+			subject: subject,
+			detail:  detail,
 		}
-		return orderedCollectionMismatch(resolved.label, "sources", expectedIDs, actual)
+		return r
+	case *repairInDiagnostic:
+		diagnostic := c.diagnostic.resolve(artifact)
+		text := fmt.Sprintf("repair %d", c.index)
+		noun := evaluationText(text)
+		subject := qualifySubject(diagnostic.subject, noun)
+		if diagnostic.status != resolutionFound {
+			return diagnostic.project(row[cli.InputRepair]{}, subject)
+		}
+		indexes := diagnostic.value.record.RepairIndexes
+		if c.index >= len(indexes) {
+			detail := evaluationText("diagnostic repair relationship is absent")
+			r := resolution[row[cli.InputRepair]]{
+				status:  resolutionAbsent,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
+		index := indexes[c.index]
+		if index < 0 || index >= len(report.Repairs) {
+			detail := evaluationText("diagnostic references an unavailable repair")
+			r := resolution[row[cli.InputRepair]]{
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
+		repair := row[cli.InputRepair]{
+			index:  index,
+			record: report.Repairs[index],
+		}
+		r := resolution[row[cli.InputRepair]]{
+			status:  resolutionFound,
+			value:   repair,
+			subject: subject,
+		}
+		return r
+	case *repairInNotice:
+		text := fmt.Sprintf("repair %d", c.index)
+		noun := evaluationText(text)
+		i, ok := any(artifact).(cli.Inspection)
+		if !ok {
+			parent := c.notice.label()
+			subject := qualifySubject(parent, noun)
+			detail := evaluationText("artifact does not expose the notice lookup domain")
+			r := resolution[row[cli.InputRepair]]{
+				status:  resolutionNotProvable,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
+		notice := c.notice.inspection(i)
+		subject := qualifySubject(notice.subject, noun)
+		if notice.status != resolutionFound {
+			return notice.project(row[cli.InputRepair]{}, subject)
+		}
+		indexes := notice.value.record.RepairIndexes
+		if c.index >= len(indexes) {
+			detail := evaluationText("notice repair relationship is absent")
+			r := resolution[row[cli.InputRepair]]{
+				status:  resolutionAbsent,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
+		index := indexes[c.index]
+		if index < 0 || index >= len(report.Repairs) {
+			detail := evaluationText("notice references an unavailable repair")
+			r := resolution[row[cli.InputRepair]]{
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
+		repair := row[cli.InputRepair]{
+			index:  index,
+			record: report.Repairs[index],
+		}
+		r := resolution[row[cli.InputRepair]]{
+			status:  resolutionFound,
+			value:   repair,
+			subject: subject,
+		}
+		return r
 	default:
-		panic("clitest: invalid repair expectation")
+		panic("clitest: invalid admitted repair coordinate")
 	}
 }
 
-func (repairSourceExpectation) inspectionExpectation() {}
-
-func (repairSourceExpectation) completionExpectation() {}
-
-func (repairSourceExpectation) diagnosticReportExpectation() {}
-
-func (e repairSourceExpectation) expected() evaluationField {
-	if e.text {
-		return evaluationText(fmt.Sprintf("text edit count %d", e.count))
+func (l RepairSourceLocator) resolve[A diagnosticArtifact](artifact A) resolution[cli.InputRepairSource] {
+	owner := l.coordinate.owner()
+	repair := owner.resolve(artifact)
+	noun := evaluationText("source")
+	if repair.status != resolutionFound {
+		subject := qualifySubject(repair.subject, noun)
+		return repair.project(cli.InputRepairSource{}, subject)
 	}
-	return evaluationText(fmt.Sprintf("entry edit count %d", e.count))
-}
-
-func (e repairSourceExpectation) evaluateResolution(r repairSourceResolution) evaluationResult {
-	if r.status != locatorResolutionFound {
-		return outcomeForValueStatus(r.status, r.label, e.expected(), r.actual)
-	}
-	actual := len(r.value.EntryEdits)
-	name := "entry edit"
-	if e.text {
-		actual = len(r.value.TextEdits)
-		name = "text edit"
-	}
-	if actual == e.count {
-		return provedResult()
-	}
-	return disprovedResult(r.label, e.expected(), evaluationText(fmt.Sprintf("%s count %d", name, actual)))
-}
-
-func (e repairSourceExpectation) evaluateInspection(i cli.Inspection, _ error) evaluationResult {
-	return e.evaluateResolution(resolveRepairSourceInspection(e.locator, i))
-}
-
-func (e repairSourceExpectation) evaluateCompletion(c cli.Completion, _ error) evaluationResult {
-	return e.evaluateResolution(resolveRepairSource(e.locator, diagnosticReportFromCompletion(c)))
-}
-
-func (e repairSourceExpectation) evaluateDiagnosticReport(r cli.DiagnosticReport) evaluationResult {
-	return e.evaluateResolution(resolveRepairSource(e.locator, r))
-}
-
-func (textEditExpectation) inspectionExpectation() {}
-
-func (textEditExpectation) completionExpectation() {}
-
-func (textEditExpectation) diagnosticReportExpectation() {}
-
-func (e textEditExpectation) evaluate(r textEditResolution) evaluationResult {
-	var expected evaluationField = evaluationText("text edit")
-	switch e.kind {
-	case textEditExpectationSpan:
-		expected = inputSpanField{
-			value: e.span,
+	sources := repair.value.record.Sources
+	switch c := l.coordinate.(type) {
+	case *repairSourceAtIndex:
+		subject := indexedSubject(noun, c.index, repair.subject)
+		if c.index < len(sources) {
+			return repair.project(sources[c.index], subject)
 		}
-	case textEditExpectationReplacement:
-		expected = evaluationText("exact replacement")
+		detail := evaluationText("repair source is absent")
+		r := resolution[cli.InputRepairSource]{
+			status:  resolutionAbsent,
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	case *repairSourceForInput:
+		subject := qualifySubject(repair.subject, noun)
+		source := c.source.identity(artifact)
+		if source.status != resolutionFound {
+			label := qualifySubject(subject, source.subject)
+			detail := withDetail("expected input-source locator could not be resolved: ", source.detail)
+			r := resolution[cli.InputRepairSource]{
+				status:  source.status,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		var count, index int
+		for position, candidate := range sources {
+			if candidate.Source == source.value {
+				count++
+				index = position
+			}
+		}
+		switch count {
+		case 1:
+			return repair.project(sources[index], subject)
+		case 0:
+			detail := evaluationText("repair source is absent")
+			r := resolution[cli.InputRepairSource]{
+				status:  resolutionAbsent,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		default:
+			detail := cardinalityField{
+				name:  "matches repair source indexes",
+				count: count,
+			}
+			r := resolution[cli.InputRepairSource]{
+				status:  resolutionAmbiguous,
+				subject: subject,
+				detail:  detail,
+			}
+			return r
+		}
 	default:
+		panic("clitest: invalid admitted repair-source coordinate")
 	}
-	if r.status != locatorResolutionFound {
-		return outcomeForValueStatus(r.status, r.label, expected, r.actual)
+}
+
+func (l RepairTextEditLocator) resolve[A diagnosticArtifact](artifact A) resolution[cli.InputTextEdit] {
+	source := l.source.resolve(artifact)
+	noun := evaluationText("text edit")
+	subject := indexedSubject(noun, l.index, source.subject)
+	if source.status != resolutionFound {
+		return source.project(cli.InputTextEdit{}, subject)
 	}
-	switch e.kind {
-	case textEditExpectationSpan:
-		if r.value.Span == e.span {
-			return provedResult()
+	if l.index < len(source.value.TextEdits) {
+		return source.project(source.value.TextEdits[l.index], subject)
+	}
+	detail := evaluationText("text edit is absent")
+	r := resolution[cli.InputTextEdit]{
+		status:  resolutionAbsent,
+		subject: subject,
+		detail:  detail,
+	}
+	return r
+}
+
+func (l RepairEntryEditLocator) resolve[A diagnosticArtifact](artifact A) resolution[cli.InputEntryEdit] {
+	source := l.source.resolve(artifact)
+	noun := evaluationText("entry edit")
+	subject := indexedSubject(noun, l.index, source.subject)
+	if source.status != resolutionFound {
+		return source.project(cli.InputEntryEdit{}, subject)
+	}
+	if l.index < len(source.value.EntryEdits) {
+		return source.project(source.value.EntryEdits[l.index], subject)
+	}
+	detail := evaluationText("entry edit is absent")
+	r := resolution[cli.InputEntryEdit]{
+		status:  resolutionAbsent,
+		subject: subject,
+		detail:  detail,
+	}
+	return r
+}
+
+func (repairsExactly) diagnosticReportExpectation() {}
+
+func (e repairsExactly) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	subject := evaluationText("diagnostic repairs")
+	if report.Truncated {
+		expected := evaluationText("exact ordered collection")
+		detail := observed(subjectDiagnosticReport, observationTruncated)
+		return notProvableResult(subject, expected, detail)
+	}
+	resolve := func(l RepairLocator) resolution[int] {
+		r := l.resolve(report)
+		return r.project(r.value.index, r.subject)
+	}
+	c := compareOrdinals(len(report.Repairs), e.repairs, resolve)
+	if c.unresolved != nil {
+		failure := c.unresolved
+		text := fmt.Sprintf("repair %d resolvable", failure.index)
+		expected := evaluationText(text)
+		r := failure.operand
+		r.subject = subject
+		return r.failure(expected)
+	}
+	if c.expectedCount != c.actualCount {
+		want := fmt.Sprintf("count=%d", c.expectedCount)
+		seen := fmt.Sprintf("count=%d", c.actualCount)
+		expected := evaluationText(want)
+		actual := evaluationText(seen)
+		return disprovedResult(subject, expected, actual)
+	}
+	if c.mismatch != nil {
+		index := c.mismatch.index
+		want := fmt.Sprintf("repair-index[%d]=%d", index, index)
+		seen := fmt.Sprintf("repair-index[%d]=%d", index, c.mismatch.resolved)
+		expected := evaluationText(want)
+		actual := evaluationText(seen)
+		return disprovedResult(subject, expected, actual)
+	}
+	return provedResult
+}
+
+func (l RepairLocator) valid() bool {
+	switch c := l.coordinate.(type) {
+	case *repairAtIndex:
+		return c.index >= 0
+	case *repairInDiagnostic:
+		if c.index < 0 {
+			return false
 		}
-		field := inputSpanField{
-			value: r.value.Span,
+		return c.diagnostic.valid()
+	case *repairInNotice:
+		if c.index < 0 {
+			return false
 		}
-		return disprovedResult(r.label, expected, field)
-	case textEditExpectationReplacement:
-		if slices.EqualFunc(r.value.Replacement, e.replacement, equalInputReplacementPart) {
-			return provedResult()
+		if !c.notice.coordinateValid() {
+			return false
 		}
-		return disprovedResult(r.label, expected, evaluationText("replacement differs"))
+		return c.notice.subjectValid()
 	default:
-		panic("clitest: invalid text-edit expectation")
+		return false
 	}
 }
 
-func (e textEditExpectation) evaluateInspection(i cli.Inspection, _ error) evaluationResult {
-	return e.evaluate(resolveTextEditInspection(e.locator, i))
+func (l RepairLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	subject := evaluationText("repair")
+	detail := evaluationText("invalid repair locator")
+	return subject, detail
 }
 
-func (e textEditExpectation) evaluateCompletion(c cli.Completion, _ error) evaluationResult {
-	return e.evaluate(resolveTextEdit(e.locator, diagnosticReportFromCompletion(c)))
-}
-
-func (e textEditExpectation) evaluateDiagnosticReport(r cli.DiagnosticReport) evaluationResult {
-	return e.evaluate(resolveTextEdit(e.locator, r))
-}
-
-func (entryEditExpectation) inspectionExpectation() {}
-
-func (entryEditExpectation) completionExpectation() {}
-
-func (entryEditExpectation) diagnosticReportExpectation() {}
-
-func (e entryEditExpectation) evaluate(r entryEditResolution) evaluationResult {
-	expected := evaluationText("entry edit")
-	switch e.kind {
-	case entryEditExpectationRange:
-		expected = evaluationText(fmt.Sprintf("range [%d,%d)", e.start, e.end))
-	case entryEditExpectationEntries:
-		expected = evaluationText("exact replacement entries")
+func (l RepairLocator) label() evaluationField {
+	subject := evaluationText("repair")
+	switch c := l.coordinate.(type) {
+	case *repairAtIndex:
+		return subjectAt(subject, c.index)
+	case *repairInDiagnostic:
+		parent := c.diagnostic.label()
+		return indexedSubject(subject, c.index, parent)
+	case *repairInNotice:
+		parent := c.notice.label()
+		return indexedSubject(subject, c.index, parent)
 	default:
+		return subject
 	}
-	if r.status != locatorResolutionFound {
-		return outcomeForValueStatus(r.status, r.label, expected, r.actual)
-	}
-	switch e.kind {
-	case entryEditExpectationRange:
-		if r.value.Start == e.start && r.value.End == e.end {
-			return provedResult()
+}
+
+func (l RepairSourceLocator) valid() bool {
+	switch c := l.coordinate.(type) {
+	case *repairSourceAtIndex:
+		if c.index < 0 {
+			return false
 		}
-		return disprovedResult(r.label, expected, evaluationText(fmt.Sprintf("range [%d,%d)", r.value.Start, r.value.End)))
-	case entryEditExpectationEntries:
-		if equalReplacements(r.value.Entries, e.entries) {
-			return provedResult()
+		return c.repair.valid()
+	case *repairSourceForInput:
+		if !c.source.valid() {
+			return false
 		}
-		return disprovedResult(r.label, expected, evaluationText("replacement entries differ"))
+		return c.repair.valid()
 	default:
-		panic("clitest: invalid entry-edit expectation")
+		return false
 	}
 }
 
-func (e entryEditExpectation) evaluateInspection(i cli.Inspection, _ error) evaluationResult {
-	return e.evaluate(resolveEntryEditInspection(e.locator, i))
+func (l RepairSourceLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	detail := observed(subjectRepairSource, observationInvalidLocator)
+	return subjectRepairSource, detail
 }
 
-func (e entryEditExpectation) evaluateCompletion(c cli.Completion, _ error) evaluationResult {
-	return e.evaluate(resolveEntryEdit(e.locator, diagnosticReportFromCompletion(c)))
+func (l RepairTextEditLocator) invalid() (evaluationField, evaluationField) {
+	if l.index >= 0 && l.source.valid() {
+		return nil, nil
+	}
+	subject := evaluationText("repair text edit")
+	detail := observed(subjectRepairSource, observationInvalidLocator)
+	return subject, detail
 }
 
-func (e entryEditExpectation) evaluateDiagnosticReport(r cli.DiagnosticReport) evaluationResult {
-	return e.evaluate(resolveEntryEdit(e.locator, r))
+func (l RepairEntryEditLocator) invalid() (evaluationField, evaluationField) {
+	if l.index >= 0 && l.source.valid() {
+		return nil, nil
+	}
+	subject := evaluationText("repair entry edit")
+	detail := observed(subjectRepairSource, observationInvalidLocator)
+	return subject, detail
+}
+
+func (l RepairLocator) invalidFor(expected evaluationField) (evaluationResult, bool) {
+	subject := evaluationText("repair")
+	missing := evaluationText("invalid repair locator")
+	return operandFailure(subject, expected, missing, l)
+}
+
+type repairPresence struct {
+	repair RepairLocator
+}
+
+func (repairPresence) inspectionExpectation() {}
+
+func (e repairPresence) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.repair.resolve(i)
+	return e.evaluate(r)
+}
+
+func (repairPresence) completionExpectation() {}
+
+func (e repairPresence) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairPresence) diagnosticReportExpectation() {}
+
+func (e repairPresence) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairPresence) requirement() evaluationField {
+	return evaluationText("present")
+}
+
+func (e repairPresence) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.repair.invalidFor(expected)
+}
+
+func (e repairPresence) evaluate(r resolution[row[cli.InputRepair]]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	return provedResult
+}
+
+type repairMeaning struct {
+	repair RepairLocator
+}
+
+func (repairMeaning) inspectionExpectation() {}
+
+func (e repairMeaning) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.repair.resolve(i)
+	return e.evaluate(r)
+}
+
+func (repairMeaning) completionExpectation() {}
+
+func (e repairMeaning) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairMeaning) diagnosticReportExpectation() {}
+
+func (e repairMeaning) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairMeaning) requirement() evaluationField {
+	return evaluationText("preserves meaning")
+}
+
+func (e repairMeaning) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.repair.invalidFor(expected)
+}
+
+func (e repairMeaning) evaluate(r resolution[row[cli.InputRepair]]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.PreservesMeaning {
+		return provedResult
+	}
+	field := evaluationText("false")
+	actual := redactedOutcomeField(r.value.record.Sensitive, field)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type repairSensitive struct {
+	repair RepairLocator
+}
+
+func (repairSensitive) inspectionExpectation() {}
+
+func (e repairSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.repair.resolve(i)
+	return e.evaluate(r)
+}
+
+func (repairSensitive) completionExpectation() {}
+
+func (e repairSensitive) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairSensitive) diagnosticReportExpectation() {}
+
+func (e repairSensitive) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.repair.resolve(report)
+	return e.evaluate(r)
+}
+
+func (repairSensitive) requirement() evaluationField {
+	return requirementSensitive
+}
+
+func (e repairSensitive) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.repair.invalidFor(expected)
+}
+
+func (e repairSensitive) evaluate(r resolution[row[cli.InputRepair]]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.Sensitive {
+		return provedResult
+	}
+	actual := evaluationText("not sensitive")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type repairSources struct {
+	repair  RepairLocator
+	sources []InputSourceLocator
+}
+
+func (repairSources) inspectionExpectation() {}
+
+func (e repairSources) evaluateInspection(i cli.Inspection) evaluationResult {
+	return e.evaluate(i)
+}
+
+func (repairSources) completionExpectation() {}
+
+func (e repairSources) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	return e.evaluate(report)
+}
+
+func (repairSources) diagnosticReportExpectation() {}
+
+func (e repairSources) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	return e.evaluate(report)
+}
+
+func (repairSources) requirement() evaluationField {
+	return evaluationText("exact repair sources in authoritative order")
+}
+
+func (e repairSources) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	if outcome, invalid := e.repair.invalidFor(expected); invalid {
+		return outcome, true
+	}
+	subject := e.repair.label()
+	missing := observed(subjectInputSource, observationInvalidLocator)
+	return listFailure(subject, expected, missing, e.sources)
+}
+
+func (e repairSources) evaluate[A diagnosticArtifact](a A) evaluationResult {
+	r := e.repair.resolve(a)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	resolve := func(source InputSourceLocator) resolution[cli.InputSourceID] {
+		id := source.identity(a)
+		id.subject = relationCoordinate(id.subject)
+		return id
+	}
+	sources := r.value.record.Sources
+	at := func(index int) cli.InputSourceID {
+		return sources[index].Source
+	}
+	c := compareAdmitted(len(sources), e.sources, resolve, at)
+	return c.compareAs(r.subject, expected, "sources")
+}
+
+type textEditCount struct {
+	source RepairSourceLocator
+	count  int
+}
+
+func (textEditCount) inspectionExpectation() {}
+
+func (e textEditCount) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.source.resolve(i)
+	return e.evaluate(r)
+}
+
+func (textEditCount) completionExpectation() {}
+
+func (e textEditCount) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.source.resolve(report)
+	return e.evaluate(r)
+}
+
+func (textEditCount) diagnosticReportExpectation() {}
+
+func (e textEditCount) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.source.resolve(report)
+	return e.evaluate(r)
+}
+
+func (e textEditCount) requirement() evaluationField {
+	text := fmt.Sprintf("text edit count %d", e.count)
+	return evaluationText(text)
+}
+
+func (e textEditCount) invalid() (evaluationResult, bool) {
+	if subject, detail := e.source.invalid(); detail != nil {
+		expected := evaluationText("repair source")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e textEditCount) evaluate(r resolution[cli.InputRepairSource]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	count := len(r.value.TextEdits)
+	if count == e.count {
+		return provedResult
+	}
+	text := fmt.Sprintf("text edit count %d", count)
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type entryEditCount struct {
+	source RepairSourceLocator
+	count  int
+}
+
+func (entryEditCount) inspectionExpectation() {}
+
+func (e entryEditCount) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.source.resolve(i)
+	return e.evaluate(r)
+}
+
+func (entryEditCount) completionExpectation() {}
+
+func (e entryEditCount) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.source.resolve(report)
+	return e.evaluate(r)
+}
+
+func (entryEditCount) diagnosticReportExpectation() {}
+
+func (e entryEditCount) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.source.resolve(report)
+	return e.evaluate(r)
+}
+
+func (e entryEditCount) requirement() evaluationField {
+	text := fmt.Sprintf("entry edit count %d", e.count)
+	return evaluationText(text)
+}
+
+func (e entryEditCount) invalid() (evaluationResult, bool) {
+	if subject, detail := e.source.invalid(); detail != nil {
+		expected := evaluationText("repair source")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e entryEditCount) evaluate(r resolution[cli.InputRepairSource]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	count := len(r.value.EntryEdits)
+	if count == e.count {
+		return provedResult
+	}
+	text := fmt.Sprintf("entry edit count %d", count)
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type textEditSpan struct {
+	edit RepairTextEditLocator
+	span cli.InputSpan
+}
+
+func (textEditSpan) inspectionExpectation() {}
+
+func (e textEditSpan) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.edit.resolve(i)
+	return e.evaluate(r)
+}
+
+func (textEditSpan) completionExpectation() {}
+
+func (e textEditSpan) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (textEditSpan) diagnosticReportExpectation() {}
+
+func (e textEditSpan) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (e textEditSpan) requirement() evaluationField {
+	return inputSpanField(e.span)
+}
+
+func (e textEditSpan) invalid() (evaluationResult, bool) {
+	if subject, detail := e.edit.invalid(); detail != nil {
+		expected := evaluationText("repair text edit")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e textEditSpan) evaluate(r resolution[cli.InputTextEdit]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.Span == e.span {
+		return provedResult
+	}
+	actual := inputSpanField(r.value.Span)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type textEditReplacement struct {
+	edit        RepairTextEditLocator
+	replacement cli.InputReplacement
+}
+
+func (textEditReplacement) inspectionExpectation() {}
+
+func (e textEditReplacement) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.edit.resolve(i)
+	return e.evaluate(r)
+}
+
+func (textEditReplacement) completionExpectation() {}
+
+func (e textEditReplacement) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (textEditReplacement) diagnosticReportExpectation() {}
+
+func (e textEditReplacement) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (textEditReplacement) requirement() evaluationField {
+	return evaluationText("exact replacement")
+}
+
+func (e textEditReplacement) invalid() (evaluationResult, bool) {
+	if subject, detail := e.edit.invalid(); detail != nil {
+		expected := evaluationText("repair text edit")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e textEditReplacement) evaluate(r resolution[cli.InputTextEdit]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if equalInputReplacement(r.value.Replacement, e.replacement) {
+		return provedResult
+	}
+	actual := evaluationText("replacement differs")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type entryEditRange struct {
+	edit       RepairEntryEditLocator
+	start, end int
+}
+
+func (entryEditRange) inspectionExpectation() {}
+
+func (e entryEditRange) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.edit.resolve(i)
+	return e.evaluate(r)
+}
+
+func (entryEditRange) completionExpectation() {}
+
+func (e entryEditRange) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (entryEditRange) diagnosticReportExpectation() {}
+
+func (e entryEditRange) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (e entryEditRange) requirement() evaluationField {
+	text := fmt.Sprintf("range [%d,%d)", e.start, e.end)
+	return evaluationText(text)
+}
+
+func (e entryEditRange) invalid() (evaluationResult, bool) {
+	if subject, detail := e.edit.invalid(); detail != nil {
+		expected := evaluationText("repair entry edit")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e entryEditRange) evaluate(r resolution[cli.InputEntryEdit]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.Start == e.start && r.value.End == e.end {
+		return provedResult
+	}
+	text := fmt.Sprintf("range [%d,%d)", r.value.Start, r.value.End)
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type entryEditEntries struct {
+	edit    RepairEntryEditLocator
+	entries []cli.InputReplacement
+}
+
+func (entryEditEntries) inspectionExpectation() {}
+
+func (e entryEditEntries) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.edit.resolve(i)
+	return e.evaluate(r)
+}
+
+func (entryEditEntries) completionExpectation() {}
+
+func (e entryEditEntries) evaluateCompletion(c cli.Completion) evaluationResult {
+	report := completionReport(c)
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (entryEditEntries) diagnosticReportExpectation() {}
+
+func (e entryEditEntries) evaluateDiagnosticReport(report cli.DiagnosticReport) evaluationResult {
+	r := e.edit.resolve(report)
+	return e.evaluate(r)
+}
+
+func (entryEditEntries) requirement() evaluationField {
+	return evaluationText("exact replacement entries")
+}
+
+func (e entryEditEntries) invalid() (evaluationResult, bool) {
+	if subject, detail := e.edit.invalid(); detail != nil {
+		expected := evaluationText("repair entry edit")
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e entryEditEntries) evaluate(r resolution[cli.InputEntryEdit]) evaluationResult {
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if equalReplacements(r.value.Entries, e.entries) {
+		return provedResult
+	}
+	actual := evaluationText("replacement entries differ")
+	return disprovedResult(r.subject, expected, actual)
 }

@@ -6,224 +6,239 @@ import "github.com/abstractionsinc/commandment/cli"
 // expression's authoritative operand order. The relationship path is private locator state; the
 // public semantic subject is the same ValueOperand in either case. Its zero value is invalid.
 type ValueOperandLocator struct {
-	_     [0]func()
-	state *valueOperandLocatorState
+	_          [0]func()
+	coordinate operandCoordinate
 }
 
 // Sensitive returns a reusable declaration expectation that checks the located ValueOperand is
 // marked sensitive. Expectation failures preserve Commandment redaction boundaries.
-func (locator ValueOperandLocator) Sensitive() DeclarationExpectation {
-	expectation := valueOperandSensitiveExpectation{
-		locator: locator.state,
+func (l ValueOperandLocator) Sensitive() DeclarationExpectation {
+	expectation := operandSensitive{
+		locator: l,
 	}
 	return expectation
 }
 
 // Literal returns a locator that follows the public literal relationship from the located
 // ValueOperand. The operand remains present when this literal relationship is absent.
-func (locator ValueOperandLocator) Literal() DeclarationValueLiteralLocator {
-	state := &declarationValueLiteralLocatorState{
-		mode:    declarationValueLiteralLocatorValueOperand,
-		operand: locator.state,
+func (l ValueOperandLocator) Literal() DeclarationValueLiteralLocator {
+	state := &literalFromOperand{
+		operand: l,
 	}
-	declarationValueLiteralLocator := DeclarationValueLiteralLocator{
-		state: state,
+	locator := DeclarationValueLiteralLocator{
+		coordinate: state,
 	}
-	return declarationValueLiteralLocator
+	return locator
 }
 
 // NoLiteral returns a reusable declaration expectation that checks the located ValueOperand
 // remains present but has no canonical detached literal.
-func (locator ValueOperandLocator) NoLiteral() DeclarationExpectation {
-	expectation := valueOperandNoLiteralExpectation{
-		locator: locator.Literal().state,
+func (l ValueOperandLocator) NoLiteral() DeclarationExpectation {
+	expectation := operandNoLiteral{
+		locator: l,
 	}
 	return expectation
 }
 
-type valueOperandLocatorMode uint8
+type operandCoordinate interface {
+	operandCoordinate()
+	valid() bool
+	label() evaluationField
+}
 
-const (
-	valueOperandLocatorInvalid valueOperandLocatorMode = iota
-	valueOperandLocatorRule
-	valueOperandLocatorCondition
-)
+type operandFromRule struct {
+	rule  RuleLocator
+	index int
+}
 
-type valueOperandLocatorState struct {
-	mode valueOperandLocatorMode
+func (*operandFromRule) operandCoordinate() {}
 
-	rule       *ruleLocatorState
-	expression *conditionExpressionLocatorState
+func (v *operandFromRule) valid() bool {
+	return v != nil && v.index >= 0 && v.rule.valid()
+}
+
+func (v *operandFromRule) label() evaluationField {
+	subject := v.rule.label()
+	operand := subjectAt(subjectValueOperand, v.index)
+	return qualifySubject(subject, operand)
+}
+
+type operandFromExpression struct {
+	expression ConditionExpressionLocator
 	index      int
 }
 
-type valueOperandSensitiveExpectation struct{ locator *valueOperandLocatorState }
+func (*operandFromExpression) operandCoordinate() {}
 
-type valueOperandNoLiteralExpectation struct {
-	locator *declarationValueLiteralLocatorState
+func (v *operandFromExpression) valid() bool {
+	return v != nil && v.index >= 0 && v.expression.valid()
 }
 
-func valueOperandLocatorLabel(state *valueOperandLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectValueOperand
-	}
-	switch state.mode {
-	case valueOperandLocatorRule:
-		return qualifySubject(ruleLocatorLabel(state.rule), subjectAt(semanticSubjectValueOperand, state.index))
-	case valueOperandLocatorCondition:
-		return qualifySubject(conditionExpressionLabel(state.expression), subjectAt(semanticSubjectValueOperand, state.index))
-	default:
-		return semanticSubjectValueOperand
-	}
+func (v *operandFromExpression) label() evaluationField {
+	subject := v.expression.label()
+	operand := subjectAt(subjectValueOperand, v.index)
+	return qualifySubject(subject, operand)
 }
 
-func valueOperandRecord(state *valueOperandLocatorState, status locatorResolutionStatus, detail evaluationField, operands []cli.ValueOperand) locatorResolution[cli.ValueOperand] {
-	label := valueOperandLocatorLabel(state)
-	if status != locatorResolutionFound {
-		resolution := locatorResolution[cli.ValueOperand]{
-			status:  status,
-			subject: label,
+type operandSensitive struct{ locator ValueOperandLocator }
+
+type operandNoLiteral struct{ locator ValueOperandLocator }
+
+func (l ValueOperandLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectValueOperand
+	}
+	return l.coordinate.label()
+}
+
+func (l ValueOperandLocator) schema(s *cli.Schema) resolution[cli.ValueOperand] {
+	subject := l.label()
+	if l.coordinate == nil || !l.coordinate.valid() {
+		detail := observed(subjectValueOperand, observationInvalidLocator)
+		r := resolution[cli.ValueOperand]{
+			subject: subject,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	if state.index < 0 {
-		resolution := locatorResolution[cli.ValueOperand]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectValueOperand, observationInvalidLocator),
-		}
-		return resolution
-	}
-	if state.index >= len(operands) {
-		resolution := locatorResolution[cli.ValueOperand]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectValueOperand, observationAbsent),
-		}
-		return resolution
-	}
-	resolution := locatorResolution[cli.ValueOperand]{
-		status:  locatorResolutionFound,
-		value:   operands[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func resolveSchemaValueOperandLocator(state *valueOperandLocatorState, schema *cli.Schema) locatorResolution[cli.ValueOperand] {
-	if state == nil || state.mode == valueOperandLocatorInvalid {
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
-	}
-	switch state.mode {
-	case valueOperandLocatorRule:
-		rule := resolveSchemaRuleLocator(state.rule, schema)
-		return valueOperandRecord(state, rule.status, rule.detail, rule.value.Operands)
-	case valueOperandLocatorCondition:
-		expression := resolveSchemaConditionExpressionLocator(state.expression, schema)
-		return valueOperandRecord(state, expression.status, expression.detail, expression.value.Operands)
+	absent := observed(subjectValueOperand, observationAbsent)
+	switch c := l.coordinate.(type) {
+	case *operandFromRule:
+		parent := c.rule.schemaMember(s)
+		operands := parent.project(parent.value.record.Operands, subject)
+		return selectAt(operands, c.index, absent)
+	case *operandFromExpression:
+		parent := c.expression.schemaMember(s)
+		operands := parent.project(parent.value.Operands, subject)
+		return selectAt(operands, c.index, absent)
 	default:
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
+		panic("clitest: invalid admitted operand coordinate")
 	}
 }
 
-func resolveReferenceValueOperandLocator(state *valueOperandLocatorState, reference cli.Reference) locatorResolution[cli.ValueOperand] {
-	if state == nil || state.mode == valueOperandLocatorInvalid {
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
-	}
-	switch state.mode {
-	case valueOperandLocatorRule:
-		rule := resolveReferenceRuleLocator(state.rule, reference)
-		return valueOperandRecord(state, rule.status, rule.detail, rule.value.Operands)
-	case valueOperandLocatorCondition:
-		expression := resolveReferenceConditionExpressionLocator(state.expression, reference)
-		return valueOperandRecord(state, expression.status, expression.detail, expression.value.Operands)
-	default:
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
-	}
-}
-
-func resolveInspectionValueOperandLocator(state *valueOperandLocatorState, inspection cli.Inspection) locatorResolution[cli.ValueOperand] {
-	if state == nil || state.mode == valueOperandLocatorInvalid {
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
-	}
-	switch state.mode {
-	case valueOperandLocatorRule:
-		rule := resolveInspectionRuleLocator(state.rule, inspection)
-		return valueOperandRecord(state, rule.status, rule.detail, rule.value.Operands)
-	case valueOperandLocatorCondition:
-		expression := resolveInspectionConditionExpressionLocator(state.expression, inspection)
-		return valueOperandRecord(state, expression.status, expression.detail, expression.value.Operands)
-	default:
-		return valueOperandRecord(state, locatorResolutionInvalid, observed(semanticSubjectValueOperand, observationInvalidLocator), nil)
-	}
-}
-
-func resolveValueOperandLiteral(state *declarationValueLiteralLocatorState, operand locatorResolution[cli.ValueOperand]) locatorResolution[cli.ValueLiteral] {
-	label := declarationValueLiteralLabel(state)
-	if operand.status != locatorResolutionFound {
-		resolution := locatorResolution[cli.ValueLiteral]{
-			status:  operand.status,
-			subject: label,
-			detail:  operand.detail,
+func (l ValueOperandLocator) reference(ref cli.Reference) resolution[cli.ValueOperand] {
+	subject := l.label()
+	if l.coordinate == nil || !l.coordinate.valid() {
+		detail := observed(subjectValueOperand, observationInvalidLocator)
+		r := resolution[cli.ValueOperand]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	return resolveOptionalLiteral(label, operand.value.Literal, semanticSubjectValueOperandLiteral)
-}
-
-func (valueOperandSensitiveExpectation) schemaExpectation()     {}
-func (valueOperandSensitiveExpectation) referenceExpectation()  {}
-func (valueOperandSensitiveExpectation) inspectionExpectation() {}
-func (valueOperandNoLiteralExpectation) schemaExpectation()     {}
-func (valueOperandNoLiteralExpectation) referenceExpectation()  {}
-func (valueOperandNoLiteralExpectation) inspectionExpectation() {}
-
-func (expectation valueOperandSensitiveExpectation) evaluate(operand locatorResolution[cli.ValueOperand]) evaluationResult {
-	if operand.status != locatorResolutionFound {
-		return expectedRelationFailure(operand.status, semanticSubjectValueOperand, semanticRequirementSensitive, operand.detail)
-	}
-	return equalFieldResult(semanticSubjectValueOperand, semanticRequirementSensitive, evaluationBool(true), evaluationBool(operand.value.Sensitive), operand.value.Sensitive)
-}
-
-func (expectation valueOperandSensitiveExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return expectation.evaluate(resolveSchemaValueOperandLocator(expectation.locator, schema))
-}
-
-func (expectation valueOperandSensitiveExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return expectation.evaluate(resolveReferenceValueOperandLocator(expectation.locator, reference))
-}
-
-func (expectation valueOperandSensitiveExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return expectation.evaluate(resolveInspectionValueOperandLocator(expectation.locator, inspection))
-}
-
-func (expectation valueOperandNoLiteralExpectation) evaluate(resolution locatorResolution[cli.ValueLiteral], truncated bool) evaluationResult {
-	subject := semanticSubjectValueOperand
-	expected := evaluationText("literal absent")
-	switch resolution.status {
-	case locatorResolutionAbsent:
-		if truncated {
-			return notProvableResult(subject, expected, observed(semanticSubjectInspection, observationTruncated))
-		}
-		return provedResult()
-	case locatorResolutionFound:
-		return disprovedResult(subject, expected, evaluationText("literal present"))
-	case locatorResolutionNotProvable:
-		return notProvableResult(subject, expected, resolution.detail)
+	absent := observed(subjectValueOperand, observationAbsent)
+	switch c := l.coordinate.(type) {
+	case *operandFromRule:
+		parent := c.rule.referenceMember(ref)
+		operands := parent.project(parent.value.record.Operands, subject)
+		return selectAt(operands, c.index, absent)
+	case *operandFromExpression:
+		parent := c.expression.referenceMember(ref)
+		operands := parent.project(parent.value.Operands, subject)
+		return selectAt(operands, c.index, absent)
 	default:
-		return disprovedResult(subject, expected, observed(semanticSubjectLocator, observationInvalidLocator))
+		panic("clitest: invalid admitted operand coordinate")
 	}
 }
 
-func (expectation valueOperandNoLiteralExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return expectation.evaluate(resolveSchemaDeclarationValueLiteralLocator(expectation.locator, schema), false)
+func (l ValueOperandLocator) inspection(i cli.Inspection) resolution[cli.ValueOperand] {
+	subject := l.label()
+	if l.coordinate == nil || !l.coordinate.valid() {
+		detail := observed(subjectValueOperand, observationInvalidLocator)
+		r := resolution[cli.ValueOperand]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	absent := observed(subjectValueOperand, observationAbsent)
+	switch c := l.coordinate.(type) {
+	case *operandFromRule:
+		parent := c.rule.inspectionMember(i)
+		operands := parent.project(parent.value.record.Operands, subject)
+		return selectAt(operands, c.index, absent)
+	case *operandFromExpression:
+		parent := c.expression.inspectionMember(i)
+		operands := parent.project(parent.value.Operands, subject)
+		return selectAt(operands, c.index, absent)
+	default:
+		panic("clitest: invalid admitted operand coordinate")
+	}
 }
 
-func (expectation valueOperandNoLiteralExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return expectation.evaluate(resolveReferenceDeclarationValueLiteralLocator(expectation.locator, reference), false)
+func operandLiteral(operand resolution[cli.ValueOperand], subject evaluationField) resolution[cli.ValueLiteral] {
+	if operand.status != resolutionFound {
+		return operand.project(cli.ValueLiteral{}, subject)
+	}
+	return resolveOptionalLiteral(subject, operand.value.Literal, subjectValueOperandLiteral)
 }
 
-func (expectation valueOperandNoLiteralExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return expectation.evaluate(resolveInspectionDeclarationValueLiteralLocator(expectation.locator, inspection), inspection.Truncated)
+func (operandSensitive) schemaExpectation()     {}
+func (operandSensitive) referenceExpectation()  {}
+func (operandSensitive) inspectionExpectation() {}
+func (operandNoLiteral) schemaExpectation()     {}
+func (operandNoLiteral) referenceExpectation()  {}
+func (operandNoLiteral) inspectionExpectation() {}
+
+func proveOperandSensitive(operand resolution[cli.ValueOperand]) evaluationResult {
+	if operand.status != resolutionFound {
+		operand.subject = subjectValueOperand
+		return operand.failure(requirementSensitive)
+	}
+	if operand.value.Sensitive {
+		return provedResult
+	}
+	expected := evaluationBool(true)
+	actual := evaluationBool(false)
+	return propertyMismatch(subjectValueOperand, requirementSensitive, expected, actual)
+}
+
+func (e operandSensitive) evaluateSchema(s *cli.Schema) evaluationResult {
+	operand := e.locator.schema(s)
+	return proveOperandSensitive(operand)
+}
+
+func (e operandSensitive) evaluateReference(ref cli.Reference) evaluationResult {
+	operand := e.locator.reference(ref)
+	return proveOperandSensitive(operand)
+}
+
+func (e operandSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	operand := e.locator.inspection(i)
+	return proveOperandSensitive(operand)
+}
+
+func (e operandSensitive) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func proveNoOperandLiteral(operand resolution[cli.ValueOperand]) evaluationResult {
+	expected := evaluationText("present operand without canonical literal")
+	if operand.status != resolutionFound {
+		return operand.failure(expected)
+	}
+	if operand.value.Literal == nil {
+		return provedResult
+	}
+	actual := evaluationText("literal present")
+	return disprovedResult(operand.subject, expected, actual)
+}
+
+func (e operandNoLiteral) evaluateSchema(s *cli.Schema) evaluationResult {
+	operand := e.locator.schema(s)
+	return proveNoOperandLiteral(operand)
+}
+
+func (e operandNoLiteral) evaluateReference(ref cli.Reference) evaluationResult {
+	operand := e.locator.reference(ref)
+	return proveNoOperandLiteral(operand)
+}
+
+func (e operandNoLiteral) evaluateInspection(i cli.Inspection) evaluationResult {
+	operand := e.locator.inspection(i)
+	return proveNoOperandLiteral(operand)
+}
+
+func (e operandNoLiteral) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }

@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -6,558 +6,508 @@ import (
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
-func TestConformanceDeclarationIsOrderedCallerOwnedAndSnapshotsAtExecutionBoundary(t *testing.T) {
+func TestConformanceRunsMixedCases(t *testing.T) {
 	t.Parallel()
-	args := []string{"one"}
-	expectations := []InspectionExpectation{nil}
-	firstCase := InspectionCase{
-		Name: "first",
+	app := localizationApplication(t)
+	conformance := clitest.Conformance{
+		clitest.SchemaCase{
+			Name:         "named",
+			Expectations: []clitest.SchemaExpectation{clitest.RootCommand().Exists()},
+		},
+		clitest.InspectionCase{
+			Expectations: []clitest.InspectionExpectation{clitest.InspectionReady()},
+		},
+		clitest.ReferenceCase{
+			Expectations: []clitest.ReferenceExpectation{clitest.RootCommand().Exists()},
+		},
+		clitest.SchemaCase{
+			Name:         "last",
+			Expectations: []clitest.SchemaExpectation{clitest.RootCommand().Exists()},
+		},
+		clitest.LocalizationCase{
+			Name: "localization",
+			Policy: clitest.LocalizationPolicy{
+				RequireExactLocales: []cli.Locale{"fr"},
+			},
+		},
+	}
+	ctx := t.Context()
+	conformance.Require(t, ctx, app)
+}
+
+func TestConformanceSnapshotAtRequire(t *testing.T) {
+	t.Parallel()
+	type config struct{}
+	definition := cli.Definition[config]{
+		Name: "extconformance",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "serve",
+			})
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "status",
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	serve := clitest.Command("serve")
+	args := []string{"status"}
+	expectations := []clitest.InspectionExpectation{clitest.SelectionPathExactly(root)}
+	conformance := clitest.Conformance{clitest.InspectionCase{
+		Name: "caller declaration",
 		Request: cli.InspectionRequest{
 			Args: args,
 		},
 		Expectations: expectations,
-	}
-	secondCase := SchemaCase{
-		Name: "second",
-	}
-	conformance := Conformance{firstCase, secondCase}
-
-	args[0] = "mutated"
-	expectations[0] = InspectionReady()
-	declared, ok := conformance[0].(InspectionCase)
-	if !ok {
-		t.Fatalf("declared case type = %T, want InspectionCase", conformance[0])
-	}
-	if declared.Request.Args[0] != "mutated" || declared.Expectations[0] == nil {
-		t.Fatalf("caller-owned declaration = %#v", declared)
-	}
-
-	snapshot := snapshotConformanceCases(conformance)
-	args[0] = "after-snapshot"
-	expectations[0] = nil
-	retained, ok := snapshot[0].(InspectionCase)
-	if !ok {
-		t.Fatalf("retained case type = %T, want InspectionCase", snapshot[0])
-	}
-	if retained.Request.Args[0] != "mutated" || retained.Expectations[0] == nil {
-		t.Fatalf("execution snapshot = %#v", retained)
-	}
-	second, ok := snapshot[1].(SchemaCase)
-	if !ok {
-		t.Fatalf("second case type = %T, want SchemaCase", snapshot[1])
-	}
-	if second.Name != "second" {
-		t.Fatalf("second case = %q", second.Name)
-	}
-}
-
-func TestEmptyConformanceIsValidAndUsesOrdinaryGoComposition(t *testing.T) {
-	t.Parallel()
-	var zero Conformance
-	zero.Require(t, t.Context(), cli.Application{})
-	base := Conformance{SchemaCase{
-		Name: "schema",
 	}}
-	got := append(Conformance(nil), base...)
-	if len(zero) != 0 || len(got) != 1 {
-		t.Fatalf("zero/composed state = %#v / %#v", zero, got)
+	// The declaration is caller-owned until Require: mutating both its request
+	// and its expectation slice after construction must be what Require
+	// snapshots and executes.
+	args[0] = "serve"
+	expectations[0] = clitest.SelectionPathExactly(root, serve)
+	ctx := t.Context()
+	conformance.Require(t, ctx, app)
+
+	// Require retains its own detached copy while it runs. Mutating the
+	// caller-owned expectation slice from inside a real operation must not
+	// change the proof already admitted by Require.
+	mutable := []clitest.InspectionExpectation{clitest.InspectionReady()}
+	mutatingDefinition := cli.Definition[config]{
+		Name: "extconformance-mutation",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "serve",
+			})
+			provideCommands := func(context.Context, *cli.CommandBatch[config]) error {
+				mutable[0] = nil
+				return nil
+			}
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	mutatingApp := clitest.Compile(t, mutatingDefinition)
+	testCtx := t.Context()
+	clitest.Conformance{clitest.InspectionCase{
+		Name:         "retained expectation",
+		Expectations: mutable,
+	}}.Require(t, testCtx, mutatingApp)
+	if mutable[0] != nil {
+		t.Fatal("fixture did not mutate the caller-owned expectation slice")
 	}
 }
 
-func TestResultRawAccessorsRetainExactStoredObservation(t *testing.T) {
+func TestConformanceEmptyAndInvalidCases(t *testing.T) {
 	t.Parallel()
-	inspection := cli.Inspection{
-		Truncated: true,
+	type config struct{}
+	definition := cli.Definition[config]{
+		Name: "extconformance-empty",
 	}
-	ir := InspectionResult{
-		state: &inspectionResultState{
-			observation: inspection,
-			err:         context.Canceled,
-		},
-	}
-	gotInspection, gotErr := ir.Inspection()
-	if gotInspection.Truncated != inspection.Truncated ||
-		gotErr != context.Canceled { //nolint:errorlint,err113 // Conformance forwarding must preserve the exact returned error.
-		t.Fatalf("Inspection() = %#v, %v", gotInspection, gotErr)
-	}
+	app := clitest.Compile(t, definition)
+	var empty clitest.Conformance
+	ctx := t.Context()
+	empty.Require(t, ctx, app)
+	testCtx := t.Context()
+	clitest.Conformance{clitest.SchemaCase{}}.Require(t, testCtx, app)
 
-	completion := cli.Completion{
-		Partial: true,
-	}
-	cr := CompletionResult{
-		state: &completionResultState{
-			observation: completion,
-			err:         context.DeadlineExceeded,
-		},
-	}
-	gotCompletion, gotErr := cr.Completion()
-	if gotCompletion.Partial != completion.Partial ||
-		gotErr != context.DeadlineExceeded { //nolint:errorlint,err113 // Conformance forwarding must preserve the exact returned error.
-		t.Fatalf("Completion() = %#v, %v", gotCompletion, gotErr)
-	}
-
-	schema := cli.Schema{}
-	sr := SchemaResult{
-		state: &schemaResultState{
-			observation: schema,
-		},
-	}
-	gotSchema := sr.Schema()
-	if gotSchema.EvaluatedRelease != schema.EvaluatedRelease || gotSchema.Root != schema.Root ||
-		len(gotSchema.Commands) != len(schema.Commands) ||
-		len(gotSchema.Values) != len(schema.Values) {
-		t.Fatal("Schema() did not return exact retained value")
-	}
-
-	reference := cli.Reference{
-		EvaluatedRelease: "r1",
-	}
-	rr := ReferenceResult{
-		state: &referenceResultState{
-			observation: reference,
-			err:         context.Canceled,
-		},
-	}
-	gotReference, gotErr := rr.Reference()
-	if gotReference.EvaluatedRelease != reference.EvaluatedRelease ||
-		gotErr != context.Canceled { //nolint:errorlint,err113 // Conformance forwarding must preserve the exact returned error.
-		t.Fatalf("Reference() = %#v, %v", gotReference, gotErr)
-	}
-}
-
-func TestConformanceSnapshotsEveryFrozenCaseForm(t *testing.T) {
-	t.Parallel()
-	inspectionExpectations := []InspectionExpectation{nil}
-	completionExpectations := []CompletionExpectation{nil}
-	schemaExpectations := []SchemaExpectation{nil}
-	referenceExpectations := []ReferenceExpectation{nil}
-	fields := []cli.CompletionMatchField{cli.CompletionMatchFieldValue}
-	completeLocales := []cli.Locale{"fr"}
-	inspectionCase := InspectionCase{
-		Name:         "inspect",
-		Expectations: inspectionExpectations,
-	}
-	completionRequest := cli.CompletionRequest{
-		Client: cli.CompletionClient{
-			Match: cli.CompletionMatchOptions{
-				Fields: fields,
-			},
-		},
-	}
-	completionCase := CompletionCase{
-		Name:         "complete",
-		Request:      completionRequest,
-		Expectations: completionExpectations,
-	}
-	schemaCase := SchemaCase{
-		Name:         "schema",
-		Expectations: schemaExpectations,
-	}
-	referenceCase := ReferenceCase{
-		Name:         "reference",
-		Expectations: referenceExpectations,
-	}
-	localizationPolicy := LocalizationPolicy{
-		RequireCompleteLocales: completeLocales,
-	}
-	localizationCase := LocalizationCase{
-		Name:   "localization",
-		Policy: localizationPolicy,
-	}
-	conformance := Conformance{inspectionCase, completionCase, schemaCase, referenceCase, localizationCase}
-	got := snapshotConformanceCases(conformance)
-	inspectionExpectations[0] = InspectionReady()
-	completionExpectations[0] = CompletionPartial()
-	schemaExpectations[0] = CommandsExactly()
-	referenceExpectations[0] = CommandsExactly()
-	fields[0] = cli.CompletionMatchFieldDetail
-	completeLocales[0] = "de"
-
-	if len(got) != 5 {
-		t.Fatalf("cases = %#v", got)
-	}
-	inspectionCase, inspectionOK := got[0].(InspectionCase)
-	completionCase, completionOK := got[1].(CompletionCase)
-	schemaCase, schemaOK := got[2].(SchemaCase)
-	referenceCase, referenceOK := got[3].(ReferenceCase)
-	localizationCase, localizationOK := got[4].(LocalizationCase)
-	if !inspectionOK || inspectionCase.Expectations[0] != nil ||
-		!completionOK || completionCase.Expectations[0] != nil ||
-		completionCase.Request.Client.Match.Fields[0] != cli.CompletionMatchFieldValue ||
-		!schemaOK || schemaCase.Expectations[0] != nil ||
-		!referenceOK || referenceCase.Expectations[0] != nil ||
-		!localizationOK || localizationCase.Policy.RequireCompleteLocales[0] != "fr" {
-		t.Fatalf("snapshots = %#v", got)
-	}
-}
-
-func TestConformanceSnapshotsPointerCaseFormsIntoDetachedValues(t *testing.T) {
-	t.Parallel()
-
-	inspectionExpectations := []InspectionExpectation{nil}
-	completionExpectations := []CompletionExpectation{nil}
-	schemaExpectations := []SchemaExpectation{nil}
-	referenceExpectations := []ReferenceExpectation{nil}
-	inspectionArgs := []string{"inspect"}
-	completionFields := []cli.CompletionMatchField{cli.CompletionMatchFieldValue}
-	completeLocales := []cli.Locale{"fr"}
-
-	inspection := &InspectionCase{
-		Name: "inspection",
-		Request: cli.InspectionRequest{
-			Args: inspectionArgs,
-		},
-		Expectations: inspectionExpectations,
-	}
-	completion := &CompletionCase{
-		Name: "completion",
-		Request: cli.CompletionRequest{
-			Client: cli.CompletionClient{
-				Match: cli.CompletionMatchOptions{
-					Fields: completionFields,
-				},
-			},
-		},
-		Expectations: completionExpectations,
-	}
-	schema := &SchemaCase{
-		Name:         "schema",
-		Expectations: schemaExpectations,
-	}
-	reference := &ReferenceCase{
-		Name:         "reference",
-		Expectations: referenceExpectations,
-	}
-	localization := &LocalizationCase{
-		Name: "localization",
-		Policy: LocalizationPolicy{
-			RequireCompleteLocales: completeLocales,
-		},
-	}
-
-	conformance := Conformance{inspection, completion, schema, reference, localization}
-	got := snapshotConformanceCases(conformance)
-
-	inspection.Name = "mutated"
-	inspectionArgs[0] = "mutated"
-	inspectionExpectations[0] = InspectionReady()
-	completion.Name = "mutated"
-	completionFields[0] = cli.CompletionMatchFieldDetail
-	completionExpectations[0] = CompletionPartial()
-	schema.Name = "mutated"
-	schemaExpectations[0] = CommandsExactly()
-	reference.Name = "mutated"
-	referenceExpectations[0] = CommandsExactly()
-	localization.Name = "mutated"
-	completeLocales[0] = "de"
-
-	if len(got) != 5 {
-		t.Fatalf("cases = %#v", got)
-	}
-	inspectionCase, inspectionOK := got[0].(InspectionCase)
-	completionCase, completionOK := got[1].(CompletionCase)
-	schemaCase, schemaOK := got[2].(SchemaCase)
-	referenceCase, referenceOK := got[3].(ReferenceCase)
-	localizationCase, localizationOK := got[4].(LocalizationCase)
-	if !inspectionOK || inspectionCase.Name != "inspection" || inspectionCase.Request.Args[0] != "inspect" ||
-		inspectionCase.Expectations[0] != nil ||
-		!completionOK ||
-		completionCase.Name != "completion" ||
-		completionCase.Request.Client.Match.Fields[0] != cli.CompletionMatchFieldValue ||
-		completionCase.Expectations[0] != nil ||
-		!schemaOK ||
-		schemaCase.Name != "schema" ||
-		schemaCase.Expectations[0] != nil ||
-		!referenceOK ||
-		referenceCase.Name != "reference" ||
-		referenceCase.Expectations[0] != nil ||
-		!localizationOK ||
-		localizationCase.Name != "localization" ||
-		localizationCase.Policy.RequireCompleteLocales[0] != "fr" {
-		t.Fatalf("pointer snapshots = %#v", got)
-	}
-}
-
-func TestConformancePointerCaseFormsExecuteAsRetainedValues(t *testing.T) {
-	t.Parallel()
-
-	definition := cli.Definition[struct{}]{
-		Name: "conformance-pointer-cases",
-	}
-	app, err := cli.Compile(definition)
-	if err != nil {
-		t.Fatalf("Compile: %v", err)
-	}
-	inspectionCase := &InspectionCase{
-		Name: "inspection",
-	}
-	completionRequest := cli.CompletionRequest{
-		Args: []string{""},
-		Cursor: cli.CompletionCursor{
-			Argument: 0,
-		},
-	}
-	completionCase := &CompletionCase{
-		Name:    "completion",
-		Request: completionRequest,
-	}
-	schemaCase := &SchemaCase{
-		Name: "schema",
-	}
-	referenceCase := &ReferenceCase{
-		Name: "reference",
-	}
-	localizationCase := &LocalizationCase{
-		Name: "localization",
-	}
-	conformance := Conformance{inspectionCase, completionCase, schemaCase, referenceCase, localizationCase}
-	conformance.Require(t, t.Context(), app)
-}
-
-func TestConformanceTypedNilPointerCasesUseNilCasePanicContract(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name string
-		item ConformanceCase
+	for _, test := range []struct {
+		name      string
+		caseValue clitest.ConformanceCase
+		want      string
 	}{
 		{
-			name: "inspection",
-			item: (*InspectionCase)(nil),
+			name:      "nil case",
+			caseValue: nil,
+			want:      "clitest: nil conformance case",
 		},
 		{
-			name: "completion",
-			item: (*CompletionCase)(nil),
+			name:      "typed-nil inspection case",
+			caseValue: (*clitest.InspectionCase)(nil),
+			want:      "clitest: nil conformance case",
 		},
 		{
-			name: "schema",
-			item: (*SchemaCase)(nil),
+			name:      "typed-nil completion case",
+			caseValue: (*clitest.CompletionCase)(nil),
+			want:      "clitest: nil conformance case",
 		},
 		{
-			name: "reference",
-			item: (*ReferenceCase)(nil),
+			name:      "typed-nil schema case",
+			caseValue: (*clitest.SchemaCase)(nil),
+			want:      "clitest: nil conformance case",
 		},
 		{
-			name: "localization",
-			item: (*LocalizationCase)(nil),
+			name:      "typed-nil reference case",
+			caseValue: (*clitest.ReferenceCase)(nil),
+			want:      "clitest: nil conformance case",
 		},
-	}
-
-	for _, test := range cases {
+		{
+			name:      "typed-nil localization case",
+			caseValue: (*clitest.LocalizationCase)(nil),
+			want:      "clitest: nil conformance case",
+		},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			defer func() {
-				if recovered := recover(); recovered != "clitest: nil conformance case" {
-					t.Fatalf("panic = %#v", recovered)
+				if recovered := recover(); recovered != test.want {
+					t.Fatalf("panic = %#v, want %q", recovered, test.want)
 				}
 			}()
-			_ = snapshotConformanceCases(Conformance{test.item})
+			testCtx := t.Context()
+			clitest.Conformance{test.caseValue}.Require(t, testCtx, app)
+		})
+	}
+
+	t.Run("nil context", func(t *testing.T) {
+		t.Parallel()
+		defer func() {
+			if recovered := recover(); recovered != "clitest: nil conformance context" {
+				t.Fatalf("panic = %#v", recovered)
+			}
+		}()
+		empty.Require(t, nil, app)
+	})
+}
+
+// A nonnil empty Args slice is an explicitly observed empty argument lane, not
+// the observed-input lane. Conformance must not normalize it to nil and turn the
+// direct structured rejection into a successful observed-input completion.
+func TestConformancePreservesNonNilEmptyCompletionRequestArgs(t *testing.T) {
+	t.Parallel()
+
+	type config struct{}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "alpha",
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	observed := &cli.CompletionInputObservation{
+		Words: []cli.CompletionObservedWord{{
+			Value:    "",
+			Fidelity: cli.CompletionInputFidelityExact,
+		}},
+		Topology: cli.CompletionArgvTopologyExact,
+		Cursor: cli.CompletionObservedCursor{
+			Word:  0,
+			Byte:  0,
+			Space: cli.CompletionCursorSpaceArgumentBytes,
+		},
+	}
+	rejected := cli.CompletionRequest{
+		Args:          []string{},
+		ObservedInput: observed,
+	}
+	diagnostics := []clitest.DiagnosticReportExpectation{
+		clitest.Diagnostic(cli.DiagnosticInvalidCompletionRequest).Present(),
+	}
+	rejection := clitest.FailsWith(diagnostics...)
+
+	ctx := t.Context()
+	completion := clitest.Complete(ctx, app, rejected)
+	completion.Require(t, rejection)
+	observedCtx := t.Context()
+	clitest.Conformance{clitest.CompletionCase{
+		Name:         "observed input with explicit empty argument lane",
+		Request:      rejected,
+		Expectations: []clitest.CompletionExpectation{rejection},
+	}}.Require(t, observedCtx, app)
+
+	request := cli.CompletionRequest{
+		ObservedInput: observed,
+	}
+	control := clitest.Complete(ctx, app, request)
+	control.Require(t, clitest.CompletionItem("alpha").Present())
+	if _, err := control.Completion(); err != nil {
+		t.Fatalf("observed-input control error = %v", err)
+	}
+}
+
+// The first real operation mutates each later declaration after Require admits
+// the entire suite. Both value and pointer cases must retain the admitted input.
+func TestConformanceSnapshotsLaterCasesBeforeFirstOperation(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"values", "pointers"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			conformanceMutatingCases(t, mode == "pointers")
 		})
 	}
 }
 
-func TestConformanceCompletionObservedInputWordsAreDeepSnapshotted(t *testing.T) {
-	t.Parallel()
-
-	words := []cli.CompletionObservedWord{{
-		Value: "original",
+func conformanceMutatingCases(t *testing.T, pointers bool) {
+	t.Helper()
+	type config struct{ Mode, Environment, Path string }
+	const (
+		shared  = "shared description"
+		runtime = "runtime source"
+	)
+	var mutations, defaultCalls, factCalls int
+	var mutate func()
+	run := func(context.Context, *config) error { return nil }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Description: cli.Description{
+			Short: shared,
+			Long:  shared,
+		},
+		Localization: cli.Localization{
+			DefaultLocale: "en",
+			Bundles: []cli.TranslationBundle{{
+				Locale:       "fr",
+				Translations: cli.Translations{shared: "partage", runtime: "execution"},
+			}},
+		},
+		Run: run,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			mode := root.Values.String(&root.Config.Mode)
+			root.Flags.ValueFor(mode).Long("mode")
+			env := root.Values.String(&root.Config.Environment)
+			root.Values.Environment(env, "MODE")
+			complete := func(_ context.Context, cfg *config, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				contribution := cli.CompletionContribution{
+					Candidates: []cli.CompletionCandidate{{
+						Value:  cfg.Environment,
+						Detail: "unrelated",
+					}},
+				}
+				return contribution, nil
+			}
+			root.Flags.String(&root.Config.Path).CompleteBy(complete).From(env).Long("path")
+			provideCommands := func(context.Context, *cli.CommandBatch[config]) error {
+				if mutations == 0 {
+					mutations++
+					mutate()
+				}
+				return nil
+			}
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	provideDefaults := func(context.Context, *cli.DefaultSupply[config]) error { defaultCalls++; return nil }
+	defaultProvider := cli.DefaultsFor[config](provideDefaults)
+	provideFacts := func(context.Context, *cli.FactSupply[config]) error { factCalls++; return nil }
+	factProvider := cli.FactsFor[config](provideFacts)
+	inspection := clitest.InspectionCase{
+		Name: "inspection",
+		Request: cli.InspectionRequest{
+			Args: []string{"--mode", "original"},
+			Env: cli.Env{{
+				Name:  "MODE",
+				Value: "alpha",
+			}},
+			Defaults: []cli.DefaultProvider{defaultProvider},
+			Facts:    []cli.FactProvider{factProvider},
+		},
+		Expectations: []clitest.InspectionExpectation{
+			clitest.InspectionReady(),
+			clitest.RootCommand().Flag("--mode").Value().Text("original"),
+			clitest.RootCommand().ValueAt(1).Text("alpha"),
+		},
+	}
+	completion := clitest.CompletionCase{
+		Name: "completion",
+		Request: cli.CompletionRequest{
+			Args: []string{"--path", "alp"},
+			Cursor: cli.CompletionCursor{
+				Argument: 1,
+				Byte:     3,
+			},
+			Env: cli.Env{{
+				Name:  "MODE",
+				Value: "alpha",
+			}},
+			Defaults: []cli.DefaultProvider{defaultProvider},
+			Facts:    []cli.FactProvider{factProvider},
+			Client: cli.CompletionClient{
+				Match: cli.CompletionMatchOptions{
+					Mode:   cli.CompletionMatchModePrefix,
+					Fields: []cli.CompletionMatchField{cli.CompletionMatchFieldValue},
+				},
+			},
+		},
+		Expectations: []clitest.CompletionExpectation{clitest.CompletionItem("alpha").Present()},
+	}
+	observed := clitest.CompletionCase{
+		Name: "observed-input",
+		Request: cli.CompletionRequest{
+			ObservedInput: &cli.CompletionInputObservation{
+				Words: []cli.CompletionObservedWord{{
+					Value:    "--path",
+					Fidelity: cli.CompletionInputFidelityExact,
+				}, {
+					Value:    "alp",
+					Fidelity: cli.CompletionInputFidelityExact,
+				}},
+				Topology: cli.CompletionArgvTopologyExact,
+				Cursor: cli.CompletionObservedCursor{
+					Word:  1,
+					Byte:  3,
+					Space: cli.CompletionCursorSpaceArgumentBytes,
+				},
+			},
+			Env: cli.Env{{
+				Name:  "MODE",
+				Value: "alpha",
+			}},
+		},
+		Expectations: []clitest.CompletionExpectation{clitest.CompletionItem("alpha").Present()},
+	}
+	schema := clitest.SchemaCase{
+		Name:         "schema",
+		Expectations: []clitest.SchemaExpectation{clitest.RootCommand().Exists()},
+	}
+	reference := clitest.ReferenceCase{
+		Name: "reference",
+		Options: cli.ReferenceOptions{
+			Locale: "fr",
+		},
+		Expectations: []clitest.ReferenceExpectation{clitest.EffectiveLocale("fr")},
+	}
+	localization := clitest.LocalizationCase{
+		Name: "localization",
+		Policy: clitest.LocalizationPolicy{
+			RequireCompleteLocales:         []cli.Locale{"fr-CA"},
+			RequireExactLocales:            []cli.Locale{"fr"},
+			RuntimeSources:                 []string{runtime},
+			AllowedSharedSources:           []string{shared},
+			RejectSharedSources:            true,
+			RejectUnreferencedTranslations: true,
+		},
+	}
+	cases := clitest.Conformance{clitest.InspectionCase{
+		Name: "mutator",
 	}}
-	observed := &cli.CompletionInputObservation{
-		Words:    words,
-		Topology: cli.CompletionArgvTopologyExact,
+	if pointers {
+		cases = append(cases, &inspection, &completion, &observed, &schema, &reference, &localization)
+	} else {
+		cases = append(cases, inspection, completion, observed, schema, reference, localization)
 	}
-	request := cli.CompletionRequest{
-		ObservedInput: observed,
+	mutate = func() {
+		inspection.Request.Args[1] = "changed"
+		inspection.Request.Env[0].Value = "changed"
+		inspection.Request.Defaults[0] = nil
+		inspection.Request.Facts[0] = nil
+		inspection.Expectations[0] = clitest.InspectionRejected()
+		completion.Request.Args[1] = "zzz"
+		completion.Request.Env[0].Value = "changed"
+		completion.Request.Defaults[0] = nil
+		completion.Request.Facts[0] = nil
+		completion.Request.Client.Match.Fields[0] = cli.CompletionMatchFieldDetail
+		completion.Expectations[0] = clitest.CompletionItem("missing").Present()
+		observed.Request.ObservedInput.Words[1].Value = "zzz"
+		observed.Request.ObservedInput.Cursor.Byte = 99
+		schema.Expectations[0] = clitest.Command("missing").Exists()
+		reference.Expectations[0] = clitest.EffectiveLocale("de")
+		localization.Policy.RequireCompleteLocales[0] = "de"
+		localization.Policy.RequireExactLocales[0] = "de"
+		localization.Policy.RuntimeSources[0] = "changed"
+		localization.Policy.AllowedSharedSources[0] = "changed"
+		inspection.Name, completion.Name, observed.Name = "changed", "changed", "changed"
+		schema.Name, reference.Name, localization.Name = "changed", "changed", "changed"
+		reference.Options.Locale = "de"
+		cases[1] = nil
 	}
-	completionCase := CompletionCase{
-		Request: request,
+	ctx := t.Context()
+	cases.Require(t, ctx, app)
+	if mutations != 1 {
+		t.Fatal("fixture did not exercise mutation and provider inputs: mutations (check 1): mutations != 1 = true, want false")
 	}
-	conformance := Conformance{completionCase}
-	snapshot := snapshotConformanceCases(conformance)
-
-	words[0].Value = "mutated"
-	observed.Words = append(observed.Words, cli.CompletionObservedWord{
-		Value: "extra",
-	})
-
-	retained, ok := snapshot[0].(CompletionCase)
-	if !ok {
-		t.Fatalf("retained case type = %T, want CompletionCase", snapshot[0])
+	if defaultCalls == 0 {
+		t.Fatal("fixture did not exercise mutation and provider inputs: mutations (check 2): defaultCalls == 0 = true, want false")
 	}
-	if retained.Request.ObservedInput == nil || len(retained.Request.ObservedInput.Words) != 1 || retained.Request.ObservedInput.Words[0].Value != "original" {
-		t.Fatalf("retained observed input = %#v", retained.Request.ObservedInput)
-	}
-
-	execution := cloneCompletionRequest(retained.Request)
-	execution.ObservedInput.Words[0].Value = "execution-mutated"
-	if retained.Request.ObservedInput.Words[0].Value != "original" {
-		t.Fatalf("execution clone mutated retained request = %#v", retained.Request.ObservedInput)
+	if factCalls == 0 {
+		t.Fatal("fixture did not exercise mutation and provider inputs: mutations (check 3): factCalls == 0 = true, want false")
 	}
 }
 
-type recordingSchemaExpectation struct {
-	order *[]string
-	name  string
-}
-
-func (recordingSchemaExpectation) schemaExpectation() {}
-
-func (expectation recordingSchemaExpectation) evaluateSchema(*cli.Schema) evaluationResult {
-	*expectation.order = append(*expectation.order, expectation.name)
-	return provedResult()
-}
-
-func TestConformanceRequireUsesNativeSubtestsInDeclarationOrder(t *testing.T) {
+func TestConformanceDeclarationComposition(t *testing.T) {
 	t.Parallel()
-	definition := cli.Definition[struct{}]{
-		Name: "conformance-order",
-	}
-	app, err := cli.Compile(definition)
-	if err != nil {
-		t.Fatalf("Compile: %v", err)
-	}
-	var order []string
-	firstExpectation := recordingSchemaExpectation{
-		order: &order,
-		name:  "first",
-	}
-	firstCase := SchemaCase{
-		Name:         "first",
-		Expectations: []SchemaExpectation{firstExpectation},
-	}
-	secondExpectation := recordingSchemaExpectation{
-		order: &order,
-		name:  "second",
-	}
-	secondCase := SchemaCase{
-		Name:         "second",
-		Expectations: []SchemaExpectation{secondExpectation},
-	}
-	conformance := Conformance{firstCase, secondCase}
-	conformance.Require(t, t.Context(), app)
-	if want := []string{"first", "second"}; !slices.Equal(order, want) {
-		t.Fatalf("execution order = %#v, want %#v", order, want)
-	}
-}
-
-func TestConformanceSnapshotPreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-
-	got := Conformance{}
-	if len(got) != 0 {
-		t.Fatalf("empty conformance cases = %#v", got)
-	}
-}
-
-func TestConformanceOrdinaryCompositionPreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-	base := Conformance{SchemaCase{
+	var empty clitest.Conformance
+	ctx := t.Context()
+	empty.Require(t, ctx, cli.Application{})
+	base := clitest.Conformance{clitest.SchemaCase{
 		Name: "schema",
 	}}
-	got := append(Conformance(nil), base...)
-	got = append(got, InspectionCase{
+	clonedPrefix := slices.Clone(base)
+	composed := append(clonedPrefix, clitest.InspectionCase{ //nolint:gocritic // The staged clone preserves the base fixture while composing the conformance case.
 		Name: "inspection",
 	})
-	if len(base) != 1 || len(got) != 2 {
-		t.Fatalf("composition changed membership: base %#v got %#v", base, got)
+	if len(base) != 1 {
+		t.Fatalf("composition membership: base (check 1): len(base) = %d, want %d", len(base), 1)
 	}
-	first, firstOK := got[0].(SchemaCase)
-	second, secondOK := got[1].(InspectionCase)
+	if len(composed) != 2 {
+		t.Fatalf("composition membership: base (check 2): len(composed) = %d, want %d", len(composed), 2)
+	}
+
+	first, firstOK := composed[0].(clitest.SchemaCase)
+	second, secondOK := composed[1].(clitest.InspectionCase)
 	if !firstOK || !secondOK || first.Name != "schema" || second.Name != "inspection" {
-		t.Fatalf("composition order = %#v", got)
+		t.Fatalf("composition order: %v", composed)
 	}
 }
 
-func TestConformanceCaseSnapshotPreservesExactMembershipAndOrder(t *testing.T) {
+type consumerConformanceCase struct{}
+
+//nolint:unused // This external spelling cannot satisfy clitest's closed marker.
+func (consumerConformanceCase) conformanceCase() {}
+
+func TestConsumerCannotDefineConformanceMarker(t *testing.T) {
 	t.Parallel()
-
-	defer func() {
-		if recovered := recover(); recovered != "clitest: nil conformance case" {
-			t.Fatalf("panic = %#v", recovered)
-		}
-	}()
-	snapshotConformanceCases([]ConformanceCase{nil})
-}
-
-func TestConformanceExecutionPreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-
-	t.Run("semantic result", func(t *testing.T) {
-		t.Parallel()
-
-		func() {
-			defer func() {
-				if recovered := recover(); recovered != "clitest: nil conformance context" {
-					t.Fatalf("nil-context panic = %#v", recovered)
-				}
-			}()
-			requireConformance(t, nil, cli.Application{}, Conformance{})
-		}()
-
-		definition := cli.Definition[struct{}]{
-			Name: "conformance-residual",
-		}
-		app, err := cli.Compile(definition)
-		if err != nil {
-			t.Fatalf("Compile: %v", err)
-		}
-		inspectionCase := InspectionCase{
-			Name: "inspection",
-		}
-		completionRequest := cli.CompletionRequest{
-			Args: []string{""},
-			Cursor: cli.CompletionCursor{
-				Argument: 0,
-			},
-		}
-		completionCase := CompletionCase{
-			Name:    "completion",
-			Request: completionRequest,
-		}
-		referenceCase := ReferenceCase{
-			Name: "reference",
-		}
-		localizationCase := LocalizationCase{
-			Name: "localization",
-		}
-		conformance := Conformance{inspectionCase, completionCase, referenceCase, localizationCase}
-		conformance.Require(t, t.Context(), app)
-	})
-}
-
-func TestConformanceCaseNamePreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-
-	if got := conformanceCaseName("", 2); got != "case-3" {
-		t.Fatalf("fallback name = %q", got)
+	var candidate any = consumerConformanceCase{}
+	if _, ok := candidate.(clitest.ConformanceCase); ok {
+		t.Fatal("consumer-defined case implements closed ConformanceCase")
 	}
 }
 
-type unsupportedConformanceCase struct{}
+// An embedding can promote the package-private marker without becoming one
+// of the supported concrete case forms. Admission must reject that value.
+type embeddedConformanceCase struct{ clitest.SchemaCase }
 
-func (unsupportedConformanceCase) conformanceCase() {}
-
-//nolint:tparallel // This test must synchronously observe the panic raised while requireConformance drives its subtest boundary.
-func TestConformanceRejectsUnsupportedRetainedCase(t *testing.T) {
+func TestConformanceRejectsUnsupportedEmbeddedCaseBeforeExecution(t *testing.T) {
 	t.Parallel()
+	type config struct{}
+	var calls int
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			provideCommands := func(context.Context, *cli.CommandBatch[config]) error { calls++; return nil }
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	cases := clitest.Conformance{clitest.InspectionCase{}, embeddedConformanceCase{}}
 	defer func() {
-		if recover() == nil {
-			t.Fatalf("unsupported retained conformance case did not panic")
+		got := recover()
+		if got != "clitest: unsupported conformance case clitest_test.embeddedConformanceCase" {
+			t.Fatalf("panic = %#v", got)
+		}
+		if calls != 0 {
+			t.Fatalf("provider called %d times before admission completed", calls)
 		}
 	}()
-	conformance := Conformance{unsupportedConformanceCase{}}
-	requireConformance(t, t.Context(), cli.Application{}, conformance)
-}
-
-func TestConformanceSnapshotRejectsUnsupportedInternalCase(t *testing.T) {
-	t.Parallel()
-	defer func() {
-		if recover() == nil {
-			t.Fatalf("unsupported conformance snapshot case did not panic")
-		}
-	}()
-	cases := []ConformanceCase{unsupportedConformanceCase{}}
-	_ = snapshotConformanceCases(cases)
+	ctx := t.Context()
+	cases.Require(t, ctx, app)
 }

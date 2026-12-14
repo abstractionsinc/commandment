@@ -13,7 +13,7 @@ import (
 // value is invalid.
 type SignalIntegrationLocator struct {
 	_     [0]func()
-	state *signalIntegrationLocatorState
+	valid bool
 }
 
 // ExecutionAdmissionLocator identifies the operation-wide declarative execution-admission
@@ -22,690 +22,825 @@ type SignalIntegrationLocator struct {
 // zero value is invalid.
 type ExecutionAdmissionLocator struct {
 	_     [0]func()
-	state *executionAdmissionLocatorState
+	valid bool
 }
 
 // MiddlewareLocator identifies one effective middleware entry in execution admission
 // for clitest semantic expectation. Its zero value is invalid.
 type MiddlewareLocator struct {
 	_     [0]func()
-	state *middlewareLocatorState
+	index int
+	valid bool
 }
 
 // ExecutionAdmission returns the root locator for Inspection execution-admission state.
 func ExecutionAdmission() ExecutionAdmissionLocator {
-	state := &executionAdmissionLocatorState{}
-	locator := ExecutionAdmissionLocator{
-		state: state,
+	l := ExecutionAdmissionLocator{
+		valid: true,
 	}
-	return locator
+	return l
 }
 
 // SignalIntegration returns the root locator for Inspection signal-integration state.
 func SignalIntegration() SignalIntegrationLocator {
-	state := &signalIntegrationLocatorState{}
 	locator := SignalIntegrationLocator{
-		state: state,
+		valid: true,
 	}
 	return locator
 }
 
 // MiddlewareAt returns the middleware locator at index in the effective public middleware
 // order.
-func (locator ExecutionAdmissionLocator) MiddlewareAt(index int) MiddlewareLocator {
-	return middlewareIndexLocator(locator.state, index)
+func (l ExecutionAdmissionLocator) MiddlewareAt(index int) MiddlewareLocator {
+	if !l.valid {
+		return MiddlewareLocator{}
+	}
+	m := MiddlewareLocator{
+		index: index,
+		valid: true,
+	}
+	return m
 }
 
 // SignalPolicyAt returns the signal-policy locator at index in the effective execution-admission
 // policy order.
-func (locator ExecutionAdmissionLocator) SignalPolicyAt(index int) SignalPolicyLocator {
-	return executionAdmissionSignalPolicyIndexLocator(locator.state, index)
+func (l ExecutionAdmissionLocator) SignalPolicyAt(index int) SignalPolicyLocator {
+	if !l.valid {
+		return SignalPolicyLocator{}
+	}
+	coordinate := signalPolicyInAdmission{
+		index: index,
+	}
+	state := SignalPolicyLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // SignalEndpointAt returns the signal-endpoint locator at index in the effective
 // execution-admission endpoint order.
-func (locator ExecutionAdmissionLocator) SignalEndpointAt(index int) SignalEndpointLocator {
-	return executionAdmissionSignalEndpointIndexLocator(locator.state, index)
+func (l ExecutionAdmissionLocator) SignalEndpointAt(index int) SignalEndpointLocator {
+	if !l.valid {
+		return SignalEndpointLocator{}
+	}
+	coordinate := endpointInAdmission{
+		index: index,
+	}
+	state := SignalEndpointLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // Status returns an expectation that checks the declarative execution-admission status in
 // Inspection.
-func (locator ExecutionAdmissionLocator) Status(status cli.ExecutionAdmissionStatus) InspectionExpectation {
-	return executionAdmissionStatusExpectation(locator.state, status)
-}
-
-// Ready returns an expectation that checks execution admission is Ready; it does not execute
-// middleware or the handler.
-func (locator ExecutionAdmissionLocator) Ready() InspectionExpectation {
-	return executionAdmissionStatusExpectation(locator.state, cli.ExecutionAdmissionReady)
-}
-
-// Blocked returns an expectation that checks execution admission is Blocked; it does not
-// manufacture an execution attempt.
-func (locator ExecutionAdmissionLocator) Blocked() InspectionExpectation {
-	return executionAdmissionStatusExpectation(locator.state, cli.ExecutionAdmissionBlocked)
-}
-
-// Handler returns an expectation that checks the selected handler belongs to the requested
-// canonical command.
-func (locator ExecutionAdmissionLocator) Handler(command CommandLocator) InspectionExpectation {
-	return executionAdmissionHandlerExpectation(locator.state, command)
-}
-
-// MiddlewareExactly returns an expectation that checks the located execution admission has
-// exactly the requested effective middleware entries in authoritative public order.
-func (locator ExecutionAdmissionLocator) MiddlewareExactly(middleware ...MiddlewareLocator) InspectionExpectation {
-	return executionAdmissionMiddlewareExactlyExpectation(locator.state, middleware)
-}
-
-// SignalPoliciesExactly returns an expectation that checks the located execution admission has
-// exactly the requested effective signal policies in authoritative public order.
-func (locator ExecutionAdmissionLocator) SignalPoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
-	return executionAdmissionSignalPoliciesExactlyExpectation(locator.state, policies)
-}
-
-// SignalEndpointsExactly returns an expectation that checks the located execution admission
-// has exactly the requested effective signal endpoints in authoritative public order.
-func (locator ExecutionAdmissionLocator) SignalEndpointsExactly(endpoints ...SignalEndpointLocator) InspectionExpectation {
-	return executionAdmissionSignalEndpointsExactlyExpectation(locator.state, endpoints)
-}
-
-// Status returns an expectation that checks the published signal-integration status.
-func (locator SignalIntegrationLocator) Status(status cli.SignalIntegrationStatus) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:  locator.state,
-		property: signalIntegrationExpectationStatus,
-		status:   status,
-	}
-	return expectation
-}
-
-// Required returns an expectation that checks signal integration is required for the analyzed
-// invocation.
-func (locator SignalIntegrationLocator) Required() InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:  locator.state,
-		property: signalIntegrationExpectationRequired,
-	}
-	return expectation
-}
-
-// Supplied returns an expectation that checks a signal source integration was supplied for the
-// analyzed invocation.
-func (locator SignalIntegrationLocator) Supplied() InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:  locator.state,
-		property: signalIntegrationExpectationSupplied,
-	}
-	return expectation
-}
-
-// ResolvedSignalsExactly returns an expectation that checks the exact published
-// resolved-signal sequence.
-func (locator SignalIntegrationLocator) ResolvedSignalsExactly(signals ...cli.Signal) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:  locator.state,
-		property: signalIntegrationExpectationResolvedSignals,
-		signals:  slices.Clone(signals),
-	}
-	return expectation
-}
-
-// MissingSignalsExactly returns an expectation that checks the exact published missing-signal
-// sequence.
-func (locator SignalIntegrationLocator) MissingSignalsExactly(signals ...cli.Signal) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:  locator.state,
-		property: signalIntegrationExpectationMissingSignals,
-		signals:  slices.Clone(signals),
-	}
-	return expectation
-}
-
-// RequiredSourceCapabilities returns an expectation that checks the exact source capabilities
-// required by the analyzed invocation.
-func (locator SignalIntegrationLocator) RequiredSourceCapabilities(capabilities cli.SignalSourceCapabilities) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:            locator.state,
-		property:           signalIntegrationExpectationRequiredSourceCapabilities,
-		sourceCapabilities: capabilities,
-	}
-	return expectation
-}
-
-// MissingSourceCapabilities returns an expectation that checks the exact required source
-// capabilities that the supplied integration lacks.
-func (locator SignalIntegrationLocator) MissingSourceCapabilities(capabilities cli.SignalSourceCapabilities) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:            locator.state,
-		property:           signalIntegrationExpectationMissingSourceCapabilities,
-		sourceCapabilities: capabilities,
-	}
-	return expectation
-}
-
-// RequiredHostCapabilities returns an expectation that checks the exact host capabilities
-// required by the analyzed invocation.
-func (locator SignalIntegrationLocator) RequiredHostCapabilities(capabilities cli.SignalHostCapabilities) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:          locator.state,
-		property:         signalIntegrationExpectationRequiredHostCapabilities,
-		hostCapabilities: capabilities,
-	}
-	return expectation
-}
-
-// MissingHostCapabilities returns an expectation that checks the exact required host
-// capabilities that the host integration lacks.
-func (locator SignalIntegrationLocator) MissingHostCapabilities(capabilities cli.SignalHostCapabilities) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:          locator.state,
-		property:         signalIntegrationExpectationMissingHostCapabilities,
-		hostCapabilities: capabilities,
-	}
-	return expectation
-}
-
-// AvailableHostCapabilities returns an Inspection expectation that the signal integration reports exactly the supplied
-// available host-capability set.
-func (locator SignalIntegrationLocator) AvailableHostCapabilities(expected cli.SignalHostCapabilities) InspectionExpectation {
-	expectation := signalIntegrationExpectation{
-		locator:          locator.state,
-		property:         signalIntegrationExpectationAvailableHostCapabilities,
-		hostCapabilities: expected,
-	}
-	return expectation
-}
-
-// Scope returns an expectation that checks the located effective middleware has the requested
-// public scope.
-func (locator MiddlewareLocator) Scope(scope cli.MiddlewareScope) InspectionExpectation {
-	return middlewareScopeExpectation(locator, scope)
-}
-
-// Command returns an expectation that checks the located effective middleware is owned by the
-// requested canonical command.
-func (locator MiddlewareLocator) Command(command CommandLocator) InspectionExpectation {
-	return middlewareCommandExpectation(locator, command)
-}
-
-type executionAdmissionLocatorState struct {
-	_ byte
-}
-
-type middlewareLocatorState struct {
-	valid bool
-	index int
-}
-
-type signalIntegrationLocatorState struct {
-	_ byte
-}
-
-type executionAdmissionStatusExpectationValue struct {
-	locator *executionAdmissionLocatorState
-	status  cli.ExecutionAdmissionStatus
-}
-
-type executionAdmissionHandlerExpectationValue struct {
-	locator *executionAdmissionLocatorState
-	command *commandLocatorState
-}
-
-type middlewareScopeExpectationValue struct {
-	locator *middlewareLocatorState
-	scope   cli.MiddlewareScope
-}
-
-type middlewareCommandExpectationValue struct {
-	middleware *middlewareLocatorState
-	command    *commandLocatorState
-}
-
-type executionAdmissionMiddlewareExactlyExpectationValue struct {
-	admission *executionAdmissionLocatorState
-	locators  []*middlewareLocatorState
-}
-
-type executionAdmissionSignalPoliciesExactlyExpectationValue struct {
-	admission *executionAdmissionLocatorState
-	locators  []*signalPolicyLocatorState
-}
-
-type signalIntegrationExpectationProperty uint8
-
-const (
-	signalIntegrationExpectationInvalid signalIntegrationExpectationProperty = iota
-	signalIntegrationExpectationStatus
-	signalIntegrationExpectationRequired
-	signalIntegrationExpectationSupplied
-	signalIntegrationExpectationResolvedSignals
-	signalIntegrationExpectationMissingSignals
-	signalIntegrationExpectationRequiredSourceCapabilities
-	signalIntegrationExpectationMissingSourceCapabilities
-	signalIntegrationExpectationRequiredHostCapabilities
-	signalIntegrationExpectationMissingHostCapabilities
-	signalIntegrationExpectationAvailableHostCapabilities
-)
-
-type signalIntegrationExpectation struct {
-	locator            *signalIntegrationLocatorState
-	property           signalIntegrationExpectationProperty
-	status             cli.SignalIntegrationStatus
-	signals            []cli.Signal
-	sourceCapabilities cli.SignalSourceCapabilities
-	hostCapabilities   cli.SignalHostCapabilities
-}
-
-func tokenIndexLocator(index int) TokenLocator {
-	state := &tokenLocatorState{
-		valid: true,
-		index: index,
-	}
-	locator := TokenLocator{
-		state: state,
-	}
-	return locator
-}
-
-func middlewareIndexLocator(admission *executionAdmissionLocatorState, index int) MiddlewareLocator {
-	if admission == nil {
-		return MiddlewareLocator{}
-	}
-	state := &middlewareLocatorState{
-		valid: true,
-		index: index,
-	}
-	locator := MiddlewareLocator{
-		state: state,
-	}
-	return locator
-}
-
-func resolveTokenAt(state *tokenLocatorState, inspection cli.Inspection) (cli.TokenInspection, locatorResolutionStatus, evaluationField, evaluationField) {
-	if state == nil || !state.valid || state.index < 0 {
-		return cli.TokenInspection{}, locatorResolutionInvalid, evaluationText("token"), evaluationText("invalid token locator")
-	}
-	label := evaluationText(fmt.Sprintf("token at index %d", state.index))
-	if state.index < len(inspection.Tokens) {
-		return inspection.Tokens[state.index], locatorResolutionFound, label, evaluationText("")
-	}
-	if inspection.Truncated {
-		return cli.TokenInspection{}, locatorResolutionNotProvable, label, observed(semanticSubjectInspection, observationTruncated)
-	}
-	return cli.TokenInspection{}, locatorResolutionAbsent, label, evaluationText("token is absent")
-}
-
-func tokenRoleExpectation(locator TokenLocator, role cli.TokenRole) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationRole,
-		role:    role,
-	}
-	return expectation
-}
-
-func tokenRejectionExpectation(locator TokenLocator, code cli.DiagnosticCode) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator:   locator.state,
-		kind:      tokenExpectationRejection,
-		rejection: code,
-	}
-	return expectation
-}
-
-func tokenSpellingExpectation(locator TokenLocator, spelling string) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator:  locator.state,
-		kind:     tokenExpectationSpelling,
-		spelling: spelling,
-	}
-	return expectation
-}
-
-func tokenMatchExpectation(locator TokenLocator, match cli.NameMatchKind) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationMatch,
-		match:   match,
-	}
-	return expectation
-}
-
-func tokenRedactedExpectation(locator TokenLocator) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationRedacted,
-	}
-	return expectation
-}
-
-func tokenOccurrenceIndexExpectation(locator TokenLocator, index int) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationOccurrenceIndex,
-		index:   index,
-	}
-	return expectation
-}
-
-func tokenElementIndexExpectation(locator TokenLocator, index int) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationElementIndex,
-		index:   index,
-	}
-	return expectation
-}
-
-func tokenDelegatedIndexExpectation(locator TokenLocator, index int) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationDelegatedIndex,
-		index:   index,
-	}
-	return expectation
-}
-
-func tokenTextExpectation(locator TokenLocator, text string) InspectionExpectation {
-	expectation := tokenExpectation{
-		locator: locator.state,
-		kind:    tokenExpectationText,
-		text:    text,
-	}
-	return expectation
-}
-
-func executionAdmissionStatusExpectation(locator *executionAdmissionLocatorState, status cli.ExecutionAdmissionStatus) InspectionExpectation {
-	value := executionAdmissionStatusExpectationValue{
-		locator: locator,
+func (l ExecutionAdmissionLocator) Status(status cli.ExecutionAdmissionStatus) InspectionExpectation {
+	value := admissionStatus{
+		locator: l,
 		status:  status,
 	}
 	return value
 }
 
-func executionAdmissionHandlerExpectation(locator *executionAdmissionLocatorState, command CommandLocator) InspectionExpectation {
-	value := executionAdmissionHandlerExpectationValue{
-		locator: locator,
-		command: command.state,
+// Ready returns an expectation that checks execution admission is Ready; it does not execute
+// middleware or the handler.
+func (l ExecutionAdmissionLocator) Ready() InspectionExpectation {
+	value := admissionStatus{
+		locator: l,
+		status:  cli.ExecutionAdmissionReady,
 	}
 	return value
 }
 
-func resolveMiddleware(state *middlewareLocatorState, inspection cli.Inspection) (cli.MiddlewareInspection, locatorResolutionStatus, evaluationField, evaluationField) {
-	if state == nil || !state.valid || state.index < 0 {
-		return cli.MiddlewareInspection{}, locatorResolutionInvalid, evaluationText("middleware"), evaluationText("invalid middleware locator")
+// Blocked returns an expectation that checks execution admission is Blocked; it does not
+// manufacture an execution attempt.
+func (l ExecutionAdmissionLocator) Blocked() InspectionExpectation {
+	value := admissionStatus{
+		locator: l,
+		status:  cli.ExecutionAdmissionBlocked,
 	}
-	label := fmt.Sprintf("execution admission middleware at index %d", state.index)
-	if state.index >= 0 && state.index < len(inspection.ExecutionAdmission.Middleware) {
-		return inspection.ExecutionAdmission.Middleware[state.index], locatorResolutionFound, evaluationText(label), evaluationText("")
-	}
-	if inspection.Truncated {
-		return cli.MiddlewareInspection{}, locatorResolutionNotProvable, evaluationText(label), observed(semanticSubjectInspection, observationTruncated)
-	}
-	return cli.MiddlewareInspection{}, locatorResolutionAbsent, evaluationText(label), evaluationText("middleware is absent")
+	return value
 }
 
-func middlewareScopeExpectation(locator MiddlewareLocator, scope cli.MiddlewareScope) InspectionExpectation {
-	value := middlewareScopeExpectationValue{
-		locator: locator.state,
+// Handler returns an expectation that checks the selected handler belongs to the requested
+// canonical command.
+func (l ExecutionAdmissionLocator) Handler(command CommandLocator) InspectionExpectation {
+	value := admissionHandler{
+		locator: l,
+		command: command,
+	}
+	return value
+}
+
+// MiddlewareExactly returns an expectation that checks the located execution admission has
+// exactly the requested effective middleware entries in authoritative public order.
+func (l ExecutionAdmissionLocator) MiddlewareExactly(middleware ...MiddlewareLocator) InspectionExpectation {
+	middleware = slices.Clone(middleware)
+	e := admissionMiddleware{
+		admission: l,
+		locators:  middleware,
+	}
+	return e
+}
+
+// SignalPoliciesExactly returns an expectation that checks the located execution admission has
+// exactly the requested effective signal policies in authoritative public order.
+func (l ExecutionAdmissionLocator) SignalPoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
+	states := slices.Clone(policies)
+	expectation := admissionPolicies{
+		admission: l,
+		locators:  states,
+	}
+	return expectation
+}
+
+// SignalEndpointsExactly returns an expectation that checks the located execution admission
+// has exactly the requested effective signal endpoints in authoritative public order.
+func (l ExecutionAdmissionLocator) SignalEndpointsExactly(endpoints ...SignalEndpointLocator) InspectionExpectation {
+	states := slices.Clone(endpoints)
+	expectation := admissionEndpoints{
+		admission: l,
+		locators:  states,
+	}
+	return expectation
+}
+
+// Status returns an expectation that checks the published signal-integration status.
+func (l SignalIntegrationLocator) Status(status cli.SignalIntegrationStatus) InspectionExpectation {
+	e := signalStatus{
+		integration: l,
+		status:      status,
+	}
+	return e
+}
+
+// Required returns an expectation that checks signal integration is required for the analyzed
+// invocation.
+func (l SignalIntegrationLocator) Required() InspectionExpectation {
+	e := signalRequired{
+		integration: l,
+	}
+	return e
+}
+
+// Supplied returns an expectation that checks a signal source integration was supplied for the
+// analyzed invocation.
+func (l SignalIntegrationLocator) Supplied() InspectionExpectation {
+	e := signalSupplied{
+		integration: l,
+	}
+	return e
+}
+
+// ResolvedSignalsExactly returns an expectation that checks the exact published
+// resolved-signal sequence.
+func (l SignalIntegrationLocator) ResolvedSignalsExactly(signals ...cli.Signal) InspectionExpectation {
+	signals = slices.Clone(signals)
+	e := resolvedSignals{
+		integration: l,
+		signals:     signals,
+	}
+	return e
+}
+
+// MissingSignalsExactly returns an expectation that checks the exact published missing-signal
+// sequence.
+func (l SignalIntegrationLocator) MissingSignalsExactly(signals ...cli.Signal) InspectionExpectation {
+	signals = slices.Clone(signals)
+	e := missingSignals{
+		integration: l,
+		signals:     signals,
+	}
+	return e
+}
+
+// RequiredSourceCapabilities returns an expectation that checks the exact source capabilities
+// required by the analyzed invocation.
+func (l SignalIntegrationLocator) RequiredSourceCapabilities(capabilities cli.SignalSourceCapabilities) InspectionExpectation {
+	e := requiredSourceCapabilities{
+		integration:  l,
+		capabilities: capabilities,
+	}
+	return e
+}
+
+// MissingSourceCapabilities returns an expectation that checks the exact required source
+// capabilities that the supplied integration lacks.
+func (l SignalIntegrationLocator) MissingSourceCapabilities(capabilities cli.SignalSourceCapabilities) InspectionExpectation {
+	e := missingSourceCapabilities{
+		integration:  l,
+		capabilities: capabilities,
+	}
+	return e
+}
+
+// RequiredHostCapabilities returns an expectation that checks the exact host capabilities
+// required by the analyzed invocation.
+func (l SignalIntegrationLocator) RequiredHostCapabilities(capabilities cli.SignalHostCapabilities) InspectionExpectation {
+	e := requiredHostCapabilities{
+		integration:  l,
+		capabilities: capabilities,
+	}
+	return e
+}
+
+// MissingHostCapabilities returns an expectation that checks the exact required host
+// capabilities that the host integration lacks.
+func (l SignalIntegrationLocator) MissingHostCapabilities(capabilities cli.SignalHostCapabilities) InspectionExpectation {
+	e := missingHostCapabilities{
+		integration:  l,
+		capabilities: capabilities,
+	}
+	return e
+}
+
+// AvailableHostCapabilities returns an Inspection expectation that the signal integration reports exactly the supplied
+// available host-capability set.
+func (l SignalIntegrationLocator) AvailableHostCapabilities(expected cli.SignalHostCapabilities) InspectionExpectation {
+	e := availableHostCapabilities{
+		integration:  l,
+		capabilities: expected,
+	}
+	return e
+}
+
+// Scope returns an expectation that checks the located effective middleware has the requested
+// public scope.
+func (l MiddlewareLocator) Scope(scope cli.MiddlewareScope) InspectionExpectation {
+	value := middlewareScope{
+		locator: l,
 		scope:   scope,
 	}
 	return value
 }
 
-func middlewareCommandExpectation(locator MiddlewareLocator, command CommandLocator) InspectionExpectation {
-	value := middlewareCommandExpectationValue{
-		middleware: locator.state,
-		command:    command.state,
+// Command returns an expectation that checks the located effective middleware is owned by the
+// requested canonical command.
+func (l MiddlewareLocator) Command(command CommandLocator) InspectionExpectation {
+	value := middlewareCommand{
+		middleware: l,
+		command:    command,
 	}
 	return value
 }
 
-func executionAdmissionMiddlewareExactlyExpectation(admission *executionAdmissionLocatorState, locators []MiddlewareLocator) InspectionExpectation {
-	states := make([]*middlewareLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := executionAdmissionMiddlewareExactlyExpectationValue{
-		admission: admission,
-		locators:  states,
-	}
-	return value
+type admissionStatus struct {
+	locator ExecutionAdmissionLocator
+	status  cli.ExecutionAdmissionStatus
 }
 
-func executionAdmissionSignalPoliciesExactlyExpectation(admission *executionAdmissionLocatorState, locators []SignalPolicyLocator) InspectionExpectation {
-	states := make([]*signalPolicyLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := executionAdmissionSignalPoliciesExactlyExpectationValue{
-		admission: admission,
-		locators:  states,
-	}
-	return value
+type admissionHandler struct {
+	locator ExecutionAdmissionLocator
+	command CommandLocator
 }
 
-func (executionAdmissionStatusExpectationValue) inspectionExpectation() {}
-
-func (expectation executionAdmissionStatusExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.locator == nil {
-		return disprovedResult(evaluationText("execution admission"), evaluationText(fmt.Sprintf("status %v", expectation.status)), evaluationText("invalid execution admission locator"))
-	}
-	if inspection.ExecutionAdmission.Status == expectation.status {
-		return provedResult()
-	}
-	return disprovedResult(
-		evaluationText("execution admission"),
-		evaluationText(fmt.Sprintf("status %v", expectation.status)),
-		evaluationText(fmt.Sprintf("status %v", inspection.ExecutionAdmission.Status)),
-	)
+type middlewareScope struct {
+	locator MiddlewareLocator
+	scope   cli.MiddlewareScope
 }
 
-func (executionAdmissionHandlerExpectationValue) inspectionExpectation() {}
-
-func (expectation executionAdmissionHandlerExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.locator == nil {
-		return disprovedResult(evaluationText("execution admission"), evaluationText("configured handler command"), evaluationText("invalid execution admission locator"))
-	}
-	id, status, actual := resolveSelectionCommand(expectation.command, inspection.Commands)
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText("execution admission"), evaluationText("configured handler command"), actual)
-	}
-	if status != locatorResolutionFound {
-		return disprovedResult(evaluationText("execution admission"), evaluationText("configured handler command"), actual)
-	}
-	if inspection.ExecutionAdmission.HandlerCommand == id {
-		return provedResult()
-	}
-	return disprovedResult(
-		evaluationText("execution admission"),
-		evaluationText(fmt.Sprintf("handler command %v", id)),
-		evaluationText(fmt.Sprintf("handler command %v", inspection.ExecutionAdmission.HandlerCommand)),
-	)
+type middlewareCommand struct {
+	middleware MiddlewareLocator
+	command    CommandLocator
 }
 
-func (middlewareScopeExpectationValue) inspectionExpectation() {}
-
-func (expectation middlewareScopeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	middleware, status, label, actual := resolveMiddleware(expectation.locator, inspection)
-	expected := evaluationText(fmt.Sprintf("scope %v", expectation.scope))
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(label, expected, actual)
-	}
-	if status != locatorResolutionFound {
-		return disprovedResult(label, expected, actual)
-	}
-	if middleware.Scope == expectation.scope {
-		return provedResult()
-	}
-	return disprovedResult(label, expected, evaluationText(fmt.Sprintf("scope %v", middleware.Scope)))
+type admissionMiddleware struct {
+	admission ExecutionAdmissionLocator
+	locators  []MiddlewareLocator
 }
 
-func (middlewareCommandExpectationValue) inspectionExpectation() {}
-
-func (expectation middlewareCommandExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	middleware, status, label, actual := resolveMiddleware(expectation.middleware, inspection)
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(label, evaluationText("configured command"), actual)
-	}
-	if status != locatorResolutionFound {
-		return disprovedResult(label, evaluationText("configured command"), actual)
-	}
-	id, commandStatus, commandActual := resolveSelectionCommand(expectation.command, inspection.Commands)
-	if commandStatus == locatorResolutionNotProvable {
-		return notProvableResult(label, evaluationText("configured command"), commandActual)
-	}
-	if commandStatus != locatorResolutionFound {
-		return disprovedResult(label, evaluationText("configured command"), commandActual)
-	}
-	if middleware.Command == id {
-		return provedResult()
-	}
-	return disprovedResult(label, evaluationText(fmt.Sprintf("command %v", id)), evaluationText(fmt.Sprintf("command %v", middleware.Command)))
+type admissionPolicies struct {
+	admission ExecutionAdmissionLocator
+	locators  []SignalPolicyLocator
 }
 
-func (executionAdmissionMiddlewareExactlyExpectationValue) inspectionExpectation() {}
+func executionAdmissionStageComplete(inspection cli.Inspection) bool {
+	switch inspection.ExecutionAdmission.Status {
+	case cli.ExecutionAdmissionReady, cli.ExecutionAdmissionNotApplicable, cli.ExecutionAdmissionNotRunnable:
+		return true
+	default:
+		return false
+	}
+}
 
-func (expectation executionAdmissionMiddlewareExactlyExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	const subject = "execution admission middleware"
+func (l MiddlewareLocator) inspection(i cli.Inspection) resolution[cli.MiddlewareInspection] {
+	var r resolution[cli.MiddlewareInspection]
+	text := fmt.Sprintf("execution admission middleware at index %d", l.index)
+	r.subject = evaluationText(text)
+	middleware := i.ExecutionAdmission.Middleware
+	if l.index < len(middleware) {
+		r.status = resolutionFound
+		r.value = middleware[l.index]
+		return r
+	}
+	if !executionAdmissionStageComplete(i) {
+		r.status = resolutionNotProvable
+		r.detail = evaluationText("effective middleware stage was not completed")
+		return r
+	}
+	r.status = resolutionAbsent
+	r.detail = evaluationText("middleware is absent")
+	return r
+}
 
-	if expectation.admission == nil {
-		return disprovedResult(evaluationText(subject), evaluationText("valid execution admission coordinate"), evaluationText("invalid execution admission locator"))
+func (admissionStatus) inspectionExpectation() {}
+
+func (e admissionStatus) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	if inspection.ExecutionAdmission.Status == e.status {
+		return provedResult
 	}
-	if inspection.Truncated {
-		return notProvableResult(evaluationText(subject), evaluationText("exact authoritative collection"), observed(semanticSubjectInspection, observationTruncated))
+	expectedText := fmt.Sprintf("status %v", e.status)
+	expected := evaluationText(expectedText)
+	actualText := fmt.Sprintf("status %v", inspection.ExecutionAdmission.Status)
+	actual := evaluationText(actualText)
+	subject := evaluationText("execution admission")
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e admissionStatus) invalid() (evaluationResult, bool) {
+	text := fmt.Sprintf("status %v", e.status)
+	requirement := evaluationText(text)
+	return coordinateFailure(e.locator, requirement)
+}
+
+func (admissionHandler) inspectionExpectation() {}
+
+func (e admissionHandler) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	id := e.command.admittedID(inspection)
+	subject := evaluationText("execution admission")
+	requirement := evaluationText("configured handler command")
+	if id.status != resolutionFound {
+		id.subject = subject
+		return id.failure(requirement)
 	}
-	if len(inspection.ExecutionAdmission.Middleware) != len(expectation.locators) {
-		return disprovedResult(
-			evaluationText(subject),
-			evaluationText(fmt.Sprintf("%d entries", len(expectation.locators))),
-			evaluationText(fmt.Sprintf("%d entries", len(inspection.ExecutionAdmission.Middleware))),
-		)
+	if inspection.ExecutionAdmission.HandlerCommand == id.value {
+		return provedResult
 	}
-	for index, state := range expectation.locators {
-		_, status, _, actual := resolveMiddleware(state, inspection)
-		if status != locatorResolutionFound {
-			return disprovedResult(evaluationText(subject), evaluationText(fmt.Sprintf("locator at position %d", index)), actual)
+	expectedText := fmt.Sprintf("handler command %v", id.value)
+	expected := evaluationText(expectedText)
+	actualText := fmt.Sprintf("handler command %v", inspection.ExecutionAdmission.HandlerCommand)
+	actual := evaluationText(actualText)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e admissionHandler) invalid() (evaluationResult, bool) {
+	requirement := evaluationText("configured handler command")
+	if outcome, invalid := coordinateFailure(e.locator, requirement); invalid {
+		return outcome, true
+	}
+	return coordinateFailure(e.command, requirement)
+}
+
+func (middlewareScope) inspectionExpectation() {}
+
+func (e middlewareScope) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.locator.inspection(i)
+	if r.status == resolutionFound && r.value.Scope == e.scope {
+		return provedResult
+	}
+	text := fmt.Sprintf("scope %v", e.scope)
+	expected := evaluationText(text)
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	text = fmt.Sprintf("scope %v", r.value.Scope)
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (e middlewareScope) invalid() (evaluationResult, bool) {
+	text := fmt.Sprintf("scope %v", e.scope)
+	requirement := evaluationText(text)
+	return coordinateFailure(e.locator, requirement)
+}
+
+func (middlewareCommand) inspectionExpectation() {}
+
+func (e middlewareCommand) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.middleware.inspection(i)
+	expected := evaluationText("configured command")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	id := e.command.admittedID(i)
+	if id.status != resolutionFound {
+		id.subject = r.subject
+		return id.failure(expected)
+	}
+	if r.value.Command == id.value {
+		return provedResult
+	}
+	text := fmt.Sprintf("command %v", id.value)
+	expected = evaluationText(text)
+	text = fmt.Sprintf("command %v", r.value.Command)
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (e middlewareCommand) invalid() (evaluationResult, bool) {
+	requirement := evaluationText("configured command")
+	if outcome, invalid := coordinateFailure(e.middleware, requirement); invalid {
+		return outcome, true
+	}
+	name := evaluationText("execution admission middleware")
+	subject := subjectAt(name, e.middleware.index)
+	missing := observed(subjectCommand, observationInvalidLocator)
+	return operandFailure(subject, requirement, missing, e.command)
+}
+
+func (admissionMiddleware) inspectionExpectation() {}
+
+func (e admissionMiddleware) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	subject := evaluationText("execution admission middleware")
+	if !executionAdmissionStageComplete(inspection) {
+		expected := evaluationText("completed execution admission")
+		actual := evaluationText("effective middleware stage was not completed")
+		return notProvableResult(subject, expected, actual)
+	}
+	if len(inspection.ExecutionAdmission.Middleware) != len(e.locators) {
+		expectedText := fmt.Sprintf("%d entries", len(e.locators))
+		expected := evaluationText(expectedText)
+		actualText := fmt.Sprintf("%d entries", len(inspection.ExecutionAdmission.Middleware))
+		actual := evaluationText(actualText)
+		return disprovedResult(subject, expected, actual)
+	}
+	for index, state := range e.locators {
+		r := state.inspection(inspection)
+		if r.status != resolutionFound {
+			text := fmt.Sprintf("locator at position %d", index)
+			expected := evaluationText(text)
+			return disprovedResult(subject, expected, r.detail)
 		}
 		if state.index != index {
-			return disprovedResult(
-				evaluationText(subject),
-				evaluationText(fmt.Sprintf("middleware index %d", index)),
-				evaluationText(fmt.Sprintf("locator resolves to index %d", state.index)),
-			)
+			want := fmt.Sprintf("middleware index %d", index)
+			seen := fmt.Sprintf("locator resolves to index %d", state.index)
+			expected := evaluationText(want)
+			actual := evaluationText(seen)
+			return disprovedResult(subject, expected, actual)
 		}
 	}
-	return provedResult()
+	return provedResult
 }
 
-func (executionAdmissionSignalPoliciesExactlyExpectationValue) inspectionExpectation() {}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func (expectation executionAdmissionSignalPoliciesExactlyExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.admission == nil {
-		return disprovedResult(evaluationText("execution admission signal policies"), evaluationText("valid execution admission coordinate"), evaluationText("invalid execution admission locator"))
+func (e admissionMiddleware) invalid() (evaluationResult, bool) {
+	requirement := evaluationText("execution admission middleware exact ordered collection")
+	if outcome, invalid := coordinateFailure(e.admission, requirement); invalid {
+		return outcome, true
 	}
-	actual := inspection.ExecutionAdmission.SignalPolicies
-	if len(actual) != len(expectation.locators) {
-		return disprovedResult(evaluationText("execution admission signal policies"), evaluationText(fmt.Sprintf("%d policies", len(expectation.locators))), evaluationText(fmt.Sprintf("%d policies", len(actual))))
-	}
-	for index, locator := range expectation.locators {
-		id, status, detail := resolveTypedSignalPolicyID(locator, inspection)
-		if status == locatorResolutionNotProvable {
-			return notProvableResult(evaluationText("execution admission signal policies"), evaluationText(fmt.Sprintf("policy at position %d", index)), detail)
-		}
-		if status != locatorResolutionFound {
-			return disprovedResult(evaluationText("execution admission signal policies"), evaluationText(fmt.Sprintf("policy at position %d", index)), detail)
-		}
-		if actual[index] != id {
-			return disprovedResult(evaluationText("execution admission signal policies"), evaluationText(fmt.Sprintf("policy %v at index %d", id, index)), evaluationText(fmt.Sprintf("policy %v", actual[index])))
-		}
-	}
-	return provedResult()
+	subject := evaluationText("execution admission middleware")
+	missing := evaluationText("invalid middleware locator")
+	return listFailure(subject, requirement, missing, e.locators)
 }
 
-func (executionAdmissionSignalEndpointsExactlyExpectationValue) inspectionExpectation() {}
+func (admissionPolicies) inspectionExpectation() {}
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func (expectation executionAdmissionSignalEndpointsExactlyExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.admission == nil {
-		return disprovedResult(evaluationText("execution admission signal endpoints"), evaluationText("valid execution admission coordinate"), evaluationText("invalid execution admission locator"))
+func (e admissionPolicies) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	label := evaluationText("execution admission signal policies")
+	if !signalPlanEstablished(inspection.SignalSource.Status) {
+		expected := evaluationText("completed signal plan")
+		actual := evaluationText("signal planning was not completed")
+		return notProvableResult(label, expected, actual)
 	}
-	actual := inspection.ExecutionAdmission.SignalEndpoints
-	if len(actual) != len(expectation.locators) {
-		return disprovedResult(evaluationText("execution admission signal endpoints"), evaluationText(fmt.Sprintf("%d endpoints", len(expectation.locators))), evaluationText(fmt.Sprintf("%d endpoints", len(actual))))
+	resolve := func(l SignalPolicyLocator) resolution[cli.SignalPolicyID] {
+		return l.inspectionID(inspection)
 	}
-	for index, locator := range expectation.locators {
-		id, status, detail := resolveTypedSignalEndpointID(locator, inspection)
-		if status == locatorResolutionNotProvable {
-			return notProvableResult(evaluationText("execution admission signal endpoints"), evaluationText(fmt.Sprintf("endpoint at position %d", index)), detail)
-		}
-		if status != locatorResolutionFound {
-			return disprovedResult(evaluationText("execution admission signal endpoints"), evaluationText(fmt.Sprintf("endpoint at position %d", index)), detail)
-		}
-		if actual[index] != id {
-			return disprovedResult(evaluationText("execution admission signal endpoints"), evaluationText(fmt.Sprintf("endpoint %v at index %d", id, index)), evaluationText(fmt.Sprintf("endpoint %v", actual[index])))
-		}
-	}
-	return provedResult()
+	comparison := compareOrder(inspection.ExecutionAdmission.SignalPolicies, e.locators, resolve)
+	expected := evaluationText("exact authoritative collection")
+	return comparison.compareAs(label, expected, "policies")
 }
 
-func (signalIntegrationExpectation) inspectionExpectation() {}
+func (e admissionPolicies) invalid() (evaluationResult, bool) {
+	requirement := evaluationText("execution admission signal policies exact ordered collection")
+	if outcome, invalid := coordinateFailure(e.admission, requirement); invalid {
+		return outcome, true
+	}
+	subject := evaluationText("execution admission signal policies")
+	missing := observed(subjectSignalPolicy, observationInvalidLocator)
+	return listFailure(subject, requirement, missing, e.locators)
+}
 
-func (expectation signalIntegrationExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.locator == nil {
-		return disprovedResult(evaluationText("signal integration"), evaluationText("valid signal-integration locator"), evaluationText("invalid signal-integration locator"))
+func (admissionEndpoints) inspectionExpectation() {}
+
+func (e admissionEndpoints) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	label := evaluationText("execution admission signal endpoints")
+	if !endpointsEstablished(inspection.SignalSource.Status) {
+		expected := evaluationText("completed signal plan")
+		actual := evaluationText("signal planning was not completed")
+		return notProvableResult(label, expected, actual)
 	}
-	source := inspection.SignalSource
-	var expected, actual evaluationField
-	var matched bool
-	switch expectation.property {
-	case signalIntegrationExpectationStatus:
-		expected = evaluationText(fmt.Sprintf("status %v", expectation.status))
-		actual = evaluationText(fmt.Sprintf("status %v", source.Status))
-		matched = source.Status == expectation.status
-	case signalIntegrationExpectationRequired:
-		expected = evaluationText("required")
-		actual = evaluationText(fmt.Sprintf("required=%t", source.Required))
-		matched = source.Required
-	case signalIntegrationExpectationSupplied:
-		expected = evaluationText("supplied")
-		actual = evaluationText(fmt.Sprintf("supplied=%t", source.Supplied))
-		matched = source.Supplied
-	case signalIntegrationExpectationResolvedSignals:
-		expected = evaluationText("exact resolved signals")
-		actual = evaluationText(fmt.Sprintf("%d resolved signals", len(source.ResolvedSignals)))
-		matched = slices.Equal(source.ResolvedSignals, expectation.signals)
-	case signalIntegrationExpectationMissingSignals:
-		expected = evaluationText("exact missing signals")
-		actual = evaluationText(fmt.Sprintf("%d missing signals", len(source.MissingSignals)))
-		matched = slices.Equal(source.MissingSignals, expectation.signals)
-	case signalIntegrationExpectationRequiredSourceCapabilities:
-		expected = evaluationText(fmt.Sprintf("required source capabilities %v", expectation.sourceCapabilities))
-		actual = evaluationText(fmt.Sprintf("required source capabilities %v", source.RequiredSourceCapabilities))
-		matched = source.RequiredSourceCapabilities == expectation.sourceCapabilities
-	case signalIntegrationExpectationMissingSourceCapabilities:
-		expected = evaluationText(fmt.Sprintf("missing source capabilities %v", expectation.sourceCapabilities))
-		actual = evaluationText(fmt.Sprintf("missing source capabilities %v", source.MissingSourceCapabilities))
-		matched = source.MissingSourceCapabilities == expectation.sourceCapabilities
-	case signalIntegrationExpectationRequiredHostCapabilities:
-		expected = evaluationText(fmt.Sprintf("required host capabilities %v", expectation.hostCapabilities))
-		actual = evaluationText(fmt.Sprintf("required host capabilities %v", source.RequiredHostCapabilities))
-		matched = source.RequiredHostCapabilities == expectation.hostCapabilities
-	case signalIntegrationExpectationMissingHostCapabilities:
-		expected = evaluationText(fmt.Sprintf("missing host capabilities %v", expectation.hostCapabilities))
-		actual = evaluationText(fmt.Sprintf("missing host capabilities %v", source.MissingHostCapabilities))
-		matched = source.MissingHostCapabilities == expectation.hostCapabilities
-	case signalIntegrationExpectationAvailableHostCapabilities:
-		expected = evaluationText(fmt.Sprintf("available host capabilities %v", expectation.hostCapabilities))
-		actual = evaluationText(fmt.Sprintf("available host capabilities %v", source.AvailableHostCapabilities))
-		matched = source.AvailableHostCapabilities == expectation.hostCapabilities
-	default:
-		panic("clitest: invalid signal-integration expectation")
+	resolve := func(l SignalEndpointLocator) resolution[cli.SignalEndpointID] {
+		r := l.inspectionID(inspection)
+		subject := l.label()
+		r.subject = relationCoordinate(subject)
+		return r
 	}
-	if matched {
-		return provedResult()
+	comparison := compareOrder(inspection.ExecutionAdmission.SignalEndpoints, e.locators, resolve)
+	expected := evaluationText("exact authoritative collection")
+	return comparison.compareAs(label, expected, "endpoints")
+}
+
+const signalIntegrationPropertyRequirement = evaluationText("signal integration property")
+
+//nolint:gochecknoglobals // immutable incomplete signal-integration evaluation result.
+var signalIntegrationIncomplete = notProvableResult(evaluationText("signal integration"), evaluationText("authoritative signal integration"), evaluationText("signal planning or source resolution is incomplete"))
+
+// Signal status is always published. A completed plan and an established
+// source result are separate prerequisites for the other propositions.
+func (l SignalIntegrationLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid {
+		return nil, nil
 	}
-	return disprovedResult(evaluationText("signal integration"), expected, actual)
+	return evaluationText("signal integration"), evaluationText("invalid signal integration locator")
+}
+
+func signalSourceEstablished(status cli.SignalIntegrationStatus) bool {
+	return endpointsEstablished(status) || status == cli.SignalIntegrationStatusMissing
+}
+
+type signalStatus struct {
+	integration SignalIntegrationLocator
+	status      cli.SignalIntegrationStatus
+}
+
+func (signalStatus) inspectionExpectation() {}
+
+func (e signalStatus) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e signalStatus) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if source.Status == e.status {
+		return provedResult
+	}
+	text := fmt.Sprintf("status %v", e.status)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("status %v", source.Status)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type signalRequired struct {
+	integration SignalIntegrationLocator
+}
+
+func (signalRequired) inspectionExpectation() {}
+
+func (e signalRequired) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e signalRequired) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalPlanEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.Required {
+		return provedResult
+	}
+	expected := evaluationText("required")
+	text := fmt.Sprintf("required=%t", source.Required)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type signalSupplied struct {
+	integration SignalIntegrationLocator
+}
+
+func (signalSupplied) inspectionExpectation() {}
+
+func (e signalSupplied) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e signalSupplied) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalPlanEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.Supplied {
+		return provedResult
+	}
+	expected := evaluationText("supplied")
+	text := fmt.Sprintf("supplied=%t", source.Supplied)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type resolvedSignals struct {
+	integration SignalIntegrationLocator
+	signals     []cli.Signal
+}
+
+func (resolvedSignals) inspectionExpectation() {}
+
+func (e resolvedSignals) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e resolvedSignals) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalSourceEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if slices.Equal(source.ResolvedSignals, e.signals) {
+		return provedResult
+	}
+	expected := evaluationText("exact resolved signals")
+	text := fmt.Sprintf("%d resolved signals", len(source.ResolvedSignals))
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type missingSignals struct {
+	integration SignalIntegrationLocator
+	signals     []cli.Signal
+}
+
+func (missingSignals) inspectionExpectation() {}
+
+func (e missingSignals) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e missingSignals) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalSourceEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if slices.Equal(source.MissingSignals, e.signals) {
+		return provedResult
+	}
+	expected := evaluationText("exact missing signals")
+	text := fmt.Sprintf("%d missing signals", len(source.MissingSignals))
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type requiredSourceCapabilities struct {
+	integration  SignalIntegrationLocator
+	capabilities cli.SignalSourceCapabilities
+}
+
+func (requiredSourceCapabilities) inspectionExpectation() {}
+
+func (e requiredSourceCapabilities) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e requiredSourceCapabilities) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalPlanEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.RequiredSourceCapabilities == e.capabilities {
+		return provedResult
+	}
+	text := fmt.Sprintf("required source capabilities %v", e.capabilities)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("required source capabilities %v", source.RequiredSourceCapabilities)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type missingSourceCapabilities struct {
+	integration  SignalIntegrationLocator
+	capabilities cli.SignalSourceCapabilities
+}
+
+func (missingSourceCapabilities) inspectionExpectation() {}
+
+func (e missingSourceCapabilities) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e missingSourceCapabilities) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalSourceEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.MissingSourceCapabilities == e.capabilities {
+		return provedResult
+	}
+	text := fmt.Sprintf("missing source capabilities %v", e.capabilities)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("missing source capabilities %v", source.MissingSourceCapabilities)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type requiredHostCapabilities struct {
+	integration  SignalIntegrationLocator
+	capabilities cli.SignalHostCapabilities
+}
+
+func (requiredHostCapabilities) inspectionExpectation() {}
+
+func (e requiredHostCapabilities) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e requiredHostCapabilities) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalPlanEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.RequiredHostCapabilities == e.capabilities {
+		return provedResult
+	}
+	text := fmt.Sprintf("required host capabilities %v", e.capabilities)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("required host capabilities %v", source.RequiredHostCapabilities)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type missingHostCapabilities struct {
+	integration  SignalIntegrationLocator
+	capabilities cli.SignalHostCapabilities
+}
+
+func (missingHostCapabilities) inspectionExpectation() {}
+
+func (e missingHostCapabilities) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e missingHostCapabilities) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalSourceEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.MissingHostCapabilities == e.capabilities {
+		return provedResult
+	}
+	text := fmt.Sprintf("missing host capabilities %v", e.capabilities)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("missing host capabilities %v", source.MissingHostCapabilities)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+type availableHostCapabilities struct {
+	integration  SignalIntegrationLocator
+	capabilities cli.SignalHostCapabilities
+}
+
+func (availableHostCapabilities) inspectionExpectation() {}
+
+func (e availableHostCapabilities) invalid() (evaluationResult, bool) {
+	return coordinateFailure(e.integration, signalIntegrationPropertyRequirement)
+}
+
+func (e availableHostCapabilities) evaluateInspection(i cli.Inspection) evaluationResult {
+	source := i.SignalSource
+	if !signalPlanEstablished(source.Status) {
+		return signalIntegrationIncomplete
+	}
+	if source.AvailableHostCapabilities == e.capabilities {
+		return provedResult
+	}
+	text := fmt.Sprintf("available host capabilities %v", e.capabilities)
+	expected := evaluationText(text)
+	text = fmt.Sprintf("available host capabilities %v", source.AvailableHostCapabilities)
+	actual := evaluationText(text)
+	subject := evaluationText("signal integration")
+	return disprovedResult(subject, expected, actual)
+}
+
+func signalPlanEstablished(status cli.SignalIntegrationStatus) bool {
+	return endpointsEstablished(status) || status == cli.SignalIntegrationStatusMissing || status == cli.SignalIntegrationStatusFailed
+}
+
+func endpointsEstablished(status cli.SignalIntegrationStatus) bool {
+	return status == cli.SignalIntegrationStatusReady || status == cli.SignalIntegrationStatusNotRequired || status == cli.SignalIntegrationStatusIncompatible
+}
+
+func (l ExecutionAdmissionLocator) invalid() (evaluationField, evaluationField) {
+	if !l.valid {
+		return evaluationText("execution admission"), evaluationText("invalid execution admission locator")
+	}
+	return nil, nil
+}
+
+func (l MiddlewareLocator) invalid() (evaluationField, evaluationField) {
+	subject := evaluationText("middleware")
+	detail := evaluationText("invalid middleware locator")
+	if !l.valid {
+		return subject, detail
+	}
+	if l.index < 0 {
+		return subject, detail
+	}
+	return nil, nil
 }

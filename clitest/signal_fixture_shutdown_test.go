@@ -1,36 +1,34 @@
-package clitest
+package clitest_test
 
 import (
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
-// Live production events can be discarded when their owner closes. Retained
-// observation streams cannot discard accepted records merely to force an
-// abandoned reader's goroutine to exit: their existing receive-only channel
-// API has no observer cancellation and history may grow without bound.
 func TestSignalFixtureProducersTerminateAfterOwnerClose(t *testing.T) {
 	t.Parallel()
-	state := &advancedSignalFixtureState[int]{
-		closed:       make(chan struct{}),
-		events:       make(chan cli.SignalSubscriptionEvent[int]),
-		eventHistory: []cli.SignalSubscriptionEvent[int]{{Kind: cli.SignalSubscriptionEventFailure}},
-		closedState:  true,
-	}
-	close(state.closed)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		state.runEventStream()
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("live Events producer blocked on abandoned output after Close")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		options := clitest.SignalWatchSourceOptions[int]{}
+		source, control := clitest.SignalWatchSource(options)
+		ctx := t.Context()
+		subscription, err := source.Subscribe(ctx, 1, []int{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		notification := cli.SignalNotification[int]{
+			Signal: 1,
+		}
+		if err := control.Notify(notification); err != nil {
+			t.Fatal(err)
+		}
+		// Let the live producer reach the unread event. Close must let every
+		// bubble goroutine exit without a reader draining Events.
+		synctest.Wait()
+		if err := subscription.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
-
-// The three former abandoned-observer cases are replaced by the bounded Close,
-// complete history and terminal-drain controls in signal_fixture_retained_history_test.go.

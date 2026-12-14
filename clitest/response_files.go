@@ -33,8 +33,8 @@ type ResponseFileRequests struct {
 
 // Access validates and snapshots the complete declaration into isolated public
 // response-file host callbacks.
-func (files ResponseFiles) Access() cli.ResponseFileAccess {
-	state := snapshotResponseFiles(files)
+func (f ResponseFiles) Access() cli.ResponseFileAccess {
+	state := f.snapshot()
 	access := cli.ResponseFileAccess{
 		Load:     state.load,
 		Complete: state.complete,
@@ -43,195 +43,168 @@ func (files ResponseFiles) Access() cli.ResponseFileAccess {
 }
 
 // Loads returns a detached snapshot of observed load requests in invocation order.
-func (requests *ResponseFileRequests) Loads() []cli.ResponseFileRequest {
-	if requests == nil {
+func (r *ResponseFileRequests) Loads() []cli.ResponseFileRequest {
+	if r == nil {
 		return nil
 	}
-	requests.mu.Lock()
-	defer requests.mu.Unlock()
-	return slices.Clone(requests.loads)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.loads)
 }
 
 // Completions returns a detached snapshot of observed completion requests in invocation order.
-func (requests *ResponseFileRequests) Completions() []cli.ResponseFileCompletionRequest {
-	if requests == nil {
+func (r *ResponseFileRequests) Completions() []cli.ResponseFileCompletionRequest {
+	if r == nil {
 		return nil
 	}
-	requests.mu.Lock()
-	defer requests.mu.Unlock()
-	return slices.Clone(requests.completions)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.completions)
 }
 
-func (requests *ResponseFileRequests) recordLoad(request cli.ResponseFileRequest) {
-	if requests == nil {
+func (r *ResponseFileRequests) recordLoad(request cli.ResponseFileRequest) {
+	if r == nil {
 		return
 	}
-	requests.mu.Lock()
-	requests.loads = append(requests.loads, request)
-	requests.mu.Unlock()
+	r.mu.Lock()
+	r.loads = append(r.loads, request)
+	r.mu.Unlock()
 }
 
-func (requests *ResponseFileRequests) recordCompletion(request cli.ResponseFileCompletionRequest) {
-	if requests == nil {
+func (r *ResponseFileRequests) recordCompletion(request cli.ResponseFileCompletionRequest) {
+	if r == nil {
 		return
 	}
-	requests.mu.Lock()
-	requests.completions = append(requests.completions, request)
-	requests.mu.Unlock()
+	r.mu.Lock()
+	r.completions = append(r.completions, request)
+	r.mu.Unlock()
 }
 
-type responseFilesContextError struct {
+type responseContextError struct {
 	operation string
 	cause     error
 }
 
 var (
-	errResponseFileRouteConflict       = errors.New("clitest: response-file request has both a response and an error")
-	errResponseFileRouteMissing        = errors.New("clitest: response-file request has no configured route")
-	errResponseFileFailureRequired     = errors.New("clitest: response-file failure is nil")
-	errResponseCompletionRouteConflict = errors.New(
-		"clitest: response-file completion request has both a contribution and an error",
-	)
-	errResponseCompletionRouteMissing = errors.New(
-		"clitest: response-file completion request has no configured route",
-	)
-	errResponseCompletionFailureRequired = errors.New("clitest: response-file completion failure is nil")
+	errLoadRouteConflict       = errors.New("clitest: response-file request has both a response and an error")
+	errLoadRouteMissing        = errors.New("clitest: response-file request has no configured route")
+	errNilLoadFailure          = errors.New("clitest: response-file failure is nil")
+	errCompletionRouteConflict = errors.New("clitest: response-file completion request has both a contribution and an error")
+	errCompletionRouteMissing  = errors.New("clitest: response-file completion request has no configured route")
+	errNilCompletionFailure    = errors.New("clitest: response-file completion failure is nil")
 )
 
-type responseFilesState struct {
-	loads            map[cli.ResponseFileRequest]cli.ResponseFile
-	loadErrors       map[cli.ResponseFileRequest]error
-	completions      map[cli.ResponseFileCompletionRequest]cli.CompletionContribution
-	completionErrors map[cli.ResponseFileCompletionRequest]error
-	requests         *ResponseFileRequests
+type responseLoadRoute struct {
+	file cli.ResponseFile
+	err  error
 }
 
-func snapshotResponseFiles(files ResponseFiles) *responseFilesState {
-	var loads map[cli.ResponseFileRequest]cli.ResponseFile
-	if len(files.Loads) != 0 {
-		loads = make(map[cli.ResponseFileRequest]cli.ResponseFile, len(files.Loads))
-	}
-	for request, file := range files.Loads {
-		if _, conflict := files.LoadErrors[request]; conflict {
-			panic(errResponseFileRouteConflict)
-		}
-		loads[request] = cloneResponseFile(file)
-	}
+type responseCompletionRoute struct {
+	contribution cli.CompletionContribution
+	err          error
+}
 
-	var loadErrors map[cli.ResponseFileRequest]error
-	if len(files.LoadErrors) != 0 {
-		loadErrors = make(map[cli.ResponseFileRequest]error, len(files.LoadErrors))
+type responseFilesState struct {
+	loads       map[cli.ResponseFileRequest]responseLoadRoute
+	completions map[cli.ResponseFileCompletionRequest]responseCompletionRoute
+	requests    *ResponseFileRequests
+}
+
+func (f ResponseFiles) snapshot() *responseFilesState {
+	var loads map[cli.ResponseFileRequest]responseLoadRoute
+	if count := len(f.Loads) + len(f.LoadErrors); count != 0 {
+		loads = make(map[cli.ResponseFileRequest]responseLoadRoute, count)
 	}
-	for request, err := range files.LoadErrors {
+	for request, file := range f.Loads {
+		if _, conflict := f.LoadErrors[request]; conflict {
+			panic(errLoadRouteConflict)
+		}
+		retained := snapshotResponseFile(file)
+		loads[request] = responseLoadRoute{
+			file: retained,
+		}
+	}
+	for request, err := range f.LoadErrors {
 		if err == nil {
-			panic(errResponseFileFailureRequired)
+			panic(errNilLoadFailure)
 		}
-		loadErrors[request] = err
+		loads[request] = responseLoadRoute{
+			err: err,
+		}
 	}
 
-	var completions map[cli.ResponseFileCompletionRequest]cli.CompletionContribution
-	if len(files.Completions) != 0 {
-		completions = make(map[cli.ResponseFileCompletionRequest]cli.CompletionContribution, len(files.Completions))
+	var completions map[cli.ResponseFileCompletionRequest]responseCompletionRoute
+	if count := len(f.Completions) + len(f.CompletionErrors); count != 0 {
+		completions = make(map[cli.ResponseFileCompletionRequest]responseCompletionRoute, count)
 	}
-	for request, contribution := range files.Completions {
-		if _, conflict := files.CompletionErrors[request]; conflict {
-			panic(errResponseCompletionRouteConflict)
+	for request, contribution := range f.Completions {
+		if _, conflict := f.CompletionErrors[request]; conflict {
+			panic(errCompletionRouteConflict)
 		}
-		completions[request] = cloneCompletionContribution(contribution)
+		retained := snapshotCompletionContribution(contribution)
+		completions[request] = responseCompletionRoute{
+			contribution: retained,
+		}
 	}
-
-	var completionErrors map[cli.ResponseFileCompletionRequest]error
-	if len(files.CompletionErrors) != 0 {
-		completionErrors = make(map[cli.ResponseFileCompletionRequest]error, len(files.CompletionErrors))
-	}
-	for request, err := range files.CompletionErrors {
+	for request, err := range f.CompletionErrors {
 		if err == nil {
-			panic(errResponseCompletionFailureRequired)
+			panic(errNilCompletionFailure)
 		}
-		completionErrors[request] = err
+		completions[request] = responseCompletionRoute{
+			err: err,
+		}
 	}
 
 	state := &responseFilesState{
-		loads:            loads,
-		loadErrors:       loadErrors,
-		completions:      completions,
-		completionErrors: completionErrors,
-		requests:         files.Requests,
+		loads:       loads,
+		completions: completions,
+		requests:    f.Requests,
 	}
 	return state
 }
 
-func cloneResponseFile(input cli.ResponseFile) cli.ResponseFile {
-	result := input
-	result.Content = slices.Clone(input.Content)
-	return result
+func (e responseContextError) Error() string {
+	return "clitest: response-files " + e.operation + ": " + e.cause.Error()
 }
 
-func cloneCompletionContribution(input cli.CompletionContribution) cli.CompletionContribution {
-	result := input
-	if input.Replace != nil {
-		result.Replace = new(*input.Replace)
-	}
-	if input.Candidates != nil {
-		result.Candidates = make([]cli.CompletionCandidate, len(input.Candidates))
-		for index, candidate := range input.Candidates {
-			result.Candidates[index] = cloneCompletionCandidate(candidate)
-		}
-	}
-	result.Groups = slices.Clone(input.Groups)
-	result.Messages = slices.Clone(input.Messages)
-	if input.Native != nil {
-		result.Native = new(*input.Native)
-	}
-	return result
-}
+func (e responseContextError) Unwrap() error { return e.cause }
 
-func cloneCompletionCandidate(input cli.CompletionCandidate) cli.CompletionCandidate {
-	result := input
-	result.Replacement = slices.Clone(input.Replacement)
-	result.SearchTerms = slices.Clone(input.SearchTerms)
-	result.CommitCharacters = slices.Clone(input.CommitCharacters)
-	return result
-}
-
-func (err responseFilesContextError) Error() string {
-	return "clitest: response-files " + err.operation + ": " + err.cause.Error()
-}
-
-func (err responseFilesContextError) Unwrap() error { return err.cause }
-
-func (state *responseFilesState) load(ctx context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
-	state.requests.recordLoad(request)
+func (s *responseFilesState) load(ctx context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
+	s.requests.recordLoad(request)
 	if err := context.Cause(ctx); err != nil {
-		failure := responseFilesContextError{
+		failure := responseContextError{
 			operation: "load",
 			cause:     err,
 		}
 		return cli.ResponseFile{}, failure
 	}
-	if file, ok := state.loads[request]; ok {
-		return cloneResponseFile(file), nil
+	route, ok := s.loads[request]
+	if !ok {
+		return cli.ResponseFile{}, errLoadRouteMissing
 	}
-	if err, ok := state.loadErrors[request]; ok {
-		return cli.ResponseFile{}, err
+	if route.err != nil {
+		return cli.ResponseFile{}, route.err
 	}
-	return cli.ResponseFile{}, errResponseFileRouteMissing
+	file := snapshotResponseFile(route.file)
+	return file, nil
 }
 
-func (state *responseFilesState) complete(ctx context.Context, request cli.ResponseFileCompletionRequest) (cli.CompletionContribution, error) {
-	state.requests.recordCompletion(request)
+func (s *responseFilesState) complete(ctx context.Context, request cli.ResponseFileCompletionRequest) (cli.CompletionContribution, error) {
+	s.requests.recordCompletion(request)
 	if err := context.Cause(ctx); err != nil {
-		failure := responseFilesContextError{
+		failure := responseContextError{
 			operation: "complete",
 			cause:     err,
 		}
 		return cli.CompletionContribution{}, failure
 	}
-	if contribution, ok := state.completions[request]; ok {
-		return cloneCompletionContribution(contribution), nil
+	route, ok := s.completions[request]
+	if !ok {
+		return cli.CompletionContribution{}, errCompletionRouteMissing
 	}
-	if err, ok := state.completionErrors[request]; ok {
-		return cli.CompletionContribution{}, err
+	if route.err != nil {
+		return cli.CompletionContribution{}, route.err
 	}
-	return cli.CompletionContribution{}, errResponseCompletionRouteMissing
+	contribution := snapshotCompletionContribution(route.contribution)
+	return contribution, nil
 }

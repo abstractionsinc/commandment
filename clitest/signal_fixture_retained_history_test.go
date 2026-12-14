@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 // A bounded deadline detects a wedged production operation, rather than
@@ -29,32 +30,53 @@ func assertFixtureOperationCompletes(t *testing.T, operation func() error) {
 	}
 }
 
-func requireWatchHistory(t *testing.T, observe func(context.Context, int) (SignalWatchState[int], bool, error), expected []SignalWatchState[int]) {
+func requireWatchHistory(t *testing.T, observe func(context.Context, int) (clitest.SignalWatchState[int], bool, error), expected []clitest.SignalWatchState[int]) {
 	t.Helper()
 	for index, want := range expected {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		testCtx := t.Context()
+		ctx, cancel := context.WithTimeout(testCtx, 3*time.Second)
 		got, ok, err := observe(ctx, index)
 		cancel()
-		if err != nil || !ok || got.Revision != want.Revision || !slices.Equal(got.Signals, want.Signals) {
-			t.Fatalf("watch revision %d = %#v, %t, %v; want %#v", index, got, ok, err, want)
+		if err != nil {
+			t.Fatal("watch revision (check 1): err is non-nil, want nil")
+		}
+		if !ok {
+			t.Fatal("watch revision (check 2): ok = false, want true")
+		}
+		if got.Revision != want.Revision {
+			t.Fatal("watch revision (check 3): got.Revision != want.Revision = true, want false")
+		}
+		if !slices.Equal(got.Signals, want.Signals) {
+			t.Fatal("watch revision (check 4): !slices.Equal(got.Signals, want.Signals) = true, want false")
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	testCtx := t.Context()
+	ctx, cancel := context.WithTimeout(testCtx, 3*time.Second)
 	defer cancel()
-	got, ok, err := observe(ctx, len(expected))
-	if err != nil || ok {
-		t.Fatalf("extra watch revision after Close: %#v, %t, %v", got, ok, err)
+	_, ok, err := observe(ctx, len(expected))
+	if err != nil {
+		t.Fatal("extra watch revision after Close (check 1): err is non-nil, want nil")
+	}
+	if ok {
+		t.Fatal("extra watch revision after Close (check 2): ok = true, want false")
 	}
 }
 
 func requireReraiseHistory(t *testing.T, observe func(context.Context, int) (int, bool, error), expected []int) {
 	t.Helper()
 	for index, want := range expected {
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		testCtx := t.Context()
+		ctx, cancel := context.WithTimeout(testCtx, 3*time.Second)
 		got, ok, err := observe(ctx, index)
 		cancel()
-		if err != nil || !ok || got != want {
-			t.Fatalf("reraise %d = %d, %t, %v; want %d", index, got, ok, err, want)
+		if err != nil {
+			t.Fatal("reraise (check 1): err is non-nil, want nil")
+		}
+		if !ok {
+			t.Fatal("reraise (check 2): ok = false, want true")
+		}
+		if got != want {
+			t.Fatal("reraise (check 3): got != want = true, want false")
 		}
 	}
 	// A capable source has no terminal Reraise observation index at Close.
@@ -69,9 +91,10 @@ func TestSignalWatchFixtureRetainsAllPreCloseRevisions(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			source, control := SignalWatchSource(SignalWatchSourceOptions[int]{})
+			source, control := clitest.SignalWatchSource(clitest.SignalWatchSourceOptions[int]{})
 			initial := []int{5, 6}
-			subscription, err := source.Subscribe(t.Context(), 1, initial)
+			ctx := t.Context()
+			subscription, err := source.Subscribe(ctx, 1, initial)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,32 +103,61 @@ func TestSignalWatchFixtureRetainsAllPreCloseRevisions(t *testing.T) {
 				revision cli.SignalWatchRevision
 				watch    []int
 			}{
-				{revision: 2, watch: []int{2, 102}},
-				{revision: 3, watch: []int{3, 103}},
+				{
+					revision: 2,
+					watch:    []int{2, 102},
+				},
+				{
+					revision: 3,
+					watch:    []int{3, 103},
+				},
 			}
 			for _, update := range updates {
 				assertFixtureOperationCompletes(t, func() error {
-					return subscription.SetWatch(t.Context(), update.revision, update.watch)
+					ctx := t.Context()
+					return subscription.SetWatch(ctx, update.revision, update.watch)
 				})
 				update.watch[0] = -1
 			}
 			if !startAfterClose {
-				watch, ok, err := control.WatchStates(t.Context(), 0)
-				if err != nil || !ok || watch.Revision != 1 {
-					t.Fatalf("first pre-Close observation = %#v, %t, %v", watch, ok, err)
+				ctx := t.Context()
+				watch, ok, err := control.WatchStates(ctx, 0)
+				if err != nil {
+					t.Fatal("first pre-Close observation (check 1): err is non-nil, want nil")
+				}
+				if !ok {
+					t.Fatal("first pre-Close observation (check 2): ok = false, want true")
+				}
+				if watch.Revision != 1 {
+					t.Fatalf("first pre-Close observation (check 3): watch.Revision = %v, want %v", watch.Revision, 1)
 				}
 			}
 			assertFixtureOperationCompletes(t, subscription.Close)
-			requireWatchHistory(t, control.WatchStates, []SignalWatchState[int]{
-				{Revision: 1, Signals: []int{5, 6}},
-				{Revision: 2, Signals: []int{2, 102}},
-				{Revision: 3, Signals: []int{3, 103}},
+			requireWatchHistory(t, control.WatchStates, []clitest.SignalWatchState[int]{
+				{
+					Revision: 1,
+					Signals:  []int{5, 6},
+				},
+				{
+					Revision: 2,
+					Signals:  []int{2, 102},
+				},
+				{
+					Revision: 3,
+					Signals:  []int{3, 103},
+				},
 			})
-			if err := subscription.SetWatch(t.Context(), 4, []int{4}); err == nil {
+			if err := subscription.SetWatch(ctx, 4, []int{4}); err == nil {
 				t.Fatal("SetWatch after Close accepted a new revision")
 			}
-			if _, ok, err := control.WatchStates(t.Context(), 3); err != nil || ok {
-				t.Fatalf("rejected post-Close watch was retained: %t, %v", ok, err)
+			{
+				_, ok, err := control.WatchStates(ctx, 3)
+				if err != nil {
+					t.Fatal("rejected post-Close watch was retained (check 1): err is non-nil, want nil")
+				}
+				if ok {
+					t.Fatal("rejected post-Close watch was retained (check 2): ok = true, want false")
+				}
 			}
 		})
 	}
@@ -133,35 +185,52 @@ func TestSignalFixtureRetainsOrdinaryAndAdvancedReraisesAfterClose(t *testing.T)
 				var closeFixture func() error
 				var reraise func(int) error
 				if advanced {
-					source, control := SignalWatchSource(SignalWatchSourceOptions[int]{
+					options := clitest.SignalWatchSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
-					})
-					subscription, err := source.Subscribe(t.Context(), 1, []int{42})
+					}
+					source, control := clitest.SignalWatchSource(options)
+					ctx := t.Context()
+					subscription, err := source.Subscribe(ctx, 1, []int{42})
 					if err != nil {
 						t.Fatal(err)
 					}
 					observe = control.Reraises
 					closeFixture = subscription.Close
-					reraise = func(value int) error { return source.Reraise(t.Context(), value) }
+					reraise = func(value int) error {
+						ctx := t.Context()
+						return source.Reraise(ctx, value)
+					}
 				} else {
-					source, control := SignalSource(SignalSourceOptions[int]{
+					options := clitest.SignalSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
-					})
-					stream, err := source.Open(t.Context())
+					}
+					source, control := clitest.SignalSource(options)
+					ctx := t.Context()
+					stream, err := source.Open(ctx)
 					if err != nil {
 						t.Fatal(err)
 					}
 					observe = control.Reraises
 					closeFixture = stream.Close
-					reraise = func(value int) error { return source.Reraise(t.Context(), value) }
+					reraise = func(value int) error {
+						ctx := t.Context()
+						return source.Reraise(ctx, value)
+					}
 				}
 				for _, value := range []int{5, 6, 7} {
 					assertFixtureOperationCompletes(t, func() error { return reraise(value) })
 				}
 				if !startAfterClose {
-					got, ok, err := observe(t.Context(), 0)
-					if err != nil || !ok || got != 5 {
-						t.Fatalf("first pre-Close native observation = %d, %t, %v", got, ok, err)
+					ctx := t.Context()
+					got, ok, err := observe(ctx, 0)
+					if err != nil {
+						t.Fatal("first pre-Close native observation (check 1): err is non-nil, want nil")
+					}
+					if !ok {
+						t.Fatal("first pre-Close native observation (check 2): ok = false, want true")
+					}
+					if got != 5 {
+						t.Fatal("first pre-Close native observation (check 3): got != 5 = true, want false")
 					}
 				}
 				assertFixtureOperationCompletes(t, closeFixture)
@@ -173,30 +242,39 @@ func TestSignalFixtureRetainsOrdinaryAndAdvancedReraisesAfterClose(t *testing.T)
 
 func TestSignalFixtureConcurrentRevisionRecordingDoesNotWaitForObserver(t *testing.T) {
 	t.Parallel()
-	source, control := SignalWatchSource(SignalWatchSourceOptions[int]{})
-	subscription, err := source.Subscribe(t.Context(), 1, []int{1})
+	source, control := clitest.SignalWatchSource(clitest.SignalWatchSourceOptions[int]{})
+	ctx := t.Context()
+	subscription, err := source.Subscribe(ctx, 1, []int{1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, ok, err := control.WatchStates(t.Context(), 0)
-	if err != nil || !ok || first.Revision != 1 {
-		t.Fatalf("initial watch = %#v, %t, %v", first, ok, err)
+	first, ok, err := control.WatchStates(ctx, 0)
+	if err != nil {
+		t.Fatal("initial watch (check 1): err is non-nil, want nil")
 	}
+	if !ok {
+		t.Fatal("initial watch (check 2): ok = false, want true")
+	}
+	if first.Revision != 1 {
+		t.Fatalf("initial watch (check 3): first.Revision = %v, want %v", first.Revision, 1)
+	}
+
 	assertFixtureOperationCompletes(t, func() error {
 		for revision := cli.SignalWatchRevision(2); revision <= 64; revision++ {
-			if err := subscription.SetWatch(t.Context(), revision, []int{42}); err != nil {
+			ctx := t.Context()
+			if err := subscription.SetWatch(ctx, revision, []int{42}); err != nil {
 				return fmt.Errorf("set watch revision %d: %w", revision, err)
 			}
 		}
 		return subscription.Close()
 	})
-	expected := make([]SignalWatchState[int], 0, 64)
+	expected := make([]clitest.SignalWatchState[int], 0, 64)
 	for revision := 1; revision <= 64; revision++ {
 		signals := []int{42}
 		if revision == 1 {
 			signals = []int{1}
 		}
-		expected = append(expected, SignalWatchState[int]{
+		expected = append(expected, clitest.SignalWatchState[int]{
 			Revision: cli.SignalWatchRevision(revision),
 			Signals:  signals,
 		})
@@ -206,8 +284,9 @@ func TestSignalFixtureConcurrentRevisionRecordingDoesNotWaitForObserver(t *testi
 
 func TestSignalFixtureLiveEventsMayEndOnOwnerClose(t *testing.T) {
 	t.Parallel()
-	source, control := SignalWatchSource(SignalWatchSourceOptions[int]{})
-	subscription, err := source.Subscribe(t.Context(), 1, []int{1})
+	source, control := clitest.SignalWatchSource(clitest.SignalWatchSourceOptions[int]{})
+	ctx := t.Context()
+	subscription, err := source.Subscribe(ctx, 1, []int{1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,8 +325,9 @@ func TestSignalFixtureLiveEventsMayEndOnOwnerClose(t *testing.T) {
 
 func TestSignalFixtureOrdinaryReceiveDrainsQueuedNotificationsAfterClose(t *testing.T) {
 	t.Parallel()
-	source, control := SignalSource(SignalSourceOptions[int]{})
-	stream, err := source.Open(t.Context())
+	source, control := clitest.SignalSource(clitest.SignalSourceOptions[int]{})
+	ctx := t.Context()
+	stream, err := source.Open(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,20 +342,25 @@ func TestSignalFixtureOrdinaryReceiveDrainsQueuedNotificationsAfterClose(t *test
 	assertFixtureOperationCompletes(t, stream.Close)
 	assertFixtureOperationCompletes(t, stream.Close)
 	for _, want := range []int{8, 9} {
-		got, err := stream.Receive(t.Context())
-		if err != nil || got.Signal != want {
-			t.Fatalf("queued Receive() = %#v, %v; want signal %d", got, err, want)
+		ctx := t.Context()
+		got, err := stream.Receive(ctx)
+		if err != nil {
+			t.Fatal("queued Receive() (check 1): err is non-nil, want nil")
+		}
+		if got.Signal != want {
+			t.Fatal("queued Receive() (check 2): got.Signal != want = true, want false")
 		}
 	}
-	if _, err := stream.Receive(t.Context()); !errors.Is(err, context.Canceled) {
+	if _, err := stream.Receive(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Receive after queued drain = %v; want context.Canceled", err)
 	}
 }
 
 func TestSignalFixtureAdvancedTerminalEventClosesLiveFeed(t *testing.T) {
 	t.Parallel()
-	source, control := SignalWatchSource(SignalWatchSourceOptions[int]{})
-	subscription, err := source.Subscribe(t.Context(), 1, []int{1})
+	source, control := clitest.SignalWatchSource(clitest.SignalWatchSourceOptions[int]{})
+	ctx := t.Context()
+	subscription, err := source.Subscribe(ctx, 1, []int{1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,9 +370,16 @@ func TestSignalFixtureAdvancedTerminalEventClosesLiveFeed(t *testing.T) {
 	}
 	select {
 	case got, open := <-subscription.Events:
-		if !open || got.Kind != cli.SignalSubscriptionEventFailure || !errors.Is(got.Err, failure) {
-			t.Fatalf("terminal event = %#v, open=%v", got, open)
+		if !open {
+			t.Fatal("terminal event (check 1): open = false, want true")
 		}
+		if got.Kind != cli.SignalSubscriptionEventFailure {
+			t.Fatalf("terminal event (check 2): got.Kind = %v, want %v", got.Kind, cli.SignalSubscriptionEventFailure)
+		}
+		if !errors.Is(got.Err, failure) {
+			t.Fatal("terminal event (check 3): !errors.Is(got.Err, failure) = true, want false")
+		}
+
 	case <-time.After(3 * time.Second):
 		t.Fatal("terminal event did not arrive before Close")
 	}

@@ -1,8 +1,8 @@
 package clitest
 
 import (
+	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -10,20 +10,6 @@ import (
 
 	"github.com/abstractionsinc/commandment/cli"
 )
-
-// PresentedDeclarationExpectation is a closed presentation expectation applicable to
-// detached Reference and Inspection observations.
-//
-//nolint:iface // Distinct closed public expectation roles are part of the accepted clitest API.
-type PresentedDeclarationExpectation interface {
-	ReferenceExpectation
-	InspectionExpectation
-}
-
-// HelpPresentationExpectation is a closed presentation expectation over an
-// already-observed public HelpPage. Use RequireHelpPresentation to evaluate it
-// without running a Commandment operation or rendering golden text.
-type HelpPresentationExpectation interface{ helpPresentationExpectation() }
 
 // LocalizationPolicy configures the whole-application localization audit.
 // RequireCompleteLocales permits normal locale fallback while requiring every
@@ -63,209 +49,140 @@ type LocalizationPolicy struct {
 // public static localization snapshot. It snapshots expected so later caller
 // mutation cannot change expectation evaluation.
 func LocalizationExactly(expected cli.Localization) SchemaExpectation {
-	expectation := localizationSchemaExpectation{
-		expected: cloneLocalization(expected),
-	}
-	return expectation
-}
-
-// RequireHelpPresentation checks already-observed public HelpPage presentation.
-// It deliberately does not run Commandment or render golden text.
-func RequireHelpPresentation(t testing.TB, page cli.HelpPage, expectations ...HelpPresentationExpectation) {
-	t.Helper()
-	outcomes := make([]evaluationResult, 0, len(expectations))
-	for _, expectation := range expectations {
-		if expectation == nil {
-			outcomes = append(outcomes, disprovedResult(evaluationText("help presentation"), evaluationText("valid expectation"), evaluationText("nil expectation")))
-			continue
-		}
-		evaluator, ok := expectation.(interface {
-			evaluateHelp(page cli.HelpPage) evaluationResult
-		})
-		if !ok {
-			panic(fmt.Sprintf("clitest: invalid HelpPresentationExpectation implementation %T", expectation))
-		}
-		outcomes = append(outcomes, evaluator.evaluateHelp(page))
-	}
-	reportEvaluationResults(t, outcomes)
-}
-
-// HelpDescription returns a HelpPresentationExpectation that checks the public
-// HelpPage description.
-func HelpDescription(expected cli.Description) HelpPresentationExpectation {
-	expectation := helpDescriptionExpectation{
+	expected = snapshotLocalization(expected)
+	expectation := localizationSchema{
 		expected: expected,
 	}
 	return expectation
 }
 
-// HelpExamplesExactly returns a HelpPresentationExpectation that checks the
-// complete ordered public HelpPage examples.
-func HelpExamplesExactly(expected ...cli.Example) HelpPresentationExpectation {
-	expectation := helpExamplesExpectation{
-		expected: slices.Clone(expected),
-	}
-	return expectation
-}
-
 // RequireLocalization audits app against policy using Commandment's public
-// localization artifacts and reports every discovered issue through t. It marks
-// itself as a testing helper and does not introduce a localization-specific
+// localization artifacts. It counts every discovered issue and reports the
+// bounded ordered prefix through t. It marks itself as a testing helper and
+// does not introduce a localization-specific
 // application operation or alternate localization semantics.
 func RequireLocalization(t testing.TB, app cli.Application, policy LocalizationPolicy) {
 	t.Helper()
-	issues := auditLocalization(app, policy)
-	outcomes := make([]evaluationResult, 0, len(issues))
-	for _, issue := range issues {
-		outcomes = append(outcomes, disprovedResult(evaluationText("localization"), evaluationText("policy satisfied"), issue))
-	}
-	reportEvaluationResults(t, outcomes)
+	outcomes := auditLocalization(app, policy)
+	reportFailures(t, outcomes)
 }
 
-func (LocalizationCase) conformanceCase() {}
+type localizationSchema struct{ expected cli.Localization }
 
-const localizationSourceRecordParts = 2
+// A key identifies a known source. Its positive count is the number of
+// static presentation slots; zero identifies an admitted runtime source.
+type localizationSourceInventory map[string]int
 
-type localizationReferenceError struct {
-	locale cli.Locale
-	cause  error
-}
+type effectiveLocale struct{ locale cli.Locale }
 
-type localizationSchemaExpectation struct{ expected cli.Localization }
-
-type commandSourceDescriptionExpectation struct {
-	locator  *commandLocatorState
-	expected cli.Description
-}
-
-type commandPresentedDescriptionExpectation struct {
-	locator  *commandLocatorState
-	expected cli.Description
-}
-
-type commandSourceExamplesExpectation struct {
-	locator  *commandLocatorState
-	expected []cli.Example
-}
-
-type commandPresentedExamplesExpectation struct {
-	locator  *commandLocatorState
-	expected []cli.Example
-}
-
-type completionItemPresentationExpectation struct {
-	locator     *completionItemLocatorState
-	displayText string
-	description string
-}
-
-type helpDescriptionExpectation struct{ expected cli.Description }
-
-type helpExamplesExpectation struct{ expected []cli.Example }
-
-type localizationSourceInventory struct {
-	counts map[string]int
-}
-
-type effectiveLocaleExpectationValue struct{ locale cli.Locale }
-
-func compareDescription(subject evaluationField, expected, actual cli.Description) evaluationResult {
-	if actual.Short != expected.Short {
-		return disprovedResult(qualifySubject(subject, evaluationText("short")), evaluationText(expected.Short), evaluationText(actual.Short))
-	}
-	if actual.Long != expected.Long {
-		return disprovedResult(qualifySubject(subject, evaluationText("long")), evaluationText(expected.Long), evaluationText(actual.Long))
-	}
-	return provedResult()
-}
-
-func cloneLocalization(input cli.Localization) cli.Localization {
-	output := cli.Localization{
-		DefaultLocale: input.DefaultLocale,
-		Bundles:       make([]cli.TranslationBundle, len(input.Bundles)),
-	}
-	for i, bundle := range input.Bundles {
-		translations := make(cli.Translations, len(bundle.Translations))
-		maps.Copy(translations, bundle.Translations)
-		output.Bundles[i] = cli.TranslationBundle{
-			Locale:       bundle.Locale,
-			Translations: translations,
-		}
-	}
-	return output
-}
-
-func presentationField(display, description string) evaluationField {
-	return qualifySubject(subjectNamed(evaluationText("display"), display), subjectNamed(evaluationText("description"), description))
-}
-
-func compareLocalization(expected, actual cli.Localization) (bool, evaluationField) {
+func compareLocalization(expected, actual cli.Localization) evaluationField {
 	if actual.DefaultLocale != expected.DefaultLocale {
-		return false, subjectNamed(evaluationText("source locale"), string(actual.DefaultLocale))
+		subject := evaluationText("source locale")
+		return subjectNamed(subject, string(actual.DefaultLocale))
 	}
 	if len(actual.Bundles) != len(expected.Bundles) {
-		return false, evaluationText(fmt.Sprintf("%d bundles", len(actual.Bundles)))
+		text := fmt.Sprintf("%d bundles", len(actual.Bundles))
+		return evaluationText(text)
 	}
 	for i := range expected.Bundles {
 		want, got := expected.Bundles[i], actual.Bundles[i]
-		bundle := subjectNamed(evaluationText(fmt.Sprintf("bundle[%d] locale", i)), string(got.Locale))
 		if got.Locale != want.Locale {
-			return false, bundle
+			return localizationBundleSubject(i, got.Locale)
 		}
 		if len(got.Translations) != len(want.Translations) {
-			return false, qualifySubject(bundle, evaluationText(fmt.Sprintf("has %d translations", len(got.Translations))))
+			bundle := localizationBundleSubject(i, got.Locale)
+			text := fmt.Sprintf("has %d translations", len(got.Translations))
+			detail := evaluationText(text)
+			return qualifySubject(bundle, detail)
 		}
-		keys := make([]string, 0, len(want.Translations))
-		for source := range want.Translations {
-			keys = append(keys, source)
-		}
-		slices.Sort(keys)
-		for _, source := range keys {
-			wantTarget := want.Translations[source]
+		// Map iteration is unordered. Retain only the lexically first
+		// difference, which is the same witness as a sorted traversal.
+		var first string
+		var differs bool
+		for source, wantTarget := range want.Translations {
 			gotTarget, ok := got.Translations[source]
+			if ok && gotTarget == wantTarget {
+				continue
+			}
+			if differs && source >= first {
+				continue
+			}
+			first, differs = source, true
+		}
+		if differs {
+			bundle := localizationBundleSubject(i, got.Locale)
+			gotTarget, ok := got.Translations[first]
 			if !ok {
-				return false, qualifySubject(bundle, subjectNamed(evaluationText("missing source"), source))
+				name := evaluationText("missing source")
+				missing := subjectNamed(name, first)
+				return qualifySubject(bundle, missing)
 			}
-			if gotTarget != wantTarget {
-				sourceTarget := qualifySubject(subjectNamed(evaluationText("source"), source), subjectNamed(evaluationText("target"), gotTarget))
-				return false, qualifySubject(bundle, sourceTarget)
-			}
+			sourceName := evaluationText("source")
+			source := subjectNamed(sourceName, first)
+			targetName := evaluationText("target")
+			target := subjectNamed(targetName, gotTarget)
+			sourceTarget := qualifySubject(source, target)
+			return qualifySubject(bundle, sourceTarget)
 		}
 	}
-	return true, formatLocalization(actual)
+	return nil
+}
+
+func localizationBundleSubject(index int, locale cli.Locale) evaluationField {
+	text := fmt.Sprintf("bundle[%d] locale", index)
+	subject := evaluationText(text)
+	return subjectNamed(subject, string(locale))
 }
 
 func formatLocalization(localization cli.Localization) evaluationField {
-	locale := subjectNamed(evaluationText("source locale"), string(localization.DefaultLocale))
-	return qualifySubject(locale, evaluationText(fmt.Sprintf("with %d bundles", len(localization.Bundles))))
+	source := evaluationText("source locale")
+	locale := subjectNamed(source, string(localization.DefaultLocale))
+	text := fmt.Sprintf("with %d bundles", len(localization.Bundles))
+	bundles := evaluationText(text)
+	return qualifySubject(locale, bundles)
 }
 
-func auditLocalization(app cli.Application, policy LocalizationPolicy) []evaluationField {
+func auditLocalization(app cli.Application, policy LocalizationPolicy) evaluationSummary {
 	schema := app.Schema()
 	inventory := collectLocalizationSources(schema)
-	knownSources := make(map[string]struct{}, len(inventory.counts)+len(policy.RuntimeSources))
-	for source := range inventory.counts {
-		knownSources[source] = struct{}{}
+	var outcomes evaluationSummary
+	addIssue := func(issue evaluationField) {
+		subject := evaluationText("localization")
+		expected := evaluationText("policy satisfied")
+		outcome := disprovedResult(subject, expected, issue)
+		outcomes.add(outcome)
 	}
-	seenRuntime := make(map[string]struct{}, len(policy.RuntimeSources))
-
-	var issues []evaluationField
 	for i, source := range policy.RuntimeSources {
-		switch {
-		case source == "":
-			issues = append(issues, evaluationText(fmt.Sprintf("RuntimeSources[%d] is empty", i)))
-		case !utf8.ValidString(source):
-			issues = append(issues, evaluationText(fmt.Sprintf("RuntimeSources[%d] is not valid UTF-8", i)))
-		case inventory.counts[source] != 0:
-			issues = append(issues, qualifySubject(subjectNamed(evaluationText("runtime source"), source), evaluationText("is already statically discoverable")))
-		default:
-			if _, duplicate := seenRuntime[source]; duplicate {
-				issues = append(issues, qualifySubject(subjectNamed(evaluationText("runtime source"), source), evaluationText("is duplicated")))
-				continue
-			}
-			seenRuntime[source] = struct{}{}
-			knownSources[source] = struct{}{}
+		if source == "" {
+			text := fmt.Sprintf("RuntimeSources[%d] is empty", i)
+			detail := evaluationText(text)
+			addIssue(detail)
+			continue
 		}
+		if !utf8.ValidString(source) {
+			text := fmt.Sprintf("RuntimeSources[%d] is not valid UTF-8", i)
+			detail := evaluationText(text)
+			addIssue(detail)
+			continue
+		}
+		count, exists := inventory[source]
+		if count != 0 {
+			noun := evaluationText("runtime source")
+			base := subjectNamed(noun, source)
+			member := evaluationText("is already statically discoverable")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
+			continue
+		}
+		if exists {
+			noun := evaluationText("runtime source")
+			base := subjectNamed(noun, source)
+			member := evaluationText("is duplicated")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
+			continue
+		}
+		inventory[source] = 0
 	}
 
 	bundles := make(map[string]cli.Translations, len(schema.Localization.Bundles))
@@ -275,101 +192,122 @@ func auditLocalization(app cli.Application, policy LocalizationPolicy) []evaluat
 	sourceLocale := string(schema.Localization.DefaultLocale)
 
 	for _, requested := range policy.RequireCompleteLocales {
-		canonical, err := canonicalAuditLocale(app, requested)
-		if err != nil {
-			issues = append(issues, qualifySubject(subjectNamed(evaluationText("required complete locale"), string(requested)), evaluationText("is invalid")))
+		canonical, valid := canonicalAuditLocale(app, requested)
+		if !valid {
+			noun := evaluationText("required complete locale")
+			base := subjectNamed(noun, string(requested))
+			member := evaluationText("is invalid")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 			continue
 		}
-		missing := missingCompleteSources(canonical, sourceLocale, bundles, knownSources)
+		missing := missingCompleteSources(canonical, sourceLocale, bundles, inventory)
 		if len(missing) != 0 {
-			issue := qualifySubject(
-				subjectNamed(evaluationText("locale"), canonical),
-				withDetail("is incomplete; missing translations for ", stringCollectionField{
-					values: missing,
-				}),
-			)
-			issues = append(issues, issue)
+			missingTranslations := stringsField(missing)
+			missingDetail := withDetail("is incomplete; missing translations for ", missingTranslations)
+			name := evaluationText("locale")
+			parent := subjectNamed(name, canonical)
+			issue := qualifySubject(parent, missingDetail)
+			addIssue(issue)
 		}
 	}
 
 	for _, requested := range policy.RequireExactLocales {
-		canonical, err := canonicalAuditLocale(app, requested)
-		if err != nil {
-			issues = append(issues, qualifySubject(subjectNamed(evaluationText("required exact locale"), string(requested)), evaluationText("is invalid")))
+		canonical, valid := canonicalAuditLocale(app, requested)
+		if !valid {
+			noun := evaluationText("required exact locale")
+			base := subjectNamed(noun, string(requested))
+			member := evaluationText("is invalid")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 			continue
 		}
 		if canonical == sourceLocale && canonical != "" {
-			issues = append(issues, qualifySubject(subjectNamed(evaluationText("source locale"), canonical), evaluationText("cannot be required as an exact target locale")))
+			noun := evaluationText("source locale")
+			base := subjectNamed(noun, canonical)
+			member := evaluationText("cannot be required as an exact target locale")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 			continue
 		}
 		translations := bundles[canonical]
-		missing := missingDirectSources(translations, knownSources)
+		missing := missingDirectSources(translations, inventory)
 		if len(missing) != 0 {
-			issue := qualifySubject(
-				subjectNamed(evaluationText("locale"), canonical),
-				withDetail("is not exact; missing direct translations for ", stringCollectionField{
-					values: missing,
-				}),
-			)
-			issues = append(issues, issue)
+			missingTranslations := stringsField(missing)
+			missingDetail := withDetail("is not exact; missing direct translations for ", missingTranslations)
+			name := evaluationText("locale")
+			parent := subjectNamed(name, canonical)
+			issue := qualifySubject(parent, missingDetail)
+			addIssue(issue)
 		}
 	}
 
 	if policy.RejectUnreferencedTranslations {
-		var unreferenced []string
+		type unreferencedTranslation struct{ locale, source string }
+		var unreferenced []unreferencedTranslation
 		for locale, translations := range bundles {
 			for source := range translations {
-				if _, ok := knownSources[source]; !ok {
-					unreferenced = append(unreferenced, locale+"\x00"+source)
+				if _, ok := inventory[source]; !ok {
+					item := unreferencedTranslation{
+						locale: locale,
+						source: source,
+					}
+					unreferenced = append(unreferenced, item)
 				}
 			}
 		}
-		slices.Sort(unreferenced)
+		compare := func(a, b unreferencedTranslation) int {
+			order := cmp.Compare(a.locale, b.locale)
+			if order != 0 {
+				return order
+			}
+			return cmp.Compare(a.source, b.source)
+		}
+		slices.SortFunc(unreferenced, compare)
 		for _, item := range unreferenced {
-			parts := strings.SplitN(item, "\x00", localizationSourceRecordParts)
-			issues = append(issues, qualifySubject(
-				subjectNamed(evaluationText("locale"), parts[0]),
-				subjectNamed(evaluationText("contains unreferenced translation"), parts[1]),
-			))
+			noun := evaluationText("locale")
+			base := subjectNamed(noun, item.locale)
+			propertyName := evaluationText("contains unreferenced translation")
+			member := subjectNamed(propertyName, item.source)
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 		}
 	}
 
-	shared := make(map[string]struct{})
-	for source, count := range inventory.counts {
-		if count > 1 {
-			shared[source] = struct{}{}
-		}
-	}
 	allowed := make(map[string]struct{}, len(policy.AllowedSharedSources))
 	for _, source := range policy.AllowedSharedSources {
-		if _, ok := shared[source]; !ok {
-			issues = append(issues, qualifySubject(subjectNamed(evaluationText("allowed shared source"), source), evaluationText("is not currently shared")))
+		if inventory[source] <= 1 {
+			noun := evaluationText("allowed shared source")
+			base := subjectNamed(noun, source)
+			member := evaluationText("is not currently shared")
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 			continue
 		}
 		allowed[source] = struct{}{}
 	}
 	if policy.RejectSharedSources {
 		var rejected []string
-		for source := range shared {
-			if _, ok := allowed[source]; !ok {
+		for source, count := range inventory {
+			if _, ok := allowed[source]; count > 1 && !ok {
 				rejected = append(rejected, source)
 			}
 		}
 		slices.Sort(rejected)
 		for _, source := range rejected {
-			issues = append(issues, qualifySubject(
-				subjectNamed(evaluationText("source"), source),
-				evaluationText(fmt.Sprintf("is shared by %d static presentation slots", inventory.counts[source])),
-			))
+			noun := evaluationText("source")
+			base := subjectNamed(noun, source)
+			text := fmt.Sprintf("is shared by %d static presentation slots", inventory[source])
+			member := evaluationText(text)
+			detail := qualifySubject(base, member)
+			addIssue(detail)
 		}
 	}
-	return issues
+	return outcomes
 }
 
 func collectLocalizationSources(schema cli.Schema) localizationSourceInventory {
-	inventory := localizationSourceInventory{
-		counts: make(map[string]int),
-	}
+	inventory := make(localizationSourceInventory)
 	for _, command := range schema.Commands {
 		if command.Origin != cli.DeclarationOriginApplication {
 			continue
@@ -459,7 +397,7 @@ func collectLocalizationSources(schema cli.Schema) localizationSourceInventory {
 	return inventory
 }
 
-func canonicalAuditLocale(app cli.Application, locale cli.Locale) (string, error) {
+func canonicalAuditLocale(app cli.Application, locale cli.Locale) (string, bool) {
 	options := cli.ReferenceOptions{
 		Locale:     locale,
 		Visibility: cli.ReferenceVisibilityAll,
@@ -467,23 +405,19 @@ func canonicalAuditLocale(app cli.Application, locale cli.Locale) (string, error
 	}
 	reference, err := app.Reference(options)
 	if err != nil {
-		failure := localizationReferenceError{
-			locale: locale,
-			cause:  err,
-		}
-		return "", failure
+		return "", false
 	}
-	return string(reference.Locale), nil
+	return string(reference.Locale), true
 }
 
-func missingCompleteSources(locale, sourceLocale string, bundles map[string]cli.Translations, sources map[string]struct{}) []string {
+func missingCompleteSources(locale, sourceLocale string, bundles map[string]cli.Translations, sources localizationSourceInventory) []string {
 	if locale == sourceLocale && locale != "" {
 		return nil
 	}
 	parents := canonicalLocaleParents(locale)
 	var missing []string
 	for source := range sources {
-		translated := false
+		var translated bool
 		for _, parent := range parents {
 			if parent == sourceLocale && sourceLocale != "" {
 				break
@@ -503,7 +437,7 @@ func missingCompleteSources(locale, sourceLocale string, bundles map[string]cli.
 	return missing
 }
 
-func missingDirectSources(translations cli.Translations, sources map[string]struct{}) []string {
+func missingDirectSources(translations cli.Translations, sources localizationSourceInventory) []string {
 	var missing []string
 	for source := range sources {
 		if _, ok := translations[source]; !ok {
@@ -525,25 +459,33 @@ func canonicalLocaleParents(locale string) []string {
 	}
 	parts := strings.Split(locale, "-")
 	baseEnd := len(parts)
-	for i := 1; i < len(parts); i++ {
-		if len(parts[i]) == 1 {
-			baseEnd = i
+	for index := 1; index < len(parts); index++ {
+		if len(parts[index]) == 1 {
+			baseEnd = index
 			break
 		}
 	}
 	parts = parts[:baseEnd]
+	const extlangLength = 3
 	minimum := 1
-	if len(parts) > 1 && len(parts[0]) <= 3 && len(parts[1]) == 3 && asciiLetters(parts[1]) {
-		minimum = 2
-		for minimum < len(parts) && minimum <= 3 && len(parts[minimum]) == 3 && asciiLetters(parts[minimum]) {
+	if len(parts[0]) <= extlangLength {
+		for minimum < len(parts) && minimum <= extlangLength {
+			part := parts[minimum]
+			if len(part) != extlangLength {
+				break
+			}
+			if !asciiLetters(part) {
+				break
+			}
 			minimum++
 		}
 	}
-	result := make([]string, 0, len(parts)-minimum+1)
-	for end := len(parts); end >= minimum; end-- {
-		result = append(result, strings.Join(parts[:end], "-"))
+	parents := make([]string, len(parts)-minimum+1)
+	for index := range parents {
+		end := len(parts) - index
+		parents[index] = strings.Join(parts[:end], "-")
 	}
-	return result
+	return parents
 }
 
 func asciiLetters(value string) bool {
@@ -555,65 +497,90 @@ func asciiLetters(value string) bool {
 	return value != ""
 }
 
-func (err localizationReferenceError) Error() string {
-	return "clitest: resolve canonical audit locale " + string(err.locale) + ": " + err.cause.Error()
+func (localizationSchema) schemaExpectation() {}
+
+func (e localizationSchema) evaluateSchema(s *cli.Schema) evaluationResult {
+	subject := evaluationText("schema localization")
+	if s == nil {
+		expected := evaluationText("complete localization snapshot")
+		actual := evaluationText("schema is nil")
+		return disprovedResult(subject, expected, actual)
+	}
+	if actual := compareLocalization(e.expected, s.Localization); actual != nil {
+		expected := formatLocalization(e.expected)
+		return disprovedResult(subject, expected, actual)
+	}
+	return provedResult
 }
 
-func (err localizationReferenceError) Unwrap() error { return err.cause }
-
-func (localizationSchemaExpectation) schemaExpectation() {}
-
-func (e localizationSchemaExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	if schema == nil {
-		return disprovedResult(evaluationText("schema localization"), evaluationText("complete localization snapshot"), evaluationText("schema is nil"))
-	}
-	if ok, actual := compareLocalization(e.expected, schema.Localization); !ok {
-		return disprovedResult(evaluationText("schema localization"), formatLocalization(e.expected), actual)
-	}
-	return provedResult()
+func (e localizationSchema) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (inventory localizationSourceInventory) add(source string) {
+func (i localizationSourceInventory) add(source string) {
 	if source != "" {
-		inventory.counts[source]++
+		i[source]++
 	}
 }
 
-func (inventory localizationSourceInventory) addDescription(description cli.Description) {
-	inventory.add(description.Short)
-	inventory.add(description.Long)
+func (i localizationSourceInventory) addDescription(description cli.Description) {
+	i.add(description.Short)
+	i.add(description.Long)
 }
 
-func (inventory localizationSourceInventory) addExamples(examples []cli.Example) {
+func (i localizationSourceInventory) addExamples(examples []cli.Example) {
 	for _, example := range examples {
-		inventory.add(example.Description)
+		i.add(example.Description)
 	}
 }
 
-func (inventory localizationSourceInventory) addRelease(release cli.ReleaseLifecycle) {
-	inventory.add(release.Reason)
+func (i localizationSourceInventory) addRelease(release cli.ReleaseLifecycle) {
+	i.add(release.Reason)
 }
 
-func (effectiveLocaleExpectationValue) referenceExpectation() {}
-
-func (effectiveLocaleExpectationValue) inspectionExpectation() {}
-
-func (effectiveLocaleExpectationValue) completionExpectation() {}
-
-func (effectiveLocaleExpectationValue) helpPresentationExpectation() {}
-
-func (expectation effectiveLocaleExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return compareLocale("reference locale", expectation.locale, reference.Locale)
+// EffectiveLocale checks the authoritative effective locale on each operation to which
+// the returned expectation is applicable.
+func EffectiveLocale(locale cli.Locale) EffectiveLocaleExpectation {
+	value := effectiveLocale{
+		locale: locale,
+	}
+	return value
 }
 
-func (expectation effectiveLocaleExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return compareLocale("inspection locale", expectation.locale, inspection.Locale)
+func compareLocale(subject string, expected, actual cli.Locale) evaluationResult {
+	if actual == expected {
+		return provedResult
+	}
+	label := evaluationText(subject)
+	requirement := quotedTextField(expected)
+	detail := quotedTextField(actual)
+	return disprovedResult(label, requirement, detail)
 }
 
-func (expectation effectiveLocaleExpectationValue) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	return compareLocale("completion locale", expectation.locale, result.Locale)
+func (effectiveLocale) referenceExpectation() {}
+
+func (effectiveLocale) inspectionExpectation() {}
+
+func (effectiveLocale) completionExpectation() {}
+
+func (effectiveLocale) helpPresentationExpectation() {}
+
+func (e effectiveLocale) evaluateReference(reference cli.Reference) evaluationResult {
+	return compareLocale("reference locale", e.locale, reference.Locale)
 }
 
-func (expectation effectiveLocaleExpectationValue) evaluateHelp(page cli.HelpPage) evaluationResult {
-	return compareLocale("help locale", expectation.locale, page.Locale)
+func (e effectiveLocale) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	return compareLocale("inspection locale", e.locale, inspection.Locale)
+}
+
+func (e effectiveLocale) evaluateCompletion(result cli.Completion) evaluationResult {
+	return compareLocale("completion locale", e.locale, result.Locale)
+}
+
+func (e effectiveLocale) evaluateHelp(page cli.HelpPage) evaluationResult {
+	return compareLocale("help locale", e.locale, page.Locale)
+}
+
+func (e effectiveLocale) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }

@@ -89,16 +89,71 @@ func (SchemaCase) conformanceCase() {}
 
 func (ReferenceCase) conformanceCase() {}
 
+func (CompletionCase) conformanceCase() {}
+
+func (LocalizationCase) conformanceCase() {}
+
 // Require snapshots the declared cases, then runs them as ordinary testing
 // subtests in declaration order using the same Inspect, Complete, Schema,
 // Reference, and localization expectation paths as direct tests. It does not
 // call t.Parallel or create a competing test lifecycle.
 //
 //nolint:revive // *testing.T intentionally leads this public test-helper API by Go testing convention.
-func (conformance Conformance) Require(t *testing.T, ctx context.Context, app cli.Application) {
+func (c Conformance) Require(t *testing.T, ctx context.Context, app cli.Application) {
 	t.Helper()
-	cases := snapshotConformanceCases(conformance)
-	requireConformance(t, ctx, app, cases)
+	cases := snapshotConformanceCases(c)
+	if ctx == nil {
+		panic("clitest: nil conformance context")
+	}
+	for i, item := range cases {
+		switch value := item.(type) {
+		case InspectionCase:
+			name := conformanceCaseName(value.Name, i)
+			request := value.Request
+			expectations := value.Expectations
+			t.Run(name, func(t *testing.T) {
+				t.Helper()
+				r := Inspect(ctx, app, request)
+				r.Require(t, expectations...)
+			})
+		case CompletionCase:
+			name := conformanceCaseName(value.Name, i)
+			request := value.Request
+			expectations := value.Expectations
+			t.Run(name, func(t *testing.T) {
+				t.Helper()
+				r := Complete(ctx, app, request)
+				r.Require(t, expectations...)
+			})
+		case SchemaCase:
+			name := conformanceCaseName(value.Name, i)
+			expectations := value.Expectations
+			t.Run(name, func(t *testing.T) {
+				t.Helper()
+				r := Schema(app)
+				r.Require(t, expectations...)
+			})
+		case ReferenceCase:
+			name := conformanceCaseName(value.Name, i)
+			options := value.Options
+			expectations := value.Expectations
+			t.Run(name, func(t *testing.T) {
+				t.Helper()
+				r := Reference(app, options)
+				r.Require(t, expectations...)
+			})
+		case LocalizationCase:
+			name := conformanceCaseName(value.Name, i)
+			policy := value.Policy
+			t.Run(name, func(t *testing.T) {
+				t.Helper()
+				RequireLocalization(t, app, policy)
+			})
+		default:
+			message := fmt.Sprintf("clitest: invalid retained conformance case %T", item)
+			panic(message)
+		}
+	}
 }
 
 func snapshotConformanceCases(cases []ConformanceCase) []ConformanceCase {
@@ -153,49 +208,11 @@ func snapshotConformanceCases(cases []ConformanceCase) []ConformanceCase {
 		case nil:
 			panic("clitest: nil conformance case")
 		default:
-			panic(fmt.Sprintf("clitest: unsupported conformance case %T", item))
+			message := fmt.Sprintf("clitest: unsupported conformance case %T", item)
+			panic(message)
 		}
 	}
 	return result
-}
-
-//nolint:revive // *testing.T intentionally leads this private test helper by Go testing convention.
-func requireConformance(t *testing.T, ctx context.Context, app cli.Application, cases []ConformanceCase) {
-	t.Helper()
-	if ctx == nil {
-		panic("clitest: nil conformance context")
-	}
-	for i, item := range cases {
-		switch value := item.(type) {
-		case InspectionCase:
-			t.Run(conformanceCaseName(value.Name, i), func(t *testing.T) {
-				t.Helper()
-				Inspect(ctx, app, cloneInspectionRequest(value.Request)).Require(t, value.Expectations...)
-			})
-		case CompletionCase:
-			t.Run(conformanceCaseName(value.Name, i), func(t *testing.T) {
-				t.Helper()
-				Complete(ctx, app, cloneCompletionRequest(value.Request)).Require(t, value.Expectations...)
-			})
-		case SchemaCase:
-			t.Run(conformanceCaseName(value.Name, i), func(t *testing.T) {
-				t.Helper()
-				Schema(app).Require(t, value.Expectations...)
-			})
-		case ReferenceCase:
-			t.Run(conformanceCaseName(value.Name, i), func(t *testing.T) {
-				t.Helper()
-				Reference(app, value.Options).Require(t, value.Expectations...)
-			})
-		case LocalizationCase:
-			t.Run(conformanceCaseName(value.Name, i), func(t *testing.T) {
-				t.Helper()
-				RequireLocalization(t, app, cloneLocalizationPolicy(value.Policy))
-			})
-		default:
-			panic(fmt.Sprintf("clitest: invalid retained conformance case %T", item))
-		}
-	}
 }
 
 func conformanceCaseName(name string, index int) string {
@@ -206,22 +223,22 @@ func conformanceCaseName(name string, index int) string {
 }
 
 func cloneInspectionRequest(input cli.InspectionRequest) cli.InspectionRequest {
-	input.Args = append([]string(nil), input.Args...)
-	input.Env = append(cli.Env(nil), input.Env...)
-	input.Defaults = append([]cli.DefaultProvider(nil), input.Defaults...)
-	input.Facts = append([]cli.FactProvider(nil), input.Facts...)
+	input.Args = slices.Clone(input.Args)
+	input.Env = slices.Clone(input.Env)
+	input.Defaults = slices.Clone(input.Defaults)
+	input.Facts = slices.Clone(input.Facts)
 	return input
 }
 
 func cloneCompletionRequest(input cli.CompletionRequest) cli.CompletionRequest {
-	input.Args = append([]string(nil), input.Args...)
-	input.Env = append(cli.Env(nil), input.Env...)
-	input.Defaults = append([]cli.DefaultProvider(nil), input.Defaults...)
-	input.Facts = append([]cli.FactProvider(nil), input.Facts...)
-	input.Client.Match.Fields = append([]cli.CompletionMatchField(nil), input.Client.Match.Fields...)
+	input.Args = slices.Clone(input.Args)
+	input.Env = slices.Clone(input.Env)
+	input.Defaults = slices.Clone(input.Defaults)
+	input.Facts = slices.Clone(input.Facts)
+	input.Client.Match.Fields = slices.Clone(input.Client.Match.Fields)
 	if input.ObservedInput != nil {
 		observed := *input.ObservedInput
-		observed.Words = append([]cli.CompletionObservedWord(nil), input.ObservedInput.Words...)
+		observed.Words = slices.Clone(input.ObservedInput.Words)
 		input.ObservedInput = &observed
 	}
 	return input

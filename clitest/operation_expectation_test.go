@@ -1,218 +1,140 @@
-package clitest
+package clitest_test
 
 import (
-	"strings"
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
-func invalidDeclarationFailure(t *testing.T) error {
-	t.Helper()
+// Operation expectations are contract claims over actually produced frontend
+// artifacts. In particular, a mismatch is proved through Require's public
+// failure report, never by inspecting an evaluator's private status enum.
+func TestOperationExpectationsObserveProducedArtifacts(t *testing.T) {
+	t.Parallel()
 	definition := cli.Definition[struct{}]{
-		Name: "invalid-declaration-fixture",
+		Name:    "alienctl",
+		Release: cli.Release.SemVer("1.0.0"),
 		Localization: cli.Localization{
-			Bundles: []cli.TranslationBundle{{
-				Locale: "fr",
-				Translations: cli.Translations{
-					"x": "y",
-				},
-			}},
+			DefaultLocale: "en",
 		},
 	}
-	_, err := cli.Compile(definition)
+	app := clitest.Compile(t, definition)
+	schema := clitest.Schema(app)
+	reference := clitest.Reference(app, cli.ReferenceOptions{})
+	ctx := t.Context()
+	inspection := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	completionRequest := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+		Client: cli.CompletionClient{
+			Match: cli.CompletionMatchOptions{
+				Mode: cli.CompletionMatchModePrefix,
+				Case: cli.CompletionCaseSensitive,
+			},
+		},
+	}
+	completion := clitest.Complete(ctx, app, completionRequest)
+
+	observedSchema := schema.Schema()
+	observedReference, referenceErr := reference.Reference()
+	observedInspection, inspectionErr := inspection.Inspection()
+	observedCompletion, completionErr := completion.Completion()
+	if observedSchema.EvaluatedRelease != "1.0.0" {
+		t.Fatal("produced operation prerequisites: schema release (check 1): observedSchema.EvaluatedRelease != \"1.0.0\" = true, want false")
+	}
+	if referenceErr != nil {
+		t.Fatal("produced operation prerequisites: schema release (check 2): referenceErr is non-nil, want nil")
+	}
+	if inspectionErr != nil {
+		t.Fatal("produced operation prerequisites: schema release (check 3): inspectionErr is non-nil, want nil")
+	}
+	if completionErr != nil {
+		t.Fatal("produced operation prerequisites: schema release (check 4): completionErr is non-nil, want nil")
+	}
+
+	if observedReference.EvaluatedRelease != "1.0.0" {
+		t.Fatal("produced release/locale mismatch: reference (check 1): observedReference.EvaluatedRelease != \"1.0.0\" = true, want false")
+	}
+	if observedInspection.EvaluatedRelease != "1.0.0" {
+		t.Fatal("produced release/locale mismatch: reference (check 2): observedInspection.EvaluatedRelease != \"1.0.0\" = true, want false")
+	}
+	if observedCompletion.Locale != "en" {
+		t.Fatal("produced release/locale mismatch: reference (check 3): observedCompletion.Locale != \"en\" = true, want false")
+	}
+
+	schema.Require(t, clitest.EvaluatedRelease("1.0.0"))
+	reference.Require(t, clitest.EvaluatedRelease("1.0.0"), clitest.EffectiveLocale("en"))
+	inspection.Require(t, clitest.EvaluatedRelease("1.0.0"), clitest.EffectiveLocale("en"))
+	expectations := []clitest.CompletionExpectation{
+		clitest.EffectiveLocale("en"),
+		clitest.CompletionRankingAlgorithm(observedCompletion.RankingAlgorithm),
+		clitest.CompletionSpacing(observedCompletion.Spacing),
+	}
+	completion.Require(t, expectations...)
+}
+
+func TestOperationFailureReportsRealCommandmentError(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name: "alienctl",
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{
+		Args: []string{"--definitely-unknown"},
+	}
+	ctx := t.Context()
+	proof := clitest.Inspect(ctx, app, request)
+	_, err := proof.Inspection()
 	if err == nil {
-		t.Fatal("invalid declaration fixture unexpectedly compiled")
+		t.Fatal("unknown input unexpectedly accepted")
 	}
-	return err //nolint:wrapcheck // The expectation helper must preserve the exact compile error for attribution.
+	proof.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present()))
 }
 
-func TestFailurePreservesSemanticStatus(t *testing.T) {
+type applicationOwnedError struct{ cause error }
+
+func (err *applicationOwnedError) Error() string { return "application-owned: " + err.cause.Error() }
+
+func (err *applicationOwnedError) Unwrap() error { return err.cause }
+
+func TestApplicationOwnedEffectsAndErrorsRemainOrdinaryGo(t *testing.T) {
 	t.Parallel()
-
-	err := invalidDeclarationFailure(t)
-	t.Run("valid expectation: semantic mismatch", func(t *testing.T) {
-		t.Parallel()
-		expectation, ok := failureExpectation([]DiagnosticReportExpectation{nil}).(failureExpectationValue)
-		if !ok {
-			t.Fatal("failureExpectation must return failureExpectationValue")
+	sentinel := errors.New("business sentinel")
+	var effects int
+	run := func(context.Context, *struct{}) error {
+		effects++
+		failure := &applicationOwnedError{
+			cause: sentinel,
 		}
-		outcome := expectation.evaluateFailure(
-			"inspection",
-			err,
-		)
-		if outcome.status != evaluationDisproved || renderEvaluationField(outcome.observed) == "" {
-			t.Fatalf("nil diagnostic expectation = %#v", outcome)
-		}
-	})
-	t.Run("semantic result", func(t *testing.T) {
-		t.Parallel()
-		nested := fixedDiagnosticReportExpectation{
-			result: notProvableResult(
-				evaluationText("diagnostic"),
-				evaluationText("observable"),
-				evaluationText("observation is incomplete"),
-			),
-		}
-		expectation, ok := failureExpectation([]DiagnosticReportExpectation{nested}).(failureExpectationValue)
-		if !ok {
-			t.Fatal("failureExpectation must return failureExpectationValue")
-		}
-		outcome := expectation.evaluateFailure(
-			"inspection",
-			err,
-		)
-		if outcome.status != evaluationNotProvable || renderEvaluationField(outcome.observed) == "" {
-			t.Fatalf("not provable diagnostic expectation = %#v", outcome)
-		}
-	})
-	t.Run("expected structured failure diagnostics: semantic mismatch", func(t *testing.T) {
-		t.Parallel()
-		nested := fixedDiagnosticReportExpectation{
-			result: disprovedResult(
-				evaluationText("diagnostic"),
-				evaluationText("expected"),
-				evaluationText("actual"),
-			),
-		}
-		expectation, ok := failureExpectation([]DiagnosticReportExpectation{nested}).(failureExpectationValue)
-		if !ok {
-			t.Fatal("failureExpectation must return failureExpectationValue")
-		}
-		outcome := expectation.evaluateFailure(
-			"inspection",
-			err,
-		)
-		if outcome.status != evaluationDisproved || renderEvaluationField(outcome.observed) == "" {
-			t.Fatalf("unsatisfied diagnostic expectation = %#v", outcome)
-		}
-	})
-}
-
-func TestEffectiveLocalePreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-
-	expectation := effectiveLocaleExpectationValue{
-		locale: "fr",
+		return failure
 	}
-	for _, outcome := range []evaluationResult{
-		expectation.evaluateReference(cli.Reference{
-			Locale: "en",
-		}, nil),
-		expectation.evaluateInspection(cli.Inspection{
-			Locale: "en",
-		}, nil),
-		expectation.evaluateCompletion(cli.Completion{
-			Locale: "en",
-		}, nil),
-	} {
-		if outcome.status != evaluationDisproved {
-			t.Fatalf("locale mismatch = %#v", outcome)
-		}
+	definition := cli.Definition[struct{}]{
+		Name: "ordinary-go-boundary",
+		Run:  run,
 	}
-}
-
-func TestReleasePreservesSemanticStatus(t *testing.T) {
-	t.Parallel()
-
-	outcome := releaseExpectationValue{
-		release: "1.0.0",
-	}.evaluateSchema(nil)
-	if outcome.status != evaluationNotProvable {
-		t.Fatalf("nil schema release = %#v", outcome)
+	app, err := cli.Compile(definition)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
 	}
-}
-
-func TestReleasePreservesExactMembershipAndOrder(t *testing.T) {
-	t.Parallel()
-
-	expectation := releaseExpectationValue{
-		release: "1.0.0",
+	ctx := t.Context()
+	got := app.Run(ctx, cli.RunRequest{})
+	if effects != 1 {
+		t.Fatalf("application effects = %d, want 1", effects)
 	}
-	for _, outcome := range []evaluationResult{
-		expectation.evaluateSchema(&cli.Schema{
-			EvaluatedRelease: "2.0.0",
-		}),
-		expectation.evaluateReference(cli.Reference{
-			EvaluatedRelease: "2.0.0",
-		}, nil),
-		expectation.evaluateInspection(cli.Inspection{
-			EvaluatedRelease: "2.0.0",
-		}, nil),
-	} {
-		if outcome.status != evaluationDisproved {
-			t.Fatalf("release mismatch = %#v", outcome)
-		}
+	if !errors.Is(got, sentinel) {
+		t.Fatalf("errors.Is(%v, sentinel) = false", got)
 	}
-}
-
-func TestInspectionTruncatedPreservesSemanticStatus(t *testing.T) {
-	t.Parallel()
-
-	outcome := inspectionTruncatedExpectation{}.evaluateInspection(cli.Inspection{}, nil)
-	if outcome.status != evaluationDisproved {
-		t.Fatalf("complete inspection = %#v", outcome)
+	typed, ok := errors.AsType[*applicationOwnedError](got)
+	if !ok || typed.cause != sentinel { //nolint:errorlint,err113 // The wrapper cause must retain the exact sentinel identity.
+		t.Fatal("application-owned error did not retain exact type and sentinel identity")
 	}
-}
-
-func TestCompletionRankingAlgorithmPreservesSemanticStatus(t *testing.T) {
-	t.Parallel()
-
-	outcome := completionRankingExpectation{
-		algorithm: cli.CompletionRankingAlgorithm("expected"),
-	}.evaluateCompletion(cli.Completion{
-		RankingAlgorithm: "actual",
-	}, nil)
-	if outcome.status != evaluationDisproved {
-		t.Fatalf("ranking mismatch = %#v", outcome)
+	diagnostics := clitest.Diagnostics(got)
+	if report := diagnostics.Report(); len(report.Diagnostics) != 0 {
+		t.Fatalf("clitest invented Commandment diagnostics for business error: %#v", report)
 	}
-}
-
-func TestCompletionSpacingPreservesSemanticStatus(t *testing.T) {
-	t.Parallel()
-
-	outcome := completionSpacingExpectation{
-		spacing: cli.CompletionSpacingDefault,
-	}.evaluateCompletion(cli.Completion{
-		Spacing: cli.CompletionSpacingAppendSpace,
-	}, nil)
-	if outcome.status != evaluationDisproved {
-		t.Fatalf("spacing mismatch = %#v", outcome)
-	}
-}
-
-type fixedDiagnosticReportExpectation struct {
-	result evaluationResult
-}
-
-func (fixedDiagnosticReportExpectation) diagnosticReportExpectation() {}
-
-func (expectation fixedDiagnosticReportExpectation) evaluateDiagnosticReport(cli.DiagnosticReport) evaluationResult {
-	return expectation.result
-}
-
-type unsupportedDiagnosticReportExpectation struct{}
-
-func (unsupportedDiagnosticReportExpectation) diagnosticReportExpectation() {}
-
-func TestFailureExpectationRejectsUnsupportedInternalDiagnosticExpectation(t *testing.T) {
-	t.Parallel()
-	err := invalidDeclarationFailure(t)
-	expectations := []DiagnosticReportExpectation{unsupportedDiagnosticReportExpectation{}}
-	expectation, ok := failureExpectation(expectations).(failureExpectationValue)
-	if !ok {
-		t.Fatal("failureExpectation must return failureExpectationValue")
-	}
-	defer func() {
-		recovered := recover()
-		if recovered == nil {
-			t.Fatal("unsupported diagnostic expectation did not panic")
-		}
-		message, ok := recovered.(string)
-		if !ok || !strings.Contains(message, "invalid DiagnosticReportExpectation implementation") {
-			t.Fatalf("panic = %#v", recovered)
-		}
-	}()
-	expectation.evaluateFailure("inspection", err)
-	t.Fatal("unsupported diagnostic expectation returned")
 }

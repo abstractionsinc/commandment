@@ -25,21 +25,21 @@ type SignalActionLocator struct {
 // SignalPolicyLocator identifies one signal-policy declaration or effective
 // policy record for clitest semantic expectation. Its zero value is invalid.
 type SignalPolicyLocator struct {
-	_     [0]func()
-	state *signalPolicyLocatorState
+	_          [0]func()
+	coordinate signalPolicyCoordinate
 }
 
 // SignalEndpointLocator identifies one signal-endpoint declaration or effective
 // endpoint record for clitest semantic expectation. Its zero value is invalid.
 type SignalEndpointLocator struct {
-	_     [0]func()
-	state *signalEndpointLocatorState
+	_          [0]func()
+	coordinate endpointCoordinate
 }
 
 // SignalEndpointCount returns a reusable static declaration expectation that checks the number
 // of public signal endpoints in the exact Schema or Reference observation.
 func SignalEndpointCount(expected int) StaticDeclarationExpectation {
-	expectation := signalEndpointCountExpectation{
+	expectation := endpointCount{
 		expected: expected,
 	}
 	return expectation
@@ -49,66 +49,85 @@ func SignalEndpointCount(expected int) StaticDeclarationExpectation {
 // the returned SignalEndpoints map.
 // It is an observed host-integration count; endpoint status and integration readiness are separate public facts.
 func InspectionObservedSignalEndpointCount(expected int) InspectionExpectation {
-	return observedSignalEndpointCountExpectation(expected)
+	return observedEndpointCount(expected)
 }
 
 // InspectionSignalEndpoint returns a signal-endpoint locator selecting exactly one observed endpoint with status.
 // Because status is not an identity, multiple matching endpoints are ambiguous and the expectation fails instead of depending
 // on map iteration order.
 func InspectionSignalEndpoint(status cli.SignalEndpointStatus) SignalEndpointLocator {
-	state := &signalEndpointLocatorState{
-		mode:   signalEndpointLocatorStatus,
+	coordinate := endpointByStatus{
 		status: status,
 	}
-	locator := SignalEndpointLocator{
-		state: state,
+	state := SignalEndpointLocator{
+		coordinate: coordinate,
 	}
-	return locator
+	return state
 }
 
 // SignalPolicyByID returns a locator for the exact public SignalPolicyID in the observation
 // being evaluated.
-func SignalPolicyByID(id cli.SignalPolicyID) SignalPolicyLocator { return signalPolicyIDLocator(id) }
+func SignalPolicyByID(id cli.SignalPolicyID) SignalPolicyLocator {
+	coordinate := signalPolicyByID{
+		id: id,
+	}
+	state := SignalPolicyLocator{
+		coordinate: coordinate,
+	}
+	return state
+}
 
 // SignalEndpointByID returns a locator for the exact public SignalEndpointID in the
 // observation being evaluated.
 func SignalEndpointByID(id cli.SignalEndpointID) SignalEndpointLocator {
-	return signalEndpointIDLocator(id)
+	coordinate := endpointByID{
+		id: id,
+	}
+	state := SignalEndpointLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // SignalPolicyAt returns a locator for the signal policy at index in the located command's
 // authoritative public signal-policy order.
 func (l CommandLocator) SignalPolicyAt(index int) SignalPolicyLocator {
-	return commandSignalPolicyAtLocator(l, index)
+	coordinate := signalPolicyInCommand{
+		command: l,
+		index:   index,
+	}
+	state := SignalPolicyLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // Activation returns a locator that follows the public activation relationship from the located
 // signal policy. The returned locator carries locator coordinates, not observed state.
-func (locator SignalPolicyLocator) Activation() ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode:         conditionExpressionLocatorSignalPolicyActivation,
-		signalPolicy: locator.state,
+func (l SignalPolicyLocator) Activation() ConditionExpressionLocator {
+	state := &expressionFromSignal{
+		signalPolicy: l,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // Selector returns a locator that follows the public selector relationship from the located
 // signal policy. The returned locator carries locator coordinates, not observed state.
-func (locator SignalPolicyLocator) Selector() SignalSelectorLocator {
-	signalSelectorLocator := SignalSelectorLocator{
-		policy: locator,
+func (l SignalPolicyLocator) Selector() SignalSelectorLocator {
+	selector := SignalSelectorLocator{
+		policy: l,
 	}
-	return signalSelectorLocator
+	return selector
 }
 
 // Occurrence returns a reusable declaration expectation that checks the public occurrence range
 // exposed by the located signal policy.
-func (locator SignalPolicyLocator) Occurrence(expected cli.SignalOccurrenceRange) DeclarationExpectation {
-	value := signalPolicyOccurrenceExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Occurrence(expected cli.SignalOccurrenceRange) DeclarationExpectation {
+	value := signalPolicyOccurrence{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -116,9 +135,9 @@ func (locator SignalPolicyLocator) Occurrence(expected cli.SignalOccurrenceRange
 
 // Aggregation returns a reusable declaration expectation that checks the public aggregation
 // mode exposed by the located signal policy.
-func (locator SignalPolicyLocator) Aggregation(expected cli.SignalAggregation) DeclarationExpectation {
-	value := signalPolicyAggregationExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Aggregation(expected cli.SignalAggregation) DeclarationExpectation {
+	value := signalPolicyAggregation{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -126,9 +145,9 @@ func (locator SignalPolicyLocator) Aggregation(expected cli.SignalAggregation) D
 
 // Deferred returns a reusable declaration expectation that checks the public deferred state
 // exposed by the located signal policy.
-func (locator SignalPolicyLocator) Deferred() DeclarationExpectation {
-	value := signalPolicyDeferredExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Deferred() DeclarationExpectation {
+	value := signalPolicyDeferred{
+		locator:  l,
 		expected: true,
 	}
 	return value
@@ -136,9 +155,9 @@ func (locator SignalPolicyLocator) Deferred() DeclarationExpectation {
 
 // NotDeferred returns a reusable declaration expectation that checks the located signal policy
 // is not deferred.
-func (locator SignalPolicyLocator) NotDeferred() DeclarationExpectation {
-	value := signalPolicyDeferredExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) NotDeferred() DeclarationExpectation {
+	value := signalPolicyDeferred{
+		locator:  l,
 		expected: false,
 	}
 	return value
@@ -146,9 +165,9 @@ func (locator SignalPolicyLocator) NotDeferred() DeclarationExpectation {
 
 // ContinuesMatching returns a reusable declaration expectation that checks the public
 // continue-matching state exposed by the located signal policy.
-func (locator SignalPolicyLocator) ContinuesMatching() DeclarationExpectation {
-	value := signalPolicyContinueMatchingExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) ContinuesMatching() DeclarationExpectation {
+	value := signalPolicyContinueMatching{
+		locator:  l,
 		expected: true,
 	}
 	return value
@@ -156,9 +175,9 @@ func (locator SignalPolicyLocator) ContinuesMatching() DeclarationExpectation {
 
 // StopsMatching returns a reusable declaration expectation that checks the public stop-matching
 // state exposed by the located signal policy.
-func (locator SignalPolicyLocator) StopsMatching() DeclarationExpectation {
-	value := signalPolicyContinueMatchingExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) StopsMatching() DeclarationExpectation {
+	value := signalPolicyContinueMatching{
+		locator:  l,
 		expected: false,
 	}
 	return value
@@ -166,9 +185,9 @@ func (locator SignalPolicyLocator) StopsMatching() DeclarationExpectation {
 
 // Hint returns a reusable declaration expectation that checks the public hint exposed by the
 // located signal policy.
-func (locator SignalPolicyLocator) Hint(expected string) DeclarationExpectation {
-	value := signalPolicyHintExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Hint(expected string) DeclarationExpectation {
+	value := signalPolicyHint{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -176,9 +195,9 @@ func (locator SignalPolicyLocator) Hint(expected string) DeclarationExpectation 
 
 // ActionCount returns a reusable declaration expectation that checks the action count exposed
 // by the located signal policy.
-func (locator SignalPolicyLocator) ActionCount(expected int) DeclarationExpectation {
-	value := signalPolicyActionCountExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) ActionCount(expected int) DeclarationExpectation {
+	value := signalPolicyActionCount{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -186,19 +205,19 @@ func (locator SignalPolicyLocator) ActionCount(expected int) DeclarationExpectat
 
 // ActionAt returns a locator for the action at the supplied public ordered index of the located
 // signal policy. It does not search for or silently choose a first match.
-func (locator SignalPolicyLocator) ActionAt(index int) SignalActionLocator {
-	signalActionLocator := SignalActionLocator{
-		policy: locator,
+func (l SignalPolicyLocator) ActionAt(index int) SignalActionLocator {
+	action := SignalActionLocator{
+		policy: l,
 		index:  index,
 	}
-	return signalActionLocator
+	return action
 }
 
 // Origin returns an expectation that checks the located signal policy has the
 // framework-established DeclarationOrigin expected.
-func (locator SignalPolicyLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
-	value := signalPolicyOriginExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
+	value := signalPolicyOrigin{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -206,30 +225,30 @@ func (locator SignalPolicyLocator) Origin(expected cli.DeclarationOrigin) Declar
 
 // Exists returns an expectation that checks the located signal policy exists in the relevant
 // public declaration observation.
-func (locator SignalPolicyLocator) Exists() DeclarationExpectation {
-	value := signalPolicyExistenceExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Exists() DeclarationExpectation {
+	e := signalPolicyExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located signal policy is absent from a
 // complete relevant public declaration domain; incomplete observation cannot manufacture
 // absence.
-func (locator SignalPolicyLocator) DoesNotExist() DeclarationExpectation {
-	value := signalPolicyExistenceExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) DoesNotExist() DeclarationExpectation {
+	e := signalPolicyExistence{
+		locator:  l,
 		expected: false,
 	}
-	return value
+	return e
 }
 
 // Reachability returns an expectation that checks the signal policy has the requested declared
 // reachability.
-func (locator SignalPolicyLocator) Reachability(v cli.Reachability) DeclarationExpectation {
-	value := signalPolicyReachabilityExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Reachability(v cli.Reachability) DeclarationExpectation {
+	value := signalPolicyReachability{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -237,9 +256,9 @@ func (locator SignalPolicyLocator) Reachability(v cli.Reachability) DeclarationE
 
 // Available returns an expectation that checks the located signal policy is effective and
 // available in the public Reference observation.
-func (locator SignalPolicyLocator) Available() ReferenceExpectation {
-	value := signalPolicyAvailabilityExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Available() ReferenceExpectation {
+	value := signalPolicyAvailability{
+		locator:  l,
 		expected: true,
 	}
 	return value
@@ -247,9 +266,9 @@ func (locator SignalPolicyLocator) Available() ReferenceExpectation {
 
 // Unavailable returns an expectation that checks the located signal policy is unavailable in
 // the public Reference observation.
-func (locator SignalPolicyLocator) Unavailable() ReferenceExpectation {
-	value := signalPolicyAvailabilityExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Unavailable() ReferenceExpectation {
+	value := signalPolicyAvailability{
+		locator:  l,
 		expected: false,
 	}
 	return value
@@ -257,9 +276,9 @@ func (locator SignalPolicyLocator) Unavailable() ReferenceExpectation {
 
 // Visible returns an expectation that checks the located signal policy is visible in the
 // public Reference observation.
-func (locator SignalPolicyLocator) Visible() ReferenceExpectation {
-	value := signalPolicyVisibilityExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) Visible() ReferenceExpectation {
+	value := signalPolicyVisibility{
+		locator:  l,
 		expected: true,
 	}
 	return value
@@ -267,30 +286,38 @@ func (locator SignalPolicyLocator) Visible() ReferenceExpectation {
 
 // NotVisible returns an expectation that checks the located signal policy is not visible in
 // the public Reference observation.
-func (locator SignalPolicyLocator) NotVisible() ReferenceExpectation {
-	value := signalPolicyVisibilityExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) NotVisible() ReferenceExpectation {
+	value := signalPolicyVisibility{
+		locator:  l,
 		expected: false,
 	}
 	return value
 }
 
 // Status returns an expectation that checks the signal policy's invocation-time status.
-func (locator SignalPolicyLocator) Status(status cli.SignalPolicyStatus) InspectionExpectation {
-	return signalPolicyStatusExpectation(locator, status)
+func (l SignalPolicyLocator) Status(status cli.SignalPolicyStatus) InspectionExpectation {
+	value := signalPolicyStatus{
+		locator: l,
+		status:  status,
+	}
+	return value
 }
 
 // ActivationOutcome returns an expectation that checks the signal policy's activation
 // evaluation outcome.
-func (locator SignalPolicyLocator) ActivationOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return signalPolicyActivationOutcomeExpectation(locator, outcome)
+func (l SignalPolicyLocator) ActivationOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := signalPolicyActivationOutcome{
+		locator: l,
+		outcome: outcome,
+	}
+	return value
 }
 
 // RequiredSourceCapabilities returns an expectation that checks the policy declares exactly
 // the requested signal-source capabilities.
-func (locator SignalPolicyLocator) RequiredSourceCapabilities(v cli.SignalSourceCapabilities) DeclarationExpectation {
-	value := signalPolicySourceCapabilitiesExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) RequiredSourceCapabilities(v cli.SignalSourceCapabilities) DeclarationExpectation {
+	value := signalPolicySourceCapabilities{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -298,9 +325,9 @@ func (locator SignalPolicyLocator) RequiredSourceCapabilities(v cli.SignalSource
 
 // RequiredHostCapabilities returns an expectation that checks the policy declares exactly the
 // requested signal-host capabilities.
-func (locator SignalPolicyLocator) RequiredHostCapabilities(v cli.SignalHostCapabilities) DeclarationExpectation {
-	value := signalPolicyHostCapabilitiesExpectationValue{
-		locator:  locator.state,
+func (l SignalPolicyLocator) RequiredHostCapabilities(v cli.SignalHostCapabilities) DeclarationExpectation {
+	value := signalPolicyHostCapabilities{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -308,19 +335,18 @@ func (locator SignalPolicyLocator) RequiredHostCapabilities(v cli.SignalHostCapa
 
 // Sensitive returns an expectation that checks the signal policy is declared sensitive; expectation
 // failures preserve redaction.
-func (locator SignalPolicyLocator) Sensitive() DeclarationExpectation {
-	value := signalPolicySensitiveExpectationValue{
-		locator: locator.state,
+func (l SignalPolicyLocator) Sensitive() DeclarationExpectation {
+	value := signalPolicySensitive{
+		locator: l,
 	}
 	return value
 }
 
 // Kind returns a reusable declaration expectation that checks the public kind exposed by the
 // located signal selector.
-func (locator SignalSelectorLocator) Kind(expected cli.SignalSelectorKind) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationKind,
+func (l SignalSelectorLocator) Kind(expected cli.SignalSelectorKind) DeclarationExpectation {
+	value := signalSelectorKind{
+		selector: l,
 		kind:     expected,
 	}
 	return value
@@ -328,175 +354,164 @@ func (locator SignalSelectorLocator) Kind(expected cli.SignalSelectorKind) Decla
 
 // SignalsExactly returns a reusable declaration expectation that checks the complete signal
 // list exactly in authoritative public order.
-func (locator SignalSelectorLocator) SignalsExactly(expected ...cli.Signal) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationSignals,
-		signals:  slices.Clone(expected),
+func (l SignalSelectorLocator) SignalsExactly(expected ...cli.Signal) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	value := signalSelectorSignals{
+		selector: l,
+		signals:  expected,
 	}
 	return value
 }
 
 // ExcludedSignalsExactly returns a reusable declaration expectation that checks the complete
 // excluded-signal list exactly in authoritative public order.
-func (locator SignalSelectorLocator) ExcludedSignalsExactly(expected ...cli.Signal) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationExcludedSignals,
-		signals:  slices.Clone(expected),
+func (l SignalSelectorLocator) ExcludedSignalsExactly(expected ...cli.Signal) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	value := signalSelectorExcludedSignals{
+		selector: l,
+		signals:  expected,
 	}
 	return value
 }
 
 // OriginsExactly returns a reusable declaration expectation that checks the complete origin
 // list exactly in authoritative public order.
-func (locator SignalSelectorLocator) OriginsExactly(expected ...cli.SignalOrigin) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationOrigins,
-		origins:  slices.Clone(expected),
+func (l SignalSelectorLocator) OriginsExactly(expected ...cli.SignalOrigin) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	value := signalSelectorOrigins{
+		selector: l,
+		origins:  expected,
 	}
 	return value
 }
 
 // ExcludedOriginsExactly returns a reusable declaration expectation that checks the complete
 // excluded-origin list exactly in authoritative public order.
-func (locator SignalSelectorLocator) ExcludedOriginsExactly(expected ...cli.SignalOrigin) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationExcludedOrigins,
-		origins:  slices.Clone(expected),
+func (l SignalSelectorLocator) ExcludedOriginsExactly(expected ...cli.SignalOrigin) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	value := signalSelectorExcludedOrigins{
+		selector: l,
+		origins:  expected,
 	}
 	return value
 }
 
 // ExcludedSender returns a reusable declaration expectation that checks the public excluded
 // sender exposed by the located signal selector.
-func (locator SignalSelectorLocator) ExcludedSender(expected string) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:        locator.policy.state,
-		property:       signalSelectorExpectationExcludedSender,
-		excludedSender: expected,
+func (l SignalSelectorLocator) ExcludedSender(expected string) DeclarationExpectation {
+	value := signalSelectorExcludedSender{
+		selector: l,
+		sender:   expected,
 	}
 	return value
 }
 
 // PhasesExactly returns a reusable declaration expectation that checks the complete phase list
 // exactly in authoritative public order.
-func (locator SignalSelectorLocator) PhasesExactly(expected ...cli.SignalPhase) DeclarationExpectation {
-	value := signalSelectorExpectationValue{
-		locator:  locator.policy.state,
-		property: signalSelectorExpectationPhases,
-		phases:   slices.Clone(expected),
+func (l SignalSelectorLocator) PhasesExactly(expected ...cli.SignalPhase) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	value := signalSelectorPhases{
+		selector: l,
+		phases:   expected,
 	}
 	return value
 }
 
 // Kind returns a reusable declaration expectation that checks the public kind exposed by the
 // located signal action.
-func (locator SignalActionLocator) Kind(expected cli.SignalActionKind) DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationKind,
-		kind:     expected,
+func (l SignalActionLocator) Kind(expected cli.SignalActionKind) DeclarationExpectation {
+	value := signalActionKind{
+		action: l,
+		kind:   expected,
 	}
 	return value
 }
 
 // Name returns a reusable declaration expectation that checks the public name exposed by the
 // located signal action.
-func (locator SignalActionLocator) Name(expected string) DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationName,
-		name:     expected,
+func (l SignalActionLocator) Name(expected string) DeclarationExpectation {
+	value := signalActionName{
+		action: l,
+		name:   expected,
 	}
 	return value
 }
 
 // Signal returns a reusable declaration expectation that checks the public signal exposed by
 // the located signal action.
-func (locator SignalActionLocator) Signal(expected cli.Signal) DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationSignal,
-		signal:   expected,
+func (l SignalActionLocator) Signal(expected cli.Signal) DeclarationExpectation {
+	value := signalActionSignal{
+		action: l,
+		signal: expected,
 	}
 	return value
 }
 
 // SignalRedacted returns a reusable declaration expectation that checks the public
 // signal-redacted state exposed by the located signal action.
-func (locator SignalActionLocator) SignalRedacted() DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationSignalRedacted,
-		boolean:  true,
+func (l SignalActionLocator) SignalRedacted() DeclarationExpectation {
+	value := signalActionSignalRedacted{
+		action:   l,
+		expected: true,
 	}
 	return value
 }
 
 // Delayed returns a reusable declaration expectation that checks the public delayed state
 // exposed by the located signal action.
-func (locator SignalActionLocator) Delayed() DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationDelayed,
-		boolean:  true,
+func (l SignalActionLocator) Delayed() DeclarationExpectation {
+	value := signalActionDelayed{
+		action:   l,
+		expected: true,
 	}
 	return value
 }
 
 // Immediate returns a reusable declaration expectation that checks the public immediate state
 // exposed by the located signal action.
-func (locator SignalActionLocator) Immediate() DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationDelayed,
+func (l SignalActionLocator) Immediate() DeclarationExpectation {
+	value := signalActionDelayed{
+		action: l,
 	}
 	return value
 }
 
 // Delay returns a reusable declaration expectation that checks the public delay exposed by the
 // located signal action.
-func (locator SignalActionLocator) Delay(expected time.Duration) DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationDelay,
-		delay:    expected,
+func (l SignalActionLocator) Delay(expected time.Duration) DeclarationExpectation {
+	value := signalActionDelay{
+		action: l,
+		delay:  expected,
 	}
 	return value
 }
 
 // DelayRedacted returns a reusable declaration expectation that checks the public
 // delay-redacted state exposed by the located signal action.
-func (locator SignalActionLocator) DelayRedacted() DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationDelayRedacted,
-		boolean:  true,
+func (l SignalActionLocator) DelayRedacted() DeclarationExpectation {
+	value := signalActionDelayRedacted{
+		action:   l,
+		expected: true,
 	}
 	return value
 }
 
 // ExitCode returns a reusable declaration expectation that checks the public exit code exposed
 // by the located signal action.
-func (locator SignalActionLocator) ExitCode(expected int) DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationExitCode,
-		exitCode: expected,
+func (l SignalActionLocator) ExitCode(expected int) DeclarationExpectation {
+	value := signalActionExitCode{
+		action: l,
+		code:   expected,
 	}
 	return value
 }
 
 // Sensitive returns a reusable declaration expectation that checks the located signal action is
 // marked sensitive. Expectation failures preserve Commandment redaction boundaries.
-func (locator SignalActionLocator) Sensitive() DeclarationExpectation {
-	value := signalActionExpectationValue{
-		locator:  locator,
-		property: signalActionExpectationSensitive,
-		boolean:  true,
+func (l SignalActionLocator) Sensitive() DeclarationExpectation {
+	value := signalActionSensitive{
+		action:   l,
+		expected: true,
 	}
 	return value
 }
@@ -504,46 +519,52 @@ func (locator SignalActionLocator) Sensitive() DeclarationExpectation {
 // SignalEndpoint returns a locator by following the public endpoint identity carried by the
 // located signal action. The returned locator does not invent an endpoint when that
 // relationship is absent.
-func (locator SignalActionLocator) SignalEndpoint() SignalEndpointLocator {
-	return signalActionEndpointLocator(locator)
+func (l SignalActionLocator) SignalEndpoint() SignalEndpointLocator {
+	coordinate := endpointByAction{
+		policy:      l.policy,
+		actionIndex: l.index,
+	}
+	state := SignalEndpointLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // Endpoint returns a declaration expectation that checks the signal action's public EndpointID
 // resolves to the same signal-endpoint identity as the expected locator.
-func (locator SignalActionLocator) Endpoint(expected SignalEndpointLocator) DeclarationExpectation {
-	value := signalActionEndpointExpectationValue{
-		locator:  locator,
-		expected: expected.state,
+func (l SignalActionLocator) Endpoint(expected SignalEndpointLocator) DeclarationExpectation {
+	value := signalActionEndpoint{
+		locator:  l,
+		expected: expected,
 	}
 	return value
 }
 
 // SignalValue returns a declaration expectation that checks the action's signal-value
 // relationship resolves to the same public value identity as the expected locator.
-func (locator SignalActionLocator) SignalValue(expected ValueLocator) DeclarationExpectation {
-	value := signalActionValueExpectationValue{
-		locator:  locator,
-		expected: expected.state,
+func (l SignalActionLocator) SignalValue(expected ValueLocator) DeclarationExpectation {
+	value := signalActionSignalValue{
+		action: l,
+		value:  expected,
 	}
 	return value
 }
 
 // DelayValue returns a declaration expectation that checks the action's delay-value
 // relationship resolves to the same public value identity as the expected locator.
-func (locator SignalActionLocator) DelayValue(expected ValueLocator) DeclarationExpectation {
-	value := signalActionValueExpectationValue{
-		locator:  locator,
-		expected: expected.state,
-		delay:    true,
+func (l SignalActionLocator) DelayValue(expected ValueLocator) DeclarationExpectation {
+	value := signalActionDelayValue{
+		action: l,
+		value:  expected,
 	}
 	return value
 }
 
 // Capacity returns a reusable declaration expectation that checks the public capacity exposed
 // by the located signal endpoint.
-func (locator SignalEndpointLocator) Capacity(expected int) DeclarationExpectation {
-	value := signalEndpointCapacityExpectationValue{
-		locator:  locator.state,
+func (l SignalEndpointLocator) Capacity(expected int) DeclarationExpectation {
+	value := endpointCapacity{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -551,9 +572,9 @@ func (locator SignalEndpointLocator) Capacity(expected int) DeclarationExpectati
 
 // Origin returns an expectation that checks the located signal endpoint has the
 // framework-established DeclarationOrigin expected.
-func (locator SignalEndpointLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
-	value := signalEndpointOriginExpectationValue{
-		locator:  locator.state,
+func (l SignalEndpointLocator) Origin(expected cli.DeclarationOrigin) DeclarationExpectation {
+	value := endpointOrigin{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -561,497 +582,488 @@ func (locator SignalEndpointLocator) Origin(expected cli.DeclarationOrigin) Decl
 
 // Exists returns an expectation that checks the located signal endpoint exists in the relevant
 // public declaration observation.
-func (locator SignalEndpointLocator) Exists() DeclarationExpectation {
-	value := signalEndpointExistenceExpectationValue{
-		locator:  locator.state,
+func (l SignalEndpointLocator) Exists() DeclarationExpectation {
+	e := endpointExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located signal endpoint is absent from a
 // complete relevant public declaration domain; incomplete observation cannot manufacture
 // absence.
-func (locator SignalEndpointLocator) DoesNotExist() DeclarationExpectation {
-	value := signalEndpointExistenceExpectationValue{
-		locator:  locator.state,
+func (l SignalEndpointLocator) DoesNotExist() DeclarationExpectation {
+	e := endpointExistence{
+		locator:  l,
 		expected: false,
+	}
+	return e
+}
+
+// Status returns an expectation that checks the signal endpoint's invocation-time status.
+func (l SignalEndpointLocator) Status(status cli.SignalEndpointStatus) InspectionExpectation {
+	value := endpointStatus{
+		locator: l,
+		status:  status,
 	}
 	return value
 }
 
-// Status returns an expectation that checks the signal endpoint's invocation-time status.
-func (locator SignalEndpointLocator) Status(status cli.SignalEndpointStatus) InspectionExpectation {
-	return signalEndpointStatusExpectation(locator, status)
-}
-
 // EffectivePoliciesExactly returns an expectation that checks the endpoint has exactly the
 // requested effective signal policies in authoritative public order.
-func (locator SignalEndpointLocator) EffectivePoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
-	return signalEndpointPoliciesExpectation(locator, true, policies)
+func (l SignalEndpointLocator) EffectivePoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
+	states := slices.Clone(policies)
+	e := endpointPoliciesExact{
+		locator:  l,
+		relation: effectiveEndpointPolicies{},
+		states:   states,
+	}
+	return e
 }
 
 // BlockedPoliciesExactly returns an expectation that checks the endpoint has exactly the
 // requested blocked signal policies in authoritative public order.
-func (locator SignalEndpointLocator) BlockedPoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
-	return signalEndpointPoliciesExpectation(locator, false, policies)
+func (l SignalEndpointLocator) BlockedPoliciesExactly(policies ...SignalPolicyLocator) InspectionExpectation {
+	states := slices.Clone(policies)
+	e := endpointPoliciesExact{
+		locator:  l,
+		relation: blockedEndpointPolicies{},
+		states:   states,
+	}
+	return e
 }
 
-type signalEndpointCountExpectation struct{ expected int }
+type endpointCount struct{ expected int }
 
-type executionAdmissionSignalEndpointsExactlyExpectationValue struct {
-	admission *executionAdmissionLocatorState
-	locators  []*signalEndpointLocatorState
+type admissionEndpoints struct {
+	admission ExecutionAdmissionLocator
+	locators  []SignalEndpointLocator
 }
 
-type signalPolicyStatusExpectationValue struct {
-	locator *signalPolicyLocatorState
+type signalPolicyStatus struct {
+	locator SignalPolicyLocator
 	status  cli.SignalPolicyStatus
 }
 
-type signalPolicyActivationOutcomeExpectationValue struct {
-	locator *signalPolicyLocatorState
+type signalPolicyActivationOutcome struct {
+	locator SignalPolicyLocator
 	outcome cli.EvaluationOutcome
 }
 
-type signalEndpointStatusExpectationValue struct {
-	locator *signalEndpointLocatorState
+type endpointStatus struct {
+	locator SignalEndpointLocator
 	status  cli.SignalEndpointStatus
 }
 
-type signalEndpointPoliciesExactExpectation struct {
-	locator   *signalEndpointLocatorState
-	effective bool
-	states    []*signalPolicyLocatorState
+// These relations select different authoritative ordered collections.
+// Carry the selected relation as a typed operation, not a positional mode.
+type endpointPolicyRelation interface {
+	ids(endpoint cli.SignalEndpointInspection) []cli.SignalPolicyID
+	name() string
 }
 
-type observedSignalEndpointCountExpectation int
-
-type signalPolicyLocatorMode uint8
-
-const (
-	signalPolicyLocatorInvalid signalPolicyLocatorMode = iota
-	signalPolicyLocatorID
-	signalPolicyLocatorCommandIndex
-	signalPolicyLocatorExecutionAdmissionIndex
+type (
+	effectiveEndpointPolicies struct{}
+	blockedEndpointPolicies   struct{}
 )
 
-type signalPolicyLocatorState struct {
-	mode signalPolicyLocatorMode
-	id   cli.SignalPolicyID
-
-	command *commandLocatorState
-	index   int
+func (effectiveEndpointPolicies) ids(endpoint cli.SignalEndpointInspection) []cli.SignalPolicyID {
+	return endpoint.EffectivePolicies
 }
 
-type signalEndpointLocatorMode uint8
+func (blockedEndpointPolicies) ids(endpoint cli.SignalEndpointInspection) []cli.SignalPolicyID {
+	return endpoint.BlockedPolicies
+}
 
-const (
-	signalEndpointLocatorInvalid signalEndpointLocatorMode = iota
-	signalEndpointLocatorID
-	signalEndpointLocatorStatus
-	signalEndpointLocatorExecutionAdmissionIndex
-	signalEndpointLocatorAction
+func (effectiveEndpointPolicies) name() string { return "effective" }
+func (blockedEndpointPolicies) name() string   { return blockedLabel }
+
+type endpointPoliciesExact struct {
+	locator  SignalEndpointLocator
+	relation endpointPolicyRelation
+	states   []SignalPolicyLocator
+}
+
+type observedEndpointCount int
+
+// A policy coordinate is either exact, command-order, or execution-order.
+type signalPolicyCoordinate interface{ signalPolicyCoordinate() }
+
+type (
+	signalPolicyByID      struct{ id cli.SignalPolicyID }
+	signalPolicyInCommand struct {
+		command CommandLocator
+		index   int
+	}
+	signalPolicyInAdmission struct{ index int }
 )
 
-type signalEndpointLocatorState struct {
-	mode   signalEndpointLocatorMode
-	id     cli.SignalEndpointID
-	status cli.SignalEndpointStatus
-	index  int
+func (signalPolicyByID) signalPolicyCoordinate()        {}
+func (signalPolicyInCommand) signalPolicyCoordinate()   {}
+func (signalPolicyInAdmission) signalPolicyCoordinate() {}
 
-	policy      *signalPolicyLocatorState
-	actionIndex int
+// An endpoint status is an observed selector, not a declaration identity.
+// The action coordinate retains its real policy parent and action index.
+type endpointCoordinate interface{ endpointCoordinate() }
+
+type (
+	endpointByID        struct{ id cli.SignalEndpointID }
+	endpointByStatus    struct{ status cli.SignalEndpointStatus }
+	endpointInAdmission struct{ index int }
+	endpointByAction    struct {
+		policy      SignalPolicyLocator
+		actionIndex int
+	}
+)
+
+func (endpointByID) endpointCoordinate()        {}
+func (endpointByStatus) endpointCoordinate()    {}
+func (endpointInAdmission) endpointCoordinate() {}
+func (endpointByAction) endpointCoordinate()    {}
+
+func (l SignalEndpointLocator) isAction() bool {
+	if l.coordinate == nil {
+		return false
+	}
+	_, ok := l.coordinate.(endpointByAction)
+	return ok
 }
 
-type signalPolicyExistenceExpectationValue struct {
-	locator  *signalPolicyLocatorState
-	expected bool
-}
-
-type signalPolicyReachabilityExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyReachability struct {
+	locator  SignalPolicyLocator
 	expected cli.Reachability
 }
 
-type signalPolicySensitiveExpectationValue struct {
-	locator *signalPolicyLocatorState
+type signalPolicySensitive struct {
+	locator SignalPolicyLocator
 }
 
-type signalPolicySourceCapabilitiesExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicySourceCapabilities struct {
+	locator  SignalPolicyLocator
 	expected cli.SignalSourceCapabilities
 }
 
-type signalPolicyHostCapabilitiesExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyHostCapabilities struct {
+	locator  SignalPolicyLocator
 	expected cli.SignalHostCapabilities
 }
 
-type signalPolicyAvailabilityExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyAvailability struct {
+	locator  SignalPolicyLocator
 	expected bool
 }
 
-type signalPolicyVisibilityExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyVisibility struct {
+	locator  SignalPolicyLocator
 	expected bool
 }
 
-type signalEndpointExistenceExpectationValue struct {
-	locator  *signalEndpointLocatorState
-	expected bool
-}
-
-type signalPolicyOccurrenceExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyOccurrence struct {
+	locator  SignalPolicyLocator
 	expected cli.SignalOccurrenceRange
 }
 
-type signalPolicyAggregationExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyAggregation struct {
+	locator  SignalPolicyLocator
 	expected cli.SignalAggregation
 }
 
-type signalPolicyDeferredExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyDeferred struct {
+	locator  SignalPolicyLocator
 	expected bool
 }
 
-type signalPolicyContinueMatchingExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyContinueMatching struct {
+	locator  SignalPolicyLocator
 	expected bool
 }
 
-type signalPolicyHintExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyHint struct {
+	locator  SignalPolicyLocator
 	expected string
 }
 
-type signalPolicyActionCountExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyActionCount struct {
+	locator  SignalPolicyLocator
 	expected int
 }
 
-type signalPolicyOriginExpectationValue struct {
-	locator  *signalPolicyLocatorState
+type signalPolicyOrigin struct {
+	locator  SignalPolicyLocator
 	expected cli.DeclarationOrigin
 }
 
-type signalEndpointCapacityExpectationValue struct {
-	locator  *signalEndpointLocatorState
+type endpointCapacity struct {
+	locator  SignalEndpointLocator
 	expected int
 }
 
-type signalEndpointOriginExpectationValue struct {
-	locator  *signalEndpointLocatorState
+type endpointOrigin struct {
+	locator  SignalEndpointLocator
 	expected cli.DeclarationOrigin
 }
 
-type signalSelectorExpectationProperty uint8
-
-const (
-	signalSelectorExpectationInvalid signalSelectorExpectationProperty = iota
-	signalSelectorExpectationKind
-	signalSelectorExpectationSignals
-	signalSelectorExpectationExcludedSignals
-	signalSelectorExpectationOrigins
-	signalSelectorExpectationExcludedOrigins
-	signalSelectorExpectationExcludedSender
-	signalSelectorExpectationPhases
-)
-
-type signalSelectorExpectationValue struct {
-	locator        *signalPolicyLocatorState
-	property       signalSelectorExpectationProperty
-	kind           cli.SignalSelectorKind
-	signals        []cli.Signal
-	origins        []cli.SignalOrigin
-	excludedSender string
-	phases         []cli.SignalPhase
-}
-
-type signalActionExpectationProperty uint8
-
-const (
-	signalActionExpectationInvalid signalActionExpectationProperty = iota
-	signalActionExpectationKind
-	signalActionExpectationName
-	signalActionExpectationSignal
-	signalActionExpectationSignalRedacted
-	signalActionExpectationDelayed
-	signalActionExpectationDelay
-	signalActionExpectationDelayRedacted
-	signalActionExpectationExitCode
-	signalActionExpectationSensitive
-)
-
-type signalActionExpectationValue struct {
+// Property checks own only their permitted typed selector or action payload.
+type signalActionEndpoint struct {
 	locator  SignalActionLocator
-	property signalActionExpectationProperty
-	kind     cli.SignalActionKind
-	name     string
-	signal   cli.Signal
-	boolean  bool
-	delay    time.Duration
-	exitCode int
+	expected SignalEndpointLocator
 }
 
-type signalActionEndpointExpectationValue struct {
-	locator  SignalActionLocator
-	expected *signalEndpointLocatorState
-}
-
-type signalActionValueExpectationValue struct {
-	locator  SignalActionLocator
-	expected *valueLocatorState
-	delay    bool
-}
-
-func commandSignalPolicyAtLocator(parent CommandLocator, index int) SignalPolicyLocator {
-	state := &signalPolicyLocatorState{
-		mode:    signalPolicyLocatorCommandIndex,
-		command: parent.state,
-		index:   index,
-	}
-
-	locator := SignalPolicyLocator{
-		state: state,
-	}
-	return locator
-}
-
-func resolveSignalActionSchema(locator SignalActionLocator, schema *cli.Schema) (cli.SignalAction, locatorResolutionStatus, evaluationField) {
-	policy := resolveSchemaSignalPolicyLocator(locator.policy.state, schema)
-	if policy.status != locatorResolutionFound {
-		return cli.SignalAction{}, policy.status, policy.detail
-	}
-	if locator.index < 0 {
-		return cli.SignalAction{}, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
-	}
-	if locator.index >= len(policy.value.Actions) {
-		return cli.SignalAction{}, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
-	}
-	return policy.value.Actions[locator.index], locatorResolutionFound, evaluationText("")
-}
-
-func resolveSignalActionReference(locator SignalActionLocator, reference cli.Reference) (cli.SignalAction, locatorResolutionStatus, evaluationField) {
-	policy := resolveReferenceSignalPolicyLocator(locator.policy.state, reference)
-	if policy.status != locatorResolutionFound {
-		return cli.SignalAction{}, policy.status, policy.detail
-	}
-	if locator.index < 0 {
-		return cli.SignalAction{}, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
-	}
-	if locator.index >= len(policy.value.Actions) {
-		return cli.SignalAction{}, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
-	}
-	return policy.value.Actions[locator.index], locatorResolutionFound, evaluationText("")
-}
-
-func resolveSignalActionInspection(locator SignalActionLocator, inspection cli.Inspection) (cli.SignalAction, locatorResolutionStatus, evaluationField) {
-	policy := resolveInspectionSignalPolicyLocator(locator.policy.state, inspection)
-	if policy.status != locatorResolutionFound {
-		return cli.SignalAction{}, policy.status, policy.detail
-	}
-	if locator.index < 0 {
-		return cli.SignalAction{}, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
-	}
-	if locator.index >= len(policy.value.Actions) {
-		return cli.SignalAction{}, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
-	}
-	return policy.value.Actions[locator.index], locatorResolutionFound, evaluationText("")
-}
-
-func signalActionEndpointLocator(action SignalActionLocator) SignalEndpointLocator {
-	state := &signalEndpointLocatorState{
-		mode:        signalEndpointLocatorAction,
-		policy:      action.policy.state,
-		actionIndex: action.index,
-	}
-
-	locator := SignalEndpointLocator{
-		state: state,
-	}
-	return locator
-}
-
-func resolveExpectedSignalEndpointSchema(state *signalEndpointLocatorState, schema *cli.Schema) (cli.SignalEndpointID, locatorResolutionStatus, evaluationField) {
-	if schema == nil || state == nil || state.mode == signalEndpointLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
-	}
-	switch state.mode {
-	case signalEndpointLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+// actionAt selects an action from an established policy's action order.
+func actionAt(actions []cli.SignalAction, index int) resolution[cli.SignalAction] {
+	if index < 0 {
+		detail := observed(subjectSignalAction, observationInvalidLocator)
+		r := resolution[cli.SignalAction]{
+			status: resolutionInvalid,
+			detail: detail,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalEndpointLocatorAction:
-		policy := resolveSchemaSignalPolicyLocator(state.policy, schema)
-		if policy.status != locatorResolutionFound {
-			return 0, policy.status, policy.detail
+		return r
+	}
+	r := resolution[[]cli.SignalAction]{
+		status: resolutionFound,
+		value:  actions,
+	}
+	absent := observed(subjectSignalAction, observationAbsent)
+	return selectAt(r, index, absent)
+}
+
+func (l SignalActionLocator) schema(s *cli.Schema) resolution[cli.SignalAction] {
+	if l.index < 0 {
+		detail := observed(subjectSignalAction, observationInvalidLocator)
+		r := resolution[cli.SignalAction]{
+			status: resolutionInvalid,
+			detail: detail,
 		}
-		if state.actionIndex < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
+		return r
+	}
+	if subject, detail := l.policy.invalid(); detail != nil {
+		subject = indexedSubject(subjectSignalAction, l.index, subject)
+		r := resolution[cli.SignalAction]{
+			subject: subject,
+			detail:  detail,
 		}
-		if state.actionIndex >= len(policy.value.Actions) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
+		return r
+	}
+	return l.schemaRecord(s)
+}
+
+func (l SignalActionLocator) schemaRecord(s *cli.Schema) resolution[cli.SignalAction] {
+	policy := l.policy.schemaMember(s)
+	subject := indexedSubject(subjectSignalAction, l.index, policy.subject)
+	actions := policy.project(policy.value.Actions, subject)
+	absent := observed(subjectSignalAction, observationAbsent)
+	return selectAt(actions, l.index, absent)
+}
+
+func (l SignalActionLocator) reference(ref cli.Reference) resolution[cli.SignalAction] {
+	if l.index < 0 {
+		detail := observed(subjectSignalAction, observationInvalidLocator)
+		r := resolution[cli.SignalAction]{
+			status: resolutionInvalid,
+			detail: detail,
 		}
-		id := policy.value.Actions[state.actionIndex].EndpointID
-		if id == 0 {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationNoSignalEndpointRelation)
+		return r
+	}
+	if subject, detail := l.policy.invalid(); detail != nil {
+		subject = indexedSubject(subjectSignalAction, l.index, subject)
+		r := resolution[cli.SignalAction]{
+			subject: subject,
+			detail:  detail,
 		}
-		return id, locatorResolutionFound, evaluationText("")
+		return r
+	}
+	return l.referenceRecord(ref)
+}
+
+func (l SignalActionLocator) referenceRecord(ref cli.Reference) resolution[cli.SignalAction] {
+	policy := l.policy.referenceMember(ref)
+	subject := indexedSubject(subjectSignalAction, l.index, policy.subject)
+	actions := policy.project(policy.value.Actions, subject)
+	absent := observed(subjectSignalAction, observationAbsent)
+	return selectAt(actions, l.index, absent)
+}
+
+func (l SignalActionLocator) inspection(i cli.Inspection) resolution[cli.SignalAction] {
+	if l.index < 0 {
+		detail := observed(subjectSignalAction, observationInvalidLocator)
+		r := resolution[cli.SignalAction]{
+			status: resolutionInvalid,
+			detail: detail,
+		}
+		return r
+	}
+	if subject, detail := l.policy.invalid(); detail != nil {
+		subject = indexedSubject(subjectSignalAction, l.index, subject)
+		r := resolution[cli.SignalAction]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	return l.inspectionRecord(i)
+}
+
+func (l SignalActionLocator) inspectionRecord(i cli.Inspection) resolution[cli.SignalAction] {
+	policy := l.policy.inspectionMember(i)
+	subject := indexedSubject(subjectSignalAction, l.index, policy.subject)
+	actions := policy.project(policy.value.Actions, subject)
+	absent := observed(subjectSignalAction, observationAbsent)
+	return selectAt(actions, l.index, absent)
+}
+
+// endpointFromAction resolves the public endpoint relation for an action
+// selected from an already resolved signal policy. Artifact-specific policy
+// lookups remain with their Schema, Reference, and Inspection owners.
+func endpointFromAction(actions []cli.SignalAction, index int) resolution[cli.SignalEndpointID] {
+	action := actionAt(actions, index)
+	if action.status != resolutionFound {
+		r := resolution[cli.SignalEndpointID]{
+			status: action.status,
+			detail: action.detail,
+		}
+		return r
+	}
+	id := action.value.EndpointID
+	if id == 0 {
+		detail := observed(subjectSignalAction, observationNoSignalEndpointRelation)
+		r := resolution[cli.SignalEndpointID]{
+			status: resolutionAbsent,
+			detail: detail,
+		}
+		return r
+	}
+	r := resolution[cli.SignalEndpointID]{
+		status: resolutionFound,
+		value:  id,
+	}
+	return r
+}
+
+func (l SignalEndpointLocator) schemaID(s *cli.Schema) resolution[cli.SignalEndpointID] {
+	if s == nil {
+		detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpointID]{
+			status: resolutionInvalid,
+			detail: detail,
+		}
+		return r
+	}
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		r := resolution[cli.SignalEndpointID]{
+			status:  resolutionFound,
+			value:   coordinate.id,
+			subject: nil,
+		}
+		return r
+	case endpointByAction:
+		policy := coordinate.policy.schemaMember(s)
+		if policy.status != resolutionFound {
+			return policy.project(cli.SignalEndpointID(0), nil)
+		}
+		return endpointFromAction(policy.value.Actions, coordinate.actionIndex)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+		detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpointID]{
+			status: resolutionInvalid,
+			detail: detail,
+		}
+		return r
 	}
 }
 
-func resolveExpectedSignalEndpointReference(state *signalEndpointLocatorState, reference cli.Reference) (cli.SignalEndpointID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalEndpointLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
-	}
-	switch state.mode {
-	case signalEndpointLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+func (l SignalEndpointLocator) referenceID(ref cli.Reference) resolution[cli.SignalEndpointID] {
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		r := resolution[cli.SignalEndpointID]{
+			status:  resolutionFound,
+			value:   coordinate.id,
+			subject: nil,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalEndpointLocatorAction:
-		policy := resolveReferenceSignalPolicyLocator(state.policy, reference)
-		if policy.status != locatorResolutionFound {
-			return 0, policy.status, policy.detail
+		return r
+	case endpointByAction:
+		policy := coordinate.policy.referenceMember(ref)
+		if policy.status != resolutionFound {
+			return policy.project(cli.SignalEndpointID(0), nil)
 		}
-		if state.actionIndex < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
-		}
-		if state.actionIndex >= len(policy.value.Actions) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
-		}
-		id := policy.value.Actions[state.actionIndex].EndpointID
-		if id == 0 {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationNoSignalEndpointRelation)
-		}
-		return id, locatorResolutionFound, evaluationText("")
+		return endpointFromAction(policy.value.Actions, coordinate.actionIndex)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+		detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpointID]{
+			status: resolutionInvalid,
+			detail: detail,
+		}
+		return r
 	}
 }
 
-func resolveExpectedSignalEndpointInspection(state *signalEndpointLocatorState, inspection cli.Inspection) (cli.SignalEndpointID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalEndpointLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+func (l SignalPolicyLocator) inspectionID(i cli.Inspection) resolution[cli.SignalPolicyID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	r := resolution[cli.SignalPolicyID]{
+		subject: subject,
 	}
-	if state.mode == signalEndpointLocatorID && state.id == 0 {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
-	}
-	return resolveTypedSignalEndpointID(state, inspection)
-}
-
-func signalPolicyIDLocator(id cli.SignalPolicyID) SignalPolicyLocator {
-	state := &signalPolicyLocatorState{
-		mode: signalPolicyLocatorID,
-		id:   id,
-	}
-
-	locator := SignalPolicyLocator{
-		state: state,
-	}
-	return locator
-}
-
-func signalEndpointIDLocator(id cli.SignalEndpointID) SignalEndpointLocator {
-	state := &signalEndpointLocatorState{
-		mode: signalEndpointLocatorID,
-		id:   id,
-	}
-
-	locator := SignalEndpointLocator{
-		state: state,
-	}
-	return locator
-}
-
-func executionAdmissionSignalPolicyIndexLocator(admission *executionAdmissionLocatorState, index int) SignalPolicyLocator {
-	if admission == nil {
-		return SignalPolicyLocator{}
-	}
-	state := &signalPolicyLocatorState{
-		mode:  signalPolicyLocatorExecutionAdmissionIndex,
-		index: index,
-	}
-
-	locator := SignalPolicyLocator{
-		state: state,
-	}
-	return locator
-}
-
-func executionAdmissionSignalEndpointIndexLocator(admission *executionAdmissionLocatorState, index int) SignalEndpointLocator {
-	if admission == nil {
-		return SignalEndpointLocator{}
-	}
-	state := &signalEndpointLocatorState{
-		mode:  signalEndpointLocatorExecutionAdmissionIndex,
-		index: index,
-	}
-
-	locator := SignalEndpointLocator{
-		state: state,
-	}
-	return locator
-}
-
-func resolveTypedSignalPolicyID(state *signalPolicyLocatorState, inspection cli.Inspection) (cli.SignalPolicyID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalPolicyLocatorInvalid {
-		return 0, locatorResolutionInvalid, evaluationText("invalid signal-policy locator")
-	}
-	switch state.mode {
-	case signalPolicyLocatorID:
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalPolicyLocatorCommandIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, evaluationText("invalid signal-policy locator")
+	switch c := l.coordinate.(type) {
+	case signalPolicyByID:
+		r.status = resolutionFound
+		r.value = c.id
+		return r
+	case signalPolicyInCommand:
+		command := c.command.inspectionRecord(i)
+		if command.status != resolutionFound {
+			return command.project(cli.SignalPolicyID(0), subject)
 		}
-		command := resolveInspectionCommandLocator(state.command, inspection)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
+		ids := command.value.SignalPolicies
+		if c.index < len(ids) {
+			r.status = resolutionFound
+			r.value = ids[c.index]
+			return r
 		}
-		if state.index < len(command.value.SignalPolicies) {
-			return command.value.SignalPolicies[state.index], locatorResolutionFound, evaluationText("")
+		if detail := policyBodyGap(command.value.ID, i); detail != nil {
+			r.status = resolutionNotProvable
+			r.detail = detail
+			return r
 		}
-		if detail, incomplete := policyInspectionNamespaceIncomplete(command.value, inspection); incomplete {
-			return 0, locatorResolutionNotProvable, detail
+		r.status = resolutionAbsent
+		r.detail = evaluationText("command signal policy is absent")
+		return r
+	case signalPolicyInAdmission:
+		ids := i.ExecutionAdmission.SignalPolicies
+		if c.index < len(ids) {
+			r.status = resolutionFound
+			r.value = ids[c.index]
+			return r
 		}
-		return 0, locatorResolutionAbsent, evaluationText("command signal policy is absent")
-	case signalPolicyLocatorExecutionAdmissionIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, evaluationText("invalid signal-policy locator")
+		if !signalPlanEstablished(i.SignalSource.Status) {
+			r.status = resolutionNotProvable
+			r.detail = evaluationText("signal planning is incomplete")
+			return r
 		}
-		if state.index < len(inspection.ExecutionAdmission.SignalPolicies) {
-			return inspection.ExecutionAdmission.SignalPolicies[state.index], locatorResolutionFound, evaluationText("")
-		}
-		if inspection.Truncated {
-			return 0, locatorResolutionNotProvable, observed(semanticSubjectInspection, observationTruncated)
-		}
-		return 0, locatorResolutionAbsent, evaluationText("execution admission signal policy is absent")
+		r.status = resolutionAbsent
+		r.detail = evaluationText("execution admission signal policy is absent")
+		return r
 	default:
-		return 0, locatorResolutionInvalid, evaluationText("invalid signal-policy locator")
+		panic("clitest: invalid admitted signal-policy coordinate")
 	}
 }
 
-func resolveTypedSignalEndpointID(state *signalEndpointLocatorState, inspection cli.Inspection) (cli.SignalEndpointID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalEndpointLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+func (l SignalEndpointLocator) inspectionID(inspection cli.Inspection) resolution[cli.SignalEndpointID] {
+	rawLabel := l.label()
+	subject := relationCoordinate(rawLabel)
+	r := resolution[cli.SignalEndpointID]{
+		subject: subject,
 	}
-	switch state.mode {
-	case signalEndpointLocatorID:
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalEndpointLocatorStatus:
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		r.status = resolutionFound
+		r.value = coordinate.id
+		return r
+	case endpointByStatus:
 		var matched cli.SignalEndpointID
-		count := 0
+		var count int
 		for id, endpoint := range inspection.SignalEndpoints {
-			if endpoint.Status != state.status {
+			if endpoint.Status != coordinate.status {
 				continue
 			}
 			matched = id
@@ -1059,1329 +1071,2320 @@ func resolveTypedSignalEndpointID(state *signalEndpointLocatorState, inspection 
 		}
 		switch count {
 		case 0:
-			if inspection.Truncated {
-				return 0, locatorResolutionNotProvable, observed(semanticSubjectInspection, observationTruncated)
-			}
-			return 0, locatorResolutionAbsent, evaluationText(fmt.Sprintf("no observed signal endpoint has status %v", state.status))
+
+			r.status = resolutionAbsent
+
+			text := fmt.Sprintf("no observed signal endpoint has status %v", coordinate.status)
+
+			r.detail = evaluationText(text)
+
+			return r
 		case 1:
-			return matched, locatorResolutionFound, evaluationText("")
+			r.status = resolutionFound
+			r.value = matched
+			return r
 		default:
-			return 0, locatorResolutionAmbiguous, evaluationText(fmt.Sprintf("%d observed signal endpoints have status %v", count, state.status))
+			r.status = resolutionAmbiguous
+			text := fmt.Sprintf("%d observed signal endpoints have status %v", count, coordinate.status)
+			r.detail = evaluationText(text)
+			return r
 		}
-	case signalEndpointLocatorExecutionAdmissionIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+	case endpointInAdmission:
+		if coordinate.index < len(inspection.ExecutionAdmission.SignalEndpoints) {
+			r.status = resolutionFound
+			r.value = inspection.ExecutionAdmission.SignalEndpoints[coordinate.index]
+			return r
 		}
-		if state.index < len(inspection.ExecutionAdmission.SignalEndpoints) {
-			return inspection.ExecutionAdmission.SignalEndpoints[state.index], locatorResolutionFound, evaluationText("")
+		if !endpointsEstablished(inspection.SignalSource.Status) {
+			r.status = resolutionNotProvable
+			r.detail = evaluationText("endpoint planning is incomplete")
+			return r
 		}
-		if inspection.Truncated {
-			return 0, locatorResolutionNotProvable, observed(semanticSubjectInspection, observationTruncated)
+		r.status = resolutionAbsent
+		r.detail = evaluationText("execution admission signal endpoint is absent")
+		return r
+	case endpointByAction:
+		policy := coordinate.policy.inspectionMember(inspection)
+		if policy.status != resolutionFound {
+			r.status = policy.status
+			r.detail = policy.detail
+			return r
 		}
-		return 0, locatorResolutionAbsent, evaluationText("execution admission signal endpoint is absent")
-	case signalEndpointLocatorAction:
-		policyID, status, detail := resolveTypedSignalPolicyID(state.policy, inspection)
-		if status != locatorResolutionFound {
-			return 0, status, detail
+		if coordinate.actionIndex >= len(policy.value.Actions) {
+			r.status = resolutionAbsent
+			r.detail = observed(subjectSignalAction, observationAbsent)
+			return r
 		}
-		policy, ok := inspection.SignalPolicies[policyID]
-		if !ok {
-			if inspection.Truncated {
-				return 0, locatorResolutionNotProvable, observed(semanticSubjectInspection, observationTruncated)
-			}
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalPolicy, observationAbsent)
-		}
-		if state.actionIndex < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalAction, observationInvalidLocator)
-		}
-		if state.actionIndex >= len(policy.Actions) {
-			if inspection.Truncated {
-				return 0, locatorResolutionNotProvable, observed(semanticSubjectInspection, observationTruncated)
-			}
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationAbsent)
-		}
-		endpointID := policy.Actions[state.actionIndex].EndpointID
+		endpointID := policy.value.Actions[coordinate.actionIndex].EndpointID
 		if endpointID == 0 {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalAction, observationNoSignalEndpointRelation)
+			r.status = resolutionAbsent
+			r.detail = observed(subjectSignalAction, observationNoSignalEndpointRelation)
+			return r
 		}
-		return endpointID, locatorResolutionFound, evaluationText("")
+		r.status = resolutionFound
+		r.value = endpointID
+		return r
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalEndpoint, observationInvalidLocator)
+		r.detail = observed(subjectSignalEndpoint, observationInvalidLocator)
+		return r
 	}
 }
 
-func executionAdmissionSignalEndpointsExactlyExpectation(admission *executionAdmissionLocatorState, locators []SignalEndpointLocator) InspectionExpectation {
-	states := make([]*signalEndpointLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := executionAdmissionSignalEndpointsExactlyExpectationValue{
-		admission: admission,
-		locators:  states,
-	}
-	return value
-}
-
-func signalPolicyStatusExpectation(locator SignalPolicyLocator, status cli.SignalPolicyStatus) InspectionExpectation {
-	value := signalPolicyStatusExpectationValue{
-		locator: locator.state,
-		status:  status,
-	}
-	return value
-}
-
-func signalPolicyActivationOutcomeExpectation(locator SignalPolicyLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := signalPolicyActivationOutcomeExpectationValue{
-		locator: locator.state,
-		outcome: outcome,
-	}
-	return value
-}
-
-func signalEndpointStatusExpectation(locator SignalEndpointLocator, status cli.SignalEndpointStatus) InspectionExpectation {
-	value := signalEndpointStatusExpectationValue{
-		locator: locator.state,
-		status:  status,
-	}
-	return value
-}
-
-func signalEndpointPoliciesExpectation(locator SignalEndpointLocator, effective bool, policies []SignalPolicyLocator) InspectionExpectation {
-	states := make([]*signalPolicyLocatorState, len(policies))
-	for index, policy := range policies {
-		states[index] = policy.state
-	}
-	expectation := signalEndpointPoliciesExactExpectation{
-		locator:   locator.state,
-		effective: effective,
-		states:    states,
-	}
-	return expectation
-}
-
-func signalPolicyLocatorStates(values []SignalPolicyLocator) []*signalPolicyLocatorState {
-	states := make([]*signalPolicyLocatorState, len(values))
-	for index, value := range values {
-		states[index] = value.state
-	}
-	return states
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func expectedSchemaSignalPolicyID(state *signalPolicyLocatorState, schema *cli.Schema) (cli.SignalPolicyID, locatorResolutionStatus, evaluationField) {
-	if schema == nil || state == nil || state.mode == signalPolicyLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
-	}
-	switch state.mode {
-	case signalPolicyLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
+func (l SignalPolicyLocator) schemaID(s *cli.Schema) resolution[cli.SignalPolicyID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	if s == nil {
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicyID]{
+			subject: subject,
+			detail:  detail,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalPolicyLocatorCommandIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
+		return r
+	}
+	switch c := l.coordinate.(type) {
+	case signalPolicyByID:
+		r := resolution[cli.SignalPolicyID]{
+			status:  resolutionFound,
+			value:   c.id,
+			subject: subject,
 		}
-		command := resolveSchemaCommandLocator(state.command, schema)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
-		}
-		if state.index >= len(command.value.SignalPolicies) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalPolicy, observationAbsent)
-		}
-		return command.value.SignalPolicies[state.index], locatorResolutionFound, evaluationText("")
+		return r
+	case signalPolicyInCommand:
+		command := c.command.schemaRecord(s)
+		policies := command.project(command.value.SignalPolicies, subject)
+		absent := observed(subjectSignalPolicy, observationAbsent)
+		return selectAt(policies, c.index, absent)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicyID]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
 	}
 }
 
-func expectedReferenceSignalPolicyID(state *signalPolicyLocatorState, reference cli.Reference) (cli.SignalPolicyID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalPolicyLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
-	}
-	switch state.mode {
-	case signalPolicyLocatorID:
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
+func (l SignalPolicyLocator) referenceID(ref cli.Reference) resolution[cli.SignalPolicyID] {
+	label := l.label()
+	subject := relationCoordinate(label)
+	switch c := l.coordinate.(type) {
+	case signalPolicyByID:
+		r := resolution[cli.SignalPolicyID]{
+			status:  resolutionFound,
+			value:   c.id,
+			subject: subject,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	case signalPolicyLocatorCommandIndex:
-		if state.index < 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
-		}
-		command := resolveReferenceCommandLocator(state.command, reference)
-		if command.status != locatorResolutionFound {
-			return 0, command.status, command.detail
-		}
-		if state.index >= len(command.value.SignalPolicies) {
-			return 0, locatorResolutionAbsent, observed(semanticSubjectSignalPolicy, observationAbsent)
-		}
-		return command.value.SignalPolicies[state.index], locatorResolutionFound, evaluationText("")
+		return r
+	case signalPolicyInCommand:
+		command := c.command.referenceRecord(ref)
+		policies := command.project(command.value.SignalPolicies, subject)
+		absent := observed(subjectSignalPolicy, observationAbsent)
+		return selectAt(policies, c.index, absent)
 	default:
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
-	}
-}
-
-func expectedInspectionSignalPolicyID(state *signalPolicyLocatorState, inspection cli.Inspection) (cli.SignalPolicyID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == signalPolicyLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
-	}
-	if state.mode == signalPolicyLocatorID {
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectSignalPolicy, observationInvalidLocator)
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicyID]{
+			subject: subject,
+			detail:  detail,
 		}
-		return state.id, locatorResolutionFound, evaluationText("")
+		return r
 	}
-	return resolveTypedSignalPolicyID(state, inspection)
 }
 
-func signalPropertyResult(status locatorResolutionStatus, subject, detail, name, expected, actual evaluationField, equal bool) evaluationResult {
-	qualified := qualifySubject(subject, name)
-	expectedField := property(name, expected)
-	observedField := property(name, actual)
-	return declarationResolvedComparison(status, qualified, detail, expectedField, observedField, equal)
+func compareActionEndpoint(action resolution[cli.SignalAction], resolve func() resolution[cli.SignalEndpointID]) evaluationResult {
+	requirement := evaluationText("endpoint matches expected signal-endpoint identity")
+	if action.status != resolutionFound {
+		return action.failure(requirement)
+	}
+	if action.value.EndpointID == 0 {
+		actual := evaluationText("no signal endpoint relation")
+		return disprovedResult(action.subject, requirement, actual)
+	}
+	endpoint := resolve()
+	if endpoint.status != resolutionFound {
+		member := relationCoordinate(endpoint.subject)
+		expected := qualifySubject(requirement, member)
+		endpoint.subject = action.subject
+		return endpoint.failure(expected)
+	}
+	if action.value.EndpointID == endpoint.value {
+		return provedResult
+	}
+	actual := evaluationText("endpoint has different signal-endpoint identity")
+	return disprovedResult(action.subject, requirement, actual)
 }
 
-func signalActionEndpointResult(value cli.SignalAction, status locatorResolutionStatus, detail evaluationField, expected cli.SignalEndpointID, expectedStatus locatorResolutionStatus, expectedDetail evaluationField, truncated bool) evaluationResult {
-	if status != locatorResolutionFound {
-		return missingResult(evaluationText("signal action"), evaluationText("endpoint"), detail, truncated)
+func equalSignalActionFailure(actual, expected cli.SignalActionFailure) bool {
+	if !slices.Equal(actual.CommandPath, expected.CommandPath) {
+		return false
 	}
-	if expectedStatus != locatorResolutionFound {
-		return missingResult(evaluationText("signal action"), evaluationText("endpoint"), expectedDetail, truncated)
+	if actual.PolicyID != expected.PolicyID || actual.Index != expected.Index || actual.Phase != expected.Phase {
+		return false
 	}
-	if value.EndpointID == expected {
-		return provedResult()
+
+	actualAction, expectedAction := actual.Action, expected.Action
+	actualActionSignal, expectedActionSignal := actualAction.Signal, expectedAction.Signal
+	actualAction.Signal, expectedAction.Signal = cli.Signal{}, cli.Signal{}
+	if actualAction != expectedAction || actualActionSignal != expectedActionSignal {
+		return false
 	}
-	return disprovedResult(evaluationText("signal action"), evaluationText("endpoint matches expected signal-endpoint identity"), evaluationText("endpoint has different signal-endpoint identity"))
+
+	actualEvent, expectedEvent := actual.Event, expected.Event
+	actualEventSignal, expectedEventSignal := actualEvent.Signal, expectedEvent.Signal
+	actualSender, expectedSender := actualEvent.Sender, expectedEvent.Sender
+	actualEvent.Signal, expectedEvent.Signal = cli.Signal{}, cli.Signal{}
+	actualEvent.Sender, expectedEvent.Sender = nil, nil
+	if actualEvent != expectedEvent || actualEventSignal != expectedEventSignal {
+		return false
+	}
+	if actualSender == nil || expectedSender == nil {
+		return actualSender == nil && expectedSender == nil
+	}
+	return *actualSender == *expectedSender
 }
 
-func signalPolicyLocatorLabel(state *signalPolicyLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectSignalPolicy
+func (l SignalPolicyLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectSignalPolicy
 	}
-	switch state.mode {
-	case signalPolicyLocatorID:
-		return evaluationText(fmt.Sprintf("signal policy id %d", state.id))
-	case signalPolicyLocatorCommandIndex:
-		return qualifySubject(commandLocatorLabel(state.command), subjectAt(semanticSubjectSignalPolicy, state.index))
-	case signalPolicyLocatorExecutionAdmissionIndex:
-		return evaluationText(fmt.Sprintf("execution admission signal policy %d", state.index))
+	switch coordinate := l.coordinate.(type) {
+	case signalPolicyByID:
+		field := locatorIDField{
+			noun:   subjectSignalPolicy,
+			prefix: "signal policy id",
+			value:  uint64(coordinate.id),
+		}
+		return field
+	case signalPolicyInCommand:
+		command := coordinate.command.label()
+		member := subjectAt(subjectSignalPolicy, coordinate.index)
+		return qualifySubject(command, member)
+	case signalPolicyInAdmission:
+		text := fmt.Sprintf("execution admission signal policy %d", coordinate.index)
+		return evaluationText(text)
 	default:
-		return semanticSubjectSignalPolicy
+		return subjectSignalPolicy
 	}
 }
 
-func signalEndpointLocatorLabel(state *signalEndpointLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectSignalEndpoint
+func (l SignalEndpointLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectSignalEndpoint
 	}
-	switch state.mode {
-	case signalEndpointLocatorID:
-		return evaluationText(fmt.Sprintf("signal endpoint id %d", state.id))
-	case signalEndpointLocatorStatus:
-		return evaluationText(fmt.Sprintf("signal endpoint status %v", state.status))
-	case signalEndpointLocatorExecutionAdmissionIndex:
-		return evaluationText(fmt.Sprintf("execution admission signal endpoint %d", state.index))
-	case signalEndpointLocatorAction:
-		return qualifySubject(signalPolicyLocatorLabel(state.policy), evaluationText(fmt.Sprintf("signal action endpoint at action %d", state.actionIndex)))
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		field := locatorIDField{
+			noun:   evaluationText("signal endpoint"),
+			prefix: "signal endpoint id",
+			value:  uint64(coordinate.id),
+		}
+		return field
+	case endpointByStatus:
+		text := fmt.Sprintf("signal endpoint status %v", coordinate.status)
+		return evaluationText(text)
+	case endpointInAdmission:
+		text := fmt.Sprintf("execution admission signal endpoint %d", coordinate.index)
+		return evaluationText(text)
+	case endpointByAction:
+		parent := coordinate.policy.label()
+		text := fmt.Sprintf("signal action endpoint at action %d", coordinate.actionIndex)
+		member := evaluationText(text)
+		return qualifySubject(parent, member)
 	default:
-		return semanticSubjectSignalEndpoint
+		return subjectSignalEndpoint
 	}
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveSchemaSignalPolicyLocator(state *signalPolicyLocatorState, schema *cli.Schema) locatorResolution[cli.SignalPolicySchema] {
-	var resolution locatorResolution[cli.SignalPolicySchema]
-	label := signalPolicyLocatorLabel(state)
-	if schema == nil || state == nil || state.mode == signalPolicyLocatorInvalid {
-		resolution = locatorResolution[cli.SignalPolicySchema]{
-			status:  locatorResolutionInvalid,
+func (l SignalPolicyLocator) schema(schema *cli.Schema) resolution[cli.SignalPolicySchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.SignalPolicySchema]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	return l.schemaMember(schema)
+}
+
+func (l SignalPolicyLocator) schemaMember(schema *cli.Schema) resolution[cli.SignalPolicySchema] {
+	var r resolution[cli.SignalPolicySchema]
+	label := l.label()
+	if schema == nil {
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r = resolution[cli.SignalPolicySchema]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
 	var id cli.SignalPolicyID
-	switch state.mode {
-	case signalPolicyLocatorID:
-		id = state.id
-	case signalPolicyLocatorCommandIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.SignalPolicySchema]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
-			}
-			return resolution
+	switch coordinate := l.coordinate.(type) {
+	case signalPolicyByID:
+		id = coordinate.id
+	case signalPolicyInCommand:
+		command := coordinate.command.schemaRecord(schema)
+		if command.status != resolutionFound {
+			return command.project(cli.SignalPolicySchema{}, label)
 		}
-		command := resolveSchemaCommandLocator(state.command, schema)
-		if command.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.SignalPolicySchema]{
-				status:  command.status,
+		if coordinate.index >= len(command.value.SignalPolicies) {
+			detail := observed(subjectSignalPolicy, observationAbsent)
+			r = resolution[cli.SignalPolicySchema]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  command.detail,
+				detail:  detail,
 			}
-			return resolution
+			return r
 		}
-		if state.index >= len(command.value.SignalPolicies) {
-			resolution = locatorResolution[cli.SignalPolicySchema]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectSignalPolicy, observationAbsent),
-			}
-			return resolution
-		}
-		id = command.value.SignalPolicies[state.index]
+		id = command.value.SignalPolicies[coordinate.index]
 	default:
-		resolution = locatorResolution[cli.SignalPolicySchema]{
-			status:  locatorResolutionInvalid,
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r = resolution[cli.SignalPolicySchema]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
+			detail:  detail,
 		}
-		return resolution
+		return r
+	}
+	if id == 0 {
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicySchema]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  detail,
+		}
+		return r
 	}
 	policy, ok := schema.SignalPolicies[id]
 	if !ok {
-		resolution = locatorResolution[cli.SignalPolicySchema]{
-			status:  locatorResolutionAbsent,
+		detail := observed(subjectSignalPolicy, observationAbsent)
+		r = resolution[cli.SignalPolicySchema]{
+			status:  resolutionAbsent,
 			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationAbsent),
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.SignalPolicySchema]{
-		status:  locatorResolutionFound,
+	r = resolution[cli.SignalPolicySchema]{
+		status:  resolutionFound,
 		value:   policy,
 		subject: label,
 	}
-	return resolution
+	return r
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveReferenceSignalPolicyLocator(state *signalPolicyLocatorState, reference cli.Reference) locatorResolution[cli.SignalPolicyReference] {
-	var resolution locatorResolution[cli.SignalPolicyReference]
-	label := signalPolicyLocatorLabel(state)
-	if state == nil || state.mode == signalPolicyLocatorInvalid {
-		resolution = locatorResolution[cli.SignalPolicyReference]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
+func (l SignalPolicyLocator) reference(reference cli.Reference) resolution[cli.SignalPolicyReference] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.SignalPolicyReference]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
+	return l.referenceMember(reference)
+}
+
+func (l SignalPolicyLocator) referenceMember(reference cli.Reference) resolution[cli.SignalPolicyReference] {
+	var r resolution[cli.SignalPolicyReference]
+	label := l.label()
 	var id cli.SignalPolicyID
-	switch state.mode {
-	case signalPolicyLocatorID:
-		id = state.id
-	case signalPolicyLocatorCommandIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.SignalPolicyReference]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
-			}
-			return resolution
+	switch coordinate := l.coordinate.(type) {
+	case signalPolicyByID:
+		id = coordinate.id
+	case signalPolicyInCommand:
+		command := coordinate.command.referenceRecord(reference)
+		if command.status != resolutionFound {
+			return command.project(cli.SignalPolicyReference{}, label)
 		}
-		command := resolveReferenceCommandLocator(state.command, reference)
-		if command.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.SignalPolicyReference]{
-				status:  command.status,
+		if coordinate.index >= len(command.value.SignalPolicies) {
+			detail := observed(subjectSignalPolicy, observationAbsent)
+			r = resolution[cli.SignalPolicyReference]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  command.detail,
+				detail:  detail,
 			}
-			return resolution
+			return r
 		}
-		if state.index >= len(command.value.SignalPolicies) {
-			resolution = locatorResolution[cli.SignalPolicyReference]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectSignalPolicy, observationAbsent),
-			}
-			return resolution
-		}
-		id = command.value.SignalPolicies[state.index]
+		id = command.value.SignalPolicies[coordinate.index]
 	default:
-		resolution = locatorResolution[cli.SignalPolicyReference]{
-			status:  locatorResolutionInvalid,
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r = resolution[cli.SignalPolicyReference]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationInvalidLocator),
+			detail:  detail,
 		}
-		return resolution
+		return r
+	}
+	if id == 0 {
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicyReference]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  detail,
+		}
+		return r
 	}
 	policy, ok := reference.SignalPolicies[id]
 	if !ok {
-		resolution = locatorResolution[cli.SignalPolicyReference]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.SignalPolicyReference]{
-		status:  locatorResolutionFound,
-		value:   policy,
-		subject: label,
-	}
-	return resolution
-}
-
-func resolveInspectionSignalPolicyLocator(state *signalPolicyLocatorState, inspection cli.Inspection) locatorResolution[cli.SignalPolicyInspection] {
-	var resolution locatorResolution[cli.SignalPolicyInspection]
-	label := signalPolicyLocatorLabel(state)
-	id, status, detail := resolveTypedSignalPolicyID(state, inspection)
-	if status != locatorResolutionFound {
-		resolution = locatorResolution[cli.SignalPolicyInspection]{
-			status:  status,
+		detail := observed(subjectSignalPolicy, observationAbsent)
+		r = resolution[cli.SignalPolicyReference]{
+			status:  resolutionAbsent,
 			subject: label,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	policy, ok := inspection.SignalPolicies[id]
-	if !ok {
-		if inspection.Truncated {
-			resolution = locatorResolution[cli.SignalPolicyInspection]{
-				status:  locatorResolutionNotProvable,
-				subject: label,
-				detail:  observed(semanticSubjectInspection, observationTruncated),
-			}
-			return resolution
-		}
-		resolution = locatorResolution[cli.SignalPolicyInspection]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectSignalPolicy, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.SignalPolicyInspection]{
-		status:  locatorResolutionFound,
+	r = resolution[cli.SignalPolicyReference]{
+		status:  resolutionFound,
 		value:   policy,
 		subject: label,
 	}
-	return resolution
+	return r
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveSchemaSignalEndpointLocator(state *signalEndpointLocatorState, schema *cli.Schema) locatorResolution[cli.SignalEndpoint] {
-	var resolution locatorResolution[cli.SignalEndpoint]
-	label := signalEndpointLocatorLabel(state)
-	if schema == nil || state == nil || state.mode == signalEndpointLocatorInvalid {
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectSignalEndpoint, observationInvalidLocator),
+func (l SignalPolicyLocator) inspection(inspection cli.Inspection) resolution[cli.SignalPolicyInspection] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.SignalPolicyInspection]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
+	}
+	return l.inspectionMember(inspection)
+}
+
+func (l SignalPolicyLocator) inspectionMember(inspection cli.Inspection) resolution[cli.SignalPolicyInspection] {
+	var r resolution[cli.SignalPolicyInspection]
+	label := l.label()
+	identity := l.inspectionID(inspection)
+	if identity.status != resolutionFound {
+		return identity.project(cli.SignalPolicyInspection{}, label)
+	}
+	id := identity.value
+	if id == 0 {
+		detail := observed(subjectSignalPolicy, observationInvalidLocator)
+		r := resolution[cli.SignalPolicyInspection]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  detail,
+		}
+		return r
+	}
+	policy, ok := inspection.SignalPolicies[id]
+	if !ok {
+		if _, exact := l.coordinate.(signalPolicyByID); !exact {
+			detail := evaluationText("relationship points to missing declaration detail")
+			r := resolution[cli.SignalPolicyInspection]{
+				status:  resolutionNotProvable,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		if detail := catalogGap(inspection); detail != nil {
+			r = resolution[cli.SignalPolicyInspection]{
+				status:  resolutionNotProvable,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		detail := observed(subjectSignalPolicy, observationAbsent)
+		r = resolution[cli.SignalPolicyInspection]{
+			status:  resolutionAbsent,
+			subject: label,
+			detail:  detail,
+		}
+		return r
+	}
+	r = resolution[cli.SignalPolicyInspection]{
+		status:  resolutionFound,
+		value:   policy,
+		subject: label,
+	}
+	return r
+}
+
+func (l SignalEndpointLocator) schema(schema *cli.Schema) resolution[cli.SignalEndpoint] {
+	if invalidSubject, invalidDetail := l.invalid(); invalidDetail != nil {
+		r := resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
+			subject: invalidSubject,
+			detail:  invalidDetail,
+		}
+		return r
+	}
+	return l.schemaRecord(schema)
+}
+
+//nolint:dupl // artifact-specific resolution and proof domains deliberately remain typed rather than generalized through an unowned adapter.
+func (l SignalEndpointLocator) schemaRecord(schema *cli.Schema) resolution[cli.SignalEndpoint] {
+	var r resolution[cli.SignalEndpoint]
+	label := l.label()
+	if schema == nil {
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r = resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  reason,
+		}
+		return r
 	}
 	var id cli.SignalEndpointID
-	switch state.mode {
-	case signalEndpointLocatorID:
-		id = state.id
-	case signalEndpointLocatorAction:
-		policy := resolveSchemaSignalPolicyLocator(state.policy, schema)
-		if policy.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.SignalEndpoint]{
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		id = coordinate.id
+	case endpointByAction:
+		policy := coordinate.policy.schemaMember(schema)
+		if policy.status != resolutionFound {
+			r = resolution[cli.SignalEndpoint]{
 				status:  policy.status,
 				subject: label,
 				detail:  policy.detail,
 			}
-			return resolution
+			return r
 		}
-		if state.actionIndex < 0 {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionInvalid,
+		if coordinate.actionIndex >= len(policy.value.Actions) {
+			reason := observed(subjectSignalAction, observationAbsent)
+			r = resolution[cli.SignalEndpoint]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationInvalidLocator),
+				detail:  reason,
 			}
-			return resolution
+			return r
 		}
-		if state.actionIndex >= len(policy.value.Actions) {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationAbsent),
-			}
-			return resolution
-		}
-		id = policy.value.Actions[state.actionIndex].EndpointID
+		id = policy.value.Actions[coordinate.actionIndex].EndpointID
 		if id == 0 {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionAbsent,
+			reason := observed(subjectSignalAction, observationNoSignalEndpointRelation)
+			r = resolution[cli.SignalEndpoint]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationNoSignalEndpointRelation),
+				detail:  reason,
 			}
-			return resolution
+			return r
 		}
 	default:
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionInvalid,
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r = resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectSignalEndpoint, observationInvalidLocator),
+			detail:  reason,
 		}
-		return resolution
+		return r
+	}
+	if id == 0 {
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  reason,
+		}
+		return r
 	}
 	endpoint, ok := schema.SignalEndpoints[id]
 	if !ok {
-		var detail evaluationField = observed(semanticSubjectSignalEndpoint, observationAbsent)
-		if state.mode == signalEndpointLocatorAction {
+		var detail evaluationField = observed(subjectSignalEndpoint, observationAbsent)
+		if l.isAction() {
 			detail = evaluationText("related signal endpoint is absent")
 		}
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionAbsent,
+		r = resolution[cli.SignalEndpoint]{
+			status:  resolutionAbsent,
 			subject: label,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.SignalEndpoint]{
-		status:  locatorResolutionFound,
+	r = resolution[cli.SignalEndpoint]{
+		status:  resolutionFound,
 		value:   endpoint,
 		subject: label,
 	}
-	return resolution
+	return r
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveReferenceSignalEndpointLocator(state *signalEndpointLocatorState, reference cli.Reference) locatorResolution[cli.SignalEndpoint] {
-	var resolution locatorResolution[cli.SignalEndpoint]
-	label := signalEndpointLocatorLabel(state)
-	if state == nil || state.mode == signalEndpointLocatorInvalid {
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectSignalEndpoint, observationInvalidLocator),
+func (l SignalEndpointLocator) reference(reference cli.Reference) resolution[cli.SignalEndpoint] {
+	if invalidSubject, invalidDetail := l.invalid(); invalidDetail != nil {
+		r := resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
+			subject: invalidSubject,
+			detail:  invalidDetail,
 		}
-		return resolution
+		return r
 	}
+	return l.referenceRecord(reference)
+}
+
+//nolint:dupl // artifact-specific resolution and proof domains deliberately remain typed rather than generalized through an unowned adapter.
+func (l SignalEndpointLocator) referenceRecord(reference cli.Reference) resolution[cli.SignalEndpoint] {
+	var r resolution[cli.SignalEndpoint]
+	label := l.label()
 	var id cli.SignalEndpointID
-	switch state.mode {
-	case signalEndpointLocatorID:
-		id = state.id
-	case signalEndpointLocatorAction:
-		policy := resolveReferenceSignalPolicyLocator(state.policy, reference)
-		if policy.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.SignalEndpoint]{
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		id = coordinate.id
+	case endpointByAction:
+		policy := coordinate.policy.referenceMember(reference)
+		if policy.status != resolutionFound {
+			r = resolution[cli.SignalEndpoint]{
 				status:  policy.status,
 				subject: label,
 				detail:  policy.detail,
 			}
-			return resolution
+			return r
 		}
-		if state.actionIndex < 0 {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionInvalid,
+		if coordinate.actionIndex >= len(policy.value.Actions) {
+			reason := observed(subjectSignalAction, observationAbsent)
+			r = resolution[cli.SignalEndpoint]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationInvalidLocator),
+				detail:  reason,
 			}
-			return resolution
+			return r
 		}
-		if state.actionIndex >= len(policy.value.Actions) {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionAbsent,
-				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationAbsent),
-			}
-			return resolution
-		}
-		id = policy.value.Actions[state.actionIndex].EndpointID
+		id = policy.value.Actions[coordinate.actionIndex].EndpointID
 		if id == 0 {
-			resolution = locatorResolution[cli.SignalEndpoint]{
-				status:  locatorResolutionAbsent,
+			reason := observed(subjectSignalAction, observationNoSignalEndpointRelation)
+			r = resolution[cli.SignalEndpoint]{
+				status:  resolutionAbsent,
 				subject: label,
-				detail:  observed(semanticSubjectSignalAction, observationNoSignalEndpointRelation),
+				detail:  reason,
 			}
-			return resolution
+			return r
 		}
 	default:
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionInvalid,
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r = resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
 			subject: label,
-			detail:  observed(semanticSubjectSignalEndpoint, observationInvalidLocator),
+			detail:  reason,
 		}
-		return resolution
+		return r
+	}
+	if id == 0 {
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpoint]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  reason,
+		}
+		return r
 	}
 	endpoint, ok := reference.SignalEndpoints[id]
 	if !ok {
-		var detail evaluationField = observed(semanticSubjectSignalEndpoint, observationAbsent)
-		if state.mode == signalEndpointLocatorAction {
+		var detail evaluationField = observed(subjectSignalEndpoint, observationAbsent)
+		if l.isAction() {
 			detail = evaluationText("related signal endpoint is absent")
 		}
-		resolution = locatorResolution[cli.SignalEndpoint]{
-			status:  locatorResolutionAbsent,
+		r = resolution[cli.SignalEndpoint]{
+			status:  resolutionAbsent,
 			subject: label,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.SignalEndpoint]{
-		status:  locatorResolutionFound,
+	r = resolution[cli.SignalEndpoint]{
+		status:  resolutionFound,
 		value:   endpoint,
 		subject: label,
 	}
-	return resolution
+	return r
 }
 
-func resolveInspectionSignalEndpointLocator(state *signalEndpointLocatorState, inspection cli.Inspection) locatorResolution[cli.SignalEndpointInspection] {
-	var resolution locatorResolution[cli.SignalEndpointInspection]
-	label := signalEndpointLocatorLabel(state)
-	id, status, detail := resolveTypedSignalEndpointID(state, inspection)
-	if status != locatorResolutionFound {
-		resolution = locatorResolution[cli.SignalEndpointInspection]{
-			status:  status,
-			subject: label,
-			detail:  detail,
+func (l SignalEndpointLocator) inspection(inspection cli.Inspection) resolution[cli.SignalEndpointInspection] {
+	if invalidSubject, invalidDetail := l.invalid(); invalidDetail != nil {
+		r := resolution[cli.SignalEndpointInspection]{
+			status:  resolutionInvalid,
+			subject: invalidSubject,
+			detail:  invalidDetail,
 		}
-		return resolution
+		return r
+	}
+	return l.inspectionRecord(inspection)
+}
+
+func (l SignalEndpointLocator) inspectionRecord(inspection cli.Inspection) resolution[cli.SignalEndpointInspection] {
+	var r resolution[cli.SignalEndpointInspection]
+	label := l.label()
+	identity := l.inspectionID(inspection)
+	if identity.status != resolutionFound {
+		r = resolution[cli.SignalEndpointInspection]{
+			status:  identity.status,
+			subject: label,
+			detail:  identity.detail,
+		}
+		return r
+	}
+	id := identity.value
+	if id == 0 {
+		reason := observed(subjectSignalEndpoint, observationInvalidLocator)
+		r := resolution[cli.SignalEndpointInspection]{
+			status:  resolutionInvalid,
+			subject: label,
+			detail:  reason,
+		}
+		return r
 	}
 	endpoint, ok := inspection.SignalEndpoints[id]
 	if !ok {
-		if inspection.Truncated {
-			resolution = locatorResolution[cli.SignalEndpointInspection]{
-				status:  locatorResolutionNotProvable,
+		if _, exact := l.coordinate.(endpointByID); !exact {
+			r := resolution[cli.SignalEndpointInspection]{
+				status:  resolutionNotProvable,
 				subject: label,
-				detail:  observed(semanticSubjectInspection, observationTruncated),
+				detail:  evaluationText("relationship points to missing declaration detail"),
 			}
-			return resolution
+			return r
 		}
-		var detail evaluationField = observed(semanticSubjectSignalEndpoint, observationAbsent)
-		if state.mode == signalEndpointLocatorAction {
+		if detail := catalogGap(inspection); detail != nil {
+			r = resolution[cli.SignalEndpointInspection]{
+				status:  resolutionNotProvable,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		var detail evaluationField = observed(subjectSignalEndpoint, observationAbsent)
+		if l.isAction() {
 			detail = evaluationText("related signal endpoint is absent")
 		}
-		resolution = locatorResolution[cli.SignalEndpointInspection]{
-			status:  locatorResolutionAbsent,
+		r = resolution[cli.SignalEndpointInspection]{
+			status:  resolutionAbsent,
 			subject: label,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.SignalEndpointInspection]{
-		status:  locatorResolutionFound,
+	r = resolution[cli.SignalEndpointInspection]{
+		status:  resolutionFound,
 		value:   endpoint,
 		subject: label,
 	}
-	return resolution
+	return r
 }
 
-func (signalEndpointCountExpectation) schemaExpectation() {}
+func (endpointCount) schemaExpectation() {}
 
-func (signalEndpointCountExpectation) referenceExpectation() {}
+func (endpointCount) referenceExpectation() {}
 
-func (expectation signalEndpointCountExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return equalFieldResult(evaluationText("signal endpoints"), evaluationText("count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(schema.SignalEndpoints))), len(schema.SignalEndpoints) == expectation.expected)
+func (e endpointCount) evaluateSchema(schema *cli.Schema) evaluationResult {
+	count := len(schema.SignalEndpoints)
+	if count == e.expected {
+		return provedResult
+	}
+	subject := evaluationText("signal endpoints")
+	name := evaluationText("count")
+	wantText := strconv.Itoa(e.expected)
+	want := evaluationText(wantText)
+	seenText := strconv.Itoa(count)
+	seen := evaluationText(seenText)
+	return propertyMismatch(subject, name, want, seen)
 }
 
-func (expectation signalEndpointCountExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return equalFieldResult(evaluationText("signal endpoints"), evaluationText("count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(reference.SignalEndpoints))), len(reference.SignalEndpoints) == expectation.expected)
+func (e endpointCount) evaluateReference(reference cli.Reference) evaluationResult {
+	count := len(reference.SignalEndpoints)
+	if count == e.expected {
+		return provedResult
+	}
+	subject := evaluationText("signal endpoints")
+	name := evaluationText("count")
+	wantText := strconv.Itoa(e.expected)
+	want := evaluationText(wantText)
+	seenText := strconv.Itoa(count)
+	seen := evaluationText(seenText)
+	return propertyMismatch(subject, name, want, seen)
 }
 
-func (signalPolicyStatusExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyStatusExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	id, status, actual := resolveTypedSignalPolicyID(expectation.locator, inspection)
-	var label evaluationField = semanticSubjectSignalPolicy
-	expected := evaluationText(fmt.Sprintf("status %v", expectation.status))
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(label, expected, actual)
-	}
-	if status != locatorResolutionFound {
-		return disprovedResult(label, expected, actual)
-	}
-	policy, ok := inspection.SignalPolicies[id]
-	if !ok {
-		if inspection.Truncated {
-			return notProvableResult(label, expected, observed(semanticSubjectInspection, observationTruncated))
-		}
-		return disprovedResult(label, expected, observed(semanticSubjectSignalPolicy, observationAbsent))
-	}
-	if policy.Status == expectation.status {
-		return provedResult()
-	}
-	if policy.Sensitive {
-		return disprovedResult(
-			label,
-			evaluationText("redacted expected signal-policy property"),
-			evaluationText("redacted observed signal-policy property"),
-		)
-	}
-	return disprovedResult(label, expected, evaluationText(fmt.Sprintf("status %v", policy.Status)))
+func (e endpointCount) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalPolicyActivationOutcomeExpectationValue) inspectionExpectation() {}
+func (signalPolicyStatus) inspectionExpectation() {}
 
-func (expectation signalPolicyActivationOutcomeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	id, status, actual := resolveTypedSignalPolicyID(expectation.locator, inspection)
-	var label evaluationField = semanticSubjectSignalPolicy
-	expected := evaluationText(fmt.Sprintf("activation %v", expectation.outcome))
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(label, expected, actual)
+func (e signalPolicyStatus) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	resolved := e.locator.inspection(inspection)
+	text := fmt.Sprintf("status %v", e.status)
+	expected := evaluationText(text)
+	if resolved.status != resolutionFound {
+		return resolved.failure(expected)
 	}
-	if status != locatorResolutionFound {
-		return disprovedResult(label, expected, actual)
+	if resolved.value.Status == e.status {
+		return provedResult
 	}
-	policy, ok := inspection.SignalPolicies[id]
-	if !ok {
-		if inspection.Truncated {
-			return notProvableResult(label, expected, observed(semanticSubjectInspection, observationTruncated))
-		}
-		return disprovedResult(label, expected, observed(semanticSubjectSignalPolicy, observationAbsent))
+	if resolved.value.Sensitive {
+		requirement := evaluationText("redacted expected signal-policy property")
+		actual := evaluationText("redacted observed signal-policy property")
+		return disprovedResult(resolved.subject, requirement, actual)
 	}
-	if policy.ActivationOutcome == expectation.outcome {
-		return provedResult()
-	}
-	if policy.Sensitive {
-		return disprovedResult(label, evaluationText("redacted expected signal-policy property"), evaluationText("redacted observed signal-policy property"))
-	}
-	return disprovedResult(label, expected, evaluationText(fmt.Sprintf("activation %v", policy.ActivationOutcome)))
+	seen := fmt.Sprintf("status %v", resolved.value.Status)
+	actual := evaluationText(seen)
+	return disprovedResult(resolved.subject, expected, actual)
 }
 
-func (signalEndpointStatusExpectationValue) inspectionExpectation() {}
-
-func (expectation signalEndpointStatusExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	id, status, actual := resolveTypedSignalEndpointID(expectation.locator, inspection)
-	label := "signal endpoint"
-	if expectation.locator != nil && expectation.locator.mode == signalEndpointLocatorAction {
-		label = "signal action endpoint"
-	}
-	expected := evaluationText(fmt.Sprintf("status %v", expectation.status))
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText(label), expected, actual)
-	}
-	if status != locatorResolutionFound {
-		return disprovedResult(evaluationText(label), expected, actual)
-	}
-	endpoint, ok := inspection.SignalEndpoints[id]
-	if !ok {
-		if inspection.Truncated {
-			return notProvableResult(evaluationText(label), expected, observed(semanticSubjectInspection, observationTruncated))
-		}
-		return disprovedResult(evaluationText(label), expected, evaluationText("signal endpoint is absent"))
-	}
-	if endpoint.Status == expectation.status {
-		return provedResult()
-	}
-	return disprovedResult(evaluationText(label), expected, evaluationText(fmt.Sprintf("status %v", endpoint.Status)))
+func (e signalPolicyStatus) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalEndpointPoliciesExactExpectation) inspectionExpectation() {}
+func (signalPolicyActivationOutcome) inspectionExpectation() {}
 
-func (expectation signalEndpointPoliciesExactExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	id, status, actual := resolveTypedSignalEndpointID(expectation.locator, inspection)
-	label := "signal endpoint policies"
-	if expectation.locator != nil && expectation.locator.mode == signalEndpointLocatorAction {
-		label = "signal action endpoint policies"
+func (e signalPolicyActivationOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	resolved := e.locator.inspection(inspection)
+	text := fmt.Sprintf("activationoutcome %v", e.outcome)
+	expected := evaluationText(text)
+	if resolved.status != resolutionFound {
+		return resolved.failure(expected)
 	}
-	if status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText(label), evaluationText("exact authoritative policy collection"), actual)
+	if resolved.value.ActivationOutcome == e.outcome {
+		return provedResult
 	}
-	if status != locatorResolutionFound {
-		return disprovedResult(evaluationText(label), evaluationText("existing signal endpoint"), actual)
+	if resolved.value.Sensitive {
+		requirement := evaluationText("redacted expected signal-policy property")
+		actual := evaluationText("redacted observed signal-policy property")
+		return disprovedResult(resolved.subject, requirement, actual)
 	}
-	endpoint, ok := inspection.SignalEndpoints[id]
-	if !ok {
-		if inspection.Truncated {
-			return notProvableResult(evaluationText(label), evaluationText("exact authoritative policy collection"), observed(semanticSubjectInspection, observationTruncated))
-		}
-		return disprovedResult(evaluationText(label), evaluationText("existing signal endpoint"), evaluationText("signal endpoint is absent"))
+	seen := fmt.Sprintf("activationoutcome %v", resolved.value.ActivationOutcome)
+	actual := evaluationText(seen)
+	return disprovedResult(resolved.subject, expected, actual)
+}
+
+func (e signalPolicyActivationOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (endpointStatus) inspectionExpectation() {}
+
+func (e endpointStatus) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	resolved := e.locator.inspectionRecord(inspection)
+	text := fmt.Sprintf("status %v", e.status)
+	expected := evaluationText(text)
+	if resolved.status != resolutionFound {
+		return resolved.failure(expected)
 	}
-	if inspection.Truncated {
-		return notProvableResult(evaluationText(label), evaluationText("exact authoritative policy collection"), observed(semanticSubjectInspection, observationTruncated))
+	if resolved.value.Status == e.status {
+		return provedResult
 	}
-	actualIDs := endpoint.BlockedPolicies
-	collection := semanticLabelBlocked
-	if expectation.effective {
-		actualIDs = endpoint.EffectivePolicies
-		collection = "effective"
-	}
-	if len(actualIDs) != len(expectation.states) {
-		return disprovedResult(
-			evaluationText(label),
-			evaluationText(fmt.Sprintf("%d %s policies", len(expectation.states), collection)),
-			evaluationText(fmt.Sprintf("%d policies", len(actualIDs))),
-		)
-	}
-	for index, state := range expectation.states {
-		policyID, policyStatus, detail := resolveTypedSignalPolicyID(state, inspection)
-		if policyStatus != locatorResolutionFound {
-			return disprovedResult(evaluationText(label), evaluationText(fmt.Sprintf("policy at position %d", index)), detail)
-		}
-		if actualIDs[index] != policyID {
-			return disprovedResult(
-				evaluationText(label),
-				evaluationText(fmt.Sprintf("policy %v at index %d", policyID, index)),
-				evaluationText(fmt.Sprintf("policy %v", actualIDs[index])),
-			)
+	seen := fmt.Sprintf("status %v", resolved.value.Status)
+	actual := evaluationText(seen)
+	return disprovedResult(resolved.subject, expected, actual)
+}
+
+func (e endpointStatus) invalid() (evaluationResult, bool) {
+	expected := evaluationText("signal endpoint status")
+	return coordinateFailure(e.locator, expected)
+}
+
+func (endpointPoliciesExact) inspectionExpectation() {}
+
+func (e endpointPoliciesExact) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	resolved := e.locator.inspectionRecord(inspection)
+	role := "signal endpoint policies"
+	if e.locator.coordinate != nil {
+		if _, ok := e.locator.coordinate.(endpointByAction); ok {
+			role = "signal action endpoint policies"
 		}
 	}
-	return provedResult()
+	parent := evaluationText(role)
+	label := qualifySubject(parent, resolved.subject)
+	requirement := evaluationText("exact authoritative policy collection")
+	if resolved.status != resolutionFound {
+		if resolved.status != resolutionNotProvable {
+			requirement = evaluationText("existing signal endpoint")
+		}
+		resolved.subject = label
+		return resolved.failure(requirement)
+	}
+	endpoint := resolved.value
+	if !signalPlanEstablished(inspection.SignalSource.Status) {
+		actual := evaluationText("endpoint plan is incomplete")
+		return notProvableResult(label, requirement, actual)
+	}
+	if endpoint.Status == cli.SignalEndpointStatusUnknown {
+		actual := evaluationText("endpoint plan is incomplete")
+		return notProvableResult(label, requirement, actual)
+	}
+
+	actualIDs := e.relation.ids(endpoint)
+	resolve := func(state SignalPolicyLocator) resolution[cli.SignalPolicyID] {
+		return state.inspectionID(inspection)
+	}
+	comparison := compareOrder(actualIDs, e.states, resolve)
+	name := e.relation.name() + " policies"
+	return comparison.compareAs(label, requirement, name)
 }
 
-func (observedSignalEndpointCountExpectation) inspectionExpectation() {}
+func (e endpointPoliciesExact) invalid() (evaluationResult, bool) {
+	expected := evaluationText("exact endpoint policies")
+	if outcome, invalid := coordinateFailure(e.locator, expected); invalid {
+		return outcome, true
+	}
+	subject := evaluationText("signal endpoint policies")
+	requirement := evaluationText("exact endpoint policy collection")
+	missing := observed(subjectSignalPolicy, observationInvalidLocator)
+	return listFailure(subject, requirement, missing, e.states)
+}
 
-func (expectation observedSignalEndpointCountExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
+func (observedEndpointCount) inspectionExpectation() {}
+
+func (e observedEndpointCount) evaluateInspection(inspection cli.Inspection) evaluationResult {
 	actual := len(inspection.SignalEndpoints)
-	expected := int(expectation)
+	expected := int(e)
 	if actual == expected {
-		return provedResult()
+		return provedResult
 	}
-	return disprovedResult(
-		evaluationText("observed signal endpoints"),
-		evaluationText(fmt.Sprintf("count=%d", expected)),
-		evaluationText(fmt.Sprintf("count=%d; signal-integration-status=%v", actual, inspection.SignalSource.Status)),
-	)
+	subject := evaluationText("observed signal endpoints")
+	want := fmt.Sprintf("count=%d", expected)
+	requirement := evaluationText(want)
+	seen := fmt.Sprintf("count=%d; signal-integration-status=%v", actual, inspection.SignalSource.Status)
+	detail := evaluationText(seen)
+	return disprovedResult(subject, requirement, detail)
 }
 
-func (signalPolicyExistenceExpectationValue) schemaExpectation() {}
-
-func (signalPolicyExistenceExpectationValue) referenceExpectation() {}
-
-func (signalPolicyExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaSignalPolicyLocator(expectation.locator, schema), expectation.expected)
+func (e observedEndpointCount) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceSignalPolicyLocator(expectation.locator, reference), expectation.expected)
+func (signalPolicyReachability) schemaExpectation() {}
+
+func (signalPolicyReachability) referenceExpectation() {}
+
+func (signalPolicyReachability) inspectionExpectation() {}
+
+func (e signalPolicyReachability) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("reachability")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Reachability, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionSignalPolicyLocator(expectation.locator, inspection), expectation.expected)
+func (e signalPolicyReachability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("reachability")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Reachability, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyReachabilityExpectationValue) schemaExpectation() {}
-
-func (signalPolicyReachabilityExpectationValue) referenceExpectation() {}
-
-func (signalPolicyReachabilityExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyReachabilityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("reachability"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Reachability)), resolution.value.Reachability == expectation.expected)
+func (e signalPolicyReachability) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("reachability")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Reachability, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyReachabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("reachability"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Reachability)), resolution.value.Reachability == expectation.expected)
+func (e signalPolicyReachability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyReachabilityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("reachability"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Reachability)), resolution.value.Reachability == expectation.expected)
+func (signalPolicySensitive) schemaExpectation() {}
+
+func (signalPolicySensitive) referenceExpectation() {}
+
+func (signalPolicySensitive) inspectionExpectation() {}
+
+func (e signalPolicySensitive) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := requirementSensitive
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Sensitive, subject)
+	return compareNamedBool(value, name, true)
 }
 
-func (signalPolicySensitiveExpectationValue) schemaExpectation() {}
-
-func (signalPolicySensitiveExpectationValue) referenceExpectation() {}
-
-func (signalPolicySensitiveExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicySensitiveExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, semanticRequirementSensitive, evaluationBool(true), evaluationBool(resolution.value.Sensitive), resolution.value.Sensitive)
+func (e signalPolicySensitive) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := requirementSensitive
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Sensitive, subject)
+	return compareNamedBool(value, name, true)
 }
 
-func (expectation signalPolicySensitiveExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, semanticRequirementSensitive, evaluationBool(true), evaluationBool(resolution.value.Sensitive), resolution.value.Sensitive)
+func (e signalPolicySensitive) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := requirementSensitive
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Sensitive, subject)
+	return compareNamedBool(value, name, true)
 }
 
-func (expectation signalPolicySensitiveExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, semanticRequirementSensitive, evaluationBool(true), evaluationBool(resolution.value.Sensitive), resolution.value.Sensitive)
+func (e signalPolicySensitive) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalPolicySourceCapabilitiesExpectationValue) schemaExpectation() {}
+func (signalPolicySourceCapabilities) schemaExpectation() {}
 
-func (signalPolicySourceCapabilitiesExpectationValue) referenceExpectation() {}
+func (signalPolicySourceCapabilities) referenceExpectation() {}
 
-func (signalPolicySourceCapabilitiesExpectationValue) inspectionExpectation() {}
+func (signalPolicySourceCapabilities) inspectionExpectation() {}
 
-func (expectation signalPolicySourceCapabilitiesExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("source-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredSourceCapabilities)), resolution.value.RequiredSourceCapabilities == expectation.expected)
+func (e signalPolicySourceCapabilities) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("source-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredSourceCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicySourceCapabilitiesExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("source-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredSourceCapabilities)), resolution.value.RequiredSourceCapabilities == expectation.expected)
+func (e signalPolicySourceCapabilities) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("source-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredSourceCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicySourceCapabilitiesExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("source-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredSourceCapabilities)), resolution.value.RequiredSourceCapabilities == expectation.expected)
+func (e signalPolicySourceCapabilities) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("source-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredSourceCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyHostCapabilitiesExpectationValue) schemaExpectation() {}
-
-func (signalPolicyHostCapabilitiesExpectationValue) referenceExpectation() {}
-
-func (signalPolicyHostCapabilitiesExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyHostCapabilitiesExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("host-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredHostCapabilities)), resolution.value.RequiredHostCapabilities == expectation.expected)
+func (e signalPolicySourceCapabilities) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyHostCapabilitiesExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("host-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredHostCapabilities)), resolution.value.RequiredHostCapabilities == expectation.expected)
+func (signalPolicyHostCapabilities) schemaExpectation() {}
+
+func (signalPolicyHostCapabilities) referenceExpectation() {}
+
+func (signalPolicyHostCapabilities) inspectionExpectation() {}
+
+func (e signalPolicyHostCapabilities) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("host-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredHostCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyHostCapabilitiesExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("host-capabilities"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.RequiredHostCapabilities)), resolution.value.RequiredHostCapabilities == expectation.expected)
+func (e signalPolicyHostCapabilities) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("host-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredHostCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyAvailabilityExpectationValue) referenceExpectation() {}
-
-func (expectation signalPolicyAvailabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("available"), evaluationBool(expectation.expected), evaluationBool(resolution.value.Available), resolution.value.Available == expectation.expected)
+func (e signalPolicyHostCapabilities) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("host-capabilities")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.RequiredHostCapabilities, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyVisibilityExpectationValue) referenceExpectation() {}
-
-func (expectation signalPolicyVisibilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("visible"), evaluationBool(expectation.expected), evaluationBool(resolution.value.Visible), resolution.value.Visible == expectation.expected)
+func (e signalPolicyHostCapabilities) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalEndpointExistenceExpectationValue) schemaExpectation() {}
+func (signalPolicyAvailability) referenceExpectation() {}
 
-func (signalEndpointExistenceExpectationValue) referenceExpectation() {}
-
-func (signalEndpointExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation signalEndpointExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaSignalEndpointLocator(expectation.locator, schema), expectation.expected)
+func (e signalPolicyAvailability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("available")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Available, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (expectation signalEndpointExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceSignalEndpointLocator(expectation.locator, reference), expectation.expected)
+func (e signalPolicyAvailability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalEndpointExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionSignalEndpointLocator(expectation.locator, inspection), expectation.expected)
+func (signalPolicyVisibility) referenceExpectation() {}
+
+func (e signalPolicyVisibility) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("visible")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Visible, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (signalPolicyOccurrenceExpectationValue) schemaExpectation() {}
-
-func (signalPolicyOccurrenceExpectationValue) referenceExpectation() {}
-
-func (signalPolicyOccurrenceExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyOccurrenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("occurrence"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Occurrence)), resolution.value.Occurrence == expectation.expected)
+func (e signalPolicyVisibility) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyOccurrenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("occurrence"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Occurrence)), resolution.value.Occurrence == expectation.expected)
+func (signalPolicyOccurrence) schemaExpectation() {}
+
+func (signalPolicyOccurrence) referenceExpectation() {}
+
+func (signalPolicyOccurrence) inspectionExpectation() {}
+
+func (e signalPolicyOccurrence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("occurrence")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Occurrence, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyOccurrenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("occurrence"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Occurrence)), resolution.value.Occurrence == expectation.expected)
+func (e signalPolicyOccurrence) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("occurrence")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Occurrence, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyAggregationExpectationValue) schemaExpectation() {}
-
-func (signalPolicyAggregationExpectationValue) referenceExpectation() {}
-
-func (signalPolicyAggregationExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyAggregationExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("aggregation"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Aggregation)), resolution.value.Aggregation == expectation.expected)
+func (e signalPolicyOccurrence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("occurrence")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Occurrence, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyAggregationExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("aggregation"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Aggregation)), resolution.value.Aggregation == expectation.expected)
+func (e signalPolicyOccurrence) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyAggregationExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("aggregation"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Aggregation)), resolution.value.Aggregation == expectation.expected)
+func (signalPolicyAggregation) schemaExpectation() {}
+
+func (signalPolicyAggregation) referenceExpectation() {}
+
+func (signalPolicyAggregation) inspectionExpectation() {}
+
+func (e signalPolicyAggregation) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("aggregation")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Aggregation, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyDeferredExpectationValue) schemaExpectation() {}
-
-func (signalPolicyDeferredExpectationValue) referenceExpectation() {}
-
-func (signalPolicyDeferredExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyDeferredExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("deferred"), evaluationBool(expectation.expected), evaluationBool(resolution.value.Deferred), resolution.value.Deferred == expectation.expected)
+func (e signalPolicyAggregation) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("aggregation")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Aggregation, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyDeferredExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("deferred"), evaluationBool(expectation.expected), evaluationBool(resolution.value.Deferred), resolution.value.Deferred == expectation.expected)
+func (e signalPolicyAggregation) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("aggregation")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Aggregation, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyDeferredExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("deferred"), evaluationBool(expectation.expected), evaluationBool(resolution.value.Deferred), resolution.value.Deferred == expectation.expected)
+func (e signalPolicyAggregation) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalPolicyContinueMatchingExpectationValue) schemaExpectation() {}
+func (signalPolicyDeferred) schemaExpectation() {}
 
-func (signalPolicyContinueMatchingExpectationValue) referenceExpectation() {}
+func (signalPolicyDeferred) referenceExpectation() {}
 
-func (signalPolicyContinueMatchingExpectationValue) inspectionExpectation() {}
+func (signalPolicyDeferred) inspectionExpectation() {}
 
-func (expectation signalPolicyContinueMatchingExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("continue-matching"), evaluationBool(expectation.expected), evaluationBool(resolution.value.ContinueMatching), resolution.value.ContinueMatching == expectation.expected)
+func (e signalPolicyDeferred) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("deferred")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Deferred, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (expectation signalPolicyContinueMatchingExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("continue-matching"), evaluationBool(expectation.expected), evaluationBool(resolution.value.ContinueMatching), resolution.value.ContinueMatching == expectation.expected)
+func (e signalPolicyDeferred) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("deferred")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Deferred, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (expectation signalPolicyContinueMatchingExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("continue-matching"), evaluationBool(expectation.expected), evaluationBool(resolution.value.ContinueMatching), resolution.value.ContinueMatching == expectation.expected)
+func (e signalPolicyDeferred) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("deferred")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Deferred, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (signalPolicyHintExpectationValue) schemaExpectation() {}
-
-func (signalPolicyHintExpectationValue) referenceExpectation() {}
-
-func (signalPolicyHintExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyHintExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("hint"), evaluationText(expectation.expected), evaluationText(resolution.value.Hint), resolution.value.Hint == expectation.expected)
+func (e signalPolicyDeferred) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyHintExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("hint"), evaluationText(expectation.expected), evaluationText(resolution.value.Hint), resolution.value.Hint == expectation.expected)
+func (signalPolicyContinueMatching) schemaExpectation() {}
+
+func (signalPolicyContinueMatching) referenceExpectation() {}
+
+func (signalPolicyContinueMatching) inspectionExpectation() {}
+
+func (e signalPolicyContinueMatching) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("continue-matching")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.ContinueMatching, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (expectation signalPolicyHintExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("hint"), evaluationText(expectation.expected), evaluationText(resolution.value.Hint), resolution.value.Hint == expectation.expected)
+func (e signalPolicyContinueMatching) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("continue-matching")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.ContinueMatching, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (signalPolicyActionCountExpectationValue) schemaExpectation() {}
-
-func (signalPolicyActionCountExpectationValue) referenceExpectation() {}
-
-func (signalPolicyActionCountExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyActionCountExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("action-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Actions))), len(resolution.value.Actions) == expectation.expected)
+func (e signalPolicyContinueMatching) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("continue-matching")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.ContinueMatching, subject)
+	return compareNamedBool(value, name, e.expected)
 }
 
-func (expectation signalPolicyActionCountExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("action-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Actions))), len(resolution.value.Actions) == expectation.expected)
+func (e signalPolicyContinueMatching) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalPolicyActionCountExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("action-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Actions))), len(resolution.value.Actions) == expectation.expected)
+func (signalPolicyHint) schemaExpectation() {}
+
+func (signalPolicyHint) referenceExpectation() {}
+
+func (signalPolicyHint) inspectionExpectation() {}
+
+func (e signalPolicyHint) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("hint")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Hint, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalPolicyOriginExpectationValue) schemaExpectation() {}
-
-func (signalPolicyOriginExpectationValue) referenceExpectation() {}
-
-func (signalPolicyOriginExpectationValue) inspectionExpectation() {}
-
-func (expectation signalPolicyOriginExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e signalPolicyHint) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("hint")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Hint, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyOriginExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e signalPolicyHint) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("hint")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Hint, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalPolicyOriginExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e signalPolicyHint) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (signalEndpointCapacityExpectationValue) schemaExpectation() {}
+func (signalPolicyActionCount) schemaExpectation() {}
 
-func (signalEndpointCapacityExpectationValue) referenceExpectation() {}
+func (signalPolicyActionCount) referenceExpectation() {}
 
-func (signalEndpointCapacityExpectationValue) inspectionExpectation() {}
+func (signalPolicyActionCount) inspectionExpectation() {}
 
-func (expectation signalEndpointCapacityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalEndpointLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("capacity"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(resolution.value.Capacity)), resolution.value.Capacity == expectation.expected)
+func (e signalPolicyActionCount) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("action-count")
+	subject := qualifySubject(r.subject, name)
+	count := len(r.value.Actions)
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalEndpointCapacityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalEndpointLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("capacity"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(resolution.value.Capacity)), resolution.value.Capacity == expectation.expected)
+func (e signalPolicyActionCount) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("action-count")
+	subject := qualifySubject(r.subject, name)
+	count := len(r.value.Actions)
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalEndpointCapacityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalEndpointLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("capacity"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(resolution.value.Capacity)), resolution.value.Capacity == expectation.expected)
+func (e signalPolicyActionCount) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("action-count")
+	subject := qualifySubject(r.subject, name)
+	count := len(r.value.Actions)
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalEndpointOriginExpectationValue) schemaExpectation() {}
-
-func (signalEndpointOriginExpectationValue) referenceExpectation() {}
-
-func (signalEndpointOriginExpectationValue) inspectionExpectation() {}
-
-func (expectation signalEndpointOriginExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalEndpointLocator(expectation.locator, schema)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e signalPolicyActionCount) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation signalEndpointOriginExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalEndpointLocator(expectation.locator, reference)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (signalPolicyOrigin) schemaExpectation() {}
+
+func (signalPolicyOrigin) referenceExpectation() {}
+
+func (signalPolicyOrigin) inspectionExpectation() {}
+
+func (e signalPolicyOrigin) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (expectation signalEndpointOriginExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalEndpointLocator(expectation.locator, inspection)
-	return signalPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("origin"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Origin)), resolution.value.Origin == expectation.expected)
+func (e signalPolicyOrigin) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
 }
 
-func (signalSelectorExpectationValue) schemaExpectation() {}
+func (e signalPolicyOrigin) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
+}
 
-func (signalSelectorExpectationValue) referenceExpectation() {}
+func (e signalPolicyOrigin) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
 
-func (signalSelectorExpectationValue) inspectionExpectation() {}
+func (endpointCapacity) schemaExpectation() {}
 
-func (expectation signalSelectorExpectationValue) evaluate(status locatorResolutionStatus, subject, detail evaluationField, selector cli.SignalSelector) evaluationResult {
-	switch expectation.property {
-	case signalSelectorExpectationKind:
-		return signalPropertyResult(status, subject, detail, evaluationText("selector kind"), evaluationText(fmt.Sprint(expectation.kind)), evaluationText(fmt.Sprint(selector.Kind)), selector.Kind == expectation.kind)
-	case signalSelectorExpectationExcludedSender:
-		return signalPropertyResult(status, subject, detail, evaluationText("selector excluded-sender"), evaluationText(expectation.excludedSender), evaluationText(selector.ExcludedSender), selector.ExcludedSender == expectation.excludedSender)
-	default:
+func (endpointCapacity) referenceExpectation() {}
+
+func (endpointCapacity) inspectionExpectation() {}
+
+func (e endpointCapacity) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("capacity")
+	subject := qualifySubject(r.subject, name)
+	count := r.value.Capacity
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointCapacity) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("capacity")
+	subject := qualifySubject(r.subject, name)
+	count := r.value.Capacity
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointCapacity) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("capacity")
+	subject := qualifySubject(r.subject, name)
+	count := r.value.Capacity
+	value := r.project(count, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointCapacity) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (endpointOrigin) schemaExpectation() {}
+
+func (endpointOrigin) referenceExpectation() {}
+
+func (endpointOrigin) inspectionExpectation() {}
+
+func (e endpointOrigin) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointOrigin) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointOrigin) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("origin")
+	subject := qualifySubject(r.subject, name)
+	value := r.project(r.value.Origin, subject)
+	return compareNamed(value, name, e.expected)
+}
+
+func (e endpointOrigin) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (signalActionEndpoint) schemaExpectation() {}
+
+func (signalActionEndpoint) referenceExpectation() {}
+
+func (signalActionEndpoint) inspectionExpectation() {}
+
+func (e signalActionEndpoint) evaluateSchema(schema *cli.Schema) evaluationResult {
+	action := e.locator.schemaRecord(schema)
+	resolve := func() resolution[cli.SignalEndpointID] {
+		return e.expected.schemaID(schema)
 	}
-	if status != locatorResolutionFound {
-		return expectedRelationFailure(status, subject, evaluationText("selector "+expectation.collectionName()), detail)
+	return compareActionEndpoint(action, resolve)
+}
+
+func (e signalActionEndpoint) evaluateReference(reference cli.Reference) evaluationResult {
+	action := e.locator.referenceRecord(reference)
+	resolve := func() resolution[cli.SignalEndpointID] {
+		return e.expected.referenceID(reference)
 	}
-	switch expectation.property {
-	case signalSelectorExpectationSignals:
-		if slices.Equal(selector.Signals, expectation.signals) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "selector signals", expectation.signals, selector.Signals)
-	case signalSelectorExpectationExcludedSignals:
-		if slices.Equal(selector.ExcludedSignals, expectation.signals) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "selector excluded-signals", expectation.signals, selector.ExcludedSignals)
-	case signalSelectorExpectationOrigins:
-		if slices.Equal(selector.Origins, expectation.origins) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "selector origins", expectation.origins, selector.Origins)
-	case signalSelectorExpectationExcludedOrigins:
-		if slices.Equal(selector.ExcludedOrigins, expectation.origins) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "selector excluded-origins", expectation.origins, selector.ExcludedOrigins)
-	case signalSelectorExpectationPhases:
-		if slices.Equal(selector.Phases, expectation.phases) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "selector phases", expectation.phases, selector.Phases)
-	default:
-		panic("clitest: invalid signal-selector expectation")
+	return compareActionEndpoint(action, resolve)
+}
+
+func (e signalActionEndpoint) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	action := e.locator.inspectionRecord(inspection)
+	resolve := func() resolution[cli.SignalEndpointID] {
+		return e.expected.inspectionID(inspection)
 	}
+	return compareActionEndpoint(action, resolve)
 }
 
-func (expectation signalSelectorExpectationValue) collectionName() string {
-	switch expectation.property {
-	case signalSelectorExpectationSignals:
-		return "signals"
-	case signalSelectorExpectationExcludedSignals:
-		return "excluded-signals"
-	case signalSelectorExpectationOrigins:
-		return "origins"
-	case signalSelectorExpectationExcludedOrigins:
-		return "excluded-origins"
-	case signalSelectorExpectationPhases:
-		return "phases"
-	default:
-		return "property"
-	}
-}
-
-func (expectation signalSelectorExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaSignalPolicyLocator(expectation.locator, schema)
-	return expectation.evaluate(resolution.status, resolution.subject, resolution.detail, resolution.value.Selector)
-}
-
-func (expectation signalSelectorExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceSignalPolicyLocator(expectation.locator, reference)
-	return expectation.evaluate(resolution.status, resolution.subject, resolution.detail, resolution.value.Selector)
-}
-
-func (expectation signalSelectorExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionSignalPolicyLocator(expectation.locator, inspection)
-	return expectation.evaluate(resolution.status, resolution.subject, resolution.detail, resolution.value.Selector)
-}
-
-func (signalActionExpectationValue) schemaExpectation() {}
-
-func (signalActionExpectationValue) referenceExpectation() {}
-
-func (signalActionExpectationValue) inspectionExpectation() {}
-
-func (expectation signalActionExpectationValue) evaluate(value cli.SignalAction, status locatorResolutionStatus, detail evaluationField, truncated bool) evaluationResult {
-	name := expectation.propertyName()
-	if status != locatorResolutionFound {
-		return missingResult(evaluationText("signal action"), name, detail, truncated)
-	}
+func (e signalActionEndpoint) invalid() (evaluationResult, bool) {
 	subject := evaluationText("signal action")
-	switch expectation.property {
-	case signalActionExpectationKind:
-		return equalFieldResult(subject, name, evaluationText(fmt.Sprint(expectation.kind)), evaluationText(fmt.Sprint(value.Kind)), value.Kind == expectation.kind)
-	case signalActionExpectationName:
-		return equalFieldResult(subject, name, evaluationText(expectation.name), evaluationText(value.Name), value.Name == expectation.name)
-	case signalActionExpectationSignal:
-		return equalFieldResult(subject, name, evaluationText(fmt.Sprint(expectation.signal)), evaluationText(fmt.Sprint(value.Signal)), value.Signal == expectation.signal)
-	case signalActionExpectationSignalRedacted:
-		return equalFieldResult(subject, name, evaluationBool(expectation.boolean), evaluationBool(value.SignalRedacted), value.SignalRedacted == expectation.boolean)
-	case signalActionExpectationDelayed:
-		return equalFieldResult(subject, name, evaluationBool(expectation.boolean), evaluationBool(value.Delayed), value.Delayed == expectation.boolean)
-	case signalActionExpectationDelay:
-		return equalFieldResult(subject, name, evaluationText(expectation.delay.String()), evaluationText(value.Delay.String()), value.Delay == expectation.delay)
-	case signalActionExpectationDelayRedacted:
-		return equalFieldResult(subject, name, evaluationBool(expectation.boolean), evaluationBool(value.DelayRedacted), value.DelayRedacted == expectation.boolean)
-	case signalActionExpectationExitCode:
-		return equalFieldResult(subject, name, evaluationText(strconv.Itoa(expectation.exitCode)), evaluationText(strconv.Itoa(value.ExitCode)), value.ExitCode == expectation.exitCode)
-	case signalActionExpectationSensitive:
-		return equalFieldResult(subject, name, evaluationBool(expectation.boolean), evaluationBool(value.Sensitive), value.Sensitive == expectation.boolean)
+	requirement := evaluationText("endpoint")
+	if e.locator.index < 0 {
+		actual := observed(subjectSignalAction, observationInvalidLocator)
+		outcome := disprovedResult(subject, requirement, actual)
+		return outcome, true
+	}
+	missing := observed(subjectSignalPolicy, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.locator.policy); invalid {
+		return outcome, true
+	}
+	detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+	return operandFailure(subject, requirement, detail, e.expected)
+}
+
+func (l SignalPolicyLocator) valid() bool {
+	switch c := l.coordinate.(type) {
+	case signalPolicyByID:
+		return c.id != 0
+	case signalPolicyInCommand:
+		return c.index >= 0 && c.command.valid()
+	case signalPolicyInAdmission:
+		return c.index >= 0
 	default:
-		panic("clitest: invalid signal-action expectation")
+		return false
 	}
 }
 
-func (expectation signalActionExpectationValue) propertyName() evaluationField {
-	switch expectation.property {
-	case signalActionExpectationKind:
-		return evaluationText("kind")
-	case signalActionExpectationName:
-		return evaluationText("name")
-	case signalActionExpectationSignal:
-		return evaluationText("signal")
-	case signalActionExpectationSignalRedacted:
-		return evaluationText("signal-redacted")
-	case signalActionExpectationDelayed:
-		return evaluationText("delayed")
-	case signalActionExpectationDelay:
-		return evaluationText("delay")
-	case signalActionExpectationDelayRedacted:
-		return evaluationText("delay-redacted")
-	case signalActionExpectationExitCode:
-		return evaluationText("exit-code")
-	case signalActionExpectationSensitive:
-		return semanticRequirementSensitive
+func (l SignalPolicyLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	label := l.label()
+	subject := relationCoordinate(label)
+	detail := observed(subjectSignalPolicy, observationInvalidLocator)
+	return subject, detail
+}
+
+func (l SignalEndpointLocator) invalid() (evaluationField, evaluationField) {
+	if l.coordinate == nil {
+		subject := l.label()
+		label := relationCoordinate(subject)
+		detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+		return label, detail
+	}
+	switch coordinate := l.coordinate.(type) {
+	case endpointByID:
+		if coordinate.id == 0 {
+			subject := l.label()
+			label := relationCoordinate(subject)
+			detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+			return label, detail
+		}
+	case endpointByStatus:
+		if coordinate.status > cli.SignalEndpointStatusBlocked {
+			subject := l.label()
+			label := relationCoordinate(subject)
+			detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+			return label, detail
+		}
+	case endpointInAdmission:
+		if coordinate.index < 0 {
+			subject := l.label()
+			label := relationCoordinate(subject)
+			detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+			return label, detail
+		}
+	case endpointByAction:
+		if coordinate.actionIndex < 0 || !coordinate.policy.valid() {
+			subject := l.label()
+			label := relationCoordinate(subject)
+			detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+			return label, detail
+		}
 	default:
-		return evaluationText("signal action")
+		subject := l.label()
+		label := relationCoordinate(subject)
+		detail := observed(subjectSignalEndpoint, observationInvalidLocator)
+		return label, detail
 	}
+	return nil, nil
 }
 
-func (expectation signalActionExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	value, status, detail := resolveSignalActionSchema(expectation.locator, schema)
-	return expectation.evaluate(value, status, detail, false)
-}
-
-func (expectation signalActionExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	value, status, detail := resolveSignalActionReference(expectation.locator, reference)
-	return expectation.evaluate(value, status, detail, false)
-}
-
-func (expectation signalActionExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	value, status, detail := resolveSignalActionInspection(expectation.locator, inspection)
-	return expectation.evaluate(value, status, detail, inspection.Truncated)
-}
-
-func (signalActionEndpointExpectationValue) schemaExpectation() {}
-
-func (signalActionEndpointExpectationValue) referenceExpectation() {}
-
-func (signalActionEndpointExpectationValue) inspectionExpectation() {}
-
-func (expectation signalActionEndpointExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	value, status, detail := resolveSignalActionSchema(expectation.locator, schema)
-	expected, expectedStatus, expectedDetail := resolveExpectedSignalEndpointSchema(expectation.expected, schema)
-	return signalActionEndpointResult(value, status, detail, expected, expectedStatus, expectedDetail, false)
-}
-
-func (expectation signalActionEndpointExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	value, status, detail := resolveSignalActionReference(expectation.locator, reference)
-	expected, expectedStatus, expectedDetail := resolveExpectedSignalEndpointReference(expectation.expected, reference)
-	return signalActionEndpointResult(value, status, detail, expected, expectedStatus, expectedDetail, false)
-}
-
-func (expectation signalActionEndpointExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	value, status, detail := resolveSignalActionInspection(expectation.locator, inspection)
-	expected, expectedStatus, expectedDetail := resolveExpectedSignalEndpointInspection(expectation.expected, inspection)
-	return signalActionEndpointResult(value, status, detail, expected, expectedStatus, expectedDetail, inspection.Truncated)
-}
-
-func (signalActionValueExpectationValue) schemaExpectation() {}
-
-func (signalActionValueExpectationValue) referenceExpectation() {}
-
-func (signalActionValueExpectationValue) inspectionExpectation() {}
-
-func (expectation signalActionValueExpectationValue) relationName() string {
-	if expectation.delay {
-		return "delay-value"
+func (e admissionEndpoints) invalid() (evaluationResult, bool) {
+	requirement := evaluationText("execution admission signal endpoints exact ordered collection")
+	if outcome, invalid := coordinateFailure(e.admission, requirement); invalid {
+		return outcome, true
 	}
-	return "signal-value"
+	subject := evaluationText("execution admission signal endpoints")
+	missing := observed(subjectSignalEndpoint, observationInvalidLocator)
+	return listFailure(subject, requirement, missing, e.locators)
 }
 
-func (expectation signalActionValueExpectationValue) actual(action cli.SignalAction) cli.ValueID {
-	if expectation.delay {
-		return action.DelayValueID
+type signalPolicyExistence struct {
+	locator  SignalPolicyLocator
+	expected bool
+}
+
+func (signalPolicyExistence) schemaExpectation() {}
+
+func (signalPolicyExistence) referenceExpectation() {}
+
+func (signalPolicyExistence) inspectionExpectation() {}
+
+func (e signalPolicyExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schemaMember(schema)
+	return r.existence(e.expected)
+}
+
+func (e signalPolicyExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.referenceMember(reference)
+	return r.existence(e.expected)
+}
+
+func (e signalPolicyExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspectionMember(inspection)
+	return r.existence(e.expected)
+}
+
+func (e signalPolicyExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
+}
+
+type endpointExistence struct {
+	locator  SignalEndpointLocator
+	expected bool
+}
+
+func (endpointExistence) schemaExpectation() {}
+
+func (endpointExistence) referenceExpectation() {}
+
+func (endpointExistence) inspectionExpectation() {}
+
+func (e endpointExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schemaRecord(schema)
+	return r.existence(e.expected)
+}
+
+func (e endpointExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.referenceRecord(reference)
+	return r.existence(e.expected)
+}
+
+func (e endpointExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspectionRecord(inspection)
+	return r.existence(e.expected)
+}
+
+func (e endpointExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
+}
+
+type signalSelectorKind struct {
+	selector SignalSelectorLocator
+	kind     cli.SignalSelectorKind
+}
+
+func (signalSelectorKind) schemaExpectation() {}
+func (e signalSelectorKind) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorKind) referenceExpectation() {}
+func (e signalSelectorKind) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorKind) inspectionExpectation() {}
+func (e signalSelectorKind) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorKind) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalSelectorKind) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector kind")
+	if r.status != resolutionFound {
+		return r.failure(name)
 	}
-	return action.SignalValueID
-}
-
-func (expectation signalActionValueExpectationValue) compare(action cli.SignalAction, status locatorResolutionStatus, detail evaluationField, expected cli.ValueID, expectedStatus locatorResolutionStatus, truncated bool) evaluationResult {
-	name := expectation.relationName()
-	if status != locatorResolutionFound {
-		return missingResult(evaluationText("signal action"), evaluationText(name), detail, truncated)
+	actual := r.value.Kind
+	if actual == e.kind {
+		return provedResult
 	}
-	if expectedStatus != locatorResolutionFound {
-		return relationLocatorFailureOutcome("signal action", name, "expected value locator", expectedStatus)
+	text := fmt.Sprint(e.kind)
+	want := evaluationText(text)
+	text = fmt.Sprint(actual)
+	seen := evaluationText(text)
+	subject := qualifySubject(r.subject, name)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalSelectorExcludedSender struct {
+	selector SignalSelectorLocator
+	sender   string
+}
+
+func (signalSelectorExcludedSender) schemaExpectation() {}
+func (e signalSelectorExcludedSender) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedSender) referenceExpectation() {}
+func (e signalSelectorExcludedSender) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedSender) inspectionExpectation() {}
+func (e signalSelectorExcludedSender) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorExcludedSender) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e signalSelectorExcludedSender) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector excluded-sender")
+	if r.status != resolutionFound {
+		return r.failure(name)
 	}
-	if expectation.actual(action) == expected {
-		return provedResult()
+	actual := r.value.ExcludedSender
+	if actual == e.sender {
+		return provedResult
 	}
-	return disprovedResult(evaluationText("signal action"), evaluationText(name+" matches expected value identity"), evaluationText(name+" has different value identity"))
+	want := evaluationText(e.sender)
+	seen := evaluationText(actual)
+	subject := qualifySubject(r.subject, name)
+	return propertyMismatch(subject, name, want, seen)
 }
 
-func (expectation signalActionValueExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	action, status, detail := resolveSignalActionSchema(expectation.locator, schema)
-	expected, expectedStatus, _ := resolveSchemaValueID(expectation.expected, schema)
-	return expectation.compare(action, status, detail, expected, expectedStatus, false)
+type signalSelectorSignals struct {
+	selector SignalSelectorLocator
+	signals  []cli.Signal
 }
 
-func (expectation signalActionValueExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	action, status, detail := resolveSignalActionReference(expectation.locator, reference)
-	expected, expectedStatus, _ := resolveReferenceValueID(expectation.expected, reference)
-	return expectation.compare(action, status, detail, expected, expectedStatus, false)
+func (signalSelectorSignals) schemaExpectation() {}
+func (e signalSelectorSignals) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
 }
 
-func (expectation signalActionValueExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	action, status, detail := resolveSignalActionInspection(expectation.locator, inspection)
-	expected, expectedStatus, _ := resolveInspectionValueID(expectation.expected, inspection)
-	return expectation.compare(action, status, detail, expected, expectedStatus, inspection.Truncated)
+func (signalSelectorSignals) referenceExpectation() {}
+func (e signalSelectorSignals) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorSignals) inspectionExpectation() {}
+func (e signalSelectorSignals) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorSignals) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalSelectorSignals) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector signals")
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	actual := r.value.Signals
+	return compareSequence(r.subject, "selector signals", e.signals, actual)
+}
+
+type signalSelectorExcludedSignals struct {
+	selector SignalSelectorLocator
+	signals  []cli.Signal
+}
+
+func (signalSelectorExcludedSignals) schemaExpectation() {}
+func (e signalSelectorExcludedSignals) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedSignals) referenceExpectation() {}
+func (e signalSelectorExcludedSignals) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedSignals) inspectionExpectation() {}
+func (e signalSelectorExcludedSignals) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorExcludedSignals) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e signalSelectorExcludedSignals) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector excluded-signals")
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	actual := r.value.ExcludedSignals
+	return compareSequence(r.subject, "selector excluded-signals", e.signals, actual)
+}
+
+type signalSelectorOrigins struct {
+	selector SignalSelectorLocator
+	origins  []cli.SignalOrigin
+}
+
+func (signalSelectorOrigins) schemaExpectation() {}
+func (e signalSelectorOrigins) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorOrigins) referenceExpectation() {}
+func (e signalSelectorOrigins) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorOrigins) inspectionExpectation() {}
+func (e signalSelectorOrigins) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorOrigins) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalSelectorOrigins) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector origins")
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	actual := r.value.Origins
+	return compareSequence(r.subject, "selector origins", e.origins, actual)
+}
+
+type signalSelectorExcludedOrigins struct {
+	selector SignalSelectorLocator
+	origins  []cli.SignalOrigin
+}
+
+func (signalSelectorExcludedOrigins) schemaExpectation() {}
+func (e signalSelectorExcludedOrigins) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedOrigins) referenceExpectation() {}
+func (e signalSelectorExcludedOrigins) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorExcludedOrigins) inspectionExpectation() {}
+func (e signalSelectorExcludedOrigins) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorExcludedOrigins) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e signalSelectorExcludedOrigins) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector excluded-origins")
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	actual := r.value.ExcludedOrigins
+	return compareSequence(r.subject, "selector excluded-origins", e.origins, actual)
+}
+
+type signalSelectorPhases struct {
+	selector SignalSelectorLocator
+	phases   []cli.SignalPhase
+}
+
+func (signalSelectorPhases) schemaExpectation() {}
+func (e signalSelectorPhases) evaluateSchema(s *cli.Schema) evaluationResult {
+	policy := e.selector.policy.schema(s)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorPhases) referenceExpectation() {}
+func (e signalSelectorPhases) evaluateReference(ref cli.Reference) evaluationResult {
+	policy := e.selector.policy.reference(ref)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (signalSelectorPhases) inspectionExpectation() {}
+func (e signalSelectorPhases) evaluateInspection(i cli.Inspection) evaluationResult {
+	policy := e.selector.policy.inspection(i)
+	r := policy.project(policy.value.Selector, policy.subject)
+	return e.evaluate(r)
+}
+
+func (e signalSelectorPhases) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalSelectorPhases) evaluate(r resolution[cli.SignalSelector]) evaluationResult {
+	name := evaluationText("selector phases")
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	actual := r.value.Phases
+	return compareSequence(r.subject, "selector phases", e.phases, actual)
+}
+
+type signalActionKind struct {
+	action SignalActionLocator
+	kind   cli.SignalActionKind
+}
+
+func (signalActionKind) schemaExpectation() {}
+func (e signalActionKind) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionKind) referenceExpectation() {}
+func (e signalActionKind) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionKind) inspectionExpectation() {}
+func (e signalActionKind) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionKind) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionKind) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("kind")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Kind
+	if actual == e.kind {
+		return provedResult
+	}
+	text := fmt.Sprint(e.kind)
+	want := evaluationText(text)
+	text = fmt.Sprint(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionName struct {
+	action SignalActionLocator
+	name   string
+}
+
+func (signalActionName) schemaExpectation() {}
+func (e signalActionName) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionName) referenceExpectation() {}
+func (e signalActionName) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionName) inspectionExpectation() {}
+func (e signalActionName) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionName) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionName) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("name")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Name
+	if actual == e.name {
+		return provedResult
+	}
+	want := evaluationText(e.name)
+	seen := evaluationText(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionSignal struct {
+	action SignalActionLocator
+	signal cli.Signal
+}
+
+func (signalActionSignal) schemaExpectation() {}
+func (e signalActionSignal) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionSignal) referenceExpectation() {}
+func (e signalActionSignal) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionSignal) inspectionExpectation() {}
+func (e signalActionSignal) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionSignal) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionSignal) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("signal")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Signal
+	if actual == e.signal {
+		return provedResult
+	}
+	text := fmt.Sprint(e.signal)
+	want := evaluationText(text)
+	text = fmt.Sprint(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionDelay struct {
+	action SignalActionLocator
+	delay  time.Duration
+}
+
+func (signalActionDelay) schemaExpectation() {}
+func (e signalActionDelay) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionDelay) referenceExpectation() {}
+func (e signalActionDelay) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionDelay) inspectionExpectation() {}
+func (e signalActionDelay) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionDelay) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionDelay) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("delay")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Delay
+	if actual == e.delay {
+		return provedResult
+	}
+	text := e.delay.String()
+	want := evaluationText(text)
+	text = actual.String()
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionExitCode struct {
+	action SignalActionLocator
+	code   int
+}
+
+func (signalActionExitCode) schemaExpectation() {}
+func (e signalActionExitCode) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionExitCode) referenceExpectation() {}
+func (e signalActionExitCode) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionExitCode) inspectionExpectation() {}
+func (e signalActionExitCode) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionExitCode) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionExitCode) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("exit-code")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.ExitCode
+	if actual == e.code {
+		return provedResult
+	}
+	text := strconv.Itoa(e.code)
+	want := evaluationText(text)
+	text = strconv.Itoa(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionSignalRedacted struct {
+	action   SignalActionLocator
+	expected bool
+}
+
+func (signalActionSignalRedacted) schemaExpectation() {}
+func (e signalActionSignalRedacted) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionSignalRedacted) referenceExpectation() {}
+func (e signalActionSignalRedacted) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionSignalRedacted) inspectionExpectation() {}
+func (e signalActionSignalRedacted) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionSignalRedacted) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e signalActionSignalRedacted) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("signal-redacted")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.SignalRedacted
+	if actual == e.expected {
+		return provedResult
+	}
+	want := evaluationBool(e.expected)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionDelayed struct {
+	action   SignalActionLocator
+	expected bool
+}
+
+func (signalActionDelayed) schemaExpectation() {}
+func (e signalActionDelayed) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionDelayed) referenceExpectation() {}
+func (e signalActionDelayed) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionDelayed) inspectionExpectation() {}
+func (e signalActionDelayed) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionDelayed) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionDelayed) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("delayed")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Delayed
+	if actual == e.expected {
+		return provedResult
+	}
+	want := evaluationBool(e.expected)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionDelayRedacted struct {
+	action   SignalActionLocator
+	expected bool
+}
+
+func (signalActionDelayRedacted) schemaExpectation() {}
+func (e signalActionDelayRedacted) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionDelayRedacted) referenceExpectation() {}
+func (e signalActionDelayRedacted) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionDelayRedacted) inspectionExpectation() {}
+func (e signalActionDelayRedacted) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionDelayRedacted) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e signalActionDelayRedacted) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := evaluationText("delay-redacted")
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.DelayRedacted
+	if actual == e.expected {
+		return provedResult
+	}
+	want := evaluationBool(e.expected)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionSensitive struct {
+	action   SignalActionLocator
+	expected bool
+}
+
+func (signalActionSensitive) schemaExpectation() {}
+func (e signalActionSensitive) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.action.schema(s)
+	return e.evaluate(r)
+}
+
+func (signalActionSensitive) referenceExpectation() {}
+func (e signalActionSensitive) evaluateReference(ref cli.Reference) evaluationResult {
+	r := e.action.reference(ref)
+	return e.evaluate(r)
+}
+
+func (signalActionSensitive) inspectionExpectation() {}
+func (e signalActionSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.action.inspection(i)
+	return e.evaluate(r)
+}
+
+func (e signalActionSensitive) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e signalActionSensitive) evaluate(r resolution[cli.SignalAction]) evaluationResult {
+	subject := evaluationText("signal action")
+	name := requirementSensitive
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Sensitive
+	if actual == e.expected {
+		return provedResult
+	}
+	want := evaluationBool(e.expected)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type signalActionSignalValue struct {
+	action SignalActionLocator
+	value  ValueLocator
+}
+
+func (signalActionSignalValue) schemaExpectation() {}
+func (e signalActionSignalValue) evaluateSchema(s *cli.Schema) evaluationResult {
+	action := e.action.schemaRecord(s)
+	actual := action.project(action.value.SignalValueID, action.subject)
+	expected := e.value.schemaID(s)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "signal-value")
+}
+
+func (signalActionSignalValue) referenceExpectation() {}
+func (e signalActionSignalValue) evaluateReference(ref cli.Reference) evaluationResult {
+	action := e.action.referenceRecord(ref)
+	actual := action.project(action.value.SignalValueID, action.subject)
+	expected := e.value.referenceID(ref)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "signal-value")
+}
+
+func (signalActionSignalValue) inspectionExpectation() {}
+func (e signalActionSignalValue) evaluateInspection(i cli.Inspection) evaluationResult {
+	action := e.action.inspectionRecord(i)
+	actual := action.project(action.value.SignalValueID, action.subject)
+	expected := e.value.inspectionID(i)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "signal-value")
+}
+
+func (e signalActionSignalValue) invalid() (evaluationResult, bool) {
+	return admitActionValue(e.action, e.value, "signal-value")
+}
+
+type signalActionDelayValue struct {
+	action SignalActionLocator
+	value  ValueLocator
+}
+
+func (signalActionDelayValue) schemaExpectation() {}
+func (e signalActionDelayValue) evaluateSchema(s *cli.Schema) evaluationResult {
+	action := e.action.schemaRecord(s)
+	actual := action.project(action.value.DelayValueID, action.subject)
+	expected := e.value.schemaID(s)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "delay-value")
+}
+
+func (signalActionDelayValue) referenceExpectation() {}
+func (e signalActionDelayValue) evaluateReference(ref cli.Reference) evaluationResult {
+	action := e.action.referenceRecord(ref)
+	actual := action.project(action.value.DelayValueID, action.subject)
+	expected := e.value.referenceID(ref)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "delay-value")
+}
+
+func (signalActionDelayValue) inspectionExpectation() {}
+func (e signalActionDelayValue) evaluateInspection(i cli.Inspection) evaluationResult {
+	action := e.action.inspectionRecord(i)
+	actual := action.project(action.value.DelayValueID, action.subject)
+	expected := e.value.inspectionID(i)
+	expected.subject = e.value.safeLabel()
+	parent := e.action.policy.label()
+	subject := indexedSubject(subjectSignalAction, e.action.index, parent)
+	actual.subject = subject
+	return compareActionValue(actual, expected, "delay-value")
+}
+
+func (e signalActionDelayValue) invalid() (evaluationResult, bool) {
+	return admitActionValue(e.action, e.value, "delay-value")
+}
+
+func compareActionValue(actual, expected resolution[cli.ValueID], name string) evaluationResult {
+	propertyName := evaluationText(name)
+	requirement := property(propertyName, expected.subject)
+	if actual.status != resolutionFound {
+		return actual.declarationFailure(requirement)
+	}
+	if expected.status != resolutionFound {
+		expected.subject = actual.subject
+		return expected.failure(requirement)
+	}
+	if actual.value == expected.value {
+		return provedResult
+	}
+	detail := evaluationText(name + " has different value identity")
+	return disprovedResult(actual.subject, requirement, detail)
+}
+
+func admitActionValue(action SignalActionLocator, value ValueLocator, name string) (evaluationResult, bool) {
+	subject := evaluationText("signal action")
+	requirement := evaluationText(name)
+	if action.index < 0 {
+		detail := observed(subjectSignalAction, observationInvalidLocator)
+		outcome := disprovedResult(subject, requirement, detail)
+		return outcome, true
+	}
+	missing := observed(subjectSignalPolicy, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, action.policy); invalid {
+		return outcome, true
+	}
+	if !value.valid() {
+		detail := evaluationText("expected value locator is invalid")
+		outcome := disprovedResult(subject, requirement, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
 }

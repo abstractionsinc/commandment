@@ -10,444 +10,478 @@ import (
 // SelectionStepLocator identifies one causal command-selection step for clitest
 // semantic expectation. Its zero value is invalid.
 type SelectionStepLocator struct {
-	_     [0]func()
-	state *selectionStepLocatorState
+	_        [0]func()
+	cause    selectionStepCause
+	origin   InputOriginLocator
+	commands []CommandLocator
 }
 
 // SelectionPathExactly checks the complete command selection path in
 // authoritative order.
 func SelectionPathExactly(locators ...CommandLocator) SelectionExpectation {
-	return selectionPathExactlyExpectation(locators)
+	states := slices.Clone(locators)
+	expectation := selectionPath{
+		commands: states,
+	}
+	return expectation
 }
 
 // SelectionStepsExactly checks the complete ordered causal selection-step
 // sequence.
 func SelectionStepsExactly(locators ...SelectionStepLocator) SelectionExpectation {
-	return selectionStepsExactlyExpectation(locators)
+	locators = slices.Clone(locators)
+	e := selectionSteps{
+		steps: locators,
+	}
+	return e
 }
 
 // SelectionStep returns a locator that matches a command-selection entry step for the located
 // command entry.
-func (locator CommandEntryLocator) SelectionStep() SelectionStepLocator {
-	return commandEntrySelectionStepLocator(locator)
+func (l CommandEntryLocator) SelectionStep() SelectionStepLocator {
+	if l.coordinate == nil {
+		return SelectionStepLocator{}
+	}
+	cause := selectionEntryCause{
+		entry: l,
+	}
+	step := SelectionStepLocator{
+		cause: cause,
+	}
+	return step
 }
 
 // Selected returns an expectation that checks the located command entry participates in the
 // authoritative selection state.
-func (locator CommandEntryLocator) Selected() SelectionExpectation {
-	return commandEntrySelectionExpectation(locator, true)
+func (l CommandEntryLocator) Selected() SelectionExpectation {
+	e := commandEntrySelection{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located command entry does not participate in
 // the authoritative selection state.
-func (locator CommandEntryLocator) NotSelected() SelectionExpectation {
-	return commandEntrySelectionExpectation(locator, false)
+func (l CommandEntryLocator) NotSelected() SelectionExpectation {
+	e := commandEntrySelection{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // Selected returns an expectation that checks the located command participates in the
 // authoritative selection state.
 func (l CommandLocator) Selected() SelectionExpectation {
-	return commandSelectionExpectation(l, true)
+	e := commandSelection{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located command does not participate in the
 // authoritative selection state.
 func (l CommandLocator) NotSelected() SelectionExpectation {
-	return commandSelectionExpectation(l, false)
+	e := commandSelection{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // DefaultSelectionOutcome returns an expectation that checks the located command has the expected
 // default-command selection outcome.
 func (l CommandLocator) DefaultSelectionOutcome(status cli.DefaultCommandSelectionOutcome) InspectionExpectation {
-	return commandDefaultSelectionOutcomeExpectation(l, status)
+	expectation := commandDefaultOutcome{
+		command: l,
+		outcome: status,
+	}
+	return expectation
 }
 
 // DefaultCandidatesExactly returns an expectation that checks the located command's
 // default-command candidates are exactly the supplied locators in authoritative public order.
 // Exactness is not inferred from an incomplete observation.
 func (l CommandLocator) DefaultCandidatesExactly(defaults ...CommandDefaultLocator) InspectionExpectation {
-	return commandDefaultSelectionSetExpectation(l, commandSelectionDefaultCandidates, defaults...)
+	defaults = slices.Clone(defaults)
+	e := commandDefaultCandidates{
+		command:  l,
+		defaults: defaults,
+	}
+	return e
 }
 
 // ApplicableDefaultsExactly returns an expectation that checks the located command's applicable
 // defaults are exactly the supplied locators in authoritative public order. Exactness is not
 // inferred from an incomplete observation.
 func (l CommandLocator) ApplicableDefaultsExactly(defaults ...CommandDefaultLocator) InspectionExpectation {
-	return commandDefaultSelectionSetExpectation(l, commandSelectionDefaultApplicable, defaults...)
+	defaults = slices.Clone(defaults)
+	e := commandDefaultApplicable{
+		command:  l,
+		defaults: defaults,
+	}
+	return e
 }
 
 // BlockedDefaultsExactly returns an expectation that checks the located command's blocked defaults
 // are exactly the supplied locators in authoritative public order. Exactness is not inferred from
 // an incomplete observation.
 func (l CommandLocator) BlockedDefaultsExactly(defaults ...CommandDefaultLocator) InspectionExpectation {
-	return commandDefaultSelectionSetExpectation(l, commandSelectionDefaultBlocked, defaults...)
+	defaults = slices.Clone(defaults)
+	e := commandDefaultBlocked{
+		command:  l,
+		defaults: defaults,
+	}
+	return e
 }
 
 // ArgumentFormSelectionOutcome returns an expectation that checks the located command has the expected
 // argument-form selection outcome.
 func (l CommandLocator) ArgumentFormSelectionOutcome(status cli.ArgumentFormSelectionOutcome) InspectionExpectation {
-	return commandArgumentFormSelectionOutcomeExpectation(l, status)
+	expectation := commandArgumentFormOutcome{
+		command: l,
+		outcome: status,
+	}
+	return expectation
 }
 
 // MatchingArgumentFormsExactly returns an expectation that checks the located command's matching
 // argument forms are exactly the supplied locators in authoritative public order. Exactness is not
 // inferred from an incomplete observation.
 func (l CommandLocator) MatchingArgumentFormsExactly(forms ...ArgumentFormLocator) InspectionExpectation {
-	return commandArgumentFormSelectionSetExpectation(l, commandSelectionArgumentFormMatches, forms...)
+	forms = slices.Clone(forms)
+	e := commandArgumentFormMatches{
+		command: l,
+		forms:   forms,
+	}
+	return e
 }
 
 // BlockedArgumentFormsExactly returns an expectation that checks the located command's blocked
 // argument forms are exactly the supplied locators in authoritative public order. Exactness is not
 // inferred from an incomplete observation.
 func (l CommandLocator) BlockedArgumentFormsExactly(forms ...ArgumentFormLocator) InspectionExpectation {
-	return commandArgumentFormSelectionSetExpectation(l, commandSelectionArgumentFormBlocked, forms...)
+	forms = slices.Clone(forms)
+	e := commandArgumentFormBlocked{
+		command: l,
+		forms:   forms,
+	}
+	return e
 }
 
 // FailedArgumentFormsExactly returns an expectation that checks the located command's failed
 // argument forms are exactly the supplied locators in authoritative public order. Exactness is not
 // inferred from an incomplete observation.
 func (l CommandLocator) FailedArgumentFormsExactly(forms ...ArgumentFormLocator) InspectionExpectation {
-	return commandArgumentFormSelectionSetExpectation(l, commandSelectionArgumentFormFailed, forms...)
+	forms = slices.Clone(forms)
+	e := commandArgumentFormFailed{
+		command: l,
+		forms:   forms,
+	}
+	return e
 }
 
 // Selected returns an expectation that checks the located invocation action participates in the
 // authoritative selection state.
-func (locator InvocationActionLocator) Selected() InspectionExpectation {
-	return actionSelectionExpectation(locator, true)
+func (l InvocationActionLocator) Selected() InspectionExpectation {
+	e := actionSelection{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located invocation action does not
 // participate in the authoritative selection state.
-func (locator InvocationActionLocator) NotSelected() InspectionExpectation {
-	return actionSelectionExpectation(locator, false)
+func (l InvocationActionLocator) NotSelected() InspectionExpectation {
+	e := actionSelection{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // Trigger returns an expectation that checks the selected invocation action has the expected
 // public trigger classification.
-func (locator InvocationActionLocator) Trigger(trigger cli.InvocationActionTrigger) InspectionExpectation {
-	return actionTriggerExpectation(locator, trigger)
+func (l InvocationActionLocator) Trigger(trigger cli.InvocationActionTrigger) InspectionExpectation {
+	value := actionTrigger{
+		locator: l,
+		trigger: trigger,
+	}
+	return value
 }
 
 // SelectedEntry returns an expectation that checks the selected invocation action is attributed to
 // the exact action entry identified by entry.
-func (locator InvocationActionLocator) SelectedEntry(entry ActionEntryLocator) InspectionExpectation {
-	return actionEntryExpectation(locator, entry)
+func (l InvocationActionLocator) SelectedEntry(entry ActionEntryLocator) InspectionExpectation {
+	value := actionSelectedEntry{
+		action: l,
+		entry:  entry,
+	}
+	return value
 }
 
 // TriggeredBy returns an expectation that checks the selected invocation action is attributed to
 // the exact input origin identified by origin.
-func (locator InvocationActionLocator) TriggeredBy(origin InputOriginLocator) InspectionExpectation {
-	return actionOriginExpectation(locator, origin)
+func (l InvocationActionLocator) TriggeredBy(origin InputOriginLocator) InspectionExpectation {
+	value := actionOrigin{
+		action: l,
+		origin: origin,
+	}
+	return value
 }
 
 // Selected returns an expectation that checks the located action entry participates in the
 // authoritative selection state.
 func (l ActionEntryLocator) Selected() InspectionExpectation {
-	return actionEntrySelectedExpectation(l, true)
+	e := actionEntrySelected{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located action entry does not participate in
 // the authoritative selection state.
 func (l ActionEntryLocator) NotSelected() InspectionExpectation {
-	return actionEntrySelectedExpectation(l, false)
+	e := actionEntrySelected{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // Selected returns an expectation that checks the located grammar profile participates in the
 // authoritative selection state.
 func (l GrammarProfileLocator) Selected() InspectionExpectation {
-	return grammarProfileSelectionExpectation(l, true)
+	e := grammarProfileSelection{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located grammar profile does not participate
 // in the authoritative selection state.
 func (l GrammarProfileLocator) NotSelected() InspectionExpectation {
-	return grammarProfileSelectionExpectation(l, false)
+	e := grammarProfileSelection{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // Outcome returns an expectation that checks the located argument form has the expected
 // invocation-time ArgumentFormOutcome.
 func (l ArgumentFormLocator) Outcome(status cli.ArgumentFormOutcome) InspectionExpectation {
-	return argumentFormOutcomeExpectation(l, status)
+	value := formOutcome{
+		locator: l,
+		outcome: status,
+	}
+	return value
 }
 
 // Selected returns an expectation that checks the located argument form participates in the
 // authoritative selection state.
 func (l ArgumentFormLocator) Selected() InspectionExpectation {
-	return argumentFormSelectedExpectation(l, true)
+	e := formSelected{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks the located argument form does not participate in
 // the authoritative selection state.
 func (l ArgumentFormLocator) NotSelected() InspectionExpectation {
-	return argumentFormSelectedExpectation(l, false)
+	e := formSelected{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
 // From returns a copy of the selection-step locator constrained to the exact public input-origin
 // relationship identified by origin.
-func (locator SelectionStepLocator) From(origin InputOriginLocator) SelectionStepLocator {
-	return selectionStepFrom(locator, origin)
+func (l SelectionStepLocator) From(origin InputOriginLocator) SelectionStepLocator {
+	if l.cause == nil || origin.coordinate == nil {
+		return SelectionStepLocator{}
+	}
+	l.origin = origin
+	return l
 }
 
 // Selects returns a copy of the selection-step locator constrained to the exact selected-command
 // sequence identified by commands.
-func (locator SelectionStepLocator) Selects(commands ...CommandLocator) SelectionStepLocator {
-	return selectionStepSelects(locator, commands)
+func (l SelectionStepLocator) Selects(commands ...CommandLocator) SelectionStepLocator {
+	if l.cause == nil {
+		return SelectionStepLocator{}
+	}
+	for _, command := range commands {
+		if command.coordinate == nil {
+			return SelectionStepLocator{}
+		}
+	}
+	l.commands = make([]CommandLocator, len(commands))
+	copy(l.commands, commands)
+	return l
 }
 
 // SelectionStep follows the public relationship from the command default to its causal
 // selection step.
-func (locator CommandDefaultLocator) SelectionStep() SelectionStepLocator {
-	return commandDefaultSelectionStepLocator(locator)
+func (l CommandDefaultLocator) SelectionStep() SelectionStepLocator {
+	if l.coordinate == nil {
+		return SelectionStepLocator{}
+	}
+	cause := selectionDefaultCause{
+		commandDefault: l,
+	}
+	step := SelectionStepLocator{
+		cause: cause,
+	}
+	return step
 }
 
 // Selected returns an expectation that checks this command default was the effective
 // default-selection cause.
-func (locator CommandDefaultLocator) Selected() SelectionExpectation {
-	return commandDefaultSelectedExpectation(locator, true)
+func (l CommandDefaultLocator) Selected() SelectionExpectation {
+	e := commandDefaultSelected{
+		locator:  l,
+		selected: true,
+	}
+	return e
 }
 
 // NotSelected returns an expectation that checks this command default was not the effective
 // default-selection cause.
-func (locator CommandDefaultLocator) NotSelected() SelectionExpectation {
-	return commandDefaultSelectedExpectation(locator, false)
+func (l CommandDefaultLocator) NotSelected() SelectionExpectation {
+	e := commandDefaultSelected{
+		locator:  l,
+		selected: false,
+	}
+	return e
 }
 
-type commandSelectionDetailKind uint8
-
-const (
-	commandSelectionDetailInvalid commandSelectionDetailKind = iota
-	commandSelectionDefaultOutcome
-	commandSelectionDefaultCandidates
-	commandSelectionDefaultApplicable
-	commandSelectionDefaultBlocked
-	commandSelectionArgumentFormOutcome
-	commandSelectionArgumentFormMatches
-	commandSelectionArgumentFormBlocked
-	commandSelectionArgumentFormFailed
-)
-
-type commandSelectionDetailExpectation struct {
-	command        *commandLocatorState
-	kind           commandSelectionDetailKind
-	defaultOutcome cli.DefaultCommandSelectionOutcome
-	formOutcome    cli.ArgumentFormSelectionOutcome
-	defaults       []*commandDefaultLocatorState
-	forms          []*argumentFormLocatorState
+type commandDefaultOutcome struct {
+	command CommandLocator
+	outcome cli.DefaultCommandSelectionOutcome
 }
 
-type selectionStepLocatorKind uint8
-
-const (
-	selectionStepLocatorInvalid selectionStepLocatorKind = iota
-	selectionStepLocatorEntry
-	selectionStepLocatorDefault
-)
-
-type selectionStepLocatorState struct {
-	kind selectionStepLocatorKind
-
-	entry          *commandEntryLocatorState
-	commandDefault *commandDefaultLocatorState
-	origin         *inputOriginLocatorState
-	commands       []*commandLocatorState
+type commandArgumentFormOutcome struct {
+	command CommandLocator
+	outcome cli.ArgumentFormSelectionOutcome
 }
 
-type commandSelectionExpectationValue struct {
-	locator  *commandLocatorState
+// A step has exactly one causal coordinate. Its origin and selected path are
+// constraints shared by both causes, not alternative cause payloads.
+type selectionStepCause interface {
+	invalidDetail() evaluationField
+	resolve(lookup selectionLookup) resolution[selectionCauseIdentity]
+}
+
+type selectionEntryCause struct {
+	entry CommandEntryLocator
+}
+
+type selectionDefaultCause struct {
+	commandDefault CommandDefaultLocator
+}
+
+type commandSelection struct {
+	locator  CommandLocator
 	selected bool
 }
 
-type commandEntrySelectionExpectationValue struct {
-	locator  *commandEntryLocatorState
+type commandEntrySelection struct {
+	locator  CommandEntryLocator
 	selected bool
 }
 
-type selectionPathExpectationValue struct{ commands []*commandLocatorState }
+type selectionPath struct{ commands []CommandLocator }
 
-type selectionStepsExpectationValue struct{ steps []*selectionStepLocatorState }
+type selectionSteps struct{ steps []SelectionStepLocator }
 
-type actionSelectionExpectationValue struct {
-	locator  *actionLocatorState
+type actionSelection struct {
+	locator  InvocationActionLocator
 	selected bool
 }
 
-type actionTriggerExpectationValue struct {
-	locator *actionLocatorState
+type actionTrigger struct {
+	locator InvocationActionLocator
 	trigger cli.InvocationActionTrigger
 }
 
-type actionEntryExpectationValue struct {
-	action *actionLocatorState
-	entry  *actionEntryLocatorState
+type actionSelectedEntry struct {
+	action InvocationActionLocator
+	entry  ActionEntryLocator
 }
 
-type actionOriginExpectationValue struct {
-	action *actionLocatorState
-	origin *inputOriginLocatorState
+type actionOrigin struct {
+	action InvocationActionLocator
+	origin InputOriginLocator
 }
 
-type actionEntrySelectedExpectationValue struct {
-	locator  *actionEntryLocatorState
+type actionEntrySelected struct {
+	locator  ActionEntryLocator
 	selected bool
 }
 
-type grammarProfileSelectionExpectationValue struct {
-	locator  *grammarProfileLocatorState
+type grammarProfileSelection struct {
+	locator  GrammarProfileLocator
 	selected bool
 }
 
-type argumentFormOutcomeExpectationValue struct {
-	locator *argumentFormLocatorState
+type formOutcome struct {
+	locator ArgumentFormLocator
 	outcome cli.ArgumentFormOutcome
 }
 
-type argumentFormSelectedExpectationValue struct {
-	locator  *argumentFormLocatorState
+type formSelected struct {
+	locator  ArgumentFormLocator
 	selected bool
 }
 
-type commandDefaultSelectedExpectationValue struct {
-	locator  *commandDefaultLocatorState
+type commandDefaultSelected struct {
+	locator  CommandDefaultLocator
 	selected bool
 }
 
-type commandDefaultConditionExpectationValue struct {
-	locator *commandDefaultLocatorState
+type commandDefaultCondition struct {
+	locator CommandDefaultLocator
 	outcome cli.EvaluationOutcome
 }
 
-func commandDefaultSelectionOutcomeExpectation(locator CommandLocator, status cli.DefaultCommandSelectionOutcome) InspectionExpectation {
-	expectation := commandSelectionDetailExpectation{
-		command:        locator.state,
-		kind:           commandSelectionDefaultOutcome,
-		defaultOutcome: status,
-	}
-	return expectation
-}
-
-func commandDefaultSelectionSetExpectation(locator CommandLocator, kind commandSelectionDetailKind, expected ...CommandDefaultLocator) InspectionExpectation {
-	states := make([]*commandDefaultLocatorState, len(expected))
-	for index, value := range expected {
-		states[index] = value.state
-	}
-	expectation := commandSelectionDetailExpectation{
-		command:  locator.state,
-		kind:     kind,
-		defaults: states,
-	}
-	return expectation
-}
-
-func expectedInspectionCommandDefaultIDs(states []*commandDefaultLocatorState, inspection cli.Inspection, command cli.CommandInspection) ([]cli.CommandDefaultID, locatorResolutionStatus, evaluationField) {
-	ids := make([]cli.CommandDefaultID, len(states))
-	for index, state := range states {
-		id, status, detail := expectedInspectionCommandDefaultID(state, inspection)
-		if status != locatorResolutionFound || !slices.Contains(command.CommandDefaults, id) {
-			if status == locatorResolutionFound {
-				status = locatorResolutionInvalid
-				detail = evaluationText("invalid or foreign command-default locator")
-			}
-			return nil, status, detail
-		}
-		ids[index] = id
-	}
-	return ids, locatorResolutionFound, evaluationText("")
-}
-
-func commandArgumentFormSelectionOutcomeExpectation(locator CommandLocator, status cli.ArgumentFormSelectionOutcome) InspectionExpectation {
-	expectation := commandSelectionDetailExpectation{
-		command:     locator.state,
-		kind:        commandSelectionArgumentFormOutcome,
-		formOutcome: status,
-	}
-	return expectation
-}
-
-func commandArgumentFormSelectionSetExpectation(locator CommandLocator, kind commandSelectionDetailKind, expected ...ArgumentFormLocator) InspectionExpectation {
-	states := make([]*argumentFormLocatorState, len(expected))
-	for index, value := range expected {
-		states[index] = value.state
-	}
-	expectation := commandSelectionDetailExpectation{
-		command: locator.state,
-		kind:    kind,
-		forms:   states,
-	}
-	return expectation
-}
-
-func expectedInspectionArgumentFormID(state *argumentFormLocatorState, inspection cli.Inspection) (cli.ArgumentFormID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == argumentFormLocatorInvalid {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectArgumentForm, observationInvalidOrForeignLocator)
-	}
-	if state.mode == argumentFormLocatorID {
-		if state.id == 0 {
-			return 0, locatorResolutionInvalid, observed(semanticSubjectArgumentForm, observationInvalidOrForeignLocator)
-		}
-		return state.id, locatorResolutionFound, evaluationText("")
-	}
-	if state.mode != argumentFormLocatorCommandIndex || state.index < 0 {
-		return 0, locatorResolutionInvalid, observed(semanticSubjectArgumentForm, observationInvalidOrForeignLocator)
-	}
-	command := resolveInspectionCommandLocator(state.command, inspection)
-	if command.status != locatorResolutionFound {
-		return 0, command.status, command.detail
-	}
-	if state.index < len(command.value.ArgumentForms) {
-		return command.value.ArgumentForms[state.index], locatorResolutionFound, evaluationText("")
-	}
-	if inspection.Truncated || command.value.NamespaceCompleteness != cli.CommandNamespaceComplete {
-		return 0, locatorResolutionNotProvable, evaluationText("argument-form collection is not closed")
-	}
-	return 0, locatorResolutionAbsent, observed(semanticSubjectArgumentForm, observationAbsent)
-}
-
-func expectedInspectionArgumentFormIDs(states []*argumentFormLocatorState, inspection cli.Inspection, command cli.CommandInspection) ([]cli.ArgumentFormID, locatorResolutionStatus, evaluationField) {
-	ids := make([]cli.ArgumentFormID, len(states))
-	for index, state := range states {
-		id, status, detail := expectedInspectionArgumentFormID(state, inspection)
-		if status != locatorResolutionFound || !slices.Contains(command.ArgumentForms, id) {
-			if status == locatorResolutionFound {
-				status = locatorResolutionInvalid
-				detail = observed(semanticSubjectArgumentForm, observationInvalidOrForeignLocator)
-			}
-			return nil, status, detail
-		}
-		ids[index] = id
-	}
-	return ids, locatorResolutionFound, evaluationText("")
-}
-
-func commandSelectionExpectation(locator CommandLocator, selected bool) SelectionExpectation {
-	value := commandSelectionExpectationValue{
-		locator:  locator.state,
-		selected: selected,
-	}
-	return value
-}
-
-func evaluateCommandSelection(state *commandLocatorState, selected bool, selection cli.CommandSelection, commands map[cli.CommandID]cli.CommandInspection) evaluationResult {
-	id, status, actual := resolveInspectionCommandID(state, commands)
+func (l CommandLocator) evaluateSelection(selected bool, lookup selectionLookup) evaluationResult {
+	selection := lookup.selection()
 	label := evaluationText("command selection")
-	expected := evaluationText(selectionPresenceWord(selected))
-	if status == locatorResolutionNotProvable {
+	text := selectionPresenceWord(selected)
+	expected := evaluationText(text)
+	if _, detail := l.invalid(); detail != nil {
+		return disprovedResult(label, expected, detail)
+	}
+	r := lookup.command(l)
+	if r.status != resolutionFound {
+		r.subject = label
+		return r.failure(expected)
+	}
+	found := slices.Contains(selection.Path, r.value)
+	if !found && !lookup.complete() {
+		actual := evaluationText("command selection is unresolved")
 		return notProvableResult(label, expected, actual)
 	}
-	if status != locatorResolutionFound {
-		return disprovedResult(label, expected, actual)
-	}
-	found := slices.Contains(selection.Path, id)
 	if found == selected {
-		return provedResult()
+		return provedResult
 	}
+	name := lookup.commandWitness(l, r.value)
+	subject := qualifySubject(label, name)
 	if selected {
-		return disprovedResult(label, evaluationText("selected"), evaluationText(fmt.Sprintf("command %v is not in selected path", id)))
+		actual := evaluationText("not in selected path")
+		return disprovedResult(subject, expected, actual)
 	}
-	return disprovedResult(label, evaluationText("not selected"), evaluationText(fmt.Sprintf("command %v is in selected path", id)))
-}
-
-func resolveSelectionCommand(state *commandLocatorState, commands map[cli.CommandID]cli.CommandInspection) (cli.CommandID, locatorResolutionStatus, evaluationField) {
-	return resolveInspectionCommandID(state, commands)
+	actual := evaluationText("in selected path")
+	return disprovedResult(subject, expected, actual)
 }
 
 func selectionPresenceWord(selected bool) string {
@@ -457,553 +491,989 @@ func selectionPresenceWord(selected bool) string {
 	return "not selected"
 }
 
-func commandEntrySelectionExpectation(locator CommandEntryLocator, selected bool) SelectionExpectation {
-	value := commandEntrySelectionExpectationValue{
-		locator:  locator.state,
-		selected: selected,
-	}
-	return value
-}
-
-func evaluateCommandEntrySelection(id cli.CommandEntryID, selected bool, selection cli.CommandSelection) evaluationResult {
+func evaluateCommandEntrySelection(id cli.CommandEntryID, selected bool, lookup selectionLookup) evaluationResult {
+	selection := lookup.selection()
 	if id == 0 {
-		return disprovedResult(evaluationText("command-entry selection"), evaluationText(selectionPresenceWord(selected)), observed(semanticSubjectCommandEntry, observationInvalidLocator))
+		label := evaluationText("command-entry selection")
+		requirement := selectionPresenceWord(selected)
+		want := evaluationText(requirement)
+		detail := observed(subjectCommandEntry, observationInvalidLocator)
+		return disprovedResult(label, want, detail)
 	}
-	found := false
+	var found bool
 	for _, step := range selection.Steps {
 		if step.Kind == cli.CommandSelectionStepEntry && step.Entry == id {
 			found = true
 			break
 		}
 	}
+	if !found && !lookup.complete() {
+		label := evaluationText("command-entry selection")
+		requirement := selectionPresenceWord(selected)
+		want := evaluationText(requirement)
+		detail := evaluationText("command selection is unresolved")
+		return notProvableResult(label, want, detail)
+	}
 	if found == selected {
-		return provedResult()
+		return provedResult
 	}
 	if selected {
-		return disprovedResult(evaluationText("command-entry selection"), evaluationText("selected"), evaluationText("entry is not in selection steps"))
+		subject := evaluationText("command-entry selection")
+		expected := evaluationText("selected")
+		actual := evaluationText("entry is not in selection steps")
+		return disprovedResult(subject, expected, actual)
 	}
-	return disprovedResult(evaluationText("command-entry selection"), evaluationText("not selected"), evaluationText("entry is in selection steps"))
+	subject := evaluationText("command-entry selection")
+	expected := evaluationText("not selected")
+	actual := evaluationText("entry is in selection steps")
+	return disprovedResult(subject, expected, actual)
 }
 
-func selectionPathExactlyExpectation(locators []CommandLocator) SelectionExpectation {
-	states := make([]*commandLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
+func (e selectionPath) evaluate(lookup selectionLookup) evaluationResult {
+	selection := lookup.selection()
+	subject := evaluationText("selection path")
+	requirement := evaluationText("complete command path")
+	resolve := func(state CommandLocator) resolution[cli.CommandID] {
+		r := lookup.command(state)
+		label := state.label()
+		r.subject = relationCoordinate(label)
+		return r
 	}
-	value := selectionPathExpectationValue{
-		commands: states,
+	comparison := compareOrder(selection.Path, e.commands, resolve)
+	if comparison.unresolved != nil || comparison.mismatch != nil || len(selection.Path) > len(e.commands) {
+		return comparison.compareAs(subject, requirement, "commands")
 	}
-	return value
+	if !lookup.complete() {
+		actual := evaluationText("command selection is unresolved")
+		return notProvableResult(subject, requirement, actual)
+	}
+	return comparison.compareAs(subject, requirement, "commands")
 }
 
-func evaluateSelectionPath(states []*commandLocatorState, selection cli.CommandSelection, commands map[cli.CommandID]cli.CommandInspection) evaluationResult {
-	if len(selection.Path) != len(states) {
-		return disprovedResult(
-			evaluationText("selection path"),
-			evaluationText(fmt.Sprintf("%d commands", len(states))),
-			evaluationText(fmt.Sprintf("%d commands", len(selection.Path))),
-		)
-	}
-	for i, state := range states {
-		id, status, actual := resolveSelectionCommand(state, commands)
-		if status == locatorResolutionNotProvable {
-			return notProvableResult(evaluationText("selection path"), evaluationText(fmt.Sprintf("command at position %d", i)), actual)
-		}
-		if status != locatorResolutionFound {
-			return disprovedResult(evaluationText("selection path"), evaluationText(fmt.Sprintf("command at position %d", i)), actual)
-		}
-		if selection.Path[i] != id {
-			return disprovedResult(
-				evaluationText("selection path"),
-				evaluationText(fmt.Sprintf("command %v at position %d", id, i)),
-				evaluationText(fmt.Sprintf("command %v", selection.Path[i])),
-			)
-		}
-	}
-	return provedResult()
+// selectionLookup resolves the coordinates available from one actual
+// operation artifact. Completion intentionally cannot resolve inspection-only
+// entry/default and command-detail coordinates.
+//
+// Coordinates passed to entry, commandDefault, command and origin are
+// intrinsically admitted. Signatures retain their artifact-specific
+// limitations.
+type selectionLookup interface {
+	selection() cli.CommandSelection
+	complete() bool
+	defaultComplete(id cli.CommandDefaultID) bool
+	entry(state CommandEntryLocator) resolution[cli.CommandEntryID]
+	commandDefault(state CommandDefaultLocator) resolution[cli.CommandDefaultID]
+	command(state CommandLocator) resolution[cli.CommandID]
+	commandWitness(state CommandLocator, id cli.CommandID) evaluationField
+	origin(state InputOriginLocator) resolution[cli.InputOriginID]
 }
 
-func selectionStepsExactlyExpectation(locators []SelectionStepLocator) SelectionExpectation {
-	states := make([]*selectionStepLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := selectionStepsExpectationValue{
-		steps: states,
-	}
-	return value
+type inspectionSelection struct{ value cli.Inspection }
+
+type completionSelection struct{ value cli.Completion }
+
+func (l inspectionSelection) selection() cli.CommandSelection {
+	return l.value.Selection.Command
 }
 
-func evaluateSelectionSteps(states []*selectionStepLocatorState, selection cli.CommandSelection, commands map[cli.CommandID]cli.CommandInspection, entries map[cli.CommandEntryID]cli.CommandEntryInspection, defaults map[cli.CommandDefaultID]cli.CommandDefaultInspection, origins map[cli.InputOriginID]cli.InputOrigin) evaluationResult {
-	if len(selection.Steps) != len(states) {
-		return disprovedResult(
-			evaluationText("selection steps"),
-			evaluationText(fmt.Sprintf("%d steps", len(states))),
-			evaluationText(fmt.Sprintf("%d steps", len(selection.Steps))),
-		)
-	}
-	for i, state := range states {
-		outcome := matchSelectionStep(state, selection.Steps[i], commands, entries, defaults, origins)
-		if outcome.status != evaluationProved {
-			outcome.subject = evaluationText(fmt.Sprintf("selection step %d", i))
-			return outcome
-		}
-	}
-	return provedResult()
+func (l completionSelection) selection() cli.CommandSelection {
+	return l.value.Selection
 }
 
-func matchSelectionStep(state *selectionStepLocatorState, step cli.CommandSelectionStep, commands map[cli.CommandID]cli.CommandInspection, entries map[cli.CommandEntryID]cli.CommandEntryInspection, defaults map[cli.CommandDefaultID]cli.CommandDefaultInspection, origins map[cli.InputOriginID]cli.InputOrigin) evaluationResult {
-	if state == nil || state.kind == selectionStepLocatorInvalid {
-		return disprovedResult(evaluationText("selection step"), evaluationText("valid locator"), evaluationText("invalid selection-step locator"))
+// Argument-form allocation is published only after input acquisition and
+// ownership scanning reach the allocation phase. Ready also covers successful
+// terminal actions that intentionally bypass allocation. An unrelated later
+// Diagnostic limit cannot erase this earlier evidence.
+func allocationReached(inspection cli.Inspection) bool {
+	command, ok := inspection.Commands[inspection.Selection.Command.Selected]
+	if !ok {
+		return false
 	}
-
-	switch state.kind {
-	case selectionStepLocatorEntry:
-		if state.entry == nil {
-			return disprovedResult(evaluationText("selection step"), evaluationText("configured entry"), observed(semanticSubjectCommandEntry, observationInvalidLocator))
-		}
-		var expected cli.CommandEntryID
-		if state.entry.mode == commandEntryLocatorID {
-			expected = state.entry.id
-		} else {
-			if commands == nil || entries == nil {
-				return notProvableResult(evaluationText("selection step"), evaluationText("configured entry"), evaluationText("operation does not expose the command-entry lookup domain"))
-			}
-			inspection := cli.Inspection{
-				Commands:       commands,
-				CommandEntries: entries,
-			}
-			resolution := resolveInspectionCommandEntryLocator(state.entry, inspection)
-			if resolution.status != locatorResolutionFound {
-				return resolutionOutcome(resolution.status, evaluationText("selection step"), evaluationText("configured entry"), resolution.detail)
-			}
-			expected = resolution.value.ID
-		}
-		if step.Kind != cli.CommandSelectionStepEntry || step.Entry != expected {
-			return disprovedResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("entry %v", expected)), evaluationText(fmt.Sprintf("kind=%v entry=%v", step.Kind, step.Entry)))
-		}
-
-	case selectionStepLocatorDefault:
-		if state.commandDefault == nil {
-			return disprovedResult(evaluationText("selection step"), evaluationText("configured default"), evaluationText("invalid command-default locator"))
-		}
-		expected := state.commandDefault.id
-		if state.commandDefault.mode != commandDefaultLocatorID {
-			if commands == nil || defaults == nil {
-				return notProvableResult(evaluationText("selection step"), evaluationText("configured default"), evaluationText("operation does not expose the command-default lookup domain"))
-			}
-			inspection := cli.Inspection{
-				Commands:        commands,
-				CommandDefaults: defaults,
-			}
-			resolution := resolveInspectionCommandDefaultLocator(state.commandDefault, inspection)
-			if resolution.status != locatorResolutionFound {
-				return resolutionOutcome(resolution.status, evaluationText("selection step"), evaluationText("configured default"), resolution.detail)
-			}
-			expected = resolution.value.ID
-		}
-		if step.Kind != cli.CommandSelectionStepDefault || step.Default != expected {
-			return disprovedResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("default %v", expected)), evaluationText(fmt.Sprintf("kind=%v default=%v", step.Kind, step.Default)))
-		}
-
+	switch command.ArgumentFormSelection.Outcome {
+	case cli.ArgumentFormSelectionNoForms, cli.ArgumentFormSelectionNoMatch,
+		cli.ArgumentFormSelectionRejected, cli.ArgumentFormSelectionSelected,
+		cli.ArgumentFormSelectionAmbiguous, cli.ArgumentFormSelectionBlocked,
+		cli.ArgumentFormSelectionFailed:
+		return true
 	default:
-		return disprovedResult(evaluationText("selection step"), evaluationText("entry/default step"), evaluationText("invalid selection-step locator"))
+		return false
+	}
+}
+
+// Selection closure needs the completed routing frontier, not candidate or
+// Diagnostic population closure. Run is published only after recognition closes;
+// a retained explicit action on a rejected prefix does not establish that fact.
+func (l inspectionSelection) complete() bool {
+	selection := l.selection()
+	if selection.Root == 0 {
+		return false
+	}
+	if selection.Selected == 0 {
+		return false
+	}
+	if len(selection.Path) == 0 {
+		return false
 	}
 
-	if state.origin != nil {
-		id, status, actual := resolveSelectionOriginID(state.origin, origins)
-		if status == locatorResolutionNotProvable {
-			return notProvableResult(evaluationText("selection step"), evaluationText("configured origin"), actual)
-		}
-		if status != locatorResolutionFound {
-			return disprovedResult(evaluationText("selection step"), evaluationText("configured origin"), actual)
-		}
-		if step.Input != id {
-			return disprovedResult(evaluationText("selection step"), evaluationText("configured origin identity"), evaluationText("different selected origin identity"))
+	if l.value.Status != cli.InspectionStatusReady {
+		if l.value.Selection.Action.Selected != cli.InvocationActionRun && !allocationReached(l.value) {
+			return false
 		}
 	}
-
-	if state.commands != nil {
-		if len(step.Commands) != len(state.commands) {
-			return disprovedResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("%d selected commands", len(state.commands))), evaluationText(fmt.Sprintf("%d selected commands", len(step.Commands))))
+	for _, id := range selection.Path {
+		command, ok := l.value.Commands[id]
+		if !ok || command.NamespaceCompleteness != cli.CommandNamespaceComplete {
+			return false
 		}
-		for index, commandState := range state.commands {
-			id, status, actual := resolveInspectionCommandID(commandState, commands)
-			if status == locatorResolutionNotProvable {
-				return notProvableResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("command at position %d", index)), actual)
+	}
+	terminal := l.value.Commands[selection.Selected]
+	if l.value.Status != cli.InspectionStatusReady {
+		if terminal.DefaultSelection.Outcome == cli.DefaultCommandSelectionUnknown && len(terminal.CommandDefaults) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// A published owner-local result can exclude a default even if routing never
+// completed. The actual selection step remains the evidence of selection.
+func (l inspectionSelection) defaultComplete(id cli.CommandDefaultID) bool {
+	if record, ok := l.value.CommandDefaults[id]; ok {
+		if owner, ok := l.value.Commands[record.Parent]; ok {
+			switch owner.DefaultSelection.Outcome {
+			case cli.DefaultCommandSelectionNone, cli.DefaultCommandSelectionAmbiguous, cli.DefaultCommandSelectionBlocked:
+				return true
+			case cli.DefaultCommandSelectionSelected:
+				if owner.DefaultSelection.Selected != id {
+					return true
+				}
+			case cli.DefaultCommandSelectionUnknown, cli.DefaultCommandSelectionNotEvaluated:
+				// The owner did not settle default selection.
 			}
-			if status != locatorResolutionFound {
-				return disprovedResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("command at position %d", index)), actual)
-			}
-			if step.Commands[index] != id {
-				return disprovedResult(evaluationText("selection step"), evaluationText(fmt.Sprintf("command %v at position %d", id, index)), evaluationText(fmt.Sprintf("command %v", step.Commands[index])))
-			}
 		}
 	}
-
-	return provedResult()
+	return l.complete()
 }
 
-func resolveSelectionOriginID(state *inputOriginLocatorState, origins map[cli.InputOriginID]cli.InputOrigin) (cli.InputOriginID, locatorResolutionStatus, evaluationField) {
-	if state == nil || state.mode == inputOriginLocatorInvalid {
-		return cli.InputOriginID{}, locatorResolutionInvalid, evaluationText("invalid origin locator")
-	}
-	switch state.mode {
-	case inputOriginLocatorID:
-		return state.id, locatorResolutionFound, evaluationText("")
-	case inputOriginLocatorParentIndex:
-		if state.parent == nil || state.index < 0 {
-			return cli.InputOriginID{}, locatorResolutionInvalid, evaluationText("invalid origin locator")
+func (l completionSelection) defaultComplete(_ cli.CommandDefaultID) bool {
+	return l.complete()
+}
+
+func (l completionSelection) complete() bool {
+	selection := l.selection()
+	// Candidate retention is independent of prefix selection. Partial marks
+	// unresolved analysis; Truncated is set by candidate/contribution limits.
+	return !l.value.Partial && selection.Root != 0 && selection.Selected != 0 && len(selection.Path) != 0
+}
+
+func (l inspectionSelection) entry(state CommandEntryLocator) resolution[cli.CommandEntryID] {
+	if l.value.Commands == nil || l.value.CommandEntries == nil {
+		r := resolution[cli.CommandEntryID]{
+			status: resolutionNotProvable,
+			detail: evaluationText("operation does not expose the command-entry lookup domain"),
 		}
-		parent, status, actual := resolveSelectionOriginID(state.parent, origins)
-		if status != locatorResolutionFound {
-			return cli.InputOriginID{}, status, actual
+		return r
+	}
+	resolved := state.inspectionRecord(l.value)
+	return resolved.project(resolved.value.ID, resolved.subject)
+}
+
+func (completionSelection) entry(_ CommandEntryLocator) resolution[cli.CommandEntryID] {
+	r := resolution[cli.CommandEntryID]{
+		status: resolutionNotProvable,
+		detail: evaluationText("operation does not expose the command-entry lookup domain"),
+	}
+	return r
+}
+
+func (l inspectionSelection) commandDefault(state CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+	if l.value.Commands == nil || l.value.CommandDefaults == nil {
+		r := resolution[cli.CommandDefaultID]{
+			status: resolutionNotProvable,
+			detail: evaluationText("operation does not expose the command-default lookup domain"),
 		}
-		if origins == nil {
-			return cli.InputOriginID{}, locatorResolutionNotProvable, evaluationText("operation does not expose origin relationships")
+		return r
+	}
+	resolved := state.inspectionMember(l.value)
+	return resolved.project(resolved.value.ID, resolved.subject)
+}
+
+func (completionSelection) commandDefault(_ CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+	r := resolution[cli.CommandDefaultID]{
+		status: resolutionNotProvable,
+		detail: evaluationText("operation does not expose the command-default lookup domain"),
+	}
+	return r
+}
+
+func (l inspectionSelection) command(state CommandLocator) resolution[cli.CommandID] {
+	return state.admittedID(l.value)
+}
+
+func (completionSelection) command(state CommandLocator) resolution[cli.CommandID] {
+	if exact, ok := state.coordinate.(*commandByID); ok {
+		r := resolution[cli.CommandID]{
+			value:  exact.id,
+			status: resolutionFound,
 		}
-		origin, ok := origins[parent]
-		if !ok {
-			return cli.InputOriginID{}, locatorResolutionAbsent, evaluationText("parent origin is absent")
+		return r
+	}
+	r := resolution[cli.CommandID]{
+		status: resolutionNotProvable,
+		detail: evaluationText("operation does not expose the command lookup domain"),
+	}
+	return r
+}
+
+func (l inspectionSelection) commandWitness(_ CommandLocator, id cli.CommandID) evaluationField {
+	return inspectionCommandWitness(id, l.value)
+}
+
+func (completionSelection) commandWitness(state CommandLocator, _ cli.CommandID) evaluationField {
+	return state.label()
+}
+
+func (l inspectionSelection) origin(state InputOriginLocator) resolution[cli.InputOriginID] {
+	return state.admittedID(l.value)
+}
+
+func (l completionSelection) origin(state InputOriginLocator) resolution[cli.InputOriginID] {
+	return state.selectionID(l.value.Origins)
+}
+
+// Validate every authored coordinate before comparing the observed prefix.
+// An omitted step cannot turn a malformed coordinate into an unknown fact.
+func (l SelectionStepLocator) invalidDetail() evaluationField {
+	if l.cause == nil {
+		return evaluationText("invalid selection-step locator")
+	}
+	if detail := l.cause.invalidDetail(); detail != nil {
+		return detail
+	}
+	if l.origin.coordinate != nil && !l.origin.valid() {
+		return evaluationText("invalid origin locator")
+	}
+	for _, command := range l.commands {
+		if !command.valid() {
+			return observed(subjectCommand, observationInvalidLocator)
 		}
-		if state.index >= len(origin.Parents) {
-			return cli.InputOriginID{}, locatorResolutionAbsent, evaluationText("origin parent relationship is absent")
+	}
+	return nil
+}
+
+// Keep a resolved cause separate from the observed step. A later unresolved
+// operand takes precedence over any recorded ordinary sequence difference.
+type selectionCauseIdentity struct {
+	kind           cli.CommandSelectionStepKind
+	entry          cli.CommandEntryID
+	commandDefault cli.CommandDefaultID
+}
+
+func (e selectionSteps) evaluate(lookup selectionLookup) evaluationResult {
+	selection := lookup.selection()
+	difference := provedResult
+	for i, state := range e.steps {
+		var observed *cli.CommandSelectionStep
+		if i < len(selection.Steps) {
+			observed = &selection.Steps[i]
 		}
-		return origin.Parents[state.index], locatorResolutionFound, evaluationText("")
-	case inputOriginLocatorToken:
-		return cli.InputOriginID{}, locatorResolutionNotProvable, evaluationText("selection observation does not expose the token lookup domain")
-	default:
-		return cli.InputOriginID{}, locatorResolutionInvalid, evaluationText("invalid origin locator")
+		name := evaluationText("selection step")
+		subject := subjectAt(name, i)
+		mismatch, failure := state.compare(subject, observed, lookup)
+		if failure.status != evaluationProved {
+			return failure
+		}
+		if difference.status == evaluationProved && mismatch.status != evaluationProved {
+			difference = mismatch
+		}
 	}
+	if difference.status != evaluationProved {
+		return difference
+	}
+	if len(selection.Steps) > len(e.steps) {
+		witness := evaluationText("selection steps")
+		return orderDifference(witness, "steps", len(e.steps), len(selection.Steps), nil)
+	}
+	if !lookup.complete() {
+		label := evaluationText("selection steps")
+		expected := evaluationText("complete selection steps")
+		actual := evaluationText("command selection is unresolved")
+		return notProvableResult(label, expected, actual)
+	}
+	if len(selection.Steps) == len(e.steps) {
+		return provedResult
+	}
+	witness := evaluationText("selection steps")
+	return orderDifference(witness, "steps", len(e.steps), len(selection.Steps), nil)
 }
 
-func actionLocator(action cli.InvocationAction) InvocationActionLocator {
-	state := &actionLocatorState{
-		valid:  true,
-		action: action,
+func (c selectionEntryCause) invalidDetail() evaluationField {
+	if !c.entry.valid() {
+		return evaluationText("invalid command-entry locator")
 	}
-	locator := InvocationActionLocator{
-		state: state,
-	}
-	return locator
+	return nil
 }
 
-func grammarProfileIDLocator(id cli.GrammarProfileID) GrammarProfileLocator {
-	state := &grammarProfileLocatorState{
-		mode: grammarProfileLocatorID,
-		id:   id,
+func (c selectionEntryCause) resolve(lookup selectionLookup) resolution[selectionCauseIdentity] {
+	var r resolution[cli.CommandEntryID]
+	if id, exact := c.entry.exactID(); exact {
+		r.status = resolutionFound
+		r.value = id
+	} else {
+		r = lookup.entry(c.entry)
 	}
-	locator := GrammarProfileLocator{
-		state: state,
+	cause := selectionCauseIdentity{
+		kind:  cli.CommandSelectionStepEntry,
+		entry: r.value,
 	}
-	return locator
+	return r.project(cause, r.subject)
 }
 
-func actionSelectionExpectation(locator InvocationActionLocator, selected bool) InspectionExpectation {
-	value := actionSelectionExpectationValue{
-		locator:  locator.state,
-		selected: selected,
+func (c selectionDefaultCause) invalidDetail() evaluationField {
+	if !c.commandDefault.valid() {
+		return evaluationText("invalid command default locator")
 	}
-	return value
+	return nil
 }
 
-func actionTriggerExpectation(locator InvocationActionLocator, trigger cli.InvocationActionTrigger) InspectionExpectation {
-	value := actionTriggerExpectationValue{
-		locator: locator.state,
-		trigger: trigger,
+func (c selectionDefaultCause) resolve(lookup selectionLookup) resolution[selectionCauseIdentity] {
+	var r resolution[cli.CommandDefaultID]
+	if coordinate, exact := c.commandDefault.coordinate.(commandDefaultExactID); exact {
+		r.status = resolutionFound
+		r.value = coordinate.id
+	} else {
+		r = lookup.commandDefault(c.commandDefault)
 	}
-	return value
+	cause := selectionCauseIdentity{
+		kind:           cli.CommandSelectionStepDefault,
+		commandDefault: r.value,
+	}
+	return r.project(cause, r.subject)
 }
 
-func actionEntryExpectation(locator InvocationActionLocator, entry ActionEntryLocator) InspectionExpectation {
-	value := actionEntryExpectationValue{
-		action: locator.state,
-		entry:  entry.state,
+// A nil observed step means that no corresponding step was returned. Resolve
+// all independent coordinates anyway; compare only real observed records.
+func (l SelectionStepLocator) compare(subject evaluationField, step *cli.CommandSelectionStep, lookup selectionLookup) (evaluationResult, evaluationResult) {
+	difference := provedResult
+	cause := l.cause.resolve(lookup)
+	if cause.status != resolutionFound {
+		cause.subject = subject
+		expected := evaluationText("configured selection cause")
+		failure := cause.failure(expected)
+		return difference, failure
 	}
-	return value
+	if step != nil && !cause.value.matches(*step) {
+		requirement := evaluationText("configured selection cause")
+		detail := evaluationText("different selection cause identity")
+		difference = disprovedResult(subject, requirement, detail)
+	}
+	if l.origin.coordinate != nil {
+		origin := lookup.origin(l.origin)
+		if origin.status != resolutionFound {
+			origin.subject = subject
+			expected := evaluationText("configured origin")
+			failure := origin.failure(expected)
+			return difference, failure
+		}
+		if step != nil && step.Input != origin.value && difference.status == evaluationProved {
+			requirement := evaluationText("configured origin identity")
+			detail := evaluationText("different selected origin identity")
+			difference = disprovedResult(subject, requirement, detail)
+		}
+	}
+	if l.commands != nil {
+		var actual []cli.CommandID
+		if step != nil {
+			actual = step.Commands
+		}
+		resolve := func(state CommandLocator) resolution[cli.CommandID] {
+			r := lookup.command(state)
+			label := state.label()
+			r.subject = relationCoordinate(label)
+			return r
+		}
+		comparison := compareOrder(actual, l.commands, resolve)
+		if comparison.unresolved != nil {
+			requirement := evaluationText("configured selected commands")
+			failure := comparison.compareAs(subject, requirement, "commands")
+			return difference, failure
+		}
+		if step != nil && difference.status == evaluationProved && !comparison.matches() {
+			requirement := evaluationText("configured selected commands")
+			difference = comparison.compareAs(subject, requirement, "commands")
+		}
+	}
+	return difference, provedResult
 }
 
-func actionOriginExpectation(locator InvocationActionLocator, origin InputOriginLocator) InspectionExpectation {
-	value := actionOriginExpectationValue{
-		action: locator.state,
-		origin: origin.state,
-	}
-	return value
+// InvocationActionUnknown is the absence of an authoritative action selection, not a selected
+// action. Neither a locator for it nor an observed value of it can prove presence or absence.
+func (l InvocationActionLocator) authoritative(selection cli.InvocationActionSelection) bool {
+	return l.valid && l.action != cli.InvocationActionUnknown && selection.Selected != cli.InvocationActionUnknown
 }
 
-func actionEntrySelectedExpectation(locator ActionEntryLocator, selected bool) InspectionExpectation {
-	value := actionEntrySelectedExpectationValue{
-		locator:  locator.state,
-		selected: selected,
-	}
-	return value
-}
+const actionSelectionGap = evaluationText("invocation action selection is not authoritative")
 
-func grammarProfileSelectionExpectation(locator GrammarProfileLocator, selected bool) InspectionExpectation {
-	value := grammarProfileSelectionExpectationValue{
-		locator:  locator.state,
-		selected: selected,
+func evaluateCommandDefaultSelection(id cli.CommandDefaultID, selected bool, lookup selectionLookup) evaluationResult {
+	if id == 0 {
+		subject := evaluationText("command default")
+		text := selectionPresenceWord(selected)
+		requirement := evaluationText(text)
+		actual := evaluationText("invalid command-default locator")
+		return disprovedResult(subject, requirement, actual)
 	}
-	return value
-}
-
-func argumentFormOutcomeExpectation(locator ArgumentFormLocator, outcome cli.ArgumentFormOutcome) InspectionExpectation {
-	value := argumentFormOutcomeExpectationValue{
-		locator: locator.state,
-		outcome: outcome,
-	}
-	return value
-}
-
-func argumentFormSelectedExpectation(locator ArgumentFormLocator, selected bool) InspectionExpectation {
-	value := argumentFormSelectedExpectationValue{
-		locator:  locator.state,
-		selected: selected,
-	}
-	return value
-}
-
-func commandDefaultSelectedExpectation(locator CommandDefaultLocator, selected bool) SelectionExpectation {
-	value := commandDefaultSelectedExpectationValue{
-		locator:  locator.state,
-		selected: selected,
-	}
-	return value
-}
-
-func evaluateCommandDefaultSelection(state *commandDefaultLocatorState, selected bool, selection cli.CommandSelection) evaluationResult {
-	if state == nil || state.mode != commandDefaultLocatorID {
-		return disprovedResult(evaluationText("command default"), evaluationText(selectionPresenceWord(selected)), evaluationText("invalid command-default locator"))
-	}
-	found := false
-	for _, step := range selection.Steps {
-		if step.Kind == cli.CommandSelectionStepDefault && step.Default == state.id {
+	var found bool
+	for _, step := range lookup.selection().Steps {
+		if step.Kind == cli.CommandSelectionStepDefault && step.Default == id {
 			found = true
 			break
 		}
 	}
+	if !found && !lookup.defaultComplete(id) {
+		subject := evaluationText("command default")
+		text := selectionPresenceWord(selected)
+		requirement := evaluationText(text)
+		actual := evaluationText("default selection is unresolved")
+		return notProvableResult(subject, requirement, actual)
+	}
 	if found == selected {
-		return provedResult()
+		return provedResult
 	}
-	return disprovedResult(
-		evaluationText("command default"),
-		evaluationText(selectionPresenceWord(selected)),
-		evaluationText("selection steps do not match expectation"),
-	)
+	subject := evaluationText("command default")
+	text := selectionPresenceWord(selected)
+	requirement := evaluationText(text)
+	actual := evaluationText("selection steps do not match expectation")
+	return disprovedResult(subject, requirement, actual)
 }
 
-func commandDefaultConditionOutcomeExpectation(locator CommandDefaultLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := commandDefaultConditionExpectationValue{
-		locator: locator.state,
-		outcome: outcome,
+func (commandDefaultOutcome) inspectionExpectation()      {}
+func (commandArgumentFormOutcome) inspectionExpectation() {}
+
+func (e commandDefaultOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	command := e.command.inspection(inspection)
+	text := fmt.Sprintf("default selection outcome %v", e.outcome)
+	expected := evaluationText(text)
+	if command.status != resolutionFound {
+		return command.failure(expected)
 	}
-	return value
+	actual := command.value.DefaultSelection.Outcome
+	if actual == e.outcome {
+		return provedResult
+	}
+	seen := fmt.Sprintf("default selection outcome %v", actual)
+	detail := evaluationText(seen)
+	return disprovedResult(command.subject, expected, detail)
 }
 
-func (commandSelectionDetailExpectation) inspectionExpectation() {}
+func (e commandDefaultOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
 
-func (expectation commandSelectionDetailExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.command, inspection)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText(expectation.description()), command.detail)
+func (e commandArgumentFormOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	command := e.command.inspection(inspection)
+	text := fmt.Sprintf("argument-form selection outcome %v", e.outcome)
+	expected := evaluationText(text)
+	if command.status != resolutionFound {
+		return command.failure(expected)
+	}
+	actual := command.value.ArgumentFormSelection.Outcome
+	if actual == e.outcome {
+		return provedResult
+	}
+	seen := fmt.Sprintf("argument-form selection outcome %v", actual)
+	detail := evaluationText(seen)
+	return disprovedResult(command.subject, expected, detail)
+}
+
+func (e commandArgumentFormOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func compareDefaults(actual, memberships []cli.CommandDefaultID, defaults []CommandDefaultLocator, inspection cli.Inspection) orderedComparison[cli.CommandDefaultID] {
+	members := make(map[cli.CommandDefaultID]struct{}, len(memberships))
+	for _, id := range memberships {
+		members[id] = struct{}{}
 	}
 
-	switch expectation.kind {
-	case commandSelectionDefaultOutcome:
-		actual := command.value.DefaultSelection.Outcome
-		if actual == expectation.defaultOutcome {
-			return provedResult()
+	resolve := func(state CommandDefaultLocator) resolution[cli.CommandDefaultID] {
+		r := state.inspectionID(inspection)
+		_, member := members[r.value]
+		if r.status == resolutionFound && !member {
+			r.status = resolutionInvalid
+			r.value = 0
+			r.detail = evaluationText("invalid or foreign command-default locator")
 		}
-		return disprovedResult(command.subject, evaluationText(expectation.description()), evaluationText(fmt.Sprintf("default selection outcome %v", actual)))
-	case commandSelectionDefaultCandidates, commandSelectionDefaultApplicable, commandSelectionDefaultBlocked:
-		expected, status, detail := expectedInspectionCommandDefaultIDs(expectation.defaults, inspection, command.value)
-		if status != locatorResolutionFound {
-			return outcomeForValueStatus(status, command.subject, evaluationText(expectation.description()), detail)
+		return r
+	}
+	return compareOrder(actual, defaults, resolve)
+}
+
+func defaultSelectionGap(command cli.CommandInspection) evaluationField {
+	outcome := command.DefaultSelection.Outcome
+	unset := outcome == cli.DefaultCommandSelectionUnknown || outcome == cli.DefaultCommandSelectionNotEvaluated
+	incomplete := command.NamespaceCompleteness != cli.CommandNamespaceComplete || len(command.CommandDefaults) != 0
+	if unset && incomplete {
+		return evaluationText("default selection has no authoritative completed collection")
+	}
+	return nil
+}
+
+func compareForms(actual, memberships []cli.ArgumentFormID, forms []ArgumentFormLocator, inspection cli.Inspection) orderedComparison[cli.ArgumentFormID] {
+	members := make(map[cli.ArgumentFormID]struct{}, len(memberships))
+	for _, id := range memberships {
+		members[id] = struct{}{}
+	}
+
+	resolve := func(l ArgumentFormLocator) resolution[cli.ArgumentFormID] {
+		r := l.inspectionID(inspection)
+		label := l.label()
+		r.subject = relationCoordinate(label)
+		_, member := members[r.value]
+		if r.status == resolutionFound && !member {
+			r.status = resolutionInvalid
+			r.value = 0
+			r.detail = observed(subjectArgumentForm, observationInvalidOrForeignLocator)
 		}
-		actual := expectation.defaultSelectionIDs(command.value.DefaultSelection)
-		if slices.Equal(actual, expected) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(command.subject, expectation.defaultSetName()+" defaults", expected, actual)
-	case commandSelectionArgumentFormOutcome:
-		actual := command.value.ArgumentFormSelection.Outcome
-		if actual == expectation.formOutcome {
-			return provedResult()
-		}
-		return disprovedResult(command.subject, evaluationText(expectation.description()), evaluationText(fmt.Sprintf("argument-form selection outcome %v", actual)))
-	case commandSelectionArgumentFormMatches, commandSelectionArgumentFormBlocked, commandSelectionArgumentFormFailed:
-		expected, status, detail := expectedInspectionArgumentFormIDs(expectation.forms, inspection, command.value)
-		if status != locatorResolutionFound {
-			return outcomeForValueStatus(status, command.subject, evaluationText(expectation.description()), detail)
-		}
-		actual := expectation.argumentFormSelectionIDs(command.value.ArgumentFormSelection)
-		if slices.Equal(actual, expected) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(command.subject, expectation.argumentFormSetName()+" argument forms", expected, actual)
-	default:
-		return disprovedResult(command.subject, evaluationText("valid command selection expectation"), evaluationText("invalid command selection expectation"))
+		return r
 	}
+
+	return compareOrder(actual, forms, resolve)
 }
 
-func (expectation commandSelectionDetailExpectation) description() string {
-	switch expectation.kind {
-	case commandSelectionDefaultOutcome:
-		return fmt.Sprintf("default selection outcome %v", expectation.defaultOutcome)
-	case commandSelectionDefaultCandidates, commandSelectionDefaultApplicable, commandSelectionDefaultBlocked:
-		return expectation.defaultSetName() + " defaults exactly"
-	case commandSelectionArgumentFormOutcome:
-		return fmt.Sprintf("argument-form selection outcome %v", expectation.formOutcome)
-	case commandSelectionArgumentFormMatches, commandSelectionArgumentFormBlocked, commandSelectionArgumentFormFailed:
-		return expectation.argumentFormSetName() + " argument forms exactly"
-	default:
-		return "valid command selection expectation"
+func argumentFormSelectionGap(command cli.CommandInspection) evaluationField {
+	outcome := command.ArgumentFormSelection.Outcome
+	unset := outcome == cli.ArgumentFormSelectionUnknown || outcome == cli.ArgumentFormSelectionNotEvaluated
+	incomplete := command.NamespaceCompleteness != cli.CommandNamespaceComplete || len(command.ArgumentForms) != 0
+	if unset && incomplete {
+		return evaluationText("argument form selection has no authoritative completed collection")
 	}
+	return nil
 }
 
-func (expectation commandSelectionDetailExpectation) defaultSetName() string {
-	switch expectation.kind {
-	case commandSelectionDefaultCandidates:
-		return semanticNameCandidate
-	case commandSelectionDefaultApplicable:
-		return "applicable"
-	case commandSelectionDefaultBlocked:
-		return semanticLabelBlocked
-	default:
-		return "invalid"
+func (commandSelection) inspectionExpectation() {}
+
+func (commandSelection) completionExpectation() {}
+
+func (e commandSelection) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	lookup := inspectionSelection{
+		value: inspection,
 	}
+	return e.locator.evaluateSelection(e.selected, lookup)
 }
 
-func (expectation commandSelectionDetailExpectation) defaultSelectionIDs(selection cli.DefaultCommandSelection) []cli.CommandDefaultID {
-	switch expectation.kind {
-	case commandSelectionDefaultCandidates:
-		return selection.Candidates
-	case commandSelectionDefaultApplicable:
-		return selection.Applicable
-	case commandSelectionDefaultBlocked:
-		return selection.Blocked
-	default:
-		return nil
+func (e commandSelection) evaluateCompletion(result cli.Completion) evaluationResult {
+	lookup := completionSelection{
+		value: result,
 	}
+	return e.locator.evaluateSelection(e.selected, lookup)
 }
 
-func (expectation commandSelectionDetailExpectation) argumentFormSetName() string {
-	switch expectation.kind {
-	case commandSelectionArgumentFormMatches:
-		return "matching"
-	case commandSelectionArgumentFormBlocked:
-		return semanticLabelBlocked
-	case commandSelectionArgumentFormFailed:
-		return "failed"
-	default:
-		return "invalid"
+func (e commandSelection) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (selectionPath) inspectionExpectation() {}
+
+func (selectionPath) completionExpectation() {}
+
+func (e selectionPath) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	lookup := inspectionSelection{
+		value: inspection,
 	}
+	return e.evaluate(lookup)
 }
 
-func (expectation commandSelectionDetailExpectation) argumentFormSelectionIDs(selection cli.ArgumentFormSelection) []cli.ArgumentFormID {
-	switch expectation.kind {
-	case commandSelectionArgumentFormMatches:
-		return selection.Matches
-	case commandSelectionArgumentFormBlocked:
-		return selection.Blocked
-	case commandSelectionArgumentFormFailed:
-		return selection.Failed
-	default:
-		return nil
+func (e selectionPath) evaluateCompletion(result cli.Completion) evaluationResult {
+	lookup := completionSelection{
+		value: result,
 	}
+	return e.evaluate(lookup)
 }
 
-func (commandSelectionExpectationValue) inspectionExpectation() {}
+func (selectionSteps) inspectionExpectation() {}
 
-func (commandSelectionExpectationValue) completionExpectation() {}
+func (selectionSteps) completionExpectation() {}
 
-func (expectation commandSelectionExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return evaluateCommandSelection(expectation.locator, expectation.selected, inspection.Selection.Command, inspection.Commands)
-}
-
-func (expectation commandSelectionExpectationValue) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	return evaluateCommandSelection(expectation.locator, expectation.selected, result.Selection, nil)
-}
-
-func (selectionPathExpectationValue) inspectionExpectation() {}
-
-func (selectionPathExpectationValue) completionExpectation() {}
-
-func (expectation selectionPathExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return evaluateSelectionPath(expectation.commands, inspection.Selection.Command, inspection.Commands)
-}
-
-func (expectation selectionPathExpectationValue) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	return evaluateSelectionPath(expectation.commands, result.Selection, nil)
-}
-
-func (selectionStepsExpectationValue) inspectionExpectation() {}
-
-func (selectionStepsExpectationValue) completionExpectation() {}
-
-func (expectation selectionStepsExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return evaluateSelectionSteps(
-		expectation.steps,
-		inspection.Selection.Command,
-		inspection.Commands,
-		inspection.CommandEntries,
-		inspection.CommandDefaults,
-		inspection.Origins,
-	)
-}
-
-func (expectation selectionStepsExpectationValue) evaluateCompletion(result cli.Completion, _ error) evaluationResult {
-	return evaluateSelectionSteps(expectation.steps, result.Selection, nil, nil, nil, result.Origins)
-}
-
-func (actionSelectionExpectationValue) inspectionExpectation() {}
-
-func (expectation actionSelectionExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.locator == nil || !expectation.locator.valid {
-		return disprovedResult(evaluationText("invocation action"), evaluationText(selectionPresenceWord(expectation.selected)), evaluationText("invalid action locator"))
+func (e selectionSteps) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	lookup := inspectionSelection{
+		value: inspection,
 	}
-	actual := inspection.Selection.Action.Selected == expectation.locator.action
-	if actual == expectation.selected {
-		return provedResult()
-	}
-	return disprovedResult(evaluationText("invocation action"), evaluationText(selectionPresenceWord(expectation.selected)), evaluationText(fmt.Sprintf("selected action %v", inspection.Selection.Action.Selected)))
+	return e.evaluate(lookup)
 }
 
-func (actionTriggerExpectationValue) inspectionExpectation() {}
+func (e selectionSteps) evaluateCompletion(result cli.Completion) evaluationResult {
+	lookup := completionSelection{
+		value: result,
+	}
+	return e.evaluate(lookup)
+}
 
-func (expectation actionTriggerExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.locator == nil || !expectation.locator.valid {
-		return disprovedResult(evaluationText("invocation action"), evaluationText(fmt.Sprintf("trigger %v", expectation.trigger)), evaluationText("invalid action locator"))
+func (actionSelection) inspectionExpectation() {}
+
+func (e actionSelection) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	text := selectionPresenceWord(e.selected)
+	expected := evaluationText(text)
+	if !e.locator.valid {
+		subject := evaluationText("invocation action")
+		detail := evaluationText("invalid action locator")
+		return disprovedResult(subject, expected, detail)
 	}
 	selection := inspection.Selection.Action
-	if selection.Selected != expectation.locator.action {
-		return disprovedResult(evaluationText("invocation action"), evaluationText(fmt.Sprintf("trigger %v", expectation.trigger)), evaluationText(fmt.Sprintf("selected action %v", selection.Selected)))
+	if !e.locator.authoritative(selection) {
+		subject := evaluationText("invocation action")
+		return notProvableResult(subject, expected, actionSelectionGap)
 	}
-	if selection.Trigger == expectation.trigger {
-		return provedResult()
+	actual := selection.Selected == e.locator.action
+	if actual == e.selected {
+		return provedResult
 	}
-	return disprovedResult(evaluationText("invocation action"), evaluationText(fmt.Sprintf("trigger %v", expectation.trigger)), evaluationText(fmt.Sprintf("trigger %v", selection.Trigger)))
+	subject := evaluationText("invocation action")
+	seen := fmt.Sprintf("selected action %v", selection.Selected)
+	detail := evaluationText(seen)
+	return disprovedResult(subject, expected, detail)
 }
 
-func (actionOriginExpectationValue) inspectionExpectation() {}
+func (e actionSelection) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
 
-func (expectation actionOriginExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if expectation.action == nil || !expectation.action.valid {
-		return disprovedResult(evaluationText("invocation action"), evaluationText("configured trigger origin"), evaluationText("invalid action locator"))
+func (actionTrigger) inspectionExpectation() {}
+
+func (e actionTrigger) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	text := fmt.Sprintf("trigger %v", e.trigger)
+	expected := evaluationText(text)
+	if !e.locator.valid {
+		subject := evaluationText("invocation action")
+		actual := evaluationText("invalid action locator")
+		return disprovedResult(subject, expected, actual)
 	}
 	selection := inspection.Selection.Action
-	if selection.Selected != expectation.action.action {
-		return disprovedResult(evaluationText("invocation action"), evaluationText("configured trigger origin"), evaluationText(fmt.Sprintf("selected action %v", selection.Selected)))
+	if !e.locator.authoritative(selection) {
+		subject := evaluationText("invocation action")
+		return notProvableResult(subject, expected, actionSelectionGap)
 	}
-	resolved := resolveOriginInspection(expectation.origin, inspection)
-	if resolved.status == locatorResolutionNotProvable {
-		return notProvableResult(evaluationText("invocation action"), evaluationText("configured trigger origin"), resolved.actual)
+	if selection.Selected != e.locator.action {
+		subject := evaluationText("invocation action")
+		seen := fmt.Sprintf("selected action %v", selection.Selected)
+		actual := evaluationText(seen)
+		return disprovedResult(subject, expected, actual)
 	}
-	if resolved.status != locatorResolutionFound {
-		return disprovedResult(evaluationText("invocation action"), evaluationText("configured trigger origin"), resolved.actual)
+	if selection.Trigger == e.trigger {
+		return provedResult
 	}
-	if selection.Input == resolved.value.ID {
-		return provedResult()
+	subject := evaluationText("invocation action")
+	seen := fmt.Sprintf("trigger %v", selection.Trigger)
+	actual := evaluationText(seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e actionTrigger) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (actionOrigin) inspectionExpectation() {}
+
+func (e actionOrigin) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	expected := evaluationText("configured trigger origin")
+	if !e.action.valid {
+		subject := evaluationText("invocation action")
+		actual := evaluationText("invalid action locator")
+		return disprovedResult(subject, expected, actual)
 	}
-	return disprovedResult(evaluationText("invocation action"), evaluationText("configured trigger origin identity"), evaluationText("different selected trigger origin identity"))
+	if !e.origin.valid() {
+		subject := evaluationText("invocation action")
+		actual := observed(subjectInputOrigin, observationInvalidLocator)
+		return disprovedResult(subject, expected, actual)
+	}
+	selection := inspection.Selection.Action
+	if !e.action.authoritative(selection) {
+		subject := evaluationText("invocation action")
+		return notProvableResult(subject, expected, actionSelectionGap)
+	}
+	if selection.Selected != e.action.action {
+		subject := evaluationText("invocation action")
+		seen := fmt.Sprintf("selected action %v", selection.Selected)
+		actual := evaluationText(seen)
+		return disprovedResult(subject, expected, actual)
+	}
+	origin := e.origin.admittedID(inspection)
+	if origin.status != resolutionFound {
+		origin.subject = evaluationText("invocation action")
+		return origin.failure(expected)
+	}
+	if selection.Input == origin.value {
+		return provedResult
+	}
+	subject := evaluationText("invocation action")
+	requirement := evaluationText("configured trigger origin identity")
+	actual := evaluationText("different selected trigger origin identity")
+	return disprovedResult(subject, requirement, actual)
+}
+
+func (e actionOrigin) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func invalidDefaultCollection(command CommandLocator, defaults []CommandDefaultLocator, name string) (evaluationResult, bool) {
+	subject := command.label()
+	requirement := evaluationText(name + " defaults exactly")
+	missing := observed(subjectCommand, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, command); invalid {
+		return outcome, true
+	}
+	detail := observed(subjectCommandDefault, observationInvalidLocator)
+	return listFailure(subject, requirement, detail, defaults)
+}
+
+func invalidArgumentFormCollection(command CommandLocator, forms []ArgumentFormLocator, name string) (evaluationResult, bool) {
+	subject := command.label()
+	requirement := evaluationText(name + " argument forms exactly")
+	missing := observed(subjectCommand, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, command); invalid {
+		return outcome, true
+	}
+	detail := observed(subjectArgumentForm, observationInvalidLocator)
+	return listFailure(subject, requirement, detail, forms)
+}
+
+func (e selectionPath) invalid() (evaluationResult, bool) {
+	for index, state := range e.commands {
+		if !state.valid() {
+			subject := evaluationText("selection path")
+			want := fmt.Sprintf("command at position %d", index)
+			expected := evaluationText(want)
+			actual := observed(subjectCommand, observationInvalidLocator)
+			outcome := disprovedResult(subject, expected, actual)
+			return outcome, true
+		}
+	}
+	return evaluationResult{}, false
+}
+
+func (e selectionSteps) invalid() (evaluationResult, bool) {
+	for index, state := range e.steps {
+		if detail := state.invalidDetail(); detail != nil {
+			text := fmt.Sprintf("selection step %d", index)
+			subject := evaluationText(text)
+			expected := evaluationText("valid locator")
+			outcome := disprovedResult(subject, expected, detail)
+			return outcome, true
+		}
+	}
+	return evaluationResult{}, false
+}
+
+func (e grammarProfileSelection) invalid() (evaluationResult, bool) {
+	expected := evaluationText("grammar profile selection")
+	return coordinateFailure(e.locator, expected)
+}
+
+func (e actionSelectedEntry) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e actionEntrySelected) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e formOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e formSelected) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e commandDefaultCondition) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e commandDefaultSelected) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e commandEntrySelection) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (c selectionCauseIdentity) matches(step cli.CommandSelectionStep) bool {
+	if step.Kind != c.kind {
+		return false
+	}
+	switch c.kind {
+	case cli.CommandSelectionStepEntry:
+		return step.Entry == c.entry
+	case cli.CommandSelectionStepDefault:
+		return step.Default == c.commandDefault
+	default:
+		panic("clitest: invalid selection cause")
+	}
+}
+
+type commandDefaultCandidates struct {
+	command  CommandLocator
+	defaults []CommandDefaultLocator
+}
+
+func (commandDefaultCandidates) inspectionExpectation() {}
+func (e commandDefaultCandidates) invalid() (evaluationResult, bool) {
+	return invalidDefaultCollection(e.command, e.defaults, candidateLabel)
+}
+
+func (e commandDefaultCandidates) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("candidate defaults exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.DefaultSelection.Candidates
+	members := r.value.CommandDefaults
+	c := compareDefaults(actual, members, e.defaults, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "candidate defaults")
+	}
+	if gap := defaultSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "candidate defaults")
+}
+
+type commandDefaultApplicable struct {
+	command  CommandLocator
+	defaults []CommandDefaultLocator
+}
+
+func (commandDefaultApplicable) inspectionExpectation() {}
+func (e commandDefaultApplicable) invalid() (evaluationResult, bool) {
+	return invalidDefaultCollection(e.command, e.defaults, "applicable")
+}
+
+func (e commandDefaultApplicable) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("applicable defaults exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.DefaultSelection.Applicable
+	members := r.value.CommandDefaults
+	c := compareDefaults(actual, members, e.defaults, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "applicable defaults")
+	}
+	if gap := defaultSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "applicable defaults")
+}
+
+type commandDefaultBlocked struct {
+	command  CommandLocator
+	defaults []CommandDefaultLocator
+}
+
+func (commandDefaultBlocked) inspectionExpectation() {}
+func (e commandDefaultBlocked) invalid() (evaluationResult, bool) {
+	return invalidDefaultCollection(e.command, e.defaults, blockedLabel)
+}
+
+func (e commandDefaultBlocked) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("blocked defaults exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.DefaultSelection.Blocked
+	members := r.value.CommandDefaults
+	c := compareDefaults(actual, members, e.defaults, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "blocked defaults")
+	}
+	if gap := defaultSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "blocked defaults")
+}
+
+type commandArgumentFormMatches struct {
+	command CommandLocator
+	forms   []ArgumentFormLocator
+}
+
+func (commandArgumentFormMatches) inspectionExpectation() {}
+func (e commandArgumentFormMatches) invalid() (evaluationResult, bool) {
+	return invalidArgumentFormCollection(e.command, e.forms, "matching")
+}
+
+func (e commandArgumentFormMatches) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("matching argument forms exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.ArgumentFormSelection.Matches
+	members := r.value.ArgumentForms
+	c := compareForms(actual, members, e.forms, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "matching argument forms")
+	}
+	if gap := argumentFormSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "matching argument forms")
+}
+
+type commandArgumentFormBlocked struct {
+	command CommandLocator
+	forms   []ArgumentFormLocator
+}
+
+func (commandArgumentFormBlocked) inspectionExpectation() {}
+func (e commandArgumentFormBlocked) invalid() (evaluationResult, bool) {
+	return invalidArgumentFormCollection(e.command, e.forms, blockedLabel)
+}
+
+func (e commandArgumentFormBlocked) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("blocked argument forms exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.ArgumentFormSelection.Blocked
+	members := r.value.ArgumentForms
+	c := compareForms(actual, members, e.forms, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "blocked argument forms")
+	}
+	if gap := argumentFormSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "blocked argument forms")
+}
+
+type commandArgumentFormFailed struct {
+	command CommandLocator
+	forms   []ArgumentFormLocator
+}
+
+func (commandArgumentFormFailed) inspectionExpectation() {}
+func (e commandArgumentFormFailed) invalid() (evaluationResult, bool) {
+	return invalidArgumentFormCollection(e.command, e.forms, "failed")
+}
+
+func (e commandArgumentFormFailed) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.command.inspectionRecord(i)
+	expected := evaluationText("failed argument forms exactly")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	actual := r.value.ArgumentFormSelection.Failed
+	members := r.value.ArgumentForms
+	c := compareForms(actual, members, e.forms, i)
+	if c.unresolved != nil {
+		return c.compareAs(r.subject, expected, "failed argument forms")
+	}
+	if gap := argumentFormSelectionGap(r.value); gap != nil {
+		return notProvableResult(r.subject, expected, gap)
+	}
+	return c.compareAs(r.subject, expected, "failed argument forms")
 }

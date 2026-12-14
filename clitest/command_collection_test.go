@@ -1,289 +1,111 @@
-package clitest
+package clitest_test
 
 import (
-	"strings"
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
-func TestPolicyCommandCollectionsUseParentScopedIdentityAcrossArtifacts(t *testing.T) {
+// A failing dynamic provider retains observed sibling facts but cannot close
+// the unobserved command namespace. Both artifacts are genuinely CLI-produced.
+func TestCommandCollectionClosureFromProviderObservation(t *testing.T) {
 	t.Parallel()
-	commandID := cli.CommandID(1)
-	ruleCode := cli.RuleCode("required")
-	advisoryCode := cli.AdvisoryCode("tip")
-	policyID := cli.SignalPolicyID(9)
-
-	schema := cli.Schema{
-		Commands: map[cli.CommandID]cli.CommandSchema{
-			commandID: {
-				ID: commandID,
-				Conditions: []cli.ConditionSchema{{
-					Reachability: cli.ReachabilityReachable,
-				}},
-				Rules: []cli.RuleSchema{{
-					Code: ruleCode,
-				}},
-				Advisories: []cli.AdvisorySchema{{
-					Code:    advisoryCode,
-					Command: commandID,
-				}},
-				NoticeSuppressions: []cli.NoticeSuppressionSchema{{
-					Command: commandID,
-				}},
-				SignalPolicies: []cli.SignalPolicyID{policyID},
-			},
+	type config struct{}
+	failure := errors.New("provider failed to complete command namespace")
+	survivorCommand := cli.Command[config]{
+		Name: "survivor",
+	}
+	provide := func(ctx context.Context, batch *cli.CommandBatch[config]) error {
+		batch.Command(survivorCommand)
+		return context.Cause(ctx)
+	}
+	fail := func(_ context.Context, batch *cli.CommandBatch[config]) error {
+		discarded := cli.Command[config]{
+			Name: "discarded",
+		}
+		batch.Command(discarded)
+		return failure
+	}
+	definition := cli.Definition[config]{
+		Name: "alienctl",
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.CommandsFrom(provide)
+			root.Subcommands.CommandsFrom(fail)
 		},
 	}
-	reference := cli.Reference{
-		Commands: map[cli.CommandID]cli.CommandReference{
-			commandID: {
-				ID: commandID,
-				Conditions: []cli.ConditionSchema{{
-					Reachability: cli.ReachabilityReachable,
-				}},
-				Rules: []cli.RuleSchema{{
-					Code: ruleCode,
-				}},
-				Advisories: []cli.AdvisoryReference{{
-					Code:    advisoryCode,
-					Command: commandID,
-				}},
-				NoticeSuppressions: []cli.NoticeSuppressionSchema{{
-					Command: commandID,
-				}},
-				SignalPolicies: []cli.SignalPolicyID{policyID},
-			},
-		},
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{
+		Args: []string{"survivor"},
 	}
-	inspection := cli.Inspection{
-		Commands: map[cli.CommandID]cli.CommandInspection{
-			commandID: {
-				ID:                    commandID,
-				NamespaceCompleteness: cli.CommandNamespaceComplete,
-				Conditions: []cli.ConditionInspection{{
-					Reachability: cli.ReachabilityReachable,
-				}},
-				Rules: []cli.RuleInspection{{
-					Code: ruleCode,
-				}},
-				Advisories: []cli.AdvisoryInspection{{
-					Code:    advisoryCode,
-					Command: commandID,
-				}},
-				NoticeSuppressions: []cli.NoticeSuppressionInspection{{
-					Command: commandID,
-				}},
-				SignalPolicies: []cli.SignalPolicyID{policyID},
-			},
-		},
+	testCtx := t.Context()
+	proof := clitest.Inspect(testCtx, app, request)
+	inspection, err := proof.Inspection()
+	if !errors.Is(err, failure) {
+		t.Fatal("produced provider failure (check 1): !errors.Is(err, failure) = true, want false")
+	}
+	if len(inspection.CommandOrder) == 0 {
+		t.Fatal("produced provider failure (check 2): len(inspection.CommandOrder) == 0 = true, want false")
 	}
 
-	command := CommandByID(commandID)
-	expectations := []DeclarationExpectation{
-		command.ConditionsExactly(command.ConditionAt(0)),
-		command.RulesExactly(command.Rule(ruleCode)),
-		command.AdvisoriesExactly(command.Advisory(advisoryCode)),
-		command.NoticeSuppressionsExactly(command.NoticeSuppressionAt(0)),
-		command.SignalPoliciesExactly(SignalPolicyByID(policyID)),
+	rootID := inspection.CommandOrder[0]
+	rootNode := inspection.Commands[rootID]
+	if rootNode.NamespaceCompleteness != cli.CommandNamespaceIncomplete {
+		t.Fatalf("produced root completeness = %v, want incomplete", rootNode.NamespaceCompleteness)
 	}
-	for _, expectation := range expectations {
-		(SchemaResult{
-			state: &schemaResultState{
-				observation: schema,
-			},
-		}).Require(t, expectation)
-		(ReferenceResult{
-			state: &referenceResultState{
-				observation: reference,
-				err:         nil,
-			},
-		}).Require(t, expectation)
-		(InspectionResult{
-			state: &inspectionResultState{
-				observation: inspection,
-				err:         nil,
-			},
-		}).Require(t, expectation)
+	root := clitest.RootCommand()
+	survivor := root.Command("survivor")
+	expectations := []clitest.InspectionExpectation{
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present()),
+		root.NamespaceCompleteness(cli.CommandNamespaceIncomplete),
+		survivor.Exists(),
 	}
+	proof.Require(t, expectations...)
+	// Command entries are owner-local retained facts; the failed child provider
+	// does not clear the root's effective entry collection.
+	proof.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present()), root.EntriesExactly(root.EntryAt(0)))
 }
 
-func TestPolicyCommandCollectionExactnessRejectsWrongOrderAndTruncatedAbsence(t *testing.T) {
+func TestCommandCollectionCompleteNamespace(t *testing.T) {
 	t.Parallel()
-	commandID := cli.CommandID(1)
-	first := cli.RuleCode("first")
-	second := cli.RuleCode("second")
-	command := CommandByID(commandID)
-	expectation := command.RulesExactly(command.Rule(first), command.Rule(second))
-	inspection := cli.Inspection{
-		Commands: map[cli.CommandID]cli.CommandInspection{
-			commandID: {
-				ID:                    commandID,
-				NamespaceCompleteness: cli.CommandNamespaceComplete,
-				Rules: []cli.RuleInspection{{
-					Code: second,
-				}, {
-					Code: first,
-				}},
-			},
+	type config struct{}
+	definition := cli.Definition[config]{
+		Name: "alienctl",
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
 		},
-	}
-	evaluator, evaluatorOK := expectation.(interface {
-		evaluateInspection(inspection cli.Inspection, err error) evaluationResult
-	})
-	if !evaluatorOK {
-		t.Fatal("expectation does not expose inspection evaluation")
-	}
-	outcome := evaluator.evaluateInspection(inspection, nil)
-	if outcome.status != evaluationDisproved {
-		t.Fatalf("reordered rules = %#v, want disproved", outcome)
-	}
-
-	inspection = cli.Inspection{
-		Truncated: true,
-		Commands: map[cli.CommandID]cli.CommandInspection{commandID: {
-			ID: commandID,
-		}},
-	}
-	outcome = evaluator.evaluateInspection(inspection, nil)
-	if outcome.status != evaluationNotProvable {
-		t.Fatalf("truncated missing rule collection = %#v, want not provable", outcome)
-	}
-}
-
-func TestInspectionCommandTopologyRequiresClosedTopology(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		inspection cli.Inspection
-		actual     string
-	}{
-		{
-			name: "duplicate command identity: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1, 1},
-				Commands: map[cli.CommandID]cli.CommandInspection{
-					1: {
-						ID:                    1,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-				},
-			},
-			actual: "command order contains duplicate command 1",
-		},
-		{
-			name: "missing command detail: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1},
-			},
-			actual: "command order references missing command details for 1",
-		},
-		{
-			name: "command identity mismatch: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1},
-				Commands: map[cli.CommandID]cli.CommandInspection{
-					1: {
-						ID:                    2,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-				},
-			},
-			actual: "command detail identity 2 disagrees with command order identity 1",
-		},
-		{
-			name: "nonexhaustive topology: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1},
-				Commands: map[cli.CommandID]cli.CommandInspection{
-					1: {
-						ID:                    1,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-					2: {
-						ID:                    2,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-				},
-			},
-			actual: "command order and command details are not exhaustive peers",
-		},
-		{
-			name: "orphan command detail: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1, 2},
-				Commands: map[cli.CommandID]cli.CommandInspection{
-					1: {
-						ID:                    1,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-					2: {
-						ID:                    2,
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-				},
-			},
-			actual: "command topology has 2 observable roots",
-		},
-		{
-			name: "missing child detail: incomplete observation",
-			inspection: cli.Inspection{
-				CommandOrder: []cli.CommandID{1},
-				Commands: map[cli.CommandID]cli.CommandInspection{
-					1: {
-						ID:                    1,
-						Children:              []cli.CommandID{2},
-						NamespaceCompleteness: cli.CommandNamespaceComplete,
-					},
-				},
-			},
-			actual: "command 1 references missing child details for 2",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			status, actual := inspectionCommandTopologyClosure(test.inspection)
-			if status != locatorResolutionNotProvable || actual != evaluationText(test.actual) {
-				t.Fatalf("topology closure = status %v, actual %q; want not provable, %q", status, actual, test.actual)
+		Declare: func(root *cli.CommandBuilder[config]) {
+			survivor := cli.Command[config]{
+				Name: "survivor",
 			}
-		})
+			root.Subcommands.Command(survivor)
+		},
 	}
-}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	proof := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	inspection, err := proof.Inspection()
+	if err != nil {
+		t.Fatal("produced closed namespace (check 1): err is non-nil, want nil")
+	}
+	if len(inspection.CommandOrder) == 0 {
+		t.Fatal("produced closed namespace (check 2): len(inspection.CommandOrder) == 0 = true, want false")
+	}
 
-func TestCommandCollectionResolutionPreservesMissingAndTruncatedObservations(t *testing.T) {
-	t.Parallel()
-
-	expectation := CommandByID(9).ValuesExactly(ValueByID(1))
-	if got := schemaExpectationOutcome(
-		t,
-		expectation,
-		&cli.Schema{},
-	); got.status != evaluationDisproved ||
-		!strings.Contains(renderEvaluationField(got.observed), "command is absent") {
-		t.Fatalf("schema missing command = %+v", got)
+	root := clitest.RootCommand()
+	survivor := root.Command("survivor")
+	expectations := []clitest.InspectionExpectation{
+		clitest.DiagnosticsExactly(),
+		root.NamespaceCompleteness(cli.CommandNamespaceComplete),
+		survivor.Exists(),
+		root.Command("missing").DoesNotExist(),
+		root.ChildrenExactly(survivor),
+		clitest.CommandsExactly(root, survivor),
 	}
-	if got := referenceExpectationOutcome(
-		t,
-		expectation,
-		cli.Reference{},
-	); got.status != evaluationDisproved ||
-		!strings.Contains(renderEvaluationField(got.observed), "command is absent") {
-		t.Fatalf("reference missing command = %+v", got)
-	}
-	inspection := cli.Inspection{
-		Truncated: true,
-	}
-	if got := inspectionExpectationOutcome(t, expectation, inspection); got.status != evaluationNotProvable {
-		t.Fatalf("inspection missing/truncated command = %+v", got)
-	}
-	if got := inspectionExpectationOutcome(
-		t,
-		CommandsExactly(CommandByID(1)),
-		inspection,
-	); got.status != evaluationNotProvable ||
-		!strings.Contains(renderEvaluationField(got.observed), "truncated") {
-		t.Fatalf("truncated command exactness = %+v", got)
-	}
+	proof.Require(t, expectations...)
 }

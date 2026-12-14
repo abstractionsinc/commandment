@@ -1,4 +1,4 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 func observeNativeReraiseTest(t *testing.T, observe func(context.Context, int) (int, bool, error), index int) (int, bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	testCtx := t.Context()
+	ctx, cancel := context.WithTimeout(testCtx, time.Second)
 	defer cancel()
 	got, ok, err := observe(ctx, index)
 	if err != nil {
@@ -39,29 +41,32 @@ func TestNativeReraiseLateAfterCloseRetainsHistory(t *testing.T) {
 				var closeSource func() error
 				var native func(context.Context, int) error
 				if advanced {
-					options := SignalWatchSourceOptions[int]{
+					options := clitest.SignalWatchSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
 					}
-					source, control := SignalWatchSource(options)
-					subscription, err := source.Subscribe(t.Context(), 1, []int{17})
+					source, control := clitest.SignalWatchSource(options)
+					ctx := t.Context()
+					subscription, err := source.Subscribe(ctx, 1, []int{17})
 					if err != nil {
 						t.Fatal(err)
 					}
 					observe, closeSource, native = control.Reraises, subscription.Close, source.Reraise
 				} else {
-					options := SignalSourceOptions[int]{
+					options := clitest.SignalSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
 					}
-					source, control := SignalSource(options)
-					stream, err := source.Open(t.Context())
+					source, control := clitest.SignalSource(options)
+					ctx := t.Context()
+					stream, err := source.Open(ctx)
 					if err != nil {
 						t.Fatal(err)
 					}
 					observe, closeSource, native = control.Reraises, stream.Close, source.Reraise
 				}
-				index := 0
+				var index int
 				if observedEarly {
-					if err := native(t.Context(), 11); err != nil {
+					ctx := t.Context()
+					if err := native(ctx, 11); err != nil {
 						t.Fatal(err)
 					}
 					if got, ok := observeNativeReraiseTest(t, observe, index); !ok || got != 11 {
@@ -73,7 +78,8 @@ func TestNativeReraiseLateAfterCloseRetainsHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 				// A successful callback after Close is the synchronization frontier.
-				if err := native(t.Context(), 17); err != nil {
+				ctx := t.Context()
+				if err := native(ctx, 17); err != nil {
 					t.Fatal(err)
 				}
 				if got, ok := observeNativeReraiseTest(t, observe, index); !ok || got != 17 {
@@ -104,23 +110,25 @@ func TestNativeReraiseLateAfterCloseErrorAndCancellation(t *testing.T) {
 			var closeSource func() error
 			var native func(context.Context, int) error
 			if advanced {
-				options := SignalWatchSourceOptions[int]{
+				options := clitest.SignalWatchSourceOptions[int]{
 					Signals:      []cli.SignalDescriptor[int]{descriptor},
 					ReraiseError: expected,
 				}
-				s, c := SignalWatchSource(options)
-				subscription, e := s.Subscribe(t.Context(), 1, []int{17})
+				s, c := clitest.SignalWatchSource(options)
+				ctx := t.Context()
+				subscription, e := s.Subscribe(ctx, 1, []int{17})
 				if e != nil {
 					t.Fatal(e)
 				}
 				observe, closeSource, native = c.Reraises, subscription.Close, s.Reraise
 			} else {
-				options := SignalSourceOptions[int]{
+				options := clitest.SignalSourceOptions[int]{
 					Signals:      []cli.SignalDescriptor[int]{descriptor},
 					ReraiseError: expected,
 				}
-				s, c := SignalSource(options)
-				stream, e := s.Open(t.Context())
+				s, c := clitest.SignalSource(options)
+				ctx := t.Context()
+				stream, e := s.Open(ctx)
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -129,13 +137,14 @@ func TestNativeReraiseLateAfterCloseErrorAndCancellation(t *testing.T) {
 			if e := closeSource(); e != nil {
 				t.Fatal(e)
 			}
-			if e := native(t.Context(), 17); !errors.Is(e, expected) {
+			ctx := t.Context()
+			if e := native(ctx, 17); !errors.Is(e, expected) {
 				t.Fatalf("callback error = %v, want %v", e, expected)
 			}
 			if got, ok := observeNativeReraiseTest(t, observe, 0); !ok || got != 17 {
 				t.Fatalf("error-path record = (%d,%t)", got, ok)
 			}
-			canceled, cancel := context.WithCancelCause(t.Context())
+			canceled, cancel := context.WithCancelCause(ctx)
 			cause := errors.New("native cancellation")
 			cancel(cause)
 			if e := native(canceled, 18); !errors.Is(e, cause) {
@@ -143,7 +152,7 @@ func TestNativeReraiseLateAfterCloseErrorAndCancellation(t *testing.T) {
 			}
 			// The next successful record at index 1 proves the canceled
 			// callback inserted no earlier observation.
-			if e := native(t.Context(), 19); !errors.Is(e, expected) {
+			if e := native(ctx, 19); !errors.Is(e, expected) {
 				t.Fatalf("sentinel callback error = %v, want %v", e, expected)
 			}
 			if got, ok := observeNativeReraiseTest(t, observe, 1); !ok || got != 19 {
@@ -171,28 +180,31 @@ func TestNativeReraiseCloseAndUnreadHistoryNeverBlockProducer(t *testing.T) {
 				var closeSource func() error
 				var observe func(context.Context, int) (int, bool, error)
 				if advanced {
-					options := SignalWatchSourceOptions[int]{
+					options := clitest.SignalWatchSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
 					}
-					source, control := SignalWatchSource(options)
-					subscription, err := source.Subscribe(t.Context(), 1, []int{1})
+					source, control := clitest.SignalWatchSource(options)
+					testCtx := t.Context()
+					subscription, err := source.Subscribe(testCtx, 1, []int{1})
 					if err != nil {
 						t.Fatal(err)
 					}
 					native, closeSource, observe = source.Reraise, subscription.Close, control.Reraises
 				} else {
-					options := SignalSourceOptions[int]{
+					options := clitest.SignalSourceOptions[int]{
 						Signals: []cli.SignalDescriptor[int]{descriptor},
 					}
-					source, control := SignalSource(options)
-					stream, err := source.Open(t.Context())
+					source, control := clitest.SignalSource(options)
+					testCtx := t.Context()
+					stream, err := source.Open(testCtx)
 					if err != nil {
 						t.Fatal(err)
 					}
 					native, closeSource, observe = source.Reraise, stream.Close, control.Reraises
 				}
 				if startBeforeClose {
-					ctx, cancel := context.WithCancelCause(t.Context())
+					testCtx := t.Context()
+					ctx, cancel := context.WithCancelCause(testCtx)
 					cause := errors.New("abandoned observation")
 					completed := make(chan error, 1)
 					go func() {
@@ -211,7 +223,8 @@ func TestNativeReraiseCloseAndUnreadHistoryNeverBlockProducer(t *testing.T) {
 				}
 				assertFixtureOperationCompletes(t, func() error {
 					for i := 1; i <= 128; i++ {
-						if err := native(t.Context(), i); err != nil {
+						testCtx := t.Context()
+						if err := native(testCtx, i); err != nil {
 							return err
 						}
 					}
@@ -219,7 +232,8 @@ func TestNativeReraiseCloseAndUnreadHistoryNeverBlockProducer(t *testing.T) {
 				})
 				assertFixtureOperationCompletes(t, func() error {
 					for i := 129; i <= 256; i++ {
-						if err := native(t.Context(), i); err != nil {
+						testCtx := t.Context()
+						if err := native(testCtx, i); err != nil {
 							return err
 						}
 					}
@@ -232,7 +246,8 @@ func TestNativeReraiseCloseAndUnreadHistoryNeverBlockProducer(t *testing.T) {
 					}
 				}
 				// 256+1 catches capped queues and guards post-drain callbacks.
-				if err := native(t.Context(), 257); err != nil {
+				testCtx := t.Context()
+				if err := native(testCtx, 257); err != nil {
 					t.Fatal(err)
 				}
 				if got, ok := observeNativeReraiseTest(t, observe, 256); !ok || got != 257 {

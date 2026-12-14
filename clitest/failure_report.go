@@ -2,7 +2,6 @@ package clitest
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,16 +13,16 @@ import (
 )
 
 const (
-	failureReportMaxOutcomes   = 32
-	failureReportMaxFieldBytes = 768
-	failureReportMaxBytes      = 32 * 1024
+	reportMaxOutcomes   = 32
+	reportMaxFieldBytes = 768
+	reportMaxBytes      = 32 * 1024
 )
 
 const (
-	failureReportMaxOutcomeBytes   = 3*failureReportMaxFieldBytes + 512
-	failureReportTruncationReserve = 64
-	failureReportNestedReserve     = 96
-	failureReportNestedItemScale   = 2
+	reportMaxOutcomeBytes   = 3*reportMaxFieldBytes + 512
+	reportTruncationReserve = 64
+	reportNestedReserve     = 96
+	reportNestedItemScale   = 2
 )
 
 type boundedReportWriter struct {
@@ -33,37 +32,24 @@ type boundedReportWriter struct {
 	omittedBytes int
 }
 
-type failureExpectationValue struct {
-	expectations []DiagnosticReportExpectation
-}
-
-func reportEvaluationResults(t testing.TB, outcomes []evaluationResult) {
+func reportFailures(t testing.TB, summary evaluationSummary) {
 	t.Helper()
-	report := formatEvaluationReport(outcomes)
+	report := formatReport(summary)
 	if report == "" {
 		return
 	}
 	t.Errorf("%s", report)
 }
 
-func failEvaluationResults(t testing.TB, outcomes ...evaluationResult) {
+func fatalFailures(t testing.TB, outcomes ...evaluationResult) {
 	t.Helper()
-	reportEvaluationResults(t, outcomes)
+	summary := summarizeOutcomes(outcomes)
+	reportFailures(t, summary)
 	t.FailNow()
 }
 
-func formatEvaluationReport(outcomes []evaluationResult) string {
-	totalFailures := 0
-	for _, outcome := range outcomes {
-		switch outcome.status {
-		case evaluationProved:
-		case evaluationDisproved, evaluationNotProvable:
-			totalFailures++
-		default:
-			panic("clitest: invalid evaluation status")
-		}
-	}
-	if totalFailures == 0 {
+func formatReport(summary evaluationSummary) string {
+	if summary.total == 0 {
 		return ""
 	}
 
@@ -71,17 +57,10 @@ func formatEvaluationReport(outcomes []evaluationResult) string {
 	out.WriteString("clitest: expectation failed")
 
 	const omissionReserve = 112
-	rootBudget := failureReportMaxBytes - omissionReserve
-	written := 0
-	for _, outcome := range outcomes {
-		if outcome.status == evaluationProved {
-			continue
-		}
-		if written == failureReportMaxOutcomes {
-			break
-		}
-
-		failure := formatEvaluationFailure(written+1, outcome)
+	rootBudget := reportMaxBytes - omissionReserve
+	var written int
+	for _, outcome := range summary.failures {
+		failure := formatFailure(written+1, outcome)
 		if out.Len()+len(failure) > rootBudget {
 			break
 		}
@@ -89,23 +68,23 @@ func formatEvaluationReport(outcomes []evaluationResult) string {
 		written++
 	}
 
-	if omitted := totalFailures - written; omitted > 0 {
+	if omitted := summary.total - written; omitted > 0 {
 		fmt.Fprintf(&out, "\n  ... %d additional failure(s) omitted to keep the report bounded", omitted)
 	}
-	if out.Len() > failureReportMaxBytes {
+	if out.Len() > reportMaxBytes {
 		panic("clitest: failure report budget invariant violated")
 	}
 
 	return out.String()
 }
 
-func boundedReportWriterForLimit(limit int) *boundedReportWriter {
+func newReportWriter(limit int) *boundedReportWriter {
 	if limit < 0 {
 		limit = 0
 	}
 	contentLimit := limit
-	if contentLimit > failureReportTruncationReserve {
-		contentLimit -= failureReportTruncationReserve
+	if contentLimit > reportTruncationReserve {
+		contentLimit -= reportTruncationReserve
 	} else {
 		contentLimit = 0
 	}
@@ -117,139 +96,146 @@ func boundedReportWriterForLimit(limit int) *boundedReportWriter {
 	return writer
 }
 
-func renderEvaluationField(field evaluationField) string {
-	writer := boundedReportWriterForLimit(failureReportMaxFieldBytes)
-	renderEvaluationFieldInto(writer, field)
+func renderField(field evaluationField) string {
+	writer := newReportWriter(reportMaxFieldBytes)
+	writer.field(field)
 	return writer.finish()
 }
 
-func renderEvaluationFieldInto(writer *boundedReportWriter, field evaluationField) {
+func (w *boundedReportWriter) field(field evaluationField) {
 	switch field := field.(type) {
 	case nil:
 	case evaluationText:
-		writer.writeText(string(field))
+		w.writeText(string(field))
 	case quotedTextField:
-		writer.writeLiteral("\"")
-		writer.writeText(string(field))
-		writer.writeLiteral("\"")
+		w.writeLiteral("\"")
+		w.writeText(string(field))
+		w.writeLiteral("\"")
 	case evaluationBool:
 		if field {
-			writer.writeLiteral("true")
+			w.writeLiteral("true")
 		} else {
-			writer.writeLiteral("false")
+			w.writeLiteral("false")
 		}
 	case releaseLifecycleField:
-		renderReleaseLifecycleField(writer, field.value)
+		w.releaseLifecycle(field)
 	case descriptionField:
-		renderDescriptionField(writer, field.value)
+		w.description(field)
 	case helpLabelsField:
-		renderHelpLabelsField(writer, field.value)
+		w.helpLabels(field)
 	case valueTypeField:
-		renderValueTypeField(writer, field.value)
+		w.valueType(field)
 	case countRangeField:
-		renderCountRangeField(writer, field.value)
-	case flagSpellingField:
-		renderFlagSpellingField(writer, field.value)
-	case stringCollectionField:
-		renderStringCollectionField(writer, field.values)
-	case collectionCardinalityField:
-		renderCollectionCardinalityField(writer, field)
-	case orderedCollectionField:
-		renderOrderedCollectionField(writer, field)
-	case declarationIdentityField:
-		renderDeclarationIdentityField(writer, field.value)
-	case completionRangeCollectionField:
-		renderCompletionRangeCollectionField(writer, field.values)
-	case runeCollectionField:
-		renderRuneCollectionField(writer, field.values)
+		w.countRange(field.value)
+	case stringsField:
+		w.strings(field)
+	case cardinalityField:
+		w.cardinality(field)
+	case expectedOrderField:
+		w.expectedOrder(field)
+	case observedOrderField:
+		w.observedOrder(field)
+	case completionRangesField:
+		w.completionRanges(field)
+	case runesField:
+		w.runes(field)
 	case completionMessageField:
-		renderCompletionMessageField(writer, field)
-	case diagnosticCodeCollectionField:
-		renderDiagnosticCodeCollectionField(writer, field.values)
-	case resolutionStateCollectionField:
-		renderResolutionStateCollectionField(writer, field.values)
+		w.completionMessage(field)
+	case diagnosticCodesField:
+		w.diagnosticCodes(field)
+	case resolutionStatesField:
+		w.resolutionStates(field)
 	case completionCursorField:
-		renderCompletionCursorField(writer, field.value)
+		w.completionCursor(field)
 	case commandPathField:
-		renderCommandPathField(writer, field.values)
+		w.commandPath(field)
+	case locatorIDField:
+		w.writeText(field.prefix)
+		w.writeLiteral(" ")
+		w.unsigned(field.value)
 	case commandIDField:
-		writer.writeLiteral("command id ")
-		writer.writeLiteral(strconv.FormatUint(uint64(field.value), 10))
+		w.writeLiteral("command id ")
+		w.unsigned(uint64(field))
 	case inputSpanField:
-		renderInputSpanField(writer, field.value)
+		w.inputSpan(field)
 	case completionSpanField:
-		renderCompletionSpanField(writer, field.value)
+		w.completionSpan(field)
 	case signalSenderField:
-		renderSignalSenderField(writer, field.value)
+		w.signalSender(field)
 	case timeField:
-		writer.writeLiteral(field.value.Format(time.RFC3339Nano))
+		text := field.value.Format(time.RFC3339Nano)
+		w.writeLiteral(text)
 	case noticeMatchField:
-		renderNoticeMatchField(writer, field.value)
+		w.noticeMatch(field)
 	case semanticSubject:
-		writer.writeLiteral(semanticSubjectText(field))
+		text := field.text()
+		w.writeLiteral(text)
 	case semanticRequirement:
-		writer.writeLiteral(semanticRequirementText(field))
+		text := field.text()
+		w.writeLiteral(text)
 	case semanticObservation:
-		writer.writeLiteral(semanticObservationText(field))
+		text := field.text()
+		w.writeLiteral(text)
 	case semanticProperty:
-		renderEvaluationFieldInto(writer, field.name)
-		writer.writeLiteral("=")
-		renderEvaluationFieldInto(writer, field.value)
+		w.field(field.name)
+		w.writeLiteral("=")
+		w.field(field.value)
 	case qualifiedSubject:
 		if !emptyEvaluationField(field.base) {
-			renderEvaluationFieldInto(writer, field.base)
-			writer.writeLiteral(" ")
+			w.field(field.base)
+			w.writeLiteral(" ")
 		}
-		renderEvaluationFieldInto(writer, field.qualifier)
+		w.field(field.qualifier)
 	case indexedRelationSubject:
-		renderEvaluationFieldInto(writer, field.noun)
-		writer.writeLiteral(" at index ")
-		writer.writeLiteral(strconv.Itoa(field.index))
-		writer.writeLiteral(" of ")
-		renderEvaluationFieldInto(writer, field.parent)
+		w.field(field.noun)
+		w.writeLiteral(" at index ")
+		w.integer(field.index)
+		w.writeLiteral(" of ")
+		w.field(field.parent)
 	case namedSubject:
-		renderEvaluationFieldInto(writer, field.base)
-		writer.writeLiteral(" \"")
-		writer.writeText(field.name)
-		writer.writeLiteral("\"")
+		w.field(field.base)
+		w.writeLiteral(" \"")
+		w.writeText(field.name)
+		w.writeLiteral("\"")
 	case indexedSubjectField:
-		renderEvaluationFieldInto(writer, field.base)
-		writer.writeLiteral(" at index ")
-		writer.writeLiteral(strconv.Itoa(field.index))
+		w.field(field.base)
+		w.writeLiteral(" at index ")
+		w.integer(field.index)
 	case prefixedDetail:
-		writer.writeText(field.prefix)
-		renderEvaluationFieldInto(writer, field.detail)
+		w.writeText(field.prefix)
+		w.field(field.detail)
 	case comparisonField:
-		renderEvaluationFieldInto(writer, field.name)
-		writer.writeText(field.separator)
-		renderEvaluationFieldInto(writer, field.value)
-	case evaluationSummary:
-		renderEvaluationSummaryInto(writer, field)
+		w.field(field.name)
+		w.writeText(field.separator)
+		w.field(field.value)
+	case *evaluationSummary:
+		w.summary(*field)
 	default:
-		panic(fmt.Sprintf("clitest: unsupported evaluation field %T", field))
+		message := fmt.Sprintf("clitest: unsupported evaluation field %T", field)
+		panic(message)
 	}
 }
 
-func renderReleaseLifecycleField(writer *boundedReportWriter, value cli.ReleaseLifecycle) {
-	writer.writeLiteral("introduced=")
-	writer.writeText(value.IntroducedIn)
-	writer.writeLiteral("; deprecated=")
-	writer.writeText(value.DeprecatedIn)
-	writer.writeLiteral("; removed=")
-	writer.writeText(value.RemovedIn)
-	writer.writeLiteral("; reason=")
-	writer.writeText(value.Reason)
+func (w *boundedReportWriter) releaseLifecycle(value releaseLifecycleField) {
+	w.writeLiteral("introduced=")
+	w.writeText(value.IntroducedIn)
+	w.writeLiteral("; deprecated=")
+	w.writeText(value.DeprecatedIn)
+	w.writeLiteral("; removed=")
+	w.writeText(value.RemovedIn)
+	w.writeLiteral("; reason=")
+	w.writeText(value.Reason)
 }
 
-func renderDescriptionField(writer *boundedReportWriter, value cli.Description) {
-	writer.writeLiteral("short=\"")
-	writer.writeText(value.Short)
-	writer.writeLiteral("\"; long=\"")
-	writer.writeText(value.Long)
-	writer.writeLiteral("\"")
+func (w *boundedReportWriter) description(value descriptionField) {
+	w.writeLiteral("short=\"")
+	w.writeText(value.Short)
+	w.writeLiteral("\"; long=\"")
+	w.writeText(value.Long)
+	w.writeLiteral("\"")
 }
 
-func renderHelpLabelsField(writer *boundedReportWriter, value cli.HelpLabels) {
+func (w *boundedReportWriter) helpLabels(value helpLabelsField) {
 	labels := [...]struct {
 		name string
 		text string
@@ -279,7 +265,7 @@ func renderHelpLabelsField(writer *boundedReportWriter, value cli.HelpLabels) {
 			text: value.Aliases,
 		},
 		{
-			name: semanticNameEnvironment,
+			name: environmentLabel,
 			text: value.Environment,
 		},
 		{
@@ -301,483 +287,409 @@ func renderHelpLabelsField(writer *boundedReportWriter, value cli.HelpLabels) {
 	}
 	for index, label := range labels {
 		if index > 0 {
-			writer.writeLiteral("; ")
+			w.writeLiteral("; ")
 		}
-		writer.writeLiteral(label.name)
-		writer.writeLiteral("=")
-		writer.writeText(label.text)
+		w.writeLiteral(label.name)
+		w.writeLiteral("=")
+		w.writeText(label.text)
 	}
 }
 
-func renderValueTypeField(writer *boundedReportWriter, value cli.ValueType) {
-	writer.writeLiteral("kind=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Kind), 10))
-	writer.writeLiteral("; name=")
-	writer.writeText(value.Name)
+func (w *boundedReportWriter) valueType(value valueTypeField) {
+	w.writeLiteral("kind=")
+	w.unsigned(uint64(value.Kind))
+	w.writeLiteral("; name=")
+	w.writeText(value.Name)
 }
 
-func renderCountRangeField(writer *boundedReportWriter, value cli.CountRange) {
-	writer.writeLiteral("minimum=")
-	writer.writeLiteral(strconv.Itoa(value.Minimum()))
+func (w *boundedReportWriter) countRange(value cli.CountRange) {
+	w.writeLiteral("minimum=")
+	minimum := value.Minimum()
+	w.integer(minimum)
 	if maximum, bounded := value.Maximum(); bounded {
-		writer.writeLiteral("; maximum=")
-		writer.writeLiteral(strconv.Itoa(maximum))
-	} else {
-		writer.writeLiteral("; maximum=<unbounded>")
-	}
-}
-
-func renderFlagSpellingField(writer *boundedReportWriter, value cli.FlagSpelling) {
-	writer.writeLiteral("kind=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Kind), 10))
-	writer.writeLiteral("; text=")
-	writer.writeText(value.Text)
-	writer.writeLiteral("; value-mode=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.ValueMode), 10))
-	writer.writeLiteral("; value-forms=[")
-	for index, form := range value.ValueForms {
-		if index > 0 {
-			writer.writeLiteral(",")
-		}
-		writer.writeLiteral(strconv.FormatUint(uint64(form), 10))
-	}
-	writer.writeLiteral("]; sensitive=")
-	if value.Sensitive {
-		writer.writeLiteral("true")
-	} else {
-		writer.writeLiteral("false")
-	}
-	writer.writeLiteral("; fixed-value=")
-	renderLiteralPresence(writer, value.FixedValue)
-	writer.writeLiteral("; implicit-value=")
-	renderLiteralPresence(writer, value.ImplicitValue)
-}
-
-func renderLiteralPresence(writer *boundedReportWriter, value *cli.ValueDefault) {
-	if value == nil {
-		writer.writeLiteral("absent")
+		w.writeLiteral("; maximum=")
+		w.integer(maximum)
 		return
 	}
-	writer.writeLiteral("present(")
-	switch {
-	case !value.HasRepresentation:
-		writer.writeLiteral("representation unavailable")
-	case value.Scalar != nil:
-		writer.writeLiteral("type=")
-		renderValueTypeField(writer, value.Scalar.Type)
-	case value.Sequence != nil:
-		writer.writeLiteral("sequence element type=")
-		renderValueTypeField(writer, value.Sequence.ElementType)
-	case value.Keyed != nil:
-		writer.writeLiteral("key type=")
-		renderValueTypeField(writer, value.Keyed.KeyType)
-		writer.writeLiteral("; value type=")
-		renderValueTypeField(writer, value.Keyed.ValueType)
-	default:
-		writer.writeLiteral("invalid representation")
-	}
-	writer.writeLiteral("; sensitive=")
-	if value.Sensitive {
-		writer.writeLiteral("true")
-	} else {
-		writer.writeLiteral("false")
-	}
-	writer.writeLiteral("; redacted=")
-	if value.Redacted {
-		writer.writeLiteral("true")
-	} else {
-		writer.writeLiteral("false")
-	}
-	writer.writeLiteral(")")
+	w.writeLiteral("; maximum=<unbounded>")
 }
 
-func renderStringCollectionField(writer *boundedReportWriter, values []string) {
-	writer.writeLiteral("[")
+func (w *boundedReportWriter) strings(values stringsField) {
+	w.writeLiteral("[")
 	for index, value := range values {
 		if index > 0 {
-			writer.writeLiteral(", ")
+			w.writeLiteral(", ")
 		}
-		writer.writeLiteral("\"")
-		writer.writeText(value)
-		writer.writeLiteral("\"")
+		w.writeLiteral("\"")
+		w.writeText(value)
+		w.writeLiteral("\"")
 	}
-	writer.writeLiteral("]")
+	w.writeLiteral("]")
 }
 
-func renderCollectionCardinalityField(writer *boundedReportWriter, field collectionCardinalityField) {
-	writer.writeText(field.name)
-	writer.writeLiteral("; count=")
-	writer.writeLiteral(strconv.Itoa(field.count))
+func (w *boundedReportWriter) cardinality(field cardinalityField) {
+	w.writeText(field.name)
+	w.writeLiteral("; count=")
+	w.integer(field.count)
 }
 
-func renderOrderedCollectionField(writer *boundedReportWriter, field orderedCollectionField) {
-	writer.writeText(field.name)
-	if field.expected {
-		writer.writeLiteral(" exact ordered collection")
-	}
-	writer.writeLiteral("; length=")
-	writer.writeLiteral(strconv.Itoa(field.length))
-	if field.mismatchIndex >= 0 {
-		writer.writeLiteral("; index ")
-		writer.writeLiteral(strconv.Itoa(field.mismatchIndex))
-		writer.writeLiteral("=")
-		if field.expected {
-			writer.writeLiteral("<expected element>")
-		} else {
-			writer.writeLiteral("<different observed element>")
-		}
+func (w *boundedReportWriter) expectedOrder(field expectedOrderField) {
+	w.writeText(field.name)
+	w.writeLiteral(" exact ordered collection")
+	w.writeLiteral("; length=")
+	w.integer(field.length)
+	if field.mismatch != nil {
+		w.writeLiteral("; index ")
+		w.integer(*field.mismatch)
+		w.writeLiteral("=")
+		w.writeLiteral("<expected element>")
 	}
 }
 
-func renderDeclarationIdentityField(writer *boundedReportWriter, value cli.DeclarationIdentity) {
-	writer.writeLiteral("kind=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Kind), 10))
-	writer.writeLiteral("; command=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Command), 10))
-	writer.writeLiteral("; command-entry=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.CommandEntry), 10))
-	writer.writeLiteral("; action-entry=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.ActionEntry), 10))
-	writer.writeLiteral("; flag=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Flag), 10))
-	writer.writeLiteral("; flag-spelling=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.FlagSpelling), 10))
-	writer.writeLiteral("; argument-form=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.ArgumentForm), 10))
-	writer.writeLiteral("; argument-term=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.ArgumentTerm), 10))
-	writer.writeLiteral("; environment-input=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.EnvironmentInput), 10))
-	writer.writeLiteral("; value-domain-entry=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.ValueDomainEntry), 10))
+func (w *boundedReportWriter) observedOrder(field observedOrderField) {
+	w.writeText(field.name)
+	w.writeLiteral("; length=")
+	w.integer(field.length)
+	if field.mismatch != nil {
+		w.writeLiteral("; index ")
+		w.integer(*field.mismatch)
+		w.writeLiteral("=")
+		w.writeLiteral("<different observed element>")
+	}
 }
 
-func renderCompletionRangeCollectionField(writer *boundedReportWriter, values []cli.CompletionRange) {
-	writer.writeLiteral("[")
+func (w *boundedReportWriter) completionRanges(values completionRangesField) {
+	w.writeLiteral("[")
 	for index, value := range values {
 		if index > 0 {
-			writer.writeLiteral(", ")
+			w.writeLiteral(", ")
 		}
-		writer.writeLiteral("{")
-		writer.writeLiteral(strconv.Itoa(value.Start))
-		writer.writeLiteral(":")
-		writer.writeLiteral(strconv.Itoa(value.End))
-		writer.writeLiteral("}")
+		w.writeLiteral("{")
+		w.integer(value.Start)
+		w.writeLiteral(":")
+		w.integer(value.End)
+		w.writeLiteral("}")
 	}
-	writer.writeLiteral("]")
+	w.writeLiteral("]")
 }
 
-func renderRuneCollectionField(writer *boundedReportWriter, values []rune) {
-	writer.writeLiteral("[")
+func (w *boundedReportWriter) runes(values runesField) {
+	w.writeLiteral("[")
 	for index, value := range values {
 		if index > 0 {
-			writer.writeLiteral(", ")
+			w.writeLiteral(", ")
 		}
-		writer.writeLiteral(strconv.QuoteRune(value))
+		quoted := strconv.QuoteRune(value)
+		w.writeLiteral(quoted)
 	}
-	writer.writeLiteral("]")
+	w.writeLiteral("]")
 }
 
-func renderCompletionMessageField(writer *boundedReportWriter, field completionMessageField) {
-	writer.writeLiteral("message ")
-	writer.writeLiteral(strconv.Itoa(field.index))
-	writer.writeLiteral(" {kind=")
-	writer.writeLiteral(strconv.FormatUint(uint64(field.value.Kind), 10))
-	writer.writeLiteral("; sensitive=")
+func (w *boundedReportWriter) completionMessage(field completionMessageField) {
+	w.writeLiteral("message ")
+	w.integer(field.index)
+	w.writeLiteral(" {kind=")
+	w.unsigned(uint64(field.value.Kind))
+	w.writeLiteral("; sensitive=")
 	if field.value.Sensitive {
-		writer.writeLiteral("true; text=<redacted>")
+		w.writeLiteral("true; text=<redacted>")
 	} else {
-		writer.writeLiteral("false; text=")
-		writer.writeText(field.value.Text)
+		w.writeLiteral("false; text=")
+		w.writeText(field.value.Text)
 	}
-	writer.writeLiteral("}")
+	w.writeLiteral("}")
 }
 
-func renderDiagnosticCodeCollectionField(writer *boundedReportWriter, values []cli.DiagnosticCode) {
-	writer.writeLiteral("[")
+func (w *boundedReportWriter) diagnosticCodes(values diagnosticCodesField) {
+	w.writeLiteral("[")
 	for index, value := range values {
 		if index > 0 {
-			writer.writeLiteral(", ")
+			w.writeLiteral(", ")
 		}
-		writer.writeText(string(value))
+		w.writeText(string(value))
 	}
-	writer.writeLiteral("]")
+	w.writeLiteral("]")
 }
 
-func renderResolutionStateCollectionField(writer *boundedReportWriter, values []cli.ResolutionState) {
-	writer.writeLiteral("[")
+func (w *boundedReportWriter) resolutionStates(values resolutionStatesField) {
+	w.writeLiteral("[")
 	for index, value := range values {
 		if index > 0 {
-			writer.writeLiteral(", ")
+			w.writeLiteral(", ")
 		}
-		writer.writeLiteral(strconv.FormatUint(uint64(value), 10))
+		w.unsigned(uint64(value))
 	}
-	writer.writeLiteral("]")
+	w.writeLiteral("]")
 }
 
-func renderCompletionCursorField(writer *boundedReportWriter, value cli.CompletionCursor) {
-	writer.writeLiteral("argument=")
-	writer.writeLiteral(strconv.Itoa(value.Argument))
-	writer.writeLiteral("; byte=")
-	writer.writeLiteral(strconv.Itoa(value.Byte))
+func (w *boundedReportWriter) completionCursor(value completionCursorField) {
+	w.writeLiteral("argument=")
+	w.integer(value.Argument)
+	w.writeLiteral("; byte=")
+	w.integer(value.Byte)
 }
 
-func renderCommandPathField(writer *boundedReportWriter, values []string) {
-	writer.writeLiteral("command path")
+func (w *boundedReportWriter) commandPath(values commandPathField) {
+	w.writeLiteral("command path")
 	for _, value := range values {
-		writer.writeLiteral(" \"")
-		writer.writeText(value)
-		writer.writeLiteral("\"")
+		w.writeLiteral(" \"")
+		w.writeText(value)
+		w.writeLiteral("\"")
 	}
 }
 
-func renderInputSpanField(writer *boundedReportWriter, value cli.InputSpan) {
-	writer.writeLiteral("source=")
-	if value.Source == (cli.InputSourceID{}) {
-		writer.writeLiteral("none")
+func (w *boundedReportWriter) inputSpan(span inputSpanField) {
+	w.writeLiteral("source=")
+	if span.Source == (cli.InputSourceID{}) {
+		w.writeLiteral("none")
 	} else {
-		writer.writeLiteral("present")
+		w.writeLiteral("present")
 	}
-	writer.writeLiteral("; entry=")
-	writer.writeLiteral(strconv.Itoa(value.Entry))
-	writer.writeLiteral("; start={offset=")
-	writer.writeLiteral(strconv.Itoa(value.Start.Offset))
-	writer.writeLiteral("; line=")
-	writer.writeLiteral(strconv.Itoa(value.Start.Line))
-	writer.writeLiteral("; column=")
-	writer.writeLiteral(strconv.Itoa(value.Start.Column))
-	writer.writeLiteral("}; end={offset=")
-	writer.writeLiteral(strconv.Itoa(value.End.Offset))
-	writer.writeLiteral("; line=")
-	writer.writeLiteral(strconv.Itoa(value.End.Line))
-	writer.writeLiteral("; column=")
-	writer.writeLiteral(strconv.Itoa(value.End.Column))
-	writer.writeLiteral("}")
+	w.writeLiteral("; entry=")
+	w.integer(span.Entry)
+	w.inputPosition("; start={offset=", span.Start)
+	w.inputPosition("}; end={offset=", span.End)
+	w.writeLiteral("}")
 }
 
-func renderCompletionSpanField(writer *boundedReportWriter, value cli.CompletionSpan) {
-	writer.writeLiteral("argument=")
-	writer.writeLiteral(strconv.Itoa(value.Argument))
-	writer.writeLiteral("; start=")
-	writer.writeLiteral(strconv.Itoa(value.Start))
-	writer.writeLiteral("; end=")
-	writer.writeLiteral(strconv.Itoa(value.End))
+func (w *boundedReportWriter) inputPosition(prefix string, p cli.InputPosition) {
+	w.writeLiteral(prefix)
+	w.integer(p.Offset)
+	w.writeLiteral("; line=")
+	w.integer(p.Line)
+	w.writeLiteral("; column=")
+	w.integer(p.Column)
 }
 
-func renderSignalSenderField(writer *boundedReportWriter, value cli.SignalSender) {
-	writer.writeLiteral("process-id=")
-	writer.writeLiteral(strconv.Itoa(value.ProcessID))
-	writer.writeLiteral("; user-id=")
-	writer.writeLiteral(strconv.Itoa(value.UserID))
-	writer.writeLiteral("; code=")
-	writer.writeLiteral(strconv.Itoa(value.Code))
+func (w *boundedReportWriter) completionSpan(value completionSpanField) {
+	w.writeLiteral("argument=")
+	w.integer(value.Argument)
+	w.writeLiteral("; start=")
+	w.integer(value.Start)
+	w.writeLiteral("; end=")
+	w.integer(value.End)
 }
 
-func renderNoticeMatchField(writer *boundedReportWriter, value cli.NoticeMatch) {
-	writer.writeLiteral("all=")
-	writer.writeLiteral(strconv.FormatBool(value.All))
-	writer.writeLiteral("; severity=")
-	writer.writeLiteral(strconv.FormatUint(uint64(value.Severity), 10))
-	writer.writeLiteral("; code=\"")
-	writer.writeText(string(value.Code))
-	writer.writeLiteral("\"; advisory-code=\"")
-	writer.writeText(string(value.AdvisoryCode))
-	writer.writeLiteral("\"")
+func (w *boundedReportWriter) signalSender(value signalSenderField) {
+	w.writeLiteral("process-id=")
+	w.integer(value.ProcessID)
+	w.writeLiteral("; user-id=")
+	w.integer(value.UserID)
+	w.writeLiteral("; code=")
+	w.integer(value.Code)
 }
 
-func renderEvaluationSummaryInto(writer *boundedReportWriter, summary evaluationSummary) {
-	total := 0
-	for _, outcome := range summary.outcomes {
-		switch outcome.status {
-		case evaluationProved:
-		case evaluationDisproved, evaluationNotProvable:
-			total++
-		default:
-			panic("clitest: invalid evaluation status in summary")
-		}
-	}
+func (w *boundedReportWriter) noticeMatch(value noticeMatchField) {
+	w.writeLiteral("all=")
+	all := strconv.FormatBool(value.All)
+	w.writeLiteral(all)
+	w.writeLiteral("; severity=")
+	w.unsigned(uint64(value.Severity))
+	w.writeLiteral("; code=\"")
+	w.writeText(string(value.Code))
+	w.writeLiteral("\"; advisory-code=\"")
+	w.writeText(string(value.AdvisoryCode))
+	w.writeLiteral("\"")
+}
 
-	written := 0
-	for _, outcome := range summary.outcomes {
-		if outcome.status == evaluationProved {
-			continue
-		}
-		if writer.remaining() <= failureReportNestedReserve {
+func (w *boundedReportWriter) summary(summary evaluationSummary) {
+	var written int
+	for _, outcome := range summary.failures {
+		remaining := w.remaining()
+		if remaining <= reportNestedReserve {
 			break
 		}
 
-		limit := min(writer.remaining()-failureReportNestedReserve, failureReportMaxFieldBytes/failureReportNestedItemScale)
-		item := boundedReportWriterForLimit(limit)
+		limit := min(remaining-reportNestedReserve, reportMaxFieldBytes/reportNestedItemScale)
+		item := newReportWriter(limit)
 		if written > 0 {
 			item.writeLiteral("; ")
 		}
-		renderEvaluationFieldInto(item, outcome.subject)
-		item.writeLiteral(": ")
-		renderEvaluationFieldInto(item, outcome.observed)
-		writer.writeLiteral(item.finish())
+		item.field(outcome.subject)
+		item.writeLiteral(": expected ")
+		item.field(outcome.expected)
+		if outcome.status == evaluationNotProvable {
+			item.writeLiteral("; not provable: ")
+		} else {
+			item.writeLiteral("; observed: ")
+		}
+		item.field(outcome.observed)
+		text := item.finish()
+		w.writeLiteral(text)
 		written++
 	}
 
-	if omitted := total - written; omitted > 0 {
+	if omitted := summary.total - written; omitted > 0 {
 		if written > 0 {
-			writer.writeLiteral("; ")
+			w.writeLiteral("; ")
 		}
-		writer.writeLiteral(fmt.Sprintf("... %d nested outcome(s) omitted", omitted))
+		text := fmt.Sprintf("... %d nested outcome(s) omitted", omitted)
+		w.writeLiteral(text)
 	}
 }
 
-func semanticSubjectText(subject semanticSubject) string {
-	switch subject {
-	case semanticSubjectArgumentForm:
+func (w *boundedReportWriter) integer(value int) {
+	text := strconv.Itoa(value)
+	w.writeLiteral(text)
+}
+
+func (w *boundedReportWriter) unsigned(value uint64) {
+	text := strconv.FormatUint(value, 10)
+	w.writeLiteral(text)
+}
+
+func (s semanticSubject) text() string {
+	switch s {
+	case subjectArgumentForm:
 		return "argument form"
-	case semanticSubjectDelegation:
+	case subjectDelegation:
 		return "delegation"
-	case semanticSubjectDeclaration:
+	case subjectDeclaration:
 		return "declaration"
-	case semanticSubjectValue:
+	case subjectValue:
 		return "value"
-	case semanticSubjectFlagSpelling:
+	case subjectFlagSpelling:
 		return "flag spelling"
-	case semanticSubjectCommandDefault:
+	case subjectCommandDefault:
 		return "command default"
-	case semanticSubjectCondition:
+	case subjectCondition:
 		return "condition"
-	case semanticSubjectRule:
+	case subjectRule:
 		return "rule"
-	case semanticSubjectAdvisory:
+	case subjectAdvisory:
 		return "advisory"
-	case semanticSubjectNoticeSuppression:
+	case subjectNoticeSuppression:
 		return "notice suppression"
-	case semanticSubjectSignalPolicy:
+	case subjectSignalPolicy:
 		return "signal policy"
-	case semanticSubjectConditionChild:
+	case subjectConditionChild:
 		return "condition child"
-	case semanticSubjectValueOperand:
+	case subjectValueOperand:
 		return "value operand"
-	case semanticSubjectValueOperandLiteral:
+	case subjectValueOperandLiteral:
 		return "value operand literal"
-	case semanticSubjectFixedValue:
+	case subjectFixedValue:
 		return "fixed value"
-	case semanticSubjectKeyedEntry:
+	case subjectKeyedEntry:
 		return "keyed entry"
-	case semanticSubjectRuleOperand:
+	case subjectRuleOperand:
 		return "rule operand"
-	case semanticSubjectRuleOperandLiteral:
+	case subjectRuleOperandLiteral:
 		return "rule operand literal"
-	case semanticSubjectSignalAction:
+	case subjectSignalAction:
 		return "signal action"
-	case semanticSubjectActionEntry:
+	case subjectActionEntry:
 		return "action entry"
-	case semanticSubjectCommandEntry:
+	case subjectCommandEntry:
 		return "command entry"
-	case semanticSubjectShortcutDefault:
+	case subjectShortcutDefault:
 		return "shortcut default"
-	case semanticSubjectShortcutDefaultValue:
+	case subjectShortcutDefaultValue:
 		return "shortcut default value"
-	case semanticSubjectValueDomainUse:
+	case subjectValueDomainUse:
 		return "value-domain use"
-	case semanticSubjectTokenLanguage:
+	case subjectTokenLanguage:
 		return "token language"
-	case semanticSubjectCompletionParent:
+	case subjectCompletionParent:
 		return "completion parent"
-	case semanticSubjectCommand:
+	case subjectCommand:
 		return "command"
-	case semanticSubjectDiagnostic:
+	case subjectDiagnostic:
 		return "diagnostic"
-	case semanticSubjectSignalActionFailure:
+	case subjectSignalActionFailure:
 		return "signal-action failure"
-	case semanticSubjectRepairSource:
+	case subjectRepairSource:
 		return "repair source"
-	case semanticSubjectDiagnosticReport:
+	case subjectDiagnosticReport:
 		return "diagnostic report"
-	case semanticSubjectDiagnosticSpanSource:
+	case subjectDiagnosticSpanSource:
 		return "diagnostic span source"
-	case semanticSubjectDiagnosticSpan:
+	case subjectDiagnosticSpan:
 		return "diagnostic span"
-	case semanticSubjectInputSource:
+	case subjectInputSource:
 		return "input source"
-	case semanticSubjectInputOrigin:
+	case subjectInputOrigin:
 		return "input origin"
-	case semanticSubjectHelpCommandGroup:
+	case subjectHelpCommandGroup:
 		return "help command group"
-	case semanticSubjectLocator:
+	case subjectLocator:
 		return "locator"
-	case semanticSubjectStaticLiteral:
+	case subjectStaticLiteral:
 		return "static literal"
-	case semanticSubjectHelpFlagGroup:
+	case subjectHelpFlagGroup:
 		return "help flag group"
-	case semanticSubjectArgumentTerm:
+	case subjectArgumentTerm:
 		return "argument term"
-	case semanticSubjectValueDomainEntry:
+	case subjectValueDomainEntry:
 		return "value-domain entry"
-	case semanticSubjectInspection:
+	case subjectInspection:
 		return "inspection"
-	case semanticSubjectSignalEndpoint:
+	case subjectSignalEndpoint:
 		return "signal-endpoint"
-	case semanticSubjectRawInput:
+	case subjectRawInput:
 		return "raw input"
-	case semanticSubjectNotice:
-		return semanticLabelNotice
-	case semanticSubjectCommandProvider:
+	case subjectNotice:
+		return noticeLabel
+	case subjectCommandProvider:
 		return "command provider"
-	case semanticSubjectStructuredFailureDetail:
+	case subjectStructuredFailureDetail:
 		return "structured failure detail"
-	case semanticSubjectGrammarProfileSet:
+	case subjectGrammarProfileSet:
 		return "grammar profile set"
-	case semanticSubjectGrammarProfile:
+	case subjectGrammarProfile:
 		return "grammar profile"
-	case semanticSubjectFlag:
+	case subjectFlag:
 		return "flag"
-	case semanticSubjectEnvironmentInput:
+	case subjectEnvironmentInput:
 		return "environment input"
-	case semanticSubjectValueDomain:
+	case subjectValueDomain:
 		return "value domain"
-	case semanticSubjectParentCommand:
+	case subjectParentCommand:
 		return "parent command"
-	case semanticSubjectChildCommand:
+	case subjectChildCommand:
 		return "child command"
-	case semanticSubjectFact:
+	case subjectFact:
 		return "fact"
-	case semanticSubjectRelatedSignalEndpoint:
+	case subjectRelatedSignalEndpoint:
 		return "related signal endpoint"
-	case semanticSubjectOrigin:
+	case subjectOrigin:
 		return "origin"
 	default:
 		return ""
 	}
 }
 
-func semanticRequirementText(requirement semanticRequirement) string {
-	switch requirement {
-	case semanticRequirementSensitive:
+func (r semanticRequirement) text() string {
+	switch r {
+	case requirementSensitive:
 		return "sensitive"
-	case semanticRequirementAbsent:
+	case requirementAbsent:
 		return "absent"
-	case semanticRequirementRequestedReplacement:
+	case requirementRequestedReplacement:
 		return "requested replacement"
-	case semanticRequirementNoCanonicalRepresentation:
+	case requirementNoCanonicalRepresentation:
 		return "no canonical representation"
-	case semanticRequirementExactCanonicalTokens:
+	case requirementExactCanonicalTokens:
 		return "exact canonical tokens"
-	case semanticRequirementExactOrigins:
+	case requirementExactOrigins:
 		return "exact origins"
 	default:
 		return ""
 	}
 }
 
-func semanticObservationText(observation semanticObservation) string {
-	subject := semanticSubjectText(observation.subject)
-	switch observation.condition {
+func (o semanticObservation) text() string {
+	subject := o.subject.text()
+	switch o.condition {
 	case observationAbsent:
 		return subject + " is absent"
 	case observationInvalidLocator:
-		if observation.subject == semanticSubjectLocator {
+		if o.subject == subjectLocator {
 			return "invalid locator"
 		}
-		return "invalid " + semanticLocatorSubjectText(observation.subject) + " locator"
+		return "invalid " + o.subject.locatorText() + " locator"
 	case observationInvalidOrForeignLocator:
-		return "invalid or foreign " + semanticLocatorSubjectText(observation.subject) + " locator"
+		return "invalid or foreign " + o.subject.locatorText() + " locator"
 	case observationLocatorDoesNotIdentify:
 		return "locator does not identify a " + subject
 	case observationTruncated:
@@ -801,42 +713,42 @@ func semanticObservationText(observation semanticObservation) string {
 	}
 }
 
-func semanticLocatorSubjectText(subject semanticSubject) string {
-	switch subject {
-	case semanticSubjectArgumentForm:
+func (s semanticSubject) locatorText() string {
+	switch s {
+	case subjectArgumentForm:
 		return "argument-form"
-	case semanticSubjectCommandEntry:
+	case subjectCommandEntry:
 		return "command-entry"
-	case semanticSubjectEnvironmentInput:
-		return semanticNameEnvironment
-	case semanticSubjectFlagSpelling:
+	case subjectEnvironmentInput:
+		return environmentLabel
+	case subjectFlagSpelling:
 		return "flag-spelling"
 	default:
-		return semanticSubjectText(subject)
+		return s.text()
 	}
 }
 
-func formatEvaluationFailure(index int, outcome evaluationResult) string {
+func formatFailure(index int, outcome evaluationResult) string {
 	if outcome.status != evaluationDisproved && outcome.status != evaluationNotProvable {
 		panic("clitest: invalid failure outcome")
 	}
 
-	subject := renderEvaluationField(outcome.subject)
+	subject := renderField(outcome.subject)
 	if subject == "" {
 		subject = "expectation subject"
 	}
-	expected := renderEvaluationField(outcome.expected)
+	expected := renderField(outcome.expected)
 	if expected == "" {
 		expected = "specified expectation"
 	}
-	observed := renderEvaluationField(outcome.observed)
+	observed := renderField(outcome.observed)
 	if observed == "" {
 		observed = "no additional detail"
 	}
 
-	writer := boundedReportWriterForLimit(failureReportMaxOutcomeBytes)
+	writer := newReportWriter(reportMaxOutcomeBytes)
 	writer.writeLiteral("\n  ")
-	writer.writeLiteral(strconv.Itoa(index))
+	writer.integer(index)
 	writer.writeLiteral(". ")
 	writer.writeLiteral(subject)
 	writer.writeLiteral("\n     expected: ")
@@ -850,47 +762,15 @@ func formatEvaluationFailure(index int, outcome evaluationResult) string {
 	return writer.finish()
 }
 
-func orderedCollectionMismatch[T comparable](subject evaluationField, name string, expected, observed []T) evaluationResult {
-	limit := min(len(expected), len(observed))
-	for index := range limit {
-		if expected[index] == observed[index] {
-			continue
-		}
-		expectedField := orderedCollectionField{
-			name:          name,
-			length:        len(expected),
-			mismatchIndex: index,
-			expected:      true,
-		}
-		observedField := orderedCollectionField{
-			name:          name,
-			length:        len(observed),
-			mismatchIndex: index,
-		}
-		return disprovedResult(subject, expectedField, observedField)
-	}
-	expectedField := orderedCollectionField{
-		name:          name,
-		length:        len(expected),
-		mismatchIndex: -1,
-		expected:      true,
-	}
-	observedField := orderedCollectionField{
-		name:          name,
-		length:        len(observed),
-		mismatchIndex: -1,
-	}
-	if limit > 0 {
-		observedField.name = fmt.Sprintf("%s; common prefix length=%d", name, limit)
-	}
-	return disprovedResult(subject, expectedField, observedField)
-}
-
-func encodeReportRune(firstByte byte, r rune, size int) string {
+func escapeRune(firstByte byte, r rune, size int) string {
 	if r == utf8.RuneError && size == 1 {
 		return fmt.Sprintf("\\x%02x", firstByte)
 	}
 	switch r {
+	case '\\':
+		return `\\`
+	case '"':
+		return `\"`
 	case '\n':
 		return `\n`
 	case '\r':
@@ -900,153 +780,67 @@ func encodeReportRune(firstByte byte, r rune, size int) string {
 	case '\x1b':
 		return `\x1b`
 	}
-	if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-		if r <= unicode.MaxLatin1 {
-			return fmt.Sprintf("\\x%02x", r)
+	if r < 0x20 || r == 0x7f {
+		return fmt.Sprintf("\\x%02x", r)
+	}
+	if !unicode.IsPrint(r) {
+		const maxBMP = '\uffff'
+		if r <= maxBMP {
+			return fmt.Sprintf("\\u%04x", r)
 		}
-		return fmt.Sprintf("\\u%04x", r)
+		return fmt.Sprintf("\\U%08x", r)
 	}
 	return string(r)
 }
 
-func failureExpectation(expectations []DiagnosticReportExpectation) FailureExpectation {
-	value := failureExpectationValue{
-		expectations: slices.Clone(expectations),
-	}
-	return value
-}
-
-func (writer *boundedReportWriter) remaining() int {
-	if writer == nil || writer.contentLimit <= writer.out.Len() {
+func (w *boundedReportWriter) remaining() int {
+	if w == nil || w.contentLimit <= w.out.Len() {
 		return 0
 	}
-	return writer.contentLimit - writer.out.Len()
+	return w.contentLimit - w.out.Len()
 }
 
-func (writer *boundedReportWriter) writeLiteral(text string) {
-	if writer == nil || text == "" {
+func (w *boundedReportWriter) writeLiteral(text string) {
+	if w == nil || text == "" {
 		return
 	}
-
-	remaining := writer.remaining()
-	if remaining == 0 {
-		writer.omittedBytes += len(text)
+	if w.omittedBytes != 0 || len(text) > w.remaining() {
+		w.omittedBytes += len(text)
 		return
 	}
-	if len(text) <= remaining {
-		writer.out.WriteString(text)
-		return
-	}
-
-	writer.out.WriteString(text[:remaining])
-	writer.omittedBytes += len(text) - remaining
+	w.out.WriteString(text)
 }
 
-func (writer *boundedReportWriter) writeText(text string) {
-	if writer == nil || text == "" {
+func (w *boundedReportWriter) writeText(text string) {
+	if w == nil {
 		return
 	}
-
 	for offset := 0; offset < len(text); {
 		r, size := utf8.DecodeRuneInString(text[offset:])
-		encoded := encodeReportRune(text[offset], r, size)
-		writer.writeLiteral(encoded)
+		encoded := escapeRune(text[offset], r, size)
+		w.writeLiteral(encoded)
 		offset += size
 	}
 }
 
-func (writer *boundedReportWriter) finish() string {
-	if writer == nil {
+func (w *boundedReportWriter) finish() string {
+	if w == nil {
 		return ""
 	}
-	if writer.omittedBytes == 0 {
-		return writer.out.String()
+	if w.omittedBytes == 0 {
+		return w.out.String()
 	}
 
-	marker := fmt.Sprintf("... <%d rendered bytes omitted>", writer.omittedBytes)
-	if writer.out.Len()+len(marker) > writer.hardLimit {
-		available := writer.hardLimit - writer.out.Len()
+	marker := fmt.Sprintf("... <%d rendered bytes omitted>", w.omittedBytes)
+	if w.out.Len()+len(marker) > w.hardLimit {
+		available := w.hardLimit - w.out.Len()
 		if available <= 0 {
-			return writer.out.String()
+			return w.out.String()
 		}
 		if len(marker) > available {
 			marker = marker[:available]
 		}
 	}
-	writer.out.WriteString(marker)
-	return writer.out.String()
-}
-
-func (failureExpectationValue) inspectionExpectation() {}
-
-func (failureExpectationValue) completionExpectation() {}
-
-func (failureExpectationValue) referenceExpectation() {}
-
-func (failureExpectationValue) expectsOperationFailure() {}
-
-func (expectation failureExpectationValue) evaluateInspection(_ cli.Inspection, err error) evaluationResult {
-	return expectation.evaluateFailure("inspection", err)
-}
-
-func (expectation failureExpectationValue) evaluateCompletion(_ cli.Completion, err error) evaluationResult {
-	return expectation.evaluateFailure("completion", err)
-}
-
-func (expectation failureExpectationValue) evaluateReference(_ cli.Reference, err error) evaluationResult {
-	return expectation.evaluateFailure("reference", err)
-}
-
-func (expectation failureExpectationValue) evaluateFailure(operation string, err error) evaluationResult {
-	if err == nil {
-		return disprovedResult(evaluationText(operation), evaluationText("Commandment-owned structured failure"), evaluationText("operation succeeded"))
-	}
-	if len(expectation.expectations) == 0 {
-		return disprovedResult(
-			evaluationText(operation),
-			evaluationText("structured diagnostic expectations for expected failure"),
-			evaluationText("FailsWith has no diagnostic expectations"),
-		)
-	}
-
-	report := cli.Diagnostics(err)
-	if len(report.Diagnostics) == 0 {
-		return disprovedResult(
-			evaluationText(operation),
-			evaluationText("Commandment-owned structured diagnostic failure"),
-			evaluationText("returned error exposes no diagnostics"),
-		)
-	}
-
-	outcomes := make([]evaluationResult, 0, len(expectation.expectations))
-	for _, nested := range expectation.expectations {
-		if nested == nil {
-			outcomes = append(outcomes, disprovedResult(evaluationText("diagnostic report"), evaluationText("valid expectation"), evaluationText("nil expectation")))
-			continue
-		}
-		evaluator, ok := nested.(diagnosticEvaluator)
-		if !ok {
-			panic(fmt.Sprintf("clitest: invalid DiagnosticReportExpectation implementation %T", nested))
-		}
-		outcomes = append(outcomes, evaluator.evaluateDiagnosticReport(report))
-	}
-
-	status := evaluationProved
-	for _, outcome := range outcomes {
-		if outcome.status == evaluationDisproved {
-			status = evaluationDisproved
-			break
-		}
-		if outcome.status == evaluationNotProvable {
-			status = evaluationNotProvable
-		}
-	}
-	if status == evaluationProved {
-		return provedResult()
-	}
-	actual := summarizeOutcomes(outcomes)
-	if status == evaluationNotProvable {
-		return notProvableResult(evaluationText(operation), evaluationText("expected structured failure diagnostics"), actual)
-	}
-	return disprovedResult(evaluationText(operation), evaluationText("expected structured failure diagnostics"), actual)
+	w.out.WriteString(marker)
+	return w.out.String()
 }

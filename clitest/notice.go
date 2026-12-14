@@ -14,204 +14,8 @@ type NoticeSubject interface{ noticeSubject() }
 // NoticeLocator identifies one structured Notice for clitest semantic expectation. Its
 // zero value is invalid.
 type NoticeLocator struct {
-	_     [0]func()
-	state *noticeLocatorState
-}
-
-// NoticesExactly checks the complete ordered Notice collection in Inspection.
-// Exact absence or membership is not inferred from incomplete observation.
-func NoticesExactly(notices ...NoticeLocator) InspectionExpectation {
-	return noticesExactlyExpectation(notices...)
-}
-
-// Notice returns an expected coordinate for the unique structured Notice with code in an Inspection observation.
-// Duplicate matches are ambiguous, and truncation prevents absence from being assumed.
-func Notice(code cli.NoticeCode) NoticeLocator { return noticeCodeLocator(code) }
-
-// NoticeAt returns an expected coordinate for the Notice at index in Inspection.Notices authoritative order. An
-// out-of-range coordinate in a truncated Inspection remains not provable.
-func NoticeAt(index int) NoticeLocator { return noticeIndexLocator(index) }
-
-// Message returns an Inspection expectation that the located Notice message exactly equals expected.
-// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
-func (locator NoticeLocator) Message(expected string) InspectionExpectation {
-	value := noticePresentationExpectationValue{
-		locator:  locator.state,
-		property: noticePresentationMessage,
-		expected: expected,
-	}
-	return value
-}
-
-// Reason returns an Inspection expectation that the located Notice reason exactly equals expected.
-// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
-func (locator NoticeLocator) Reason(expected string) InspectionExpectation {
-	value := noticePresentationExpectationValue{
-		locator:  locator.state,
-		property: noticePresentationReason,
-		expected: expected,
-	}
-	return value
-}
-
-// Hint returns an Inspection expectation that the located Notice hint exactly equals expected.
-// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
-func (locator NoticeLocator) Hint(expected string) InspectionExpectation {
-	value := noticePresentationExpectationValue{
-		locator:  locator.state,
-		property: noticePresentationHint,
-		expected: expected,
-	}
-	return value
-}
-
-// SubjectRedacted returns an Inspection expectation that the located Notice is sensitive and its public Subject
-// presentation is empty.
-// It checks the redacted public observation rather than attempting to reconstruct the hidden subject.
-func (locator NoticeLocator) SubjectRedacted() InspectionExpectation {
-	value := noticePresentationExpectationValue{
-		locator:  locator.state,
-		property: noticePresentationSubjectRedacted,
-	}
-	return value
-}
-
-// On refines a Notice coordinate by the structured public subject identity carried by the Inspection observation. It
-// does not derive subject identity from Notice presentation text.
-func (locator NoticeLocator) On(subject NoticeSubject) NoticeLocator {
-	return noticeOn(locator, subject)
-}
-
-// Advisory refines the Notice coordinate to the exact AdvisoryCode relationship carried by the Notice observation.
-func (locator NoticeLocator) Advisory(code cli.AdvisoryCode) NoticeLocator {
-	return noticeAdvisory(locator, code)
-}
-
-// RepairAt returns the repair at index in the located Notice's ordered RepairIndexes relationship in the same
-// Inspection observation.
-func (locator NoticeLocator) RepairAt(index int) RepairLocator {
-	return noticeRepairAtLocator(locator, index)
-}
-
-// Present returns an Inspection expectation that the Notice coordinate resolves in the returned Inspection.
-func (locator NoticeLocator) Present() InspectionExpectation {
-	return noticePresentExpectation(locator)
-}
-
-// Code returns an Inspection expectation that the located Notice carries exactly code.
-func (locator NoticeLocator) Code(code cli.NoticeCode) InspectionExpectation {
-	return noticeCodeExpectation(locator, code)
-}
-
-// Absent returns an Inspection expectation that the Notice coordinate is absent from a complete Inspection. A truncated
-// Inspection cannot establish that absence.
-func (locator NoticeLocator) Absent() InspectionExpectation { return noticeAbsentExpectation(locator) }
-
-// Severity returns an Inspection expectation that the located Notice carries exactly severity.
-func (locator NoticeLocator) Severity(severity cli.NoticeSeverity) InspectionExpectation {
-	return noticeSeverityExpectation(locator, severity)
-}
-
-// Suppression returns an Inspection expectation that the located Notice carries exactly status as its suppression
-// state.
-func (locator NoticeLocator) Suppression(disposition cli.NoticeSuppressionDisposition) InspectionExpectation {
-	return noticeSuppressionExpectation(locator, disposition)
-}
-
-// Sensitive returns an Inspection expectation that the located Notice is marked sensitive. It checks the structured
-// sensitivity marker and does not require or expose protected presentation text.
-func (locator NoticeLocator) Sensitive() InspectionExpectation {
-	return noticeSensitiveExpectation(locator)
-}
-
-// ReplacedBy returns an Inspection expectation that the Notice's structured Replacement.Target equals the declaration
-// selected by replacement under the same Inspection carrier. The expected locator remains test configuration, not
-// checknance evidence.
-func (locator NoticeLocator) ReplacedBy(replacement DeclarationIdentityLocator) InspectionExpectation {
-	return noticeReplacementExpectation(locator, replacement)
-}
-
-// SuppressedByExactly returns an Inspection expectation that the Notice's suppression relationships exactly equal
-// suppressions in authoritative order, after each expected suppression resolves in the same Inspection.
-func (locator NoticeLocator) SuppressedByExactly(suppressions ...NoticeSuppressionLocator) InspectionExpectation {
-	return noticeSuppressedByExpectation(locator, suppressions...)
-}
-
-// RepairCount returns an Inspection expectation that the Notice carries exactly count repair relationships.
-func (locator NoticeLocator) RepairCount(count int) InspectionExpectation {
-	return noticeRepairCountExpectation(locator, count)
-}
-
-type noticePresentationProperty uint8
-
-const (
-	noticePresentationInvalid noticePresentationProperty = iota
-	noticePresentationMessage
-	noticePresentationReason
-	noticePresentationHint
-	noticePresentationSubjectRedacted
-)
-
-type noticePresentationExpectationValue struct {
-	locator  *noticeLocatorState
-	property noticePresentationProperty
-	expected string
-}
-
-type noticeResolution struct {
-	status locatorResolutionStatus
-	value  cli.NoticeInspection
-	index  int
-	label  evaluationField
-	actual evaluationField
-}
-
-type noticeSubjectResolution struct {
-	command     cli.CommandID
-	declaration cli.DeclarationIdentity
-}
-
-type noticeExpectationKind uint8
-
-const (
-	noticeExpectationInvalid noticeExpectationKind = iota
-	noticeExpectationPresent
-	noticeExpectationAbsent
-	noticeExpectationCode
-	noticeExpectationSeverity
-	noticeExpectationSuppression
-	noticeExpectationSensitive
-	noticeExpectationReplacement
-	noticeExpectationSuppressedBy
-	noticeExpectationRepairCount
-)
-
-type noticeExpectation struct {
-	locator *noticeLocatorState
-	kind    noticeExpectationKind
-
-	code         cli.NoticeCode
-	severity     cli.NoticeSeverity
-	suppression  cli.NoticeSuppressionDisposition
-	replacement  DeclarationIdentityLocator
-	suppressions []*noticeSuppressionLocatorState
-	count        int
-}
-
-type noticesExactlyExpectationValue struct{ states []*noticeLocatorState }
-
-type noticeLocatorMode uint8
-
-const (
-	noticeLocatorInvalid noticeLocatorMode = iota
-	noticeLocatorCode
-	noticeLocatorIndex
-)
-
-type noticeLocatorState struct {
-	mode  noticeLocatorMode
-	code  cli.NoticeCode
-	index int
+	_          [0]func()
+	coordinate noticeCoordinate
 
 	advisorySet bool
 	advisory    cli.AdvisoryCode
@@ -219,518 +23,906 @@ type noticeLocatorState struct {
 	subject     NoticeSubject
 }
 
-func noticeCodeLocator(code cli.NoticeCode) NoticeLocator {
-	state := &noticeLocatorState{
-		mode: noticeLocatorCode,
-		code: code,
+// NoticesExactly checks the complete ordered Notice collection in Inspection.
+// Exact absence or membership is not inferred from incomplete observation.
+func NoticesExactly(notices ...NoticeLocator) InspectionExpectation {
+	notices = slices.Clone(notices)
+	e := noticesExactly{
+		notices: notices,
 	}
-	locator := NoticeLocator{
-		state: state,
-	}
-	return locator
+	return e
 }
 
-func noticeIndexLocator(index int) NoticeLocator {
-	state := &noticeLocatorState{
-		mode:  noticeLocatorIndex,
-		index: index,
+// Notice returns an expected coordinate for the unique structured Notice with code in an Inspection observation.
+// Duplicate matches are ambiguous, and truncation prevents absence from being assumed.
+func Notice(code cli.NoticeCode) NoticeLocator {
+	l := NoticeLocator{
+		coordinate: noticeByCode{
+			code: code,
+		},
 	}
-	locator := NoticeLocator{
-		state: state,
-	}
-	return locator
+	return l
 }
 
-func noticeOn(notice NoticeLocator, subject NoticeSubject) NoticeLocator {
-	if notice.state == nil {
+// NoticeAt returns an expected coordinate for the Notice at index in Inspection.Notices authoritative order. An
+// out-of-range coordinate in a truncated Inspection remains not provable.
+func NoticeAt(index int) NoticeLocator {
+	l := NoticeLocator{
+		coordinate: noticeAt{
+			index: index,
+		},
+	}
+	return l
+}
+
+// Message returns an Inspection expectation that the located Notice message exactly equals expected.
+// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
+func (l NoticeLocator) Message(expected string) InspectionExpectation {
+	e := noticeMessage{
+		notice: l,
+		text:   expected,
+	}
+	return e
+}
+
+// Reason returns an Inspection expectation that the located Notice reason exactly equals expected.
+// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
+func (l NoticeLocator) Reason(expected string) InspectionExpectation {
+	e := noticeReason{
+		notice: l,
+		text:   expected,
+	}
+	return e
+}
+
+// Hint returns an Inspection expectation that the located Notice hint exactly equals expected.
+// When the Notice is sensitive, mismatch reporting redacts both expected and observed presentation text.
+func (l NoticeLocator) Hint(expected string) InspectionExpectation {
+	e := noticeHint{
+		notice: l,
+		text:   expected,
+	}
+	return e
+}
+
+// SubjectRedacted returns an Inspection expectation that the located Notice is sensitive and its public Subject
+// presentation is empty.
+// It checks the redacted public observation rather than attempting to reconstruct the hidden subject.
+func (l NoticeLocator) SubjectRedacted() InspectionExpectation {
+	e := noticeSubjectRedacted{
+		notice: l,
+	}
+	return e
+}
+
+// On refines a Notice coordinate by the structured public subject identity carried by the Inspection observation. It
+// does not derive subject identity from Notice presentation text.
+func (l NoticeLocator) On(subject NoticeSubject) NoticeLocator {
+	if l.coordinate == nil {
 		return NoticeLocator{}
 	}
-	state := *notice.state
-	state.subjectSet = true
-	state.subject = subject
-	locator := NoticeLocator{
-		state: &state,
-	}
-	return locator
+	l.subjectSet = true
+	l.subject = subject
+	return l
 }
 
-func noticeAdvisory(notice NoticeLocator, code cli.AdvisoryCode) NoticeLocator {
-	if notice.state == nil {
+// Advisory refines the Notice coordinate to the exact AdvisoryCode relationship carried by the Notice observation.
+func (l NoticeLocator) Advisory(code cli.AdvisoryCode) NoticeLocator {
+	if l.coordinate == nil {
 		return NoticeLocator{}
 	}
-	state := *notice.state
-	state.advisorySet = true
-	state.advisory = code
-	locator := NoticeLocator{
-		state: &state,
-	}
-	return locator
+	l.advisorySet = true
+	l.advisory = code
+	return l
 }
 
-func resolveNoticeSubject(subject NoticeSubject, inspection cli.Inspection) (noticeSubjectResolution, locatorResolutionStatus, evaluationField) {
-	switch subject := subject.(type) {
-	case CommandLocator:
-		resolved := resolveInspectionCommandLocator(subject.state, inspection)
-		if resolved.status != locatorResolutionFound {
-			return noticeSubjectResolution{}, resolved.status, resolved.detail
-		}
-		resolution := noticeSubjectResolution{
-			command: resolved.value.ID,
-		}
-		return resolution, locatorResolutionFound, evaluationText("")
-	case CommandEntryLocator, ActionEntryLocator, FlagLocator, FlagSpellingLocator, ArgumentFormLocator, ArgumentTermLocator, EnvironmentInputLocator, ValueDomainEntryLocator:
-		identityLocator, ok := subject.(DeclarationIdentityLocator)
-		if !ok {
-			panic("clitest: declaration notice subject lacks declaration identity")
-		}
-		identity, status, detail := resolveExpectedDeclarationIdentity(identityLocator, nil, nil, inspection)
-		if status != locatorResolutionFound {
-			return noticeSubjectResolution{}, status, detail
-		}
-		resolution := noticeSubjectResolution{
-			declaration: identity,
-		}
-		return resolution, locatorResolutionFound, evaluationText("")
-	default:
-		return noticeSubjectResolution{}, locatorResolutionInvalid, evaluationText("invalid notice subject locator")
-	}
-}
-
-func noticeLabel(state *noticeLocatorState) evaluationField {
-	if state == nil {
-		return evaluationText(semanticLabelNotice)
-	}
-	if state.mode == noticeLocatorIndex {
-		return subjectAt(semanticSubjectNotice, state.index)
-	}
-	return subjectNamed(semanticSubjectNotice, string(state.code))
-}
-
-func resolveNotice(state *noticeLocatorState, inspection cli.Inspection) noticeResolution {
-	var resolution noticeResolution
-	if state == nil || (state.mode != noticeLocatorCode && state.mode != noticeLocatorIndex) {
-		resolution = noticeResolution{
-			status: locatorResolutionInvalid,
-			label:  semanticSubjectNotice,
-			actual: observed(semanticSubjectNotice, observationInvalidLocator),
-		}
-		return resolution
-	}
-	if state.mode == noticeLocatorIndex && state.index < 0 {
-		resolution = noticeResolution{
-			status: locatorResolutionInvalid,
-			label:  noticeLabel(state),
-			actual: observed(semanticSubjectNotice, observationInvalidLocator),
-		}
-		return resolution
-	}
-
-	var subject noticeSubjectResolution
-	if state.subjectSet {
-		resolved, status, detail := resolveNoticeSubject(state.subject, inspection)
-		if status != locatorResolutionFound {
-			resolution = noticeResolution{
-				status: status,
-				label:  noticeLabel(state),
-				actual: detail,
-			}
-			return resolution
-		}
-		subject = resolved
-	}
-
-	matches := make([]int, 0, 1)
-	switch state.mode {
-	case noticeLocatorIndex:
-		switch {
-		case state.index < len(inspection.Notices):
-			matches = append(matches, state.index)
-		case inspection.Truncated:
-			resolution = noticeResolution{
-				status: locatorResolutionNotProvable,
-				label:  noticeLabel(state),
-				actual: observed(semanticSubjectInspection, observationTruncated),
-			}
-			return resolution
-		default:
-			resolution = noticeResolution{
-				status: locatorResolutionAbsent,
-				label:  noticeLabel(state),
-				actual: evaluationText("notice is absent"),
-			}
-			return resolution
-		}
-	case noticeLocatorCode:
-		for index, notice := range inspection.Notices {
-			if notice.Code == state.code {
-				matches = append(matches, index)
-			}
-		}
-	default:
-		panic("clitest: invalid notice locator mode")
-	}
-
-	filtered := matches[:0]
-	for _, index := range matches {
-		notice := inspection.Notices[index]
-		if state.advisorySet && notice.AdvisoryCode != state.advisory {
-			continue
-		}
-		if state.subjectSet {
-			if subject.declaration.Kind != cli.DeclarationKindUnknown {
-				if notice.Declaration != subject.declaration {
-					continue
-				}
-			} else if notice.Command != subject.command {
-				continue
-			}
-		}
-		filtered = append(filtered, index)
-	}
-	matches = filtered
-
-	label := noticeLabel(state)
-	switch len(matches) {
-	case 1:
-		resolution = noticeResolution{
-			status: locatorResolutionFound,
-			value:  inspection.Notices[matches[0]],
-			index:  matches[0],
-			label:  label,
-		}
-		return resolution
-	case 0:
-		if inspection.Truncated {
-			resolution = noticeResolution{
-				status: locatorResolutionNotProvable,
-				label:  label,
-				actual: observed(semanticSubjectInspection, observationTruncated),
-			}
-			return resolution
-		}
-		resolution = noticeResolution{
-			status: locatorResolutionAbsent,
-			label:  label,
-			actual: evaluationText("notice is absent"),
-		}
-		return resolution
-	default:
-		resolution = noticeResolution{
-			status: locatorResolutionAmbiguous,
-			label:  label,
-			actual: collectionCardinalityField{
-				name:  "matches notice indexes",
-				count: len(matches),
-			},
-		}
-		return resolution
-	}
-}
-
-func noticePresentExpectation(locator NoticeLocator) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator: locator.state,
-		kind:    noticeExpectationPresent,
-	}
-	return expectation
-}
-
-func noticeAbsentExpectation(locator NoticeLocator) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator: locator.state,
-		kind:    noticeExpectationAbsent,
-	}
-	return expectation
-}
-
-func noticeCodeExpectation(locator NoticeLocator, code cli.NoticeCode) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator: locator.state,
-		kind:    noticeExpectationCode,
-		code:    code,
-	}
-	return expectation
-}
-
-func noticeSeverityExpectation(locator NoticeLocator, severity cli.NoticeSeverity) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator:  locator.state,
-		kind:     noticeExpectationSeverity,
-		severity: severity,
-	}
-	return expectation
-}
-
-func noticeSuppressionExpectation(locator NoticeLocator, status cli.NoticeSuppressionDisposition) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator:     locator.state,
-		kind:        noticeExpectationSuppression,
-		suppression: status,
-	}
-	return expectation
-}
-
-func noticeSensitiveExpectation(locator NoticeLocator) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator: locator.state,
-		kind:    noticeExpectationSensitive,
-	}
-	return expectation
-}
-
-func noticeReplacementExpectation(locator NoticeLocator, replacement DeclarationIdentityLocator) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator:     locator.state,
-		kind:        noticeExpectationReplacement,
-		replacement: replacement,
-	}
-	return expectation
-}
-
-func noticeSuppressedByExpectation(locator NoticeLocator, expected ...NoticeSuppressionLocator) InspectionExpectation {
-	states := make([]*noticeSuppressionLocatorState, len(expected))
-	for index, value := range expected {
-		states[index] = value.state
-	}
-	expectation := noticeExpectation{
-		locator:      locator.state,
-		kind:         noticeExpectationSuppressedBy,
-		suppressions: states,
-	}
-	return expectation
-}
-
-func noticeRepairCountExpectation(locator NoticeLocator, count int) InspectionExpectation {
-	expectation := noticeExpectation{
-		locator: locator.state,
-		kind:    noticeExpectationRepairCount,
-		count:   count,
-	}
-	return expectation
-}
-
-func noticesExactlyExpectation(locators ...NoticeLocator) InspectionExpectation {
-	states := make([]*noticeLocatorState, len(locators))
-	for index, locator := range locators {
-		states[index] = locator.state
-	}
-	value := noticesExactlyExpectationValue{
-		states: states,
-	}
-	return value
-}
-
-func noticeRepairAtLocator(parent NoticeLocator, index int) RepairLocator {
-	state := &repairLocatorState{
-		mode:   repairLocatorNoticeIndex,
-		notice: parent.state,
+// RepairAt returns the repair at index in the located Notice's ordered RepairIndexes relationship in the same
+// Inspection observation.
+func (l NoticeLocator) RepairAt(index int) RepairLocator {
+	state := &repairInNotice{
+		notice: l,
 		index:  index,
 	}
-	locator := RepairLocator{
-		state: state,
+	result := RepairLocator{
+		coordinate: state,
 	}
-	return locator
+	return result
+}
+
+// Present returns an Inspection expectation that the Notice coordinate resolves in the returned Inspection.
+func (l NoticeLocator) Present() InspectionExpectation {
+	e := noticePresence{
+		notice: l,
+	}
+	return e
+}
+
+// Code returns an Inspection expectation that the located Notice carries exactly code.
+func (l NoticeLocator) Code(code cli.NoticeCode) InspectionExpectation {
+	e := noticeCode{
+		notice: l,
+		code:   code,
+	}
+	return e
+}
+
+// Absent returns an Inspection expectation that the Notice coordinate is absent from a complete Inspection. A truncated
+// Inspection cannot establish that absence.
+func (l NoticeLocator) Absent() InspectionExpectation {
+	e := noticeAbsent{
+		notice: l,
+	}
+	return e
+}
+
+// Severity returns an Inspection expectation that the located Notice carries exactly severity.
+func (l NoticeLocator) Severity(severity cli.NoticeSeverity) InspectionExpectation {
+	e := noticeSeverity{
+		notice:   l,
+		severity: severity,
+	}
+	return e
+}
+
+// Suppression returns an Inspection expectation that the located Notice carries exactly status as its suppression
+// state.
+func (l NoticeLocator) Suppression(disposition cli.NoticeSuppressionDisposition) InspectionExpectation {
+	e := noticeSuppression{
+		notice:      l,
+		suppression: disposition,
+	}
+	return e
+}
+
+// Sensitive returns an Inspection expectation that the located Notice is marked sensitive. It checks the structured
+// sensitivity marker and does not require or expose protected presentation text.
+func (l NoticeLocator) Sensitive() InspectionExpectation {
+	e := noticeSensitive{
+		notice: l,
+	}
+	return e
+}
+
+// ReplacedBy returns an Inspection expectation that the Notice's structured Replacement.Target equals the declaration
+// selected by replacement under the same Inspection carrier. The expected locator remains test configuration, not
+// provenance evidence.
+func (l NoticeLocator) ReplacedBy(replacement DeclarationIdentityLocator) InspectionExpectation {
+	e := noticeReplacement{
+		notice:      l,
+		replacement: replacement,
+	}
+	return e
+}
+
+// SuppressedByExactly returns an Inspection expectation that the Notice's suppression relationships exactly equal
+// suppressions in authoritative order, after each expected suppression resolves in the same Inspection.
+func (l NoticeLocator) SuppressedByExactly(suppressions ...NoticeSuppressionLocator) InspectionExpectation {
+	suppressions = slices.Clone(suppressions)
+	e := noticeSuppressions{
+		notice:       l,
+		suppressions: suppressions,
+	}
+	return e
+}
+
+// RepairCount returns an Inspection expectation that the Notice carries exactly count repair relationships.
+func (l NoticeLocator) RepairCount(count int) InspectionExpectation {
+	e := noticeRepairCount{
+		notice: l,
+		count:  count,
+	}
+	return e
+}
+
+type noticeSubject struct {
+	command     cli.CommandID
+	declaration cli.DeclarationIdentity
+}
+
+type noticeMessage struct {
+	notice NoticeLocator
+	text   string
+}
+
+type noticeReason struct {
+	notice NoticeLocator
+	text   string
+}
+
+type noticeHint struct {
+	notice NoticeLocator
+	text   string
+}
+
+type noticeSubjectRedacted struct {
+	notice NoticeLocator
+}
+
+type noticePresence struct {
+	notice NoticeLocator
+}
+
+type noticeCode struct {
+	notice NoticeLocator
+	code   cli.NoticeCode
+}
+
+type noticeAbsent struct {
+	notice NoticeLocator
+}
+
+type noticeSeverity struct {
+	notice   NoticeLocator
+	severity cli.NoticeSeverity
+}
+
+type noticeSuppression struct {
+	notice      NoticeLocator
+	suppression cli.NoticeSuppressionDisposition
+}
+
+type noticeSensitive struct {
+	notice NoticeLocator
+}
+
+type noticeReplacement struct {
+	notice      NoticeLocator
+	replacement DeclarationIdentityLocator
+}
+
+type noticeSuppressions struct {
+	notice       NoticeLocator
+	suppressions []NoticeSuppressionLocator
+}
+
+type noticeRepairCount struct {
+	notice NoticeLocator
+	count  int
+}
+
+type noticesExactly struct {
+	notices []NoticeLocator
+}
+
+type noticeCoordinate interface{ noticeCoordinate() }
+
+type noticeByCode struct{ code cli.NoticeCode }
+
+type noticeAt struct{ index int }
+
+func (noticeByCode) noticeCoordinate() {}
+func (noticeAt) noticeCoordinate()     {}
+
+func noticeSubjectID(subject NoticeSubject, i cli.Inspection) resolution[noticeSubject] {
+	switch subject := subject.(type) {
+	case CommandLocator:
+		id := subject.admittedID(i)
+		value := noticeSubject{
+			command: id.value,
+		}
+		return id.project(value, id.subject)
+	case DeclarationIdentityLocator:
+		declaration := inspectionIdentity(subject, i)
+		r := resolution[noticeSubject]{
+			status: declaration.status,
+			detail: declaration.detail,
+		}
+		if r.status == resolutionFound {
+			r.value.declaration = declaration.value
+		}
+		return r
+	default:
+		r := resolution[noticeSubject]{
+			status: resolutionInvalid,
+			detail: evaluationText("invalid notice subject locator"),
+		}
+		return r
+	}
+}
+
+func (l NoticeLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return evaluationText(noticeLabel)
+	}
+	switch coordinate := l.coordinate.(type) {
+	case noticeAt:
+		return subjectAt(subjectNotice, coordinate.index)
+	case noticeByCode:
+		return subjectNamed(subjectNotice, string(coordinate.code))
+	default:
+		return subjectNamed(subjectNotice, "")
+	}
+}
+
+func (l NoticeLocator) matches(subject noticeSubject, notice cli.NoticeInspection) bool {
+	if l.advisorySet && notice.AdvisoryCode != l.advisory {
+		return false
+	}
+	if !l.subjectSet {
+		return true
+	}
+	if subject.declaration.Kind != cli.DeclarationKindUnknown {
+		return notice.Declaration == subject.declaration
+	}
+	return notice.Command == subject.command
+}
+
+// Research alternative: a Notice cannot belong to a command absent from
+// an authoritative declaration catalog. This is independent of Notice
+// collection closure. A retained matching Notice remains positive evidence.
+func noticeCommandSubjectAbsent(subject noticeSubject, i cli.Inspection) bool {
+	if subject.command == 0 {
+		return false
+	}
+	if _, present := i.Commands[subject.command]; present {
+		return false
+	}
+	complete := catalogGap(i) == nil
+	return complete
+}
+
+func (l NoticeLocator) inspection(i cli.Inspection) resolution[row[cli.NoticeInspection]] {
+	label := l.label()
+	var subject noticeSubject
+	if l.subjectSet {
+		resolved := noticeSubjectID(l.subject, i)
+		if resolved.status != resolutionFound {
+			return resolved.project(row[cli.NoticeInspection]{}, label)
+		}
+		subject = resolved.value
+	}
+	switch c := l.coordinate.(type) {
+	case noticeAt:
+		if c.index >= len(i.Notices) {
+			if gap := noticeGap(i); gap != nil && !noticeCommandSubjectAbsent(subject, i) {
+				r := resolution[row[cli.NoticeInspection]]{
+					status:  resolutionNotProvable,
+					subject: label,
+					detail:  gap,
+				}
+				return r
+			}
+			detail := evaluationText("notice is absent")
+			r := resolution[row[cli.NoticeInspection]]{
+				status:  resolutionAbsent,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		notice := i.Notices[c.index]
+		if !l.matches(subject, notice) {
+			detail := evaluationText("notice is absent")
+			r := resolution[row[cli.NoticeInspection]]{
+				status:  resolutionAbsent,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		item := row[cli.NoticeInspection]{
+			index:  c.index,
+			record: notice,
+		}
+		r := resolution[row[cli.NoticeInspection]]{
+			status:  resolutionFound,
+			value:   item,
+			subject: label,
+		}
+		return r
+	case noticeByCode:
+		var first, count int
+		for index, notice := range i.Notices {
+			if notice.Code != c.code {
+				continue
+			}
+			if !l.matches(subject, notice) {
+				continue
+			}
+			if count == 0 {
+				first = index
+			}
+			count++
+		}
+		if count > 1 {
+			detail := cardinalityField{
+				name:  "matches notice indexes",
+				count: count,
+			}
+			r := resolution[row[cli.NoticeInspection]]{
+				status:  resolutionAmbiguous,
+				subject: label,
+				detail:  detail,
+			}
+			return r
+		}
+		gap := noticeGap(i)
+		if count == 1 && gap == nil {
+			item := row[cli.NoticeInspection]{
+				index:  first,
+				record: i.Notices[first],
+			}
+			r := resolution[row[cli.NoticeInspection]]{
+				status:  resolutionFound,
+				value:   item,
+				subject: label,
+			}
+			return r
+		}
+		if gap != nil && (count != 0 || !noticeCommandSubjectAbsent(subject, i)) {
+			r := resolution[row[cli.NoticeInspection]]{
+				status:  resolutionNotProvable,
+				subject: label,
+				detail:  gap,
+			}
+			return r
+		}
+		detail := evaluationText("notice is absent")
+		r := resolution[row[cli.NoticeInspection]]{
+			status:  resolutionAbsent,
+			subject: label,
+			detail:  detail,
+		}
+		return r
+	default:
+		panic("clitest: invalid admitted notice coordinate")
+	}
 }
 
 func (noticeMatchField) evaluationField() {}
 
-func (noticePresentationExpectationValue) inspectionExpectation() {}
-
-func (expectation noticePresentationExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolved := resolveNotice(expectation.locator, inspection)
-	if resolved.status != locatorResolutionFound {
-		return outcomeForValueStatus(resolved.status, resolved.label, expectation.expectedField(), resolved.actual)
+func (l NoticeLocator) invalidFor(expected evaluationField) (evaluationResult, bool) {
+	if subject, detail := l.invalid(); detail != nil {
+		outcome := disprovedResult(subject, expected, detail)
+		return outcome, true
 	}
-	if expectation.property == noticePresentationSubjectRedacted {
-		if resolved.value.Sensitive && resolved.value.Subject == "" {
-			return provedResult()
-		}
-		return disprovedResult(
-			resolved.label,
-			evaluationText("subject redacted"),
-			evaluationText(fmt.Sprintf("sensitive=%t; subject-redacted=%t", resolved.value.Sensitive, resolved.value.Subject == "")),
-		)
-	}
-	field, actual := expectation.textValue(resolved.value)
-	if actual == expectation.expected {
-		return provedResult()
-	}
-	if resolved.value.Sensitive {
-		redacted := evaluationText(field + "=<redacted>")
-		return disprovedResult(resolved.label, redacted, redacted)
-	}
-	return disprovedResult(
-		resolved.label,
-		property(evaluationText(field), quotedTextField(expectation.expected)),
-		property(evaluationText(field), quotedTextField(actual)),
-	)
+	return evaluationResult{}, false
 }
 
-func (expectation noticePresentationExpectationValue) expectedField() evaluationField {
-	switch expectation.property {
-	case noticePresentationMessage:
-		return evaluationText("message")
-	case noticePresentationReason:
-		return evaluationText("reason")
-	case noticePresentationHint:
-		return evaluationText("hint")
-	case noticePresentationSubjectRedacted:
-		return evaluationText("subject redacted")
+func compareNoticeText(r resolution[row[cli.NoticeInspection]], name, expected, actual string) evaluationResult {
+	field := evaluationText(name)
+	if r.status != resolutionFound {
+		return r.failure(field)
+	}
+	if actual == expected {
+		return provedResult
+	}
+	if r.value.record.Sensitive {
+		redacted := evaluationText(name + "=<redacted>")
+		return disprovedResult(r.subject, redacted, redacted)
+	}
+	expectedText := quotedTextField(expected)
+	actualText := quotedTextField(actual)
+	requirement := property(field, expectedText)
+	witness := property(field, actualText)
+	return disprovedResult(r.subject, requirement, witness)
+}
+
+func (noticeMessage) inspectionExpectation() {}
+
+func (e noticeMessage) invalid() (evaluationResult, bool) {
+	expected := evaluationText("notice presentation")
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeMessage) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	return compareNoticeText(r, "message", e.text, r.value.record.Message)
+}
+
+func (noticeReason) inspectionExpectation() {}
+
+func (e noticeReason) invalid() (evaluationResult, bool) {
+	expected := evaluationText("notice presentation")
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeReason) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	return compareNoticeText(r, "reason", e.text, r.value.record.Reason)
+}
+
+func (noticeHint) inspectionExpectation() {}
+
+func (e noticeHint) invalid() (evaluationResult, bool) {
+	expected := evaluationText("notice presentation")
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeHint) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	return compareNoticeText(r, "hint", e.text, r.value.record.Hint)
+}
+
+func (noticeSubjectRedacted) inspectionExpectation() {}
+
+func (e noticeSubjectRedacted) invalid() (evaluationResult, bool) {
+	expected := evaluationText("notice presentation")
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeSubjectRedacted) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := evaluationText("subject redacted")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	notice := r.value.record
+	if notice.Sensitive && notice.Subject == "" {
+		return provedResult
+	}
+	text := fmt.Sprintf("sensitive=%t; subject-redacted=%t", notice.Sensitive, notice.Subject == "")
+	actual := evaluationText(text)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (noticePresence) inspectionExpectation() {}
+
+func (noticePresence) requirement() evaluationField {
+	return evaluationText("present")
+}
+
+func (e noticePresence) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticePresence) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	return provedResult
+}
+
+func (noticeCode) inspectionExpectation() {}
+
+func (e noticeCode) requirement() evaluationField {
+	name := evaluationText("code")
+	field := evaluationText(e.code)
+	return property(name, field)
+}
+
+func (e noticeCode) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeCode) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Code == e.code {
+		return provedResult
+	}
+	name := evaluationText("code")
+	field := evaluationText(v.Code)
+	actual := property(name, field)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticeAbsent) inspectionExpectation() {}
+
+func (e noticeAbsent) invalid() (evaluationResult, bool) {
+	expected := evaluationText("notice absence")
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeAbsent) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	switch r.status {
+	case resolutionAbsent:
+		return provedResult
+	case resolutionFound:
+		actual := evaluationText("notice is present")
+		return disprovedResult(r.subject, requirementAbsent, actual)
 	default:
-		return evaluationText("valid notice presentation expectation")
+		return r.failure(requirementAbsent)
 	}
 }
 
-func (expectation noticePresentationExpectationValue) textValue(notice cli.NoticeInspection) (string, string) {
-	switch expectation.property {
-	case noticePresentationMessage:
-		return "message", notice.Message
-	case noticePresentationReason:
-		return "reason", notice.Reason
-	case noticePresentationHint:
-		return "hint", notice.Hint
+func (noticeSeverity) inspectionExpectation() {}
+
+func (e noticeSeverity) requirement() evaluationField {
+	text := fmt.Sprintf("severity %v", e.severity)
+	return evaluationText(text)
+}
+
+func (e noticeSeverity) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeSeverity) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Severity == e.severity {
+		return provedResult
+	}
+	text := fmt.Sprintf("severity %v", v.Severity)
+	actual := evaluationText(text)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticeSuppression) inspectionExpectation() {}
+
+func (e noticeSuppression) requirement() evaluationField {
+	text := fmt.Sprintf("suppression %v", e.suppression)
+	return evaluationText(text)
+}
+
+func (e noticeSuppression) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeSuppression) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Suppression == e.suppression {
+		return provedResult
+	}
+	text := fmt.Sprintf("suppression %v", v.Suppression)
+	actual := evaluationText(text)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticeSensitive) inspectionExpectation() {}
+
+func (noticeSensitive) requirement() evaluationField {
+	return requirementSensitive
+}
+
+func (e noticeSensitive) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Sensitive {
+		return provedResult
+	}
+	actual := evaluationText("sensitive=false")
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticeReplacement) inspectionExpectation() {}
+
+func (noticeReplacement) requirement() evaluationField {
+	return requirementRequestedReplacement
+}
+
+func (e noticeReplacement) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	if outcome, invalid := e.notice.invalidFor(expected); invalid {
+		return outcome, true
+	}
+	subject := e.notice.label()
+	if !validDeclaration(e.replacement) {
+		actual := observed(subjectDeclaration, observationInvalidLocator)
+		outcome := disprovedResult(subject, expected, actual)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e noticeReplacement) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Replacement == nil {
+		actual := replacementWitness(nil)
+		return disprovedResult(subject, expected, actual)
+	}
+	resolved := inspectionIdentity(e.replacement, i)
+	if resolved.status != resolutionFound {
+		resolved.subject = subject
+		resolved.detail = declarationResolutionCause(resolved.status)
+		return resolved.failure(expected)
+	}
+	if v.Replacement.Target == resolved.value {
+		return provedResult
+	}
+	if !v.Sensitive {
+		coordinate := inspectionDeclarationWitness(resolved.value, i)
+		name := relationCoordinate(coordinate)
+		expected = qualifySubject(expected, name)
+	}
+	if v.Sensitive {
+		actual := evaluationText("value differs (redacted)")
+		return disprovedResult(subject, expected, actual)
+	}
+	actual := replacementWitness(v.Replacement)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticeSuppressions) inspectionExpectation() {}
+
+func (noticeSuppressions) requirement() evaluationField {
+	return evaluationText("suppressions exactly")
+}
+
+func (e noticeSuppressions) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	if outcome, invalid := e.notice.invalidFor(expected); invalid {
+		return outcome, true
+	}
+	subject := e.notice.label()
+	missing := observed(subjectNoticeSuppression, observationInvalidLocator)
+	return listFailure(subject, expected, missing, e.suppressions)
+}
+
+func (e noticeSuppressions) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if v.Suppression == cli.NoticeSuppressionUnknown || (v.Suppression == cli.NoticeSuppressionSuppressed && !noticeAnalysisComplete(i)) {
+		detail := evaluationText("notice suppression is incomplete")
+		return notProvableResult(subject, expected, detail)
+	}
+	resolve := func(l NoticeSuppressionLocator) resolution[cli.NoticeSuppressionLocator] {
+		member := l.inspectionMember(i)
+		if member.status != resolutionFound {
+			coordinate := relationCoordinate(member.subject)
+			return member.project(cli.NoticeSuppressionLocator{}, coordinate)
+		}
+		identity := cli.NoticeSuppressionLocator{
+			Command: member.value.record.Command,
+			Index:   member.value.position.index,
+		}
+		result := resolution[cli.NoticeSuppressionLocator]{
+			status: resolutionFound,
+			value:  identity,
+		}
+		return result
+	}
+	c := compareOrder(v.SuppressedBy, e.suppressions, resolve)
+	return c.compareAs(subject, expected, "notice suppressions")
+}
+
+func (noticeRepairCount) inspectionExpectation() {}
+
+func (e noticeRepairCount) requirement() evaluationField {
+	text := fmt.Sprintf("repair count %d", e.count)
+	return evaluationText(text)
+}
+
+func (e noticeRepairCount) invalid() (evaluationResult, bool) {
+	expected := e.requirement()
+	return e.notice.invalidFor(expected)
+}
+
+func (e noticeRepairCount) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.notice.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	v := r.value.record
+	subject := r.subject
+	if len(v.RepairIndexes) == e.count {
+		return provedResult
+	}
+	text := fmt.Sprintf("repair count %d", len(v.RepairIndexes))
+	actual := evaluationText(text)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (noticesExactly) inspectionExpectation() {}
+
+func (e noticesExactly) evaluateInspection(i cli.Inspection) evaluationResult {
+	subject := evaluationText("notices")
+	if gap := noticeGap(i); gap != nil {
+		requirement := evaluationText("exact ordered collection")
+		return notProvableResult(subject, requirement, gap)
+	}
+	resolve := func(l NoticeLocator) resolution[int] {
+		r := l.inspection(i)
+		return r.project(r.value.index, r.subject)
+	}
+	c := compareOrdinals(len(i.Notices), e.notices, resolve)
+	if c.unresolved != nil {
+		requirement := evaluationText("notice in exact collection")
+		return c.unresolved.operand.failure(requirement)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	return c.difference(subject, "notice indexes")
+}
+
+func (e noticesExactly) invalid() (evaluationResult, bool) {
+	subject := evaluationText(noticeLabel)
+	expected := evaluationText("exact notice collection")
+	missing := observed(subjectNotice, observationInvalidLocator)
+	return listFailure(subject, expected, missing, e.notices)
+}
+
+// Notice production precedes signal planning and execution admission. A completed
+// structural action intentionally produces no invocation Notices. A retained
+// prefix alone cannot establish uniqueness or exhaustion.
+func noticeGap(i cli.Inspection) evaluationField {
+	if i.Truncated {
+		return observed(subjectInspection, observationTruncated)
+	}
+	if !noticeAnalysisComplete(i) {
+		return evaluationText("notice observation domain is incomplete")
+	}
+	return nil
+}
+
+func noticeAnalysisComplete(i cli.Inspection) bool {
+	return i.Status == cli.InspectionStatusReady || signalPlanEstablished(i.SignalSource.Status)
+}
+
+func (l NoticeLocator) coordinateValid() bool {
+	switch c := l.coordinate.(type) {
+	case noticeAt:
+		return c.index >= 0
+	case noticeByCode:
+		return true
 	default:
-		return semanticLabelNotice, ""
+		return false
 	}
 }
 
-func (noticeExpectation) inspectionExpectation() {}
-
-func (expectation noticeExpectation) expected() evaluationField {
-	switch expectation.kind {
-	case noticeExpectationPresent:
-		return evaluationText("present")
-	case noticeExpectationAbsent:
-		return semanticRequirementAbsent
-	case noticeExpectationCode:
-		return property(evaluationText("code"), evaluationText(expectation.code))
-	case noticeExpectationSeverity:
-		return evaluationText(fmt.Sprintf("severity %v", expectation.severity))
-	case noticeExpectationSuppression:
-		return evaluationText(fmt.Sprintf("suppression %v", expectation.suppression))
-	case noticeExpectationSensitive:
-		return semanticRequirementSensitive
-	case noticeExpectationReplacement:
-		return semanticRequirementRequestedReplacement
-	case noticeExpectationSuppressedBy:
-		return evaluationText("suppressions exactly")
-	case noticeExpectationRepairCount:
-		return evaluationText(fmt.Sprintf("repair count %d", expectation.count))
+func (l NoticeLocator) subjectValid() bool {
+	if !l.subjectSet {
+		return true
+	}
+	switch subject := l.subject.(type) {
+	case CommandLocator:
+		return subject.valid()
+	case DeclarationIdentityLocator:
+		return validDeclaration(subject)
 	default:
-		panic("clitest: invalid Notice expectation")
+		return false
 	}
 }
 
-func (expectation noticeExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolved := resolveNotice(expectation.locator, inspection)
-	if expectation.kind == noticeExpectationAbsent {
-		switch resolved.status {
-		case locatorResolutionAbsent:
-			return provedResult()
-		case locatorResolutionNotProvable:
-			return notProvableResult(resolved.label, expectation.expected(), resolved.actual)
-		case locatorResolutionFound:
-			return disprovedResult(resolved.label, expectation.expected(), evaluationText("notice is present"))
-		default:
-			return outcomeForValueStatus(resolved.status, resolved.label, expectation.expected(), resolved.actual)
+func (l NoticeLocator) invalid() (evaluationField, evaluationField) {
+	if !l.coordinateValid() {
+		subject := l.label()
+		if l.coordinate == nil {
+			subject = evaluationText(noticeLabel)
 		}
+		detail := observed(subjectNotice, observationInvalidLocator)
+		return subject, detail
 	}
-	if resolved.status != locatorResolutionFound {
-		return outcomeForValueStatus(resolved.status, resolved.label, expectation.expected(), resolved.actual)
+	if !l.subjectValid() {
+		subject := l.label()
+		detail := evaluationText("invalid notice subject locator")
+		return subject, detail
 	}
-	if expectation.kind == noticeExpectationPresent {
-		return provedResult()
-	}
-
-	notice := resolved.value
-	switch expectation.kind {
-	case noticeExpectationCode:
-		if notice.Code == expectation.code {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expectation.expected(), property(evaluationText("code"), evaluationText(notice.Code)))
-	case noticeExpectationSeverity:
-		if notice.Severity == expectation.severity {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expectation.expected(), evaluationText(fmt.Sprintf("severity %v", notice.Severity)))
-	case noticeExpectationSuppression:
-		if notice.Suppression == expectation.suppression {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expectation.expected(), evaluationText(fmt.Sprintf("suppression %v", notice.Suppression)))
-	case noticeExpectationSensitive:
-		if notice.Sensitive {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expectation.expected(), evaluationText("sensitive=false"))
-	case noticeExpectationReplacement:
-		identity, status, detail := resolveExpectedDeclarationIdentity(expectation.replacement, nil, nil, inspection)
-		if status == locatorResolutionNotProvable {
-			return notProvableResult(resolved.label, expectation.expected(), detail)
-		}
-		if status != locatorResolutionFound {
-			return disprovedResult(resolved.label, expectation.expected(), nonempty(detail, evaluationText("invalid replacement locator")))
-		}
-		if notice.Replacement == nil {
-			return disprovedResult(resolved.label, expectation.expected(), evaluationText("replacement is absent"))
-		}
-		if notice.Replacement.Target == identity {
-			return provedResult()
-		}
-		field := declarationIdentityField{
-			value: notice.Replacement.Target,
-		}
-		return disprovedResult(resolved.label, expectation.expected(), field)
-	case noticeExpectationSuppressedBy:
-		expected := make([]cli.NoticeSuppressionLocator, len(expectation.suppressions))
-		for index, state := range expectation.suppressions {
-			entry := resolveInspectionNoticeSuppressionLocator(state, inspection)
-			if entry.status == locatorResolutionNotProvable {
-				return notProvableResult(resolved.label, expectation.expected(), entry.detail)
-			}
-			if entry.status != locatorResolutionFound {
-				return disprovedResult(resolved.label, expectation.expected(), nonempty(entry.detail, evaluationText("notice-suppression locator is not resolvable")))
-			}
-			expected[index] = cli.NoticeSuppressionLocator{
-				Command: entry.value.Command,
-				Index:   state.index,
-			}
-		}
-		if slices.Equal(notice.SuppressedBy, expected) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(resolved.label, "notice suppressions", expected, notice.SuppressedBy)
-	case noticeExpectationRepairCount:
-		if len(notice.RepairIndexes) == expectation.count {
-			return provedResult()
-		}
-		return disprovedResult(resolved.label, expectation.expected(), evaluationText(fmt.Sprintf("repair count %d", len(notice.RepairIndexes))))
-	default:
-		panic("clitest: invalid Notice expectation")
-	}
-}
-
-func (noticesExactlyExpectationValue) inspectionExpectation() {}
-
-func (expectation noticesExactlyExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	if inspection.Truncated {
-		return notProvableResult(evaluationText("notices"), evaluationText("exact ordered collection"), observed(semanticSubjectInspection, observationTruncated))
-	}
-	indexes := make([]int, len(expectation.states))
-	for index, state := range expectation.states {
-		resolved := resolveNotice(state, inspection)
-		if resolved.status != locatorResolutionFound {
-			return outcomeForValueStatus(resolved.status, resolved.label, evaluationText("notice in exact collection"), resolved.actual)
-		}
-		indexes[index] = resolved.index
-	}
-	expected := make([]int, len(inspection.Notices))
-	for index := range expected {
-		expected[index] = index
-	}
-	if slices.Equal(indexes, expected) {
-		return provedResult()
-	}
-	return orderedCollectionMismatch(evaluationText("notices"), "notice indexes", indexes, expected)
+	return nil, nil
 }

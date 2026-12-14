@@ -25,11 +25,12 @@ func Compile[C any](t testing.TB, definition cli.Definition[C]) cli.Application 
 		for i, diagnostic := range report.Diagnostics {
 			codes[i] = diagnostic.Code
 		}
-		actual = diagnosticCodeCollectionField{
-			values: codes,
-		}
+		actual = diagnosticCodesField(codes)
 	}
-	failEvaluationResults(t, disprovedResult(evaluationText("compilation"), evaluationText("success"), actual))
+	subject := evaluationText("compilation")
+	expected := evaluationText("success")
+	outcome := disprovedResult(subject, expected, actual)
+	fatalFailures(t, outcome)
 	panic("clitest: testing.TB.FailNow returned")
 }
 
@@ -42,13 +43,21 @@ func CompileFails[C any](t testing.TB, definition cli.Definition[C]) Diagnostics
 	t.Helper()
 	_, err := cli.Compile(definition)
 	if err == nil {
-		failEvaluationResults(t, disprovedResult(evaluationText("compilation"), evaluationText("structured diagnostic rejection"), evaluationText("success")))
+		subject := evaluationText("compilation")
+		expected := evaluationText("structured diagnostic rejection")
+		actual := evaluationText("success")
+		outcome := disprovedResult(subject, expected, actual)
+		fatalFailures(t, outcome)
 		panic("clitest: testing.TB.FailNow returned")
 	}
 
 	report := cli.Diagnostics(err)
 	if len(report.Diagnostics) == 0 {
-		failEvaluationResults(t, disprovedResult(evaluationText("compilation"), evaluationText("structured diagnostic rejection"), evaluationText("non-diagnostic error")))
+		subject := evaluationText("compilation")
+		expected := evaluationText("structured diagnostic rejection")
+		actual := evaluationText("non-diagnostic error")
+		outcome := disprovedResult(subject, expected, actual)
+		fatalFailures(t, outcome)
 		panic("clitest: testing.TB.FailNow returned")
 	}
 

@@ -1,23 +1,27 @@
-package clitest
+package clitest_test
 
 import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/clitest"
 )
 
 func TestResponseFilesZeroValueIsValidAndMissingRoutesFailDeterministically(t *testing.T) {
 	t.Parallel()
-	var files ResponseFiles
+	var files clitest.ResponseFiles
 	request := cli.ResponseFileRequest{
 		Path: "missing",
 	}
-	if _, err := files.Access().Load(t.Context(), request); !errors.Is(err, errResponseFileRouteMissing) {
-		t.Fatalf("Load() error = %v, want %v", err, errResponseFileRouteMissing)
+	access := files.Access()
+	ctx := t.Context()
+	if _, err := access.Load(ctx, request); err == nil || !strings.Contains(err.Error(), "no configured route") {
+		t.Fatalf("Load() error = %v, want missing route failure", err)
 	}
 }
 
@@ -35,8 +39,8 @@ func TestResponseFilesMatchesExactLoadRoutesAndSnapshotsAtAccess(t *testing.T) {
 		Content:     []byte("--flag value"),
 		Sensitive:   true,
 	}
-	var requests ResponseFileRequests
-	files := ResponseFiles{
+	var requests clitest.ResponseFileRequests
+	files := clitest.ResponseFiles{
 		Loads:    map[cli.ResponseFileRequest]cli.ResponseFile{request: response},
 		Requests: &requests,
 	}
@@ -47,15 +51,23 @@ func TestResponseFilesMatchesExactLoadRoutesAndSnapshotsAtAccess(t *testing.T) {
 		Content: []byte("changed"),
 	}
 
-	got, err := access.Load(t.Context(), request)
+	ctx := t.Context()
+	got, err := access.Load(ctx, request)
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if string(got.Content) != "--flag value" || got.Key != "logical-key" || !got.Sensitive {
-		t.Fatalf("Load() = %#v", got)
+	if string(got.Content) != "--flag value" {
+		t.Fatal("Load() (check 1): string(got.Content) != the exact authored sensitive file content = true, want false")
 	}
+	if got.Key != "logical-key" {
+		t.Fatal("Load() (check 2): got.Key != the authored logical file key = true, want false")
+	}
+	if !got.Sensitive {
+		t.Fatal("Load() (check 3): got.Sensitive = false, want true")
+	}
+
 	got.Content[0] = 'Y'
-	again, err := access.Load(t.Context(), request)
+	again, err := access.Load(ctx, request)
 	if err != nil {
 		t.Fatalf("second Load() error = %v", err)
 	}
@@ -80,7 +92,7 @@ func TestResponseFilesDoesNotNormalizeOrInventLoadRoutes(t *testing.T) {
 		Path: "./args.txt",
 		Base: "/workspace",
 	}
-	files := ResponseFiles{
+	files := clitest.ResponseFiles{
 		Loads: map[cli.ResponseFileRequest]cli.ResponseFile{registered: {
 			Content: []byte("ok"),
 		}},
@@ -89,8 +101,10 @@ func TestResponseFilesDoesNotNormalizeOrInventLoadRoutes(t *testing.T) {
 		Path: "args.txt",
 		Base: "/workspace",
 	}
-	if _, err := files.Access().Load(t.Context(), lookup); !errors.Is(err, errResponseFileRouteMissing) {
-		t.Fatalf("non-exact Load() error = %v, want %v", err, errResponseFileRouteMissing)
+	access := files.Access()
+	ctx := t.Context()
+	if _, err := access.Load(ctx, lookup); err == nil || !strings.Contains(err.Error(), "no configured route") {
+		t.Fatalf("non-exact Load() error = %v, want missing route failure", err)
 	}
 }
 
@@ -104,15 +118,16 @@ func TestResponseFilesPreservesConfiguredFailures(t *testing.T) {
 	}
 	loadErr := errors.New("load failed")
 	completionErr := errors.New("completion failed")
-	files := ResponseFiles{
+	files := clitest.ResponseFiles{
 		LoadErrors:       map[cli.ResponseFileRequest]error{loadRequest: loadErr},
 		CompletionErrors: map[cli.ResponseFileCompletionRequest]error{completionRequest: completionErr},
 	}
 	access := files.Access()
-	if _, err := access.Load(t.Context(), loadRequest); !errors.Is(err, loadErr) {
+	ctx := t.Context()
+	if _, err := access.Load(ctx, loadRequest); err != loadErr { //nolint:errorlint,err113 // The configured error must retain exact identity.
 		t.Fatalf("Load() error = %v, want %v", err, loadErr)
 	}
-	if _, err := access.Complete(t.Context(), completionRequest); !errors.Is(err, completionErr) {
+	if _, err := access.Complete(ctx, completionRequest); err != completionErr { //nolint:errorlint,err113 // The configured error must retain exact identity.
 		t.Fatalf("Complete() error = %v, want %v", err, completionErr)
 	}
 }
@@ -125,40 +140,42 @@ func TestResponseFilesRejectsInvalidDeclarationsAtAccess(t *testing.T) {
 	completionRequest := cli.ResponseFileCompletionRequest{
 		Path: "complete",
 	}
+	loadFailure := errors.New("failure")
+	completionFailure := errors.New("failure")
 	tests := []struct {
 		name  string
-		files ResponseFiles
-		want  error
+		files clitest.ResponseFiles
+		want  string
 	}{
 		{
 			name: "load conflict",
-			files: ResponseFiles{
+			files: clitest.ResponseFiles{
 				Loads:      map[cli.ResponseFileRequest]cli.ResponseFile{loadRequest: {}},
-				LoadErrors: map[cli.ResponseFileRequest]error{loadRequest: errors.New("failure")},
+				LoadErrors: map[cli.ResponseFileRequest]error{loadRequest: loadFailure},
 			},
-			want: errResponseFileRouteConflict,
+			want: "response-file request has both a response and an error",
 		},
 		{
 			name: "nil load error",
-			files: ResponseFiles{
+			files: clitest.ResponseFiles{
 				LoadErrors: map[cli.ResponseFileRequest]error{loadRequest: nil},
 			},
-			want: errResponseFileFailureRequired,
+			want: "response-file failure is nil",
 		},
 		{
 			name: "completion conflict",
-			files: ResponseFiles{
+			files: clitest.ResponseFiles{
 				Completions:      map[cli.ResponseFileCompletionRequest]cli.CompletionContribution{completionRequest: {}},
-				CompletionErrors: map[cli.ResponseFileCompletionRequest]error{completionRequest: errors.New("failure")},
+				CompletionErrors: map[cli.ResponseFileCompletionRequest]error{completionRequest: completionFailure},
 			},
-			want: errResponseCompletionRouteConflict,
+			want: "response-file completion request has both a contribution and an error",
 		},
 		{
 			name: "nil completion error",
-			files: ResponseFiles{
+			files: clitest.ResponseFiles{
 				CompletionErrors: map[cli.ResponseFileCompletionRequest]error{completionRequest: nil},
 			},
-			want: errResponseCompletionFailureRequired,
+			want: "response-file completion failure is nil",
 		},
 	}
 	for _, test := range tests {
@@ -167,7 +184,7 @@ func TestResponseFilesRejectsInvalidDeclarationsAtAccess(t *testing.T) {
 			defer func() {
 				got := recover()
 				err, ok := got.(error)
-				if !ok || !errors.Is(err, test.want) {
+				if !ok || !strings.Contains(err.Error(), test.want) {
 					t.Fatalf("Access() panic = %v, want %v", got, test.want)
 				}
 			}()
@@ -209,8 +226,8 @@ func TestResponseFilesSnapshotsCompletionContributionDeeply(t *testing.T) {
 		}},
 		Native: native,
 	}
-	var requests ResponseFileRequests
-	files := ResponseFiles{
+	var requests clitest.ResponseFileRequests
+	files := clitest.ResponseFiles{
 		Completions: map[cli.ResponseFileCompletionRequest]cli.CompletionContribution{request: contribution},
 		Requests:    &requests,
 	}
@@ -221,18 +238,33 @@ func TestResponseFilesSnapshotsCompletionContributionDeeply(t *testing.T) {
 	contribution.Candidates[0].Replacement[0] = "mutated"
 	contribution.Groups[0].Label = "Mutated"
 
-	got, err := access.Complete(t.Context(), request)
+	ctx := t.Context()
+	got, err := access.Complete(ctx, request)
 	if err != nil {
 		t.Fatalf("Complete() error = %v", err)
 	}
-	if got.Replace == nil || got.Replace.Start != 0 || got.Native == nil || got.Native.Kind != cli.CompletionNativeFiles || got.Candidates[0].Replacement[0] != "args.txt" || got.Groups[0].Label != "Files" {
-		t.Fatalf("Complete() = %#v", got)
+	if got.Replace == nil || got.Replace.Start != 0 {
+		t.Fatal("Complete(): got.Replace == nil || got.Replace.Start != 0 = true, want false")
 	}
+	if got.Native == nil || got.Native.Kind != cli.CompletionNativeFiles {
+		t.Fatal("Complete(): got.Native == nil || got.Native.Kind != cli.CompletionNativeFiles = true, want false")
+	}
+	if got.Candidates[0].Replacement[0] != "args.txt" {
+		t.Fatal("Complete(): got.Candidates[0].Replacement[0] != \"args.txt\" = true, want false")
+	}
+	if got.Groups[0].Label != "Files" {
+		t.Fatal("Complete(): got.Groups[0].Label != \"Files\" = true, want false")
+	}
+
 	got.Candidates[0].Replacement[0] = "changed-result"
-	again, err := access.Complete(t.Context(), request)
-	if err != nil || again.Candidates[0].Replacement[0] != "args.txt" {
-		t.Fatalf("second Complete() = %#v err %v", again, err)
+	again, err := access.Complete(ctx, request)
+	if err != nil {
+		t.Fatal("second Complete() (check 1): err is non-nil, want nil")
 	}
+	if again.Candidates[0].Replacement[0] != "args.txt" {
+		t.Fatal("second Complete() (check 2): again.Candidates[0].Replacement[0] != \"args.txt\" = true, want false")
+	}
+
 	if got := requests.Completions(); !slices.Equal(got, []cli.ResponseFileCompletionRequest{request, request}) {
 		t.Fatalf("Completions() = %#v", got)
 	}
@@ -243,22 +275,39 @@ func TestResponseFilesRecordsCanceledRequests(t *testing.T) {
 	request := cli.ResponseFileRequest{
 		Path: "args.txt",
 	}
-	var requests ResponseFileRequests
-	files := ResponseFiles{
+	var requests clitest.ResponseFileRequests
+	files := clitest.ResponseFiles{
 		Loads: map[cli.ResponseFileRequest]cli.ResponseFile{request: {
 			Content: []byte("ignored"),
 		}},
 		Requests: &requests,
 	}
-	ctx, cancel := context.WithCancel(t.Context())
+	testCtx := t.Context()
+	ctx, cancel := context.WithCancel(testCtx)
 	cancel()
 	got, err := files.Access().Load(ctx, request)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Load() error = %v, want %v", err, context.Canceled)
 	}
-	if got.Key != "" || got.Revision != (cli.InputRevision{}) || got.Location != "" || got.IncludeBase != "" || got.Sensitive || len(got.Content) != 0 {
-		t.Fatalf("Load() = %#v, want zero response", got)
+	if got.Key != "" {
+		t.Fatal("Load() (check 1): got.Key != \"\" = true, want false")
 	}
+	if got.Revision != (cli.InputRevision{}) {
+		t.Fatal("Load() (check 2): got.Revision != (cli.InputRevision{}) = true, want false")
+	}
+	if got.Location != "" {
+		t.Fatal("Load() (check 3): got.Location != \"\" = true, want false")
+	}
+	if got.IncludeBase != "" {
+		t.Fatal("Load() (check 4): got.IncludeBase != \"\" = true, want false")
+	}
+	if got.Sensitive {
+		t.Fatal("Load() (check 5): got.Sensitive = true, want false")
+	}
+	if len(got.Content) != 0 {
+		t.Fatal("Load() (check 6): len(got.Content) != 0 = true, want false")
+	}
+
 	if observed := requests.Loads(); !slices.Equal(observed, []cli.ResponseFileRequest{request}) {
 		t.Fatalf("Loads() = %#v", observed)
 	}
@@ -270,8 +319,8 @@ func TestResponseFileRequestsConcurrentRecordingIsRaceSafe(t *testing.T) {
 		Path: "args.txt",
 		Base: "/workspace",
 	}
-	var requests ResponseFileRequests
-	files := ResponseFiles{
+	var requests clitest.ResponseFileRequests
+	files := clitest.ResponseFiles{
 		Loads: map[cli.ResponseFileRequest]cli.ResponseFile{request: {
 			Content: []byte("ok"),
 		}},
@@ -286,7 +335,8 @@ func TestResponseFileRequestsConcurrentRecordingIsRaceSafe(t *testing.T) {
 	for range count {
 		go func() {
 			defer wg.Done()
-			file, err := access.Load(t.Context(), request)
+			ctx := t.Context()
+			file, err := access.Load(ctx, request)
 			if err == nil && string(file.Content) != "ok" {
 				err = errors.New("unexpected response content")
 			}
@@ -300,7 +350,68 @@ func TestResponseFileRequestsConcurrentRecordingIsRaceSafe(t *testing.T) {
 			t.Fatalf("concurrent Load() error = %v", err)
 		}
 	}
-	if got := len(requests.Loads()); got != count {
+	loads := requests.Loads()
+	if got := len(loads); got != count {
 		t.Fatalf("Loads count = %d, want %d", got, count)
+	}
+}
+
+func TestResponseFileInstancesRetainSeparateRoutesAndHistories(t *testing.T) {
+	t.Parallel()
+	var firstRequests clitest.ResponseFileRequests
+	var secondRequests clitest.ResponseFileRequests
+	firstFiles := clitest.ResponseFiles{
+		Requests: &firstRequests,
+	}
+	secondFiles := clitest.ResponseFiles{
+		Requests: &secondRequests,
+	}
+	firstRequest := cli.ResponseFileRequest{
+		Path: "first",
+	}
+	secondRequest := cli.ResponseFileRequest{
+		Path: "second",
+	}
+	firstFile := cli.ResponseFile{
+		Content: []byte("one"),
+	}
+	secondFile := cli.ResponseFile{
+		Content: []byte("two"),
+	}
+	firstFiles.Loads = map[cli.ResponseFileRequest]cli.ResponseFile{firstRequest: firstFile}
+	secondFiles.Loads = map[cli.ResponseFileRequest]cli.ResponseFile{secondRequest: secondFile}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		firstAccess := firstFiles.Access()
+		ctx := t.Context()
+		file, err := firstAccess.Load(ctx, firstRequest)
+		if err != nil || string(file.Content) != "one" {
+			t.Errorf("first fixture = %q, %v", file.Content, err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		secondAccess := secondFiles.Access()
+		ctx := t.Context()
+		file, err := secondAccess.Load(ctx, secondRequest)
+		if err != nil || string(file.Content) != "two" {
+			t.Errorf("second fixture = %q, %v", file.Content, err)
+		}
+	}()
+	wg.Wait()
+	firstLoads := firstRequests.Loads()
+	if len(firstLoads) != 1 {
+		observedFirstLoads := firstRequests.Loads()
+		observedSecondLoads := secondRequests.Loads()
+		t.Fatalf("fixture logs crossed: first load count = %d, want 1; second load count = %d", len(observedFirstLoads), len(observedSecondLoads))
+	}
+	secondLoads := secondRequests.Loads()
+	if len(secondLoads) != 1 {
+		observedFirstLoads := firstRequests.Loads()
+		observedSecondLoads := secondRequests.Loads()
+		t.Fatalf("fixture logs crossed: second load count = %d, want 1; first load count = %d", len(observedSecondLoads), len(observedFirstLoads))
 	}
 }

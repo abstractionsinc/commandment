@@ -1,9 +1,7 @@
 package clitest
 
 import (
-	"fmt"
 	"slices"
-	"strconv"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
@@ -11,49 +9,66 @@ import (
 // RuleLocator identifies one Rule for clitest semantic expectation. Its zero value is
 // invalid.
 type RuleLocator struct {
-	_     [0]func()
-	state *ruleLocatorState
+	_        [0]func()
+	owner    CommandLocator
+	selector ruleSelector
 }
 
 // Rule returns a locator for the uniquely resolved rule classified by code under the located
 // command; a code is not substituted for rule identity when several rules share it.
 func (l CommandLocator) Rule(code cli.RuleCode) RuleLocator {
-	return ruleCodeLocator(l, code)
+	selector := ruleByCode{
+		code: code,
+	}
+	state := RuleLocator{
+		owner:    l,
+		selector: selector,
+	}
+	return state
 }
 
 // RuleAt returns a locator for the rule at index in the located command's authoritative public
 // rule order.
-func (l CommandLocator) RuleAt(index int) RuleLocator { return ruleIndexLocator(l, index) }
+func (l CommandLocator) RuleAt(index int) RuleLocator {
+	selector := ruleByIndex{
+		index: index,
+	}
+	state := RuleLocator{
+		owner:    l,
+		selector: selector,
+	}
+	return state
+}
 
 // RulesExactly returns an expectation that checks the located command's rules are exactly the
 // supplied locators in authoritative public order. Exactness is not inferred from an incomplete
 // observation.
 func (l CommandLocator) RulesExactly(values ...RuleLocator) DeclarationExpectation {
-	expectation := commandRulesExpectation{
-		command: l.state,
-		items:   ruleLocatorStates(values),
+	states := slices.Clone(values)
+	expectation := commandRules{
+		command: l,
+		items:   states,
 	}
 	return expectation
 }
 
 // Activation returns a locator that follows the public activation relationship from the located
 // Rule. The returned locator carries locator coordinates, not observed state.
-func (locator RuleLocator) Activation() ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode: conditionExpressionLocatorRuleActivation,
-		rule: locator.state,
+func (l RuleLocator) Activation() ConditionExpressionLocator {
+	state := &expressionFromRule{
+		rule: l,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // Pattern returns a reusable declaration expectation that checks the public pattern exposed by
 // the located Rule.
-func (locator RuleLocator) Pattern(expected string) DeclarationExpectation {
-	value := rulePatternExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Pattern(expected string) DeclarationExpectation {
+	value := rulePattern{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -61,9 +76,9 @@ func (locator RuleLocator) Pattern(expected string) DeclarationExpectation {
 
 // Count returns a reusable declaration expectation that checks the count exposed by the located
 // Rule.
-func (locator RuleLocator) Count(expected cli.CountRange) DeclarationExpectation {
-	value := ruleCountExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Count(expected cli.CountRange) DeclarationExpectation {
+	value := ruleCount{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -71,9 +86,9 @@ func (locator RuleLocator) Count(expected cli.CountRange) DeclarationExpectation
 
 // OperandCount returns a reusable declaration expectation that checks the operand count exposed
 // by the located Rule.
-func (locator RuleLocator) OperandCount(expected int) DeclarationExpectation {
-	value := ruleOperandCountExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) OperandCount(expected int) DeclarationExpectation {
+	value := ruleOperandCount{
+		locator:  l,
 		expected: expected,
 	}
 	return value
@@ -81,42 +96,41 @@ func (locator RuleLocator) OperandCount(expected int) DeclarationExpectation {
 
 // OperandAt returns a locator for the operand at the supplied public ordered index of the
 // located Rule. It does not search for or silently choose a first match.
-func (locator RuleLocator) OperandAt(index int) ValueOperandLocator {
-	state := &valueOperandLocatorState{
-		mode:  valueOperandLocatorRule,
-		rule:  locator.state,
+func (l RuleLocator) OperandAt(index int) ValueOperandLocator {
+	state := &operandFromRule{
+		rule:  l,
 		index: index,
 	}
-	valueOperandLocator := ValueOperandLocator{
-		state: state,
+	operand := ValueOperandLocator{
+		coordinate: state,
 	}
-	return valueOperandLocator
+	return operand
 }
 
 // Exists returns an expectation that checks the located Rule exists in the relevant public
 // declaration observation.
-func (locator RuleLocator) Exists() DeclarationExpectation {
-	value := ruleExistenceExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Exists() DeclarationExpectation {
+	e := ruleExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located Rule is absent from a complete
 // relevant public declaration domain; incomplete observation cannot manufacture absence.
-func (locator RuleLocator) DoesNotExist() DeclarationExpectation {
-	value := ruleExistenceExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) DoesNotExist() DeclarationExpectation {
+	e := ruleExistence{
+		locator:  l,
 		expected: false,
 	}
-	return value
+	return e
 }
 
 // Kind returns an expectation that checks the Rule has the requested declared RuleKind.
-func (locator RuleLocator) Kind(v cli.RuleKind) DeclarationExpectation {
-	value := ruleKindExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Kind(v cli.RuleKind) DeclarationExpectation {
+	value := ruleKind{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -124,9 +138,9 @@ func (locator RuleLocator) Kind(v cli.RuleKind) DeclarationExpectation {
 
 // Code returns an expectation that checks the Rule carries the requested RuleCode; the code is
 // metadata, not Rule identity.
-func (locator RuleLocator) Code(v cli.RuleCode) DeclarationExpectation {
-	value := ruleCodeExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Code(v cli.RuleCode) DeclarationExpectation {
+	value := ruleCode{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -134,837 +148,741 @@ func (locator RuleLocator) Code(v cli.RuleCode) DeclarationExpectation {
 
 // Reachability returns an expectation that checks the Rule has the requested declared
 // reachability.
-func (locator RuleLocator) Reachability(v cli.Reachability) DeclarationExpectation {
-	value := ruleReachabilityExpectationValue{
-		locator:  locator.state,
+func (l RuleLocator) Reachability(v cli.Reachability) DeclarationExpectation {
+	value := ruleReachability{
+		locator:  l,
 		expected: v,
 	}
 	return value
 }
 
 // Outcome returns an expectation that checks the Rule's invocation-time EvaluationOutcome.
-func (locator RuleLocator) Outcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return ruleOutcomeExpectation(locator, outcome)
+func (l RuleLocator) Outcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := ruleOutcome{
+		locator:  l,
+		expected: outcome,
+	}
+	return value
 }
 
 // ActivationOutcome returns an expectation that checks the Rule's optional activation
 // evaluation outcome.
-func (locator RuleLocator) ActivationOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return ruleActivationOutcomeExpectation(locator, outcome)
+func (l RuleLocator) ActivationOutcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := ruleActivationOutcome{
+		locator:  l,
+		expected: outcome,
+	}
+	return value
 }
 
 // SubjectsExactly returns an expectation that checks the Rule declares exactly the requested
 // value subjects in authoritative order.
-func (locator RuleLocator) SubjectsExactly(values ...ValueLocator) DeclarationExpectation {
-	states := make([]*valueLocatorState, len(values))
-	for i, value := range values {
-		states[i] = value.state
+func (l RuleLocator) SubjectsExactly(values ...ValueLocator) DeclarationExpectation {
+	values = slices.Clone(values)
+	e := ruleSubjects{
+		rule:   l,
+		values: values,
 	}
-	expectation := ruleValuesExpectationValue{
-		locator:  locator.state,
-		expected: states,
-	}
-	return expectation
+	return e
 }
 
 // DependenciesExactly returns an expectation that checks the Rule declares exactly the
 // requested value dependencies in authoritative order.
-func (locator RuleLocator) DependenciesExactly(values ...ValueLocator) DeclarationExpectation {
-	states := make([]*valueLocatorState, len(values))
-	for i, value := range values {
-		states[i] = value.state
+func (l RuleLocator) DependenciesExactly(values ...ValueLocator) DeclarationExpectation {
+	values = slices.Clone(values)
+	e := ruleDependencies{
+		rule:   l,
+		values: values,
 	}
-	expectation := ruleValuesExpectationValue{
-		locator:      locator.state,
-		expected:     states,
-		dependencies: true,
-	}
-	return expectation
+	return e
 }
 
 // Sensitive returns an expectation that checks the Rule is declared sensitive; expectation failures
 // do not expose sensitive Rule data.
-func (locator RuleLocator) Sensitive() DeclarationExpectation {
-	value := ruleSensitiveExpectationValue{
-		locator: locator.state,
+func (l RuleLocator) Sensitive() DeclarationExpectation {
+	value := ruleSensitive{
+		locator: l,
 	}
 	return value
 }
 
-type commandRulesExpectation struct {
-	command *commandLocatorState
-	items   []*ruleLocatorState
+type commandRules struct {
+	command CommandLocator
+	items   []RuleLocator
 }
 
-type ruleLocatorMode uint8
+// Rule/advisory code and absolute index are mutually exclusive selectors under one command.
+type ruleSelector interface{ ruleSelector() }
 
-const (
-	ruleLocatorInvalid ruleLocatorMode = iota
-	ruleLocatorCode
-	ruleLocatorIndex
+type (
+	ruleByCode  struct{ code cli.RuleCode }
+	ruleByIndex struct{ index int }
 )
 
-type ruleLocatorState struct {
-	mode ruleLocatorMode
+func (ruleByCode) ruleSelector()  {}
+func (ruleByIndex) ruleSelector() {}
 
-	command *commandLocatorState
-	code    cli.RuleCode
-	index   int
-}
-
-type ruleExistenceExpectationValue struct {
-	locator  *ruleLocatorState
-	expected bool
-}
-
-type ruleKindExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleKind struct {
+	locator  RuleLocator
 	expected cli.RuleKind
 }
 
-type ruleCodeExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleCode struct {
+	locator  RuleLocator
 	expected cli.RuleCode
 }
 
-type ruleReachabilityExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleReachability struct {
+	locator  RuleLocator
 	expected cli.Reachability
 }
 
-type ruleSensitiveExpectationValue struct{ locator *ruleLocatorState }
+type ruleSensitive struct{ locator RuleLocator }
 
-type ruleValuesExpectationValue struct {
-	locator      *ruleLocatorState
-	expected     []*valueLocatorState
-	dependencies bool
+type ruleSubjects struct {
+	rule   RuleLocator
+	values []ValueLocator
 }
 
-type rulePatternExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleDependencies struct {
+	rule   RuleLocator
+	values []ValueLocator
+}
+
+type rulePattern struct {
+	locator  RuleLocator
 	expected string
 }
 
-type ruleCountExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleCount struct {
+	locator  RuleLocator
 	expected cli.CountRange
 }
 
-type ruleOperandCountExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleOperandCount struct {
+	locator  RuleLocator
 	expected int
 }
 
-type ruleOutcomeExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleOutcome struct {
+	locator  RuleLocator
 	expected cli.EvaluationOutcome
 }
 
-type ruleActivationOutcomeExpectationValue struct {
-	locator  *ruleLocatorState
+type ruleActivationOutcome struct {
+	locator  RuleLocator
 	expected cli.EvaluationOutcome
 }
 
-func ruleLocatorLabel(state *ruleLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectRule
-	}
-	switch state.mode {
-	case ruleLocatorCode:
-		return qualifySubject(commandLocatorLabel(state.command), subjectNamed(semanticSubjectRule, string(state.code)))
-	case ruleLocatorIndex:
-		return qualifySubject(commandLocatorLabel(state.command), subjectAt(semanticSubjectRule, state.index))
+func (l RuleLocator) label() evaluationField {
+	switch c := l.selector.(type) {
+	case ruleByCode:
+		command := l.owner.label()
+		rule := subjectNamed(subjectRule, string(c.code))
+		return qualifySubject(command, rule)
+	case ruleByIndex:
+		command := l.owner.label()
+		rule := subjectAt(subjectRule, c.index)
+		return qualifySubject(command, rule)
 	default:
-		return semanticSubjectRule
+		return subjectRule
 	}
 }
 
-func resolveInspectionRuleLocator(state *ruleLocatorState, inspection cli.Inspection) locatorResolution[cli.RuleInspection] {
-	var resolution locatorResolution[cli.RuleInspection]
-	label := ruleLocatorLabel(state)
-	if state == nil || state.command == nil || state.mode == ruleLocatorInvalid {
-		resolution = locatorResolution[cli.RuleInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationInvalidLocator),
-		}
-		return resolution
+func (l RuleLocator) valid() bool {
+	if !l.owner.valid() {
+		return false
 	}
-	command := resolveInspectionCommandLocator(state.command, inspection)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.RuleInspection]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	switch state.mode {
-	case ruleLocatorIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.RuleInspection]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectRule, observationInvalidLocator),
-			}
-			return resolution
-		}
-		if state.index < len(command.value.Rules) {
-			resolution = locatorResolution[cli.RuleInspection]{
-				status:  locatorResolutionFound,
-				value:   command.value.Rules[state.index],
-				subject: label,
-			}
-			return resolution
-		}
-	case ruleLocatorCode:
-		matches := make([]int, 0, 1)
-		for index, rule := range command.value.Rules {
-			if rule.Code == state.code {
-				matches = append(matches, index)
-			}
-		}
-		if len(matches) == 1 {
-			resolution = locatorResolution[cli.RuleInspection]{
-				status:  locatorResolutionFound,
-				value:   command.value.Rules[matches[0]],
-				subject: label,
-			}
-			return resolution
-		}
-		if len(matches) > 1 {
-			slices.Sort(matches)
-			resolution = locatorResolution[cli.RuleInspection]{
-				status:  locatorResolutionAmbiguous,
-				subject: label,
-				detail: collectionCardinalityField{
-					name:  "matches rule-code indexes",
-					count: len(matches),
-				},
-			}
-			return resolution
-		}
+	switch c := l.selector.(type) {
+	case ruleByCode:
+		return true
+	case ruleByIndex:
+		return c.index >= 0
 	default:
-		resolution = locatorResolution[cli.RuleInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationInvalidLocator),
-		}
-		return resolution
+		return false
 	}
-	if detail, incomplete := policyInspectionNamespaceIncomplete(command.value, inspection); incomplete {
-		resolution = locatorResolution[cli.RuleInspection]{
-			status:  locatorResolutionNotProvable,
-			subject: label,
+}
+
+func (l RuleLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	subject := l.label()
+	detail := observed(subjectRule, observationInvalidLocator)
+	return subject, detail
+}
+
+func (l RuleLocator) inspectionMember(i cli.Inspection) resolution[policyRecord[cli.RuleInspection]] {
+	subject := l.label()
+	command := l.owner.inspectionRecord(i)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.RuleInspection]{}, subject)
+	}
+	codeAt := func(index int) cli.RuleCode {
+		return command.value.Rules[index].Code
+	}
+	count := len(command.value.Rules)
+	position := l.selectPosition(count, codeAt)
+	position = effectivePosition(position, command.value.ID, i)
+	return selectPolicyRecord(command.value.ID, position, subject, command.value.Rules)
+}
+
+func (l RuleLocator) inspection(i cli.Inspection) resolution[cli.RuleInspection] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.RuleInspection]{
+			subject: subject,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.RuleInspection]{
-		status:  locatorResolutionAbsent,
-		subject: label,
-		detail:  observed(semanticSubjectRule, observationAbsent),
-	}
-	return resolution
+	r := l.inspectionMember(i)
+	return r.project(r.value.record, r.subject)
 }
 
-func resolveSchemaRuleLocator(state *ruleLocatorState, schema *cli.Schema) locatorResolution[cli.RuleSchema] {
-	var resolution locatorResolution[cli.RuleSchema]
-	label := ruleLocatorLabel(state)
-	if schema == nil || state == nil || state.command == nil || state.mode == ruleLocatorInvalid {
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationInvalidLocator),
-		}
-		return resolution
+func (l RuleLocator) schemaMember(s *cli.Schema) resolution[policyRecord[cli.RuleSchema]] {
+	label := l.label()
+	command := l.owner.schemaRecord(s)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.RuleSchema]{}, label)
 	}
-	command := resolveSchemaCommandLocator(state.command, schema)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
+	codeAt := func(index int) cli.RuleCode {
+		return command.value.Rules[index].Code
 	}
-	return selectSchemaRuleLocator(state, command.value.Rules, label)
+	count := len(command.value.Rules)
+	position := l.selectPosition(count, codeAt)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.Rules)
 }
 
-func resolveReferenceRuleLocator(state *ruleLocatorState, reference cli.Reference) locatorResolution[cli.RuleSchema] {
-	var resolution locatorResolution[cli.RuleSchema]
-	label := ruleLocatorLabel(state)
-	if state == nil || state.command == nil || state.mode == ruleLocatorInvalid {
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationInvalidLocator),
+func (l RuleLocator) schema(s *cli.Schema) resolution[cli.RuleSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.RuleSchema]{
+			subject: subject,
+			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	command := resolveReferenceCommandLocator(state.command, reference)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	return selectSchemaRuleLocator(state, command.value.Rules, label)
+	r := l.schemaMember(s)
+	return r.project(r.value.record, r.subject)
 }
 
-func selectSchemaRuleLocator(state *ruleLocatorState, values []cli.RuleSchema, label evaluationField) locatorResolution[cli.RuleSchema] {
-	var resolution locatorResolution[cli.RuleSchema]
-	switch state.mode {
-	case ruleLocatorIndex:
-		if state.index < 0 {
-			resolution = locatorResolution[cli.RuleSchema]{
-				status:  locatorResolutionInvalid,
-				subject: label,
-				detail:  observed(semanticSubjectRule, observationInvalidLocator),
-			}
-			return resolution
+func (l RuleLocator) referenceMember(ref cli.Reference) resolution[policyRecord[cli.RuleSchema]] {
+	label := l.label()
+	command := l.owner.referenceRecord(ref)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.RuleSchema]{}, label)
+	}
+	codeAt := func(index int) cli.RuleCode {
+		return command.value.Rules[index].Code
+	}
+	count := len(command.value.Rules)
+	position := l.selectPosition(count, codeAt)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.Rules)
+}
+
+func (l RuleLocator) reference(ref cli.Reference) resolution[cli.RuleSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.RuleSchema]{
+			subject: subject,
+			detail:  detail,
 		}
-		if state.index < len(values) {
-			resolution = locatorResolution[cli.RuleSchema]{
-				status:  locatorResolutionFound,
-				value:   values[state.index],
-				subject: label,
-			}
-			return resolution
-		}
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationAbsent),
-		}
-		return resolution
-	case ruleLocatorCode:
-		matches := make([]int, 0, 1)
-		for index, value := range values {
-			if value.Code == state.code {
-				matches = append(matches, index)
-			}
-		}
-		if len(matches) == 1 {
-			resolution = locatorResolution[cli.RuleSchema]{
-				status:  locatorResolutionFound,
-				value:   values[matches[0]],
-				subject: label,
-			}
-			return resolution
-		}
-		if len(matches) > 1 {
-			slices.Sort(matches)
-			resolution = locatorResolution[cli.RuleSchema]{
-				status:  locatorResolutionAmbiguous,
-				subject: label,
-				detail: collectionCardinalityField{
-					name:  "matches rule-code indexes",
-					count: len(matches),
-				},
-			}
-			return resolution
-		}
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationAbsent),
-		}
-		return resolution
+		return r
+	}
+	r := l.referenceMember(ref)
+	return r.project(r.value.record, r.subject)
+}
+
+func (l RuleLocator) selectPosition(count int, codeAt func(int) cli.RuleCode) resolution[int] {
+	switch selector := l.selector.(type) {
+	case ruleByIndex:
+		return selectPolicyIndex(selector.index, count, subjectRule)
+	case ruleByCode:
+		return selectPolicyCode(selector.code, count, codeAt, subjectRule, "matches rule-code indexes")
 	default:
-		resolution = locatorResolution[cli.RuleSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectRule, observationInvalidLocator),
-		}
-		return resolution
+		panic("clitest: invalid admitted rule selector")
 	}
 }
 
-func ruleLocatorStates(values []RuleLocator) []*ruleLocatorState {
-	states := make([]*ruleLocatorState, len(values))
-	for index, value := range values {
-		states[index] = value.state
+func (commandRules) schemaExpectation() {}
+
+func (commandRules) referenceExpectation() {}
+
+func (commandRules) inspectionExpectation() {}
+
+func (e commandRules) evaluateSchema(schema *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		requirement := evaluationText("rules exactly")
+		return command.failure(requirement)
 	}
-	return states
+	name := evaluationText("rules")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator RuleLocator) resolution[policyPosition] {
+		r := locator.schemaMember(schema)
+		return r.identity(r.value.position)
+	}
+	return comparePolicyPositions(command.value.ID, len(command.value.Rules), e.items, label, "rules", resolve)
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func compareRuleStatesSchema(command cli.CommandSchema, states []*ruleLocatorState, schema *cli.Schema, label evaluationField) evaluationResult {
-	if len(command.Rules) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("rules count %d", len(states))), evaluationText(fmt.Sprintf("rules count %d", len(command.Rules))))
+func (e commandRules) evaluateReference(reference cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		requirement := evaluationText("rules exactly")
+		return command.failure(requirement)
 	}
-	for index, state := range states {
-		if state == nil || !validateSchemaPolicyParent(state.command, command, schema) {
-			return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
-		switch state.mode {
-		case ruleLocatorIndex:
-			if state.index != index {
-				return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("rule index %d at position %d", state.index, index)))
-			}
-		case ruleLocatorCode:
-			matches := 0
-			matched := -1
-			for candidate := range command.Rules {
-				if command.Rules[candidate].Code == state.code {
-					matches++
-					matched = candidate
-				}
-			}
-			if matches != 1 || matched != index {
-				field := collectionCardinalityField{
-					name:  semanticNameMatchesRuleCodeRecords,
-					count: matches,
-				}
-				return disprovedResult(label, evaluationText("ordered unambiguous rule locators"), field)
-			}
-		default:
-			return disprovedResult(label, evaluationText("rule index/code locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
+	name := evaluationText("rules")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator RuleLocator) resolution[policyPosition] {
+		r := locator.referenceMember(reference)
+		return r.identity(r.value.position)
 	}
-	return provedResult()
+	return comparePolicyPositions(command.value.ID, len(command.value.Rules), e.items, label, "rules", resolve)
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func compareRuleStatesReference(command cli.CommandReference, states []*ruleLocatorState, reference cli.Reference, label evaluationField) evaluationResult {
-	if len(command.Rules) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("rules count %d", len(states))), evaluationText(fmt.Sprintf("rules count %d", len(command.Rules))))
-	}
-	for index, state := range states {
-		if state == nil || !validateReferencePolicyParent(state.command, command, reference) {
-			return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
-		switch state.mode {
-		case ruleLocatorIndex:
-			if state.index != index {
-				return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("rule index %d at position %d", state.index, index)))
-			}
-		case ruleLocatorCode:
-			matches := 0
-			matched := -1
-			for candidate := range command.Rules {
-				if command.Rules[candidate].Code == state.code {
-					matches++
-					matched = candidate
-				}
-			}
-			if matches != 1 || matched != index {
-				field := collectionCardinalityField{
-					name:  semanticNameMatchesRuleCodeRecords,
-					count: matches,
-				}
-				return disprovedResult(label, evaluationText("ordered unambiguous rule locators"), field)
-			}
-		default:
-			return disprovedResult(label, evaluationText("rule index/code locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
-	}
-	return provedResult()
-}
-
-func compareRuleStatesInspection(command cli.CommandInspection, states []*ruleLocatorState, inspection cli.Inspection, label evaluationField) evaluationResult {
-	if len(command.Rules) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("rules count %d", len(states))), evaluationText(fmt.Sprintf("rules count %d", len(command.Rules))))
-	}
-	for index, state := range states {
-		if state == nil {
-			return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
-		if outcome, ok := validateInspectionPolicyParent(state.command, command, inspection, label, evaluationText("ordered rule locators")); !ok {
-			return outcome
-		}
-		switch state.mode {
-		case ruleLocatorIndex:
-			if state.index != index {
-				return disprovedResult(label, evaluationText("ordered rule locators"), evaluationText(fmt.Sprintf("rule index %d at position %d", state.index, index)))
-			}
-		case ruleLocatorCode:
-			matches := 0
-			matched := -1
-			for candidate := range command.Rules {
-				if command.Rules[candidate].Code == state.code {
-					matches++
-					matched = candidate
-				}
-			}
-			if matches != 1 || matched != index {
-				field := collectionCardinalityField{
-					name:  semanticNameMatchesRuleCodeRecords,
-					count: matches,
-				}
-				return disprovedResult(label, evaluationText("ordered unambiguous rule locators"), field)
-			}
-		default:
-			return disprovedResult(label, evaluationText("rule index/code locators"), evaluationText(fmt.Sprintf("invalid rule locator at position %d", index)))
-		}
-	}
-	return provedResult()
-}
-
-func ruleCodeLocator(command CommandLocator, code cli.RuleCode) RuleLocator {
-	state := &ruleLocatorState{
-		mode:    ruleLocatorCode,
-		command: command.state,
-		code:    code,
-	}
-
-	locator := RuleLocator{
-		state: state,
-	}
-	return locator
-}
-
-func ruleIndexLocator(command CommandLocator, index int) RuleLocator {
-	state := &ruleLocatorState{
-		mode:    ruleLocatorIndex,
-		command: command.state,
-		index:   index,
-	}
-
-	locator := RuleLocator{
-		state: state,
-	}
-	return locator
-}
-
-func ruleOutcomeExpectation(locator RuleLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := ruleOutcomeExpectationValue{
-		locator:  locator.state,
-		expected: outcome,
-	}
-	return value
-}
-
-func ruleActivationOutcomeExpectation(locator RuleLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := ruleActivationOutcomeExpectationValue{
-		locator:  locator.state,
-		expected: outcome,
-	}
-	return value
-}
-
-func (commandRulesExpectation) schemaExpectation() {}
-
-func (commandRulesExpectation) referenceExpectation() {}
-
-func (commandRulesExpectation) inspectionExpectation() {}
-
-func (expectation commandRulesExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.command, schema)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("rules exactly"), command.detail)
-	}
-	return compareRuleStatesSchema(command.value, expectation.items, schema, qualifySubject(command.subject, evaluationText("rules")))
-}
-
-func (expectation commandRulesExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.command, reference)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("rules exactly"), command.detail)
-	}
-	return compareRuleStatesReference(command.value, expectation.items, reference, qualifySubject(command.subject, evaluationText("rules")))
-}
-
-func (expectation commandRulesExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.command, inspection)
-	label, failure, ok := exactPolicyCollectionInspection(command, inspection, "rules")
-	if !ok {
+func (e commandRules) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	c := e.command.localCollection(inspection, "rules")
+	if failure, failed := c.failure(); failed {
 		return failure
 	}
-	return compareRuleStatesInspection(command.value, expectation.items, inspection, label)
-}
-
-func (ruleExistenceExpectationValue) schemaExpectation() {}
-
-func (ruleExistenceExpectationValue) referenceExpectation() {}
-
-func (ruleExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaRuleLocator(expectation.locator, schema), expectation.expected)
-}
-
-func (expectation ruleExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceRuleLocator(expectation.locator, reference), expectation.expected)
-}
-
-func (expectation ruleExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionRuleLocator(expectation.locator, inspection), expectation.expected)
-}
-
-func (ruleKindExpectationValue) schemaExpectation() {}
-
-func (ruleKindExpectationValue) referenceExpectation() {}
-
-func (ruleKindExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleKindExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	actual := resolution.value.Kind
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("kind %v", expectation.expected)), evaluationText(fmt.Sprintf("kind %v", actual)), actual == expectation.expected)
-}
-
-func (expectation ruleKindExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	actual := resolution.value.Kind
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("kind %v", expectation.expected)), evaluationText(fmt.Sprintf("kind %v", actual)), actual == expectation.expected)
-}
-
-func (expectation ruleKindExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	actual := resolution.value.Kind
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("kind %v", expectation.expected)), evaluationText(fmt.Sprintf("kind %v", actual)), actual == expectation.expected)
-}
-
-func (ruleCodeExpectationValue) schemaExpectation() {}
-
-func (ruleCodeExpectationValue) referenceExpectation() {}
-
-func (ruleCodeExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleCodeExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	actual := resolution.value.Code
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, subjectNamed(evaluationText("code"), string(expectation.expected)), subjectNamed(evaluationText("code"), string(actual)), actual == expectation.expected)
-}
-
-func (expectation ruleCodeExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	actual := resolution.value.Code
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, subjectNamed(evaluationText("code"), string(expectation.expected)), subjectNamed(evaluationText("code"), string(actual)), actual == expectation.expected)
-}
-
-func (expectation ruleCodeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	actual := resolution.value.Code
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, subjectNamed(evaluationText("code"), string(expectation.expected)), subjectNamed(evaluationText("code"), string(actual)), actual == expectation.expected)
-}
-
-func (ruleReachabilityExpectationValue) schemaExpectation() {}
-
-func (ruleReachabilityExpectationValue) referenceExpectation() {}
-
-func (ruleReachabilityExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleReachabilityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation ruleReachabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation ruleReachabilityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (ruleSensitiveExpectationValue) schemaExpectation() {}
-
-func (ruleSensitiveExpectationValue) referenceExpectation() {}
-
-func (ruleSensitiveExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleSensitiveExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	return resolvedBoolProperty(resolution.status, resolution.subject, resolution.detail, evaluationText("sensitive"), true, resolution.value.Sensitive)
-}
-
-func (expectation ruleSensitiveExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	return resolvedBoolProperty(resolution.status, resolution.subject, resolution.detail, evaluationText("sensitive"), true, resolution.value.Sensitive)
-}
-
-func (expectation ruleSensitiveExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	return resolvedBoolProperty(resolution.status, resolution.subject, resolution.detail, evaluationText("sensitive"), true, resolution.value.Sensitive)
-}
-
-func (ruleValuesExpectationValue) schemaExpectation() {}
-
-func (ruleValuesExpectationValue) referenceExpectation() {}
-
-func (ruleValuesExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleValuesExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	if resolution.status != locatorResolutionFound {
-		return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, expectation.valuesField(), evaluationText(""), false)
+	resolve := func(locator RuleLocator) resolution[policyPosition] {
+		r := locator.inspectionMember(inspection)
+		return r.identity(r.value.position)
 	}
-	expected, status, detail := resolveExpectedValueIDsSchema(expectation.expected, schema)
-	return expectedValueIDsResult(resolution.subject, expectation.ruleSchemaValues(resolution.value), expected, status, detail, expectation.valuesName())
+	count := len(c.command.value.Rules)
+	label := c.subject()
+	return comparePolicyPositions(c.command.value.ID, count, e.items, label, c.name, resolve)
 }
 
-func (expectation ruleValuesExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	if resolution.status != locatorResolutionFound {
-		return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, expectation.valuesField(), evaluationText(""), false)
-	}
-	expected, status, detail := resolveExpectedValueIDsReference(expectation.expected, reference)
-	return expectedValueIDsResult(resolution.subject, expectation.ruleSchemaValues(resolution.value), expected, status, detail, expectation.valuesName())
+func (e commandRules) invalid() (evaluationResult, bool) {
+	return e.command.collectionFailure("rules", subjectRule, e.items)
 }
 
-func (expectation ruleValuesExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	if resolution.status != locatorResolutionFound {
-		return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, expectation.valuesField(), evaluationText(""), false)
-	}
-	expected, status, detail := resolveExpectedValueIDsInspection(expectation.expected, inspection)
-	return expectedValueIDsResult(resolution.subject, expectation.actualInspection(resolution.value), expected, status, detail, expectation.valuesName())
+func (ruleKind) schemaExpectation() {}
+
+func (ruleKind) referenceExpectation() {}
+
+func (ruleKind) inspectionExpectation() {}
+
+func (e ruleKind) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Kind, r.subject)
+	return compareEnum(value, "kind", e.expected)
 }
 
-func (expectation ruleValuesExpectationValue) valuesName() string {
-	if expectation.dependencies {
-		return semanticNameDependencies
-	}
-	return "subjects"
+func (e ruleKind) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Kind, r.subject)
+	return compareEnum(value, "kind", e.expected)
 }
 
-func (expectation ruleValuesExpectationValue) valuesField() evaluationField {
-	return evaluationText("exact " + expectation.valuesName())
+func (e ruleKind) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Kind, r.subject)
+	return compareEnum(value, "kind", e.expected)
 }
 
-func (expectation ruleValuesExpectationValue) ruleSchemaValues(rule cli.RuleSchema) []cli.ValueID {
-	if expectation.dependencies {
-		return rule.Dependencies
-	}
-	return rule.Subjects
+func (e ruleKind) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation ruleValuesExpectationValue) actualInspection(rule cli.RuleInspection) []cli.ValueID {
-	if expectation.dependencies {
-		return rule.Dependencies
-	}
-	return rule.Subjects
+func (ruleCode) schemaExpectation() {}
+
+func (ruleCode) referenceExpectation() {}
+
+func (ruleCode) inspectionExpectation() {}
+
+func (e ruleCode) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	code := r.project(r.value.Code, r.subject)
+	return compareCode(code, e.expected)
 }
 
-func (rulePatternExpectationValue) schemaExpectation() {}
-
-func (rulePatternExpectationValue) referenceExpectation() {}
-
-func (rulePatternExpectationValue) inspectionExpectation() {}
-
-func (expectation rulePatternExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("pattern"), evaluationText(expectation.expected), evaluationText(resolution.value.Pattern), resolution.value.Pattern == expectation.expected)
+func (e ruleCode) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	code := r.project(r.value.Code, r.subject)
+	return compareCode(code, e.expected)
 }
 
-func (expectation rulePatternExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("pattern"), evaluationText(expectation.expected), evaluationText(resolution.value.Pattern), resolution.value.Pattern == expectation.expected)
+func (e ruleCode) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	code := r.project(r.value.Code, r.subject)
+	return compareCode(code, e.expected)
 }
 
-func (expectation rulePatternExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("pattern"), evaluationText(expectation.expected), evaluationText(resolution.value.Pattern), resolution.value.Pattern == expectation.expected)
+func (e ruleCode) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (ruleCountExpectationValue) schemaExpectation() {}
+func (ruleReachability) schemaExpectation() {}
 
-func (ruleCountExpectationValue) referenceExpectation() {}
+func (ruleReachability) referenceExpectation() {}
 
-func (ruleCountExpectationValue) inspectionExpectation() {}
+func (ruleReachability) inspectionExpectation() {}
 
-func (expectation ruleCountExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	field := countRangeField{
-		value: expectation.expected,
-	}
-	observedField := countRangeField{
-		value: resolution.value.Count,
-	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("count"), field, observedField, resolution.value.Count == expectation.expected)
+func (e ruleReachability) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
 }
 
-func (expectation ruleCountExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	field := countRangeField{
-		value: expectation.expected,
-	}
-	observedField := countRangeField{
-		value: resolution.value.Count,
-	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("count"), field, observedField, resolution.value.Count == expectation.expected)
+func (e ruleReachability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
 }
 
-func (expectation ruleCountExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	field := countRangeField{
-		value: expectation.expected,
-	}
-	observedField := countRangeField{
-		value: resolution.value.Count,
-	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("count"), field, observedField, resolution.value.Count == expectation.expected)
+func (e ruleReachability) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
 }
 
-func (ruleOperandCountExpectationValue) schemaExpectation() {}
-
-func (ruleOperandCountExpectationValue) referenceExpectation() {}
-
-func (ruleOperandCountExpectationValue) inspectionExpectation() {}
-
-func (expectation ruleOperandCountExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaRuleLocator(expectation.locator, schema)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("operand-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Operands))), len(resolution.value.Operands) == expectation.expected)
+func (e ruleReachability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
 }
 
-func (expectation ruleOperandCountExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceRuleLocator(expectation.locator, reference)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("operand-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Operands))), len(resolution.value.Operands) == expectation.expected)
+func (ruleSensitive) schemaExpectation() {}
+
+func (ruleSensitive) referenceExpectation() {}
+
+func (ruleSensitive) inspectionExpectation() {}
+
+func (e ruleSensitive) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("sensitive")
+	return r.boolValue(name, true, r.value.Sensitive)
 }
 
-func (expectation ruleOperandCountExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("operand-count"), evaluationText(strconv.Itoa(expectation.expected)), evaluationText(strconv.Itoa(len(resolution.value.Operands))), len(resolution.value.Operands) == expectation.expected)
+func (e ruleSensitive) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("sensitive")
+	return r.boolValue(name, true, r.value.Sensitive)
 }
 
-func (ruleOutcomeExpectationValue) inspectionExpectation() {}
-
-//nolint:dupl // Rule outcome variants remain direct typed evaluators.
-func (expectation ruleOutcomeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	if resolution.status != locatorResolutionFound {
-		return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Outcome)), resolution.value.Outcome == expectation.expected)
-	}
-	if resolution.value.Outcome == expectation.expected {
-		return provedResult()
-	}
-	if resolution.value.Sensitive {
-		return disprovedResult(
-			qualifySubject(resolution.subject, evaluationText("outcome")),
-			evaluationText("redacted expected rule property"),
-			evaluationText("redacted observed rule property"),
-		)
-	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Outcome)), resolution.value.Outcome == expectation.expected)
+func (e ruleSensitive) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("sensitive")
+	return r.boolValue(name, true, r.value.Sensitive)
 }
 
-func (ruleActivationOutcomeExpectationValue) inspectionExpectation() {}
+func (e ruleSensitive) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
 
-//nolint:dupl // Rule outcome variants remain direct typed evaluators.
-func (expectation ruleActivationOutcomeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionRuleLocator(expectation.locator, inspection)
-	if resolution.status != locatorResolutionFound {
-		return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("activation-outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.ActivationOutcome)), resolution.value.ActivationOutcome == expectation.expected)
+func (ruleSubjects) schemaExpectation() {}
+func (e ruleSubjects) evaluateSchema(s *cli.Schema) evaluationResult {
+	member := e.rule.schemaMember(s)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Subjects, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.schemaID(s)
 	}
-	if resolution.value.ActivationOutcome == expectation.expected {
-		return provedResult()
+	return compareDeclaredValues(values, e.values, resolve, "subjects")
+}
+
+func (ruleSubjects) referenceExpectation() {}
+func (e ruleSubjects) evaluateReference(ref cli.Reference) evaluationResult {
+	member := e.rule.referenceMember(ref)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Subjects, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.referenceID(ref)
 	}
-	if resolution.value.Sensitive {
-		return disprovedResult(
-			qualifySubject(resolution.subject, evaluationText("activation-outcome")),
-			evaluationText("redacted expected rule property"),
-			evaluationText("redacted observed rule property"),
-		)
+	return compareDeclaredValues(values, e.values, resolve, "subjects")
+}
+
+func (ruleSubjects) inspectionExpectation() {}
+func (e ruleSubjects) evaluateInspection(i cli.Inspection) evaluationResult {
+	member := e.rule.inspectionMember(i)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Subjects, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.inspectionID(i)
 	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("activation-outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.ActivationOutcome)), resolution.value.ActivationOutcome == expectation.expected)
+	return compareDeclaredValues(values, e.values, resolve, "subjects")
+}
+
+func (e ruleSubjects) invalid() (evaluationResult, bool) {
+	subject := e.rule.label()
+	requirement := evaluationText("exact subjects")
+	missing := observed(subjectRule, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.rule); invalid {
+		return outcome, true
+	}
+	missing = observed(subjectValue, observationInvalidLocator)
+	return listFailure(subject, requirement, missing, e.values)
+}
+
+func (ruleDependencies) schemaExpectation() {}
+func (e ruleDependencies) evaluateSchema(s *cli.Schema) evaluationResult {
+	member := e.rule.schemaMember(s)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Dependencies, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.schemaID(s)
+	}
+	return compareDeclaredValues(values, e.values, resolve, "dependencies")
+}
+
+func (ruleDependencies) referenceExpectation() {}
+func (e ruleDependencies) evaluateReference(ref cli.Reference) evaluationResult {
+	member := e.rule.referenceMember(ref)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Dependencies, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.referenceID(ref)
+	}
+	return compareDeclaredValues(values, e.values, resolve, "dependencies")
+}
+
+func (ruleDependencies) inspectionExpectation() {}
+func (e ruleDependencies) evaluateInspection(i cli.Inspection) evaluationResult {
+	member := e.rule.inspectionMember(i)
+	r := member.project(member.value.record, member.subject)
+
+	values := r.project(r.value.Dependencies, r.subject)
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.inspectionID(i)
+	}
+	return compareDeclaredValues(values, e.values, resolve, "dependencies")
+}
+
+func (e ruleDependencies) invalid() (evaluationResult, bool) {
+	subject := e.rule.label()
+	requirement := evaluationText("exact dependencies")
+	missing := observed(subjectRule, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.rule); invalid {
+		return outcome, true
+	}
+	missing = observed(subjectValue, observationInvalidLocator)
+	return listFailure(subject, requirement, missing, e.values)
+}
+
+func (rulePattern) schemaExpectation() {}
+
+func (rulePattern) referenceExpectation() {}
+
+func (rulePattern) inspectionExpectation() {}
+
+func (e rulePattern) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("pattern")
+	value := r.project(r.value.Pattern, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e rulePattern) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("pattern")
+	value := r.project(r.value.Pattern, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e rulePattern) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("pattern")
+	value := r.project(r.value.Pattern, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e rulePattern) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (ruleCount) schemaExpectation() {}
+
+func (ruleCount) referenceExpectation() {}
+
+func (ruleCount) inspectionExpectation() {}
+
+func (e ruleCount) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	if r.status == resolutionFound && r.value.Count == e.expected {
+		return provedResult
+	}
+	name := evaluationText("count")
+	r.subject = qualifySubject(r.subject, name)
+	want := countRangeField{
+		value: e.expected,
+	}
+	if r.status != resolutionFound {
+		return r.failure(want)
+	}
+	seen := countRangeField{
+		value: r.value.Count,
+	}
+	return disprovedResult(r.subject, want, seen)
+}
+
+func (e ruleCount) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	if r.status == resolutionFound && r.value.Count == e.expected {
+		return provedResult
+	}
+	name := evaluationText("count")
+	r.subject = qualifySubject(r.subject, name)
+	want := countRangeField{
+		value: e.expected,
+	}
+	if r.status != resolutionFound {
+		return r.failure(want)
+	}
+	seen := countRangeField{
+		value: r.value.Count,
+	}
+	return disprovedResult(r.subject, want, seen)
+}
+
+func (e ruleCount) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	if r.status == resolutionFound && r.value.Count == e.expected {
+		return provedResult
+	}
+	name := evaluationText("count")
+	r.subject = qualifySubject(r.subject, name)
+	want := countRangeField{
+		value: e.expected,
+	}
+	if r.status != resolutionFound {
+		return r.failure(want)
+	}
+	seen := countRangeField{
+		value: r.value.Count,
+	}
+	return disprovedResult(r.subject, want, seen)
+}
+
+func (e ruleCount) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (ruleOperandCount) schemaExpectation() {}
+
+func (ruleOperandCount) referenceExpectation() {}
+
+func (ruleOperandCount) inspectionExpectation() {}
+
+func (e ruleOperandCount) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	name := evaluationText("operand-count")
+	count := len(r.value.Operands)
+	value := r.project(count, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e ruleOperandCount) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	name := evaluationText("operand-count")
+	count := len(r.value.Operands)
+	value := r.project(count, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e ruleOperandCount) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	name := evaluationText("operand-count")
+	count := len(r.value.Operands)
+	value := r.project(count, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e ruleOperandCount) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (ruleOutcome) inspectionExpectation() {}
+
+func (e ruleOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	if r.status != resolutionFound {
+		name := evaluationText("outcome")
+		value := r.project(r.value.Outcome, r.subject)
+		return compareQualified(value, name, e.expected)
+	}
+	if r.value.Outcome == e.expected {
+		return provedResult
+	}
+	if r.value.Sensitive {
+		outcome := evaluationText("outcome")
+		subject := qualifySubject(r.subject, outcome)
+		expected := evaluationText("redacted expected rule property")
+		actual := evaluationText("redacted observed rule property")
+		return disprovedResult(subject, expected, actual)
+	}
+	name := evaluationText("outcome")
+	value := r.project(r.value.Outcome, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e ruleOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (ruleActivationOutcome) inspectionExpectation() {}
+
+func (e ruleActivationOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	if r.status != resolutionFound {
+		name := evaluationText("activation-outcome")
+		value := r.project(r.value.ActivationOutcome, r.subject)
+		return compareQualified(value, name, e.expected)
+	}
+	if r.value.ActivationOutcome == e.expected {
+		return provedResult
+	}
+	if r.value.Sensitive {
+		member := evaluationText("activation-outcome")
+		subject := qualifySubject(r.subject, member)
+		expected := evaluationText("redacted expected rule property")
+		actual := evaluationText("redacted observed rule property")
+		return disprovedResult(subject, expected, actual)
+	}
+	name := evaluationText("activation-outcome")
+	value := r.project(r.value.ActivationOutcome, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e ruleActivationOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+type ruleExistence struct {
+	locator  RuleLocator
+	expected bool
+}
+
+func (ruleExistence) schemaExpectation() {}
+
+func (ruleExistence) referenceExpectation() {}
+
+func (ruleExistence) inspectionExpectation() {}
+
+func (e ruleExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	member := e.locator.schemaMember(schema)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e ruleExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	member := e.locator.referenceMember(reference)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e ruleExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	member := e.locator.inspectionMember(inspection)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e ruleExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
 }

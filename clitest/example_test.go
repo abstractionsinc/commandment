@@ -15,9 +15,11 @@ func ExampleSchemaResult_Require() {
 			Name: "alienctl",
 		}
 		app := clitest.Compile(t, definition)
-		clitest.Schema(app).Require(t,
+		schema := clitest.Schema(app)
+		schemaExpectations := []clitest.SchemaExpectation{
 			clitest.RootCommand().Name("alienctl"),
-		)
+		}
+		schema.Require(t, schemaExpectations...)
 	}
 
 	_ = verify

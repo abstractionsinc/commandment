@@ -12,72 +12,79 @@ import (
 // declaration relationship. Its child and operand locators use public ordered coordinates; it
 // carries locator coordinates rather than observed state, and its zero value is invalid.
 type ConditionExpressionLocator struct {
-	_     [0]func()
-	state *conditionExpressionLocatorState
+	_          [0]func()
+	coordinate expressionCoordinate
 }
 
 // ConditionLocator identifies one structural Condition for clitest semantic
 // expectation. Its zero value is invalid.
 type ConditionLocator struct {
-	_     [0]func()
-	state *conditionLocatorState
+	_          [0]func()
+	coordinate *conditionCoordinate
 }
 
 // ConditionAt returns a locator for the condition at index in the located command's authoritative
 // public condition order.
 func (l CommandLocator) ConditionAt(index int) ConditionLocator {
-	return conditionIndexLocator(l, index)
+	coordinate := &conditionCoordinate{
+		command: l,
+		index:   index,
+	}
+	state := ConditionLocator{
+		coordinate: coordinate,
+	}
+	return state
 }
 
 // ConditionsExactly returns an expectation that checks the located command's conditions are
 // exactly the supplied locators in authoritative public order. Exactness is not inferred from an
 // incomplete observation.
 func (l CommandLocator) ConditionsExactly(values ...ConditionLocator) DeclarationExpectation {
-	expectation := commandConditionsExpectation{
-		command: l.state,
-		items:   conditionLocatorStates(values),
+	states := slices.Clone(values)
+	expectation := commandConditions{
+		command: l,
+		items:   states,
 	}
 	return expectation
 }
 
 // Expression returns a locator that follows the public expression relationship from the located
 // condition. The returned locator carries locator coordinates, not observed state.
-func (locator ConditionLocator) Expression() ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode:      conditionExpressionLocatorCondition,
-		condition: locator.state,
+func (l ConditionLocator) Expression() ConditionExpressionLocator {
+	state := &expressionFromCondition{
+		condition: l,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // Exists returns an expectation that checks the located Condition exists in the relevant
 // public declaration observation.
-func (locator ConditionLocator) Exists() DeclarationExpectation {
-	value := conditionExistenceExpectationValue{
-		locator:  locator.state,
+func (l ConditionLocator) Exists() DeclarationExpectation {
+	e := conditionExistence{
+		locator:  l,
 		expected: true,
 	}
-	return value
+	return e
 }
 
 // DoesNotExist returns an expectation that checks the located Condition is absent from a
 // complete relevant public declaration domain; incomplete observation cannot manufacture
 // absence.
-func (locator ConditionLocator) DoesNotExist() DeclarationExpectation {
-	value := conditionExistenceExpectationValue{
-		locator:  locator.state,
+func (l ConditionLocator) DoesNotExist() DeclarationExpectation {
+	e := conditionExistence{
+		locator:  l,
 		expected: false,
 	}
-	return value
+	return e
 }
 
 // Effect returns an expectation that checks the Condition has the requested declared effect.
-func (locator ConditionLocator) Effect(v cli.ConditionEffect) DeclarationExpectation {
-	value := conditionEffectExpectationValue{
-		locator:  locator.state,
+func (l ConditionLocator) Effect(v cli.ConditionEffect) DeclarationExpectation {
+	value := conditionEffect{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -85,9 +92,9 @@ func (locator ConditionLocator) Effect(v cli.ConditionEffect) DeclarationExpecta
 
 // Reachability returns an expectation that checks the Condition has the requested declared
 // reachability.
-func (locator ConditionLocator) Reachability(v cli.Reachability) DeclarationExpectation {
-	value := conditionReachabilityExpectationValue{
-		locator:  locator.state,
+func (l ConditionLocator) Reachability(v cli.Reachability) DeclarationExpectation {
+	value := conditionReachability{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -95,15 +102,19 @@ func (locator ConditionLocator) Reachability(v cli.Reachability) DeclarationExpe
 
 // Outcome returns an expectation that checks the Condition's invocation-time
 // EvaluationOutcome.
-func (locator ConditionLocator) Outcome(outcome cli.EvaluationOutcome) InspectionExpectation {
-	return conditionOutcomeExpectation(locator, outcome)
+func (l ConditionLocator) Outcome(outcome cli.EvaluationOutcome) InspectionExpectation {
+	value := conditionOutcome{
+		locator:  l,
+		expected: outcome,
+	}
+	return value
 }
 
 // Target returns an expectation that checks the Condition targets the exact heterogeneous
 // declaration identified by the supplied locator.
-func (locator ConditionLocator) Target(v DeclarationIdentityLocator) DeclarationExpectation {
-	value := conditionTargetExpectationValue{
-		locator:  locator.state,
+func (l ConditionLocator) Target(v DeclarationIdentityLocator) DeclarationExpectation {
+	value := conditionTarget{
+		locator:  l,
 		expected: v,
 	}
 	return value
@@ -111,45 +122,45 @@ func (locator ConditionLocator) Target(v DeclarationIdentityLocator) Declaration
 
 // Sensitive returns an expectation that checks the inspected Condition is sensitive; mismatch
 // reporting preserves redaction.
-func (locator ConditionLocator) Sensitive() InspectionExpectation {
-	return conditionSensitiveExpectation(locator)
+func (l ConditionLocator) Sensitive() InspectionExpectation {
+	value := conditionSensitive{
+		locator: l,
+	}
+	return value
 }
 
 // ChildAt returns a locator for the child at the supplied public ordered index of the located
 // condition expression. It does not search for or silently choose a first match.
-func (locator ConditionExpressionLocator) ChildAt(index int) ConditionExpressionLocator {
-	state := &conditionExpressionLocatorState{
-		mode:   conditionExpressionLocatorChild,
-		parent: locator.state,
+func (l ConditionExpressionLocator) ChildAt(index int) ConditionExpressionLocator {
+	state := &expressionChild{
+		parent: l,
 		index:  index,
 	}
-	conditionExpressionLocator := ConditionExpressionLocator{
-		state: state,
+	expression := ConditionExpressionLocator{
+		coordinate: state,
 	}
-	return conditionExpressionLocator
+	return expression
 }
 
 // OperandAt returns a locator for the operand at the supplied public ordered index of the
 // located condition expression. It does not search for or silently choose a first match.
-func (locator ConditionExpressionLocator) OperandAt(index int) ValueOperandLocator {
-	state := &valueOperandLocatorState{
-		mode:       valueOperandLocatorCondition,
-		expression: locator.state,
+func (l ConditionExpressionLocator) OperandAt(index int) ValueOperandLocator {
+	state := &operandFromExpression{
+		expression: l,
 		index:      index,
 	}
-	valueOperandLocator := ValueOperandLocator{
-		state: state,
+	operand := ValueOperandLocator{
+		coordinate: state,
 	}
-	return valueOperandLocator
+	return operand
 }
 
 // Exists returns a declaration expectation that checks the condition-expression relationship is
 // present. Presence may be satisfied by truthful partial output when the subject is available.
-func (locator ConditionExpressionLocator) Exists() DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationExists,
-		exists:   true,
+func (l ConditionExpressionLocator) Exists() DeclarationExpectation {
+	expectation := expressionExistence{
+		locator:  l,
+		expected: true,
 	}
 	return expectation
 }
@@ -157,86 +168,80 @@ func (locator ConditionExpressionLocator) Exists() DeclarationExpectation {
 // DoesNotExist returns a declaration expectation that checks the condition-expression
 // relationship is absent. Omission in a truncated or otherwise incomplete observation is not
 // treated as expectation of absence.
-func (locator ConditionExpressionLocator) DoesNotExist() DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationExists,
+func (l ConditionExpressionLocator) DoesNotExist() DeclarationExpectation {
+	expectation := expressionExistence{
+		locator:  l,
+		expected: false,
 	}
 	return expectation
 }
 
 // Kind returns a reusable declaration expectation that checks the public kind exposed by the
 // located condition expression.
-func (locator ConditionExpressionLocator) Kind(expected cli.ConditionExpressionKind) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationKind,
-		kind:     expected,
+func (l ConditionExpressionLocator) Kind(expected cli.ConditionExpressionKind) DeclarationExpectation {
+	expectation := expressionKind{
+		expression: l,
+		kind:       expected,
 	}
 	return expectation
 }
 
 // Pattern returns a reusable declaration expectation that checks the public pattern exposed by
 // the located condition expression.
-func (locator ConditionExpressionLocator) Pattern(expected string) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationPattern,
-		pattern:  expected,
+func (l ConditionExpressionLocator) Pattern(expected string) DeclarationExpectation {
+	expectation := expressionPattern{
+		expression: l,
+		pattern:    expected,
 	}
 	return expectation
 }
 
 // ProducerKindsExactly returns a reusable declaration expectation that checks the complete producer-kind
 // list exactly in authoritative public order.
-func (locator ConditionExpressionLocator) ProducerKindsExactly(expected ...cli.ValueProducerKind) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:       locator.state,
-		property:      conditionExpressionExpectationProducerKinds,
-		producerKinds: slices.Clone(expected),
+func (l ConditionExpressionLocator) ProducerKindsExactly(expected ...cli.ValueProducerKind) DeclarationExpectation {
+	expected = slices.Clone(expected)
+	expectation := expressionProducerKinds{
+		expression: l,
+		kinds:      expected,
 	}
 	return expectation
 }
 
 // ChildCount returns a reusable declaration expectation that checks the child count exposed by
 // the located condition expression.
-func (locator ConditionExpressionLocator) ChildCount(expected int) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationChildCount,
-		count:    expected,
+func (l ConditionExpressionLocator) ChildCount(expected int) DeclarationExpectation {
+	expectation := expressionChildCount{
+		expression: l,
+		count:      expected,
 	}
 	return expectation
 }
 
 // OperandCount returns a reusable declaration expectation that checks the operand count exposed
 // by the located condition expression.
-func (locator ConditionExpressionLocator) OperandCount(expected int) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationOperandCount,
-		count:    expected,
+func (l ConditionExpressionLocator) OperandCount(expected int) DeclarationExpectation {
+	expectation := expressionOperandCount{
+		expression: l,
+		count:      expected,
 	}
 	return expectation
 }
 
 // Sensitive returns a reusable declaration expectation that checks the located condition
 // expression is marked sensitive. Expectation failures preserve Commandment redaction boundaries.
-func (locator ConditionExpressionLocator) Sensitive() DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:   locator.state,
-		property:  conditionExpressionExpectationSensitive,
-		sensitive: true,
+func (l ConditionExpressionLocator) Sensitive() DeclarationExpectation {
+	expectation := expressionSensitive{
+		expression: l,
+		sensitive:  true,
 	}
 	return expectation
 }
 
 // NotSensitive returns a reusable declaration expectation that checks the located condition
 // expression is not marked sensitive.
-func (locator ConditionExpressionLocator) NotSensitive() DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:  locator.state,
-		property: conditionExpressionExpectationSensitive,
+func (l ConditionExpressionLocator) NotSensitive() DeclarationExpectation {
+	expectation := expressionSensitive{
+		expression: l,
 	}
 	return expectation
 }
@@ -244,942 +249,1101 @@ func (locator ConditionExpressionLocator) NotSensitive() DeclarationExpectation 
 // Destination returns a declaration expectation that checks the expression's public destination
 // relationship resolves to the same value identity as the expected ValueLocator; textual
 // similarity is not substituted for identity.
-func (locator ConditionExpressionLocator) Destination(expected ValueLocator) DeclarationExpectation {
-	expectation := conditionExpressionExpectation{
-		locator:     locator.state,
-		property:    conditionExpressionExpectationDestination,
-		destination: expected.state,
+func (l ConditionExpressionLocator) Destination(expected ValueLocator) DeclarationExpectation {
+	expectation := expressionDestination{
+		locator:     l,
+		destination: expected,
 	}
 	return expectation
 }
 
-type conditionExpressionLocatorMode uint8
-
-const (
-	conditionExpressionLocatorInvalid conditionExpressionLocatorMode = iota
-	conditionExpressionLocatorCommandDefault
-	conditionExpressionLocatorCondition
-	conditionExpressionLocatorRuleActivation
-	conditionExpressionLocatorAdvisoryActivation
-	conditionExpressionLocatorNoticeSuppression
-	conditionExpressionLocatorSignalPolicyActivation
-	conditionExpressionLocatorChild
-)
-
-type conditionExpressionLocatorState struct {
-	mode              conditionExpressionLocatorMode
-	commandDefault    *commandDefaultLocatorState
-	condition         *conditionLocatorState
-	rule              *ruleLocatorState
-	advisory          *advisoryLocatorState
-	noticeSuppression *noticeSuppressionLocatorState
-	signalPolicy      *signalPolicyLocatorState
-	parent            *conditionExpressionLocatorState
-	index             int
+type expressionCoordinate interface {
+	expressionCoordinate()
 }
 
-type conditionExpressionExpectationProperty uint8
-
-const (
-	conditionExpressionExpectationInvalid conditionExpressionExpectationProperty = iota
-	conditionExpressionExpectationExists
-	conditionExpressionExpectationKind
-	conditionExpressionExpectationPattern
-	conditionExpressionExpectationProducerKinds
-	conditionExpressionExpectationChildCount
-	conditionExpressionExpectationOperandCount
-	conditionExpressionExpectationSensitive
-	conditionExpressionExpectationDestination
-)
-
-type conditionExpressionExpectation struct {
-	locator       *conditionExpressionLocatorState
-	property      conditionExpressionExpectationProperty
-	exists        bool
-	kind          cli.ConditionExpressionKind
-	pattern       string
-	producerKinds []cli.ValueProducerKind
-	count         int
-	sensitive     bool
-	destination   *valueLocatorState
+type expressionFromDefault struct {
+	commandDefault CommandDefaultLocator
 }
 
-type commandConditionsExpectation struct {
-	command *commandLocatorState
-	items   []*conditionLocatorState
+func (*expressionFromDefault) expressionCoordinate() {}
+
+type expressionFromCondition struct {
+	condition ConditionLocator
 }
 
-type conditionLocatorState struct {
-	command *commandLocatorState
-	index   int
+func (*expressionFromCondition) expressionCoordinate() {}
+
+type expressionFromRule struct {
+	rule RuleLocator
 }
 
-type conditionExistenceExpectationValue struct {
-	locator  *conditionLocatorState
+func (*expressionFromRule) expressionCoordinate() {}
+
+type expressionFromAdvisory struct {
+	advisory AdvisoryLocator
+}
+
+func (*expressionFromAdvisory) expressionCoordinate() {}
+
+type expressionFromSuppression struct {
+	noticeSuppression NoticeSuppressionLocator
+}
+
+func (*expressionFromSuppression) expressionCoordinate() {}
+
+type expressionFromSignal struct {
+	signalPolicy SignalPolicyLocator
+}
+
+func (*expressionFromSignal) expressionCoordinate() {}
+
+type expressionChild struct {
+	parent ConditionExpressionLocator
+	index  int
+}
+
+func (*expressionChild) expressionCoordinate() {}
+
+type expressionExistence struct {
+	locator  ConditionExpressionLocator
 	expected bool
 }
 
-type conditionEffectExpectationValue struct {
-	locator  *conditionLocatorState
+type expressionDestination struct {
+	locator     ConditionExpressionLocator
+	destination ValueLocator
+}
+
+type commandConditions struct {
+	command CommandLocator
+	items   []ConditionLocator
+}
+
+type conditionCoordinate struct {
+	command CommandLocator
+	index   int
+}
+
+type conditionEffect struct {
+	locator  ConditionLocator
 	expected cli.ConditionEffect
 }
 
-type conditionReachabilityExpectationValue struct {
-	locator  *conditionLocatorState
+type conditionReachability struct {
+	locator  ConditionLocator
 	expected cli.Reachability
 }
 
-type conditionTargetExpectationValue struct {
-	locator  *conditionLocatorState
+type conditionTarget struct {
+	locator  ConditionLocator
 	expected DeclarationIdentityLocator
 }
 
-type conditionOutcomeExpectationValue struct {
-	locator  *conditionLocatorState
+type conditionOutcome struct {
+	locator  ConditionLocator
 	expected cli.EvaluationOutcome
 }
 
-type conditionSensitiveExpectationValue struct {
-	locator *conditionLocatorState
+type conditionSensitive struct {
+	locator ConditionLocator
 }
 
-func conditionFromPointer(value *cli.ConditionExpression) (cli.ConditionExpression, locatorResolutionStatus, evaluationField) {
-	if value == nil {
-		return cli.ConditionExpression{}, locatorResolutionAbsent, evaluationText("condition expression is absent")
+func optionalExpression(r resolution[*cli.ConditionExpression]) resolution[cli.ConditionExpression] {
+	if r.status != resolutionFound {
+		return r.project(cli.ConditionExpression{}, r.subject)
 	}
-	return *value, locatorResolutionFound, evaluationText("")
+	if r.value == nil {
+		absent := resolution[cli.ConditionExpression]{
+			status:  resolutionAbsent,
+			subject: r.subject,
+			detail:  evaluationText("condition expression is absent"),
+		}
+		return absent
+	}
+	return r.project(*r.value, r.subject)
 }
 
-func conditionExpressionLabel(state *conditionExpressionLocatorState) evaluationField {
-	if state == nil {
-		return evaluationText("condition expression")
-	}
-	switch state.mode {
-	case conditionExpressionLocatorCommandDefault:
-		return qualifySubject(commandDefaultLocatorLabel(state.commandDefault), evaluationText("condition expression"))
-	case conditionExpressionLocatorCondition:
-		return qualifySubject(conditionLocatorLabel(state.condition), evaluationText("condition expression"))
-	case conditionExpressionLocatorRuleActivation:
-		return qualifySubject(ruleLocatorLabel(state.rule), evaluationText("activation"))
-	case conditionExpressionLocatorAdvisoryActivation:
-		return qualifySubject(advisoryLocatorLabel(state.advisory), evaluationText("activation"))
-	case conditionExpressionLocatorNoticeSuppression:
-		return qualifySubject(noticeSuppressionLocatorLabel(state.noticeSuppression), evaluationText("condition expression"))
-	case conditionExpressionLocatorSignalPolicyActivation:
-		return qualifySubject(signalPolicyLocatorLabel(state.signalPolicy), evaluationText("activation"))
-	case conditionExpressionLocatorChild:
-		return qualifySubject(conditionExpressionLabel(state.parent), subjectAt(semanticSubjectConditionChild, state.index))
+func (l ConditionExpressionLocator) label() evaluationField {
+	switch c := l.coordinate.(type) {
+	case *expressionFromDefault:
+		parent := c.commandDefault.label()
+		name := evaluationText("condition expression")
+		return qualifySubject(parent, name)
+	case *expressionFromCondition:
+		parent := c.condition.label()
+		name := evaluationText("condition expression")
+		return qualifySubject(parent, name)
+	case *expressionFromRule:
+		parent := c.rule.label()
+		name := evaluationText("activation")
+		return qualifySubject(parent, name)
+	case *expressionFromAdvisory:
+		parent := c.advisory.label()
+		name := evaluationText("activation")
+		return qualifySubject(parent, name)
+	case *expressionFromSuppression:
+		parent := c.noticeSuppression.label()
+		name := evaluationText("condition expression")
+		return qualifySubject(parent, name)
+	case *expressionFromSignal:
+		parent := c.signalPolicy.label()
+		name := evaluationText("activation")
+		return qualifySubject(parent, name)
+	case *expressionChild:
+		parent := c.parent.label()
+		child := subjectAt(subjectConditionChild, c.index)
+		return qualifySubject(parent, child)
 	default:
 		return evaluationText("condition expression")
 	}
 }
 
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveSchemaConditionExpressionLocator(state *conditionExpressionLocatorState, schema *cli.Schema) locatorResolution[cli.ConditionExpression] {
-	var resolution locatorResolution[cli.ConditionExpression]
-	label := conditionExpressionLabel(state)
-	if state == nil || state.mode == conditionExpressionLocatorInvalid {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var value cli.ConditionExpression
-	var status locatorResolutionStatus
-	var detail evaluationField
-	switch state.mode {
-	case conditionExpressionLocatorCommandDefault:
-		resolved := resolveSchemaCommandDefaultLocator(state.commandDefault, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Condition)
-	case conditionExpressionLocatorCondition:
-		resolved := resolveSchemaConditionLocator(state.condition, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Expression, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorRuleActivation:
-		resolved := resolveSchemaRuleLocator(state.rule, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorAdvisoryActivation:
-		resolved := resolveSchemaAdvisoryLocator(state.advisory, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorNoticeSuppression:
-		resolved := resolveSchemaNoticeSuppressionLocator(state.noticeSuppression, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Condition, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorSignalPolicyActivation:
-		resolved := resolveSchemaSignalPolicyLocator(state.signalPolicy, schema)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorChild:
-		parent := resolveSchemaConditionExpressionLocator(state.parent, schema)
-		return resolveConditionExpressionChild(state, parent)
-	default:
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionExpression]{
-		status:  status,
-		value:   value,
-		subject: label,
-		detail:  detail,
-	}
-	return resolution
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveReferenceConditionExpressionLocator(state *conditionExpressionLocatorState, reference cli.Reference) locatorResolution[cli.ConditionExpression] {
-	var resolution locatorResolution[cli.ConditionExpression]
-	label := conditionExpressionLabel(state)
-	if state == nil || state.mode == conditionExpressionLocatorInvalid {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var value cli.ConditionExpression
-	var status locatorResolutionStatus
-	var detail evaluationField
-	switch state.mode {
-	case conditionExpressionLocatorCommandDefault:
-		resolved := resolveReferenceCommandDefaultLocator(state.commandDefault, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Condition)
-	case conditionExpressionLocatorCondition:
-		resolved := resolveReferenceConditionLocator(state.condition, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Expression, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorRuleActivation:
-		resolved := resolveReferenceRuleLocator(state.rule, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorAdvisoryActivation:
-		resolved := resolveReferenceAdvisoryLocator(state.advisory, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorNoticeSuppression:
-		resolved := resolveReferenceNoticeSuppressionLocator(state.noticeSuppression, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Condition, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorSignalPolicyActivation:
-		resolved := resolveReferenceSignalPolicyLocator(state.signalPolicy, reference)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorChild:
-		parent := resolveReferenceConditionExpressionLocator(state.parent, reference)
-		return resolveConditionExpressionChild(state, parent)
-	default:
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionExpression]{
-		status:  status,
-		value:   value,
-		subject: label,
-		detail:  detail,
-	}
-	return resolution
-}
-
-//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
-func resolveInspectionConditionExpressionLocator(state *conditionExpressionLocatorState, inspection cli.Inspection) locatorResolution[cli.ConditionExpression] {
-	var resolution locatorResolution[cli.ConditionExpression]
-	label := conditionExpressionLabel(state)
-	if state == nil || state.mode == conditionExpressionLocatorInvalid {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	var value cli.ConditionExpression
-	var status locatorResolutionStatus
-	var detail evaluationField
-	switch state.mode {
-	case conditionExpressionLocatorCommandDefault:
-		resolved := resolveInspectionCommandDefaultLocator(state.commandDefault, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Condition)
-	case conditionExpressionLocatorCondition:
-		resolved := resolveInspectionConditionLocator(state.condition, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Expression, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorRuleActivation:
-		resolved := resolveInspectionRuleLocator(state.rule, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorAdvisoryActivation:
-		resolved := resolveInspectionAdvisoryLocator(state.advisory, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorNoticeSuppression:
-		resolved := resolveInspectionNoticeSuppressionLocator(state.noticeSuppression, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = resolved.value.Condition, locatorResolutionFound, evaluationText("")
-	case conditionExpressionLocatorSignalPolicyActivation:
-		resolved := resolveInspectionSignalPolicyLocator(state.signalPolicy, inspection)
-		if resolved.status != locatorResolutionFound {
-			resolution = locatorResolution[cli.ConditionExpression]{
-				status:  resolved.status,
-				subject: label,
-				detail:  resolved.detail,
-			}
-			return resolution
-		}
-		value, status, detail = conditionFromPointer(resolved.value.Activation)
-	case conditionExpressionLocatorChild:
-		parent := resolveInspectionConditionExpressionLocator(state.parent, inspection)
-		return resolveConditionExpressionChild(state, parent)
-	default:
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectLocator, observationInvalidLocator),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionExpression]{
-		status:  status,
-		value:   value,
-		subject: label,
-		detail:  detail,
-	}
-	return resolution
-}
-
-func resolveConditionExpressionChild(state *conditionExpressionLocatorState, parent locatorResolution[cli.ConditionExpression]) locatorResolution[cli.ConditionExpression] {
-	var resolution locatorResolution[cli.ConditionExpression]
-	label := conditionExpressionLabel(state)
-	if parent.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  parent.status,
-			subject: label,
-			detail:  parent.detail,
-		}
-		return resolution
-	}
-	if state.index < 0 {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectConditionChild, observationInvalidLocator),
-		}
-		return resolution
-	}
-	if state.index >= len(parent.value.Children) {
-		resolution = locatorResolution[cli.ConditionExpression]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectConditionChild, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionExpression]{
-		status:  locatorResolutionFound,
-		value:   parent.value.Children[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func conditionLocatorLabel(state *conditionLocatorState) evaluationField {
-	if state == nil {
-		return semanticSubjectCondition
-	}
-	return qualifySubject(commandLocatorLabel(state.command), subjectAt(semanticSubjectCondition, state.index))
-}
-
-//nolint:dupl // Distinct typed policy families intentionally retain direct resolution logic.
-func resolveInspectionConditionLocator(state *conditionLocatorState, inspection cli.Inspection) locatorResolution[cli.ConditionInspection] {
-	var resolution locatorResolution[cli.ConditionInspection]
-	label := conditionLocatorLabel(state)
-	if state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.ConditionInspection]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCondition, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveInspectionCommandLocator(state.command, inspection)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ConditionInspection]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index < len(command.value.Conditions) {
-		resolution = locatorResolution[cli.ConditionInspection]{
-			status:  locatorResolutionFound,
-			value:   command.value.Conditions[state.index],
-			subject: label,
-		}
-		return resolution
-	}
-	if detail, incomplete := policyInspectionNamespaceIncomplete(command.value, inspection); incomplete {
-		resolution = locatorResolution[cli.ConditionInspection]{
-			status:  locatorResolutionNotProvable,
-			subject: label,
+func (l ConditionExpressionLocator) schema(s *cli.Schema) resolution[cli.ConditionExpression] {
+	if l.coordinate == nil {
+		subject := l.label()
+		detail := observed(subjectLocator, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subject,
 			detail:  detail,
 		}
-		return resolution
+		return r
 	}
-	resolution = locatorResolution[cli.ConditionInspection]{
-		status:  locatorResolutionAbsent,
-		subject: label,
-		detail:  observed(semanticSubjectCondition, observationAbsent),
+	if !l.valid() {
+		detail := observed(subjectCondition, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subjectCondition,
+			detail:  detail,
+		}
+		return r
 	}
-	return resolution
+	return l.schemaMember(s)
 }
 
-func resolveSchemaConditionLocator(state *conditionLocatorState, schema *cli.Schema) locatorResolution[cli.ConditionSchema] {
-	var resolution locatorResolution[cli.ConditionSchema]
-	label := conditionLocatorLabel(state)
-	if schema == nil || state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCondition, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveSchemaCommandLocator(state.command, schema)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index >= len(command.value.Conditions) {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectCondition, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionSchema]{
-		status:  locatorResolutionFound,
-		value:   command.value.Conditions[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func resolveReferenceConditionLocator(state *conditionLocatorState, reference cli.Reference) locatorResolution[cli.ConditionSchema] {
-	var resolution locatorResolution[cli.ConditionSchema]
-	label := conditionLocatorLabel(state)
-	if state == nil || state.command == nil || state.index < 0 {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  locatorResolutionInvalid,
-			subject: label,
-			detail:  observed(semanticSubjectCondition, observationInvalidLocator),
-		}
-		return resolution
-	}
-	command := resolveReferenceCommandLocator(state.command, reference)
-	if command.status != locatorResolutionFound {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  command.status,
-			subject: label,
-			detail:  command.detail,
-		}
-		return resolution
-	}
-	if state.index >= len(command.value.Conditions) {
-		resolution = locatorResolution[cli.ConditionSchema]{
-			status:  locatorResolutionAbsent,
-			subject: label,
-			detail:  observed(semanticSubjectCondition, observationAbsent),
-		}
-		return resolution
-	}
-	resolution = locatorResolution[cli.ConditionSchema]{
-		status:  locatorResolutionFound,
-		value:   command.value.Conditions[state.index],
-		subject: label,
-	}
-	return resolution
-}
-
-func conditionLocatorStates(values []ConditionLocator) []*conditionLocatorState {
-	states := make([]*conditionLocatorState, len(values))
-	for index, value := range values {
-		states[index] = value.state
-	}
-	return states
-}
-
-func compareConditionStatesSchema(command cli.CommandSchema, states []*conditionLocatorState, schema *cli.Schema, label evaluationField) evaluationResult {
-	if len(command.Conditions) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("conditions count %d", len(states))), evaluationText(fmt.Sprintf("conditions count %d", len(command.Conditions))))
-	}
-	for index, state := range states {
-		if state == nil || state.index != index || !validateSchemaPolicyParent(state.command, command, schema) {
-			return disprovedResult(label, evaluationText("ordered condition locators"), evaluationText(fmt.Sprintf("invalid condition locator at position %d", index)))
-		}
-	}
-	return provedResult()
-}
-
-func compareConditionStatesReference(command cli.CommandReference, states []*conditionLocatorState, reference cli.Reference, label evaluationField) evaluationResult {
-	if len(command.Conditions) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("conditions count %d", len(states))), evaluationText(fmt.Sprintf("conditions count %d", len(command.Conditions))))
-	}
-	for index, state := range states {
-		if state == nil || state.index != index || !validateReferencePolicyParent(state.command, command, reference) {
-			return disprovedResult(label, evaluationText("ordered condition locators"), evaluationText(fmt.Sprintf("invalid condition locator at position %d", index)))
-		}
-	}
-	return provedResult()
-}
-
-func compareConditionStatesInspection(command cli.CommandInspection, states []*conditionLocatorState, inspection cli.Inspection, label evaluationField) evaluationResult {
-	if len(command.Conditions) != len(states) {
-		return disprovedResult(label, evaluationText(fmt.Sprintf("conditions count %d", len(states))), evaluationText(fmt.Sprintf("conditions count %d", len(command.Conditions))))
-	}
-	for index, state := range states {
-		if state == nil || state.index != index {
-			return disprovedResult(label, evaluationText("ordered condition locators"), evaluationText(fmt.Sprintf("invalid condition locator at position %d", index)))
-		}
-		if outcome, ok := validateInspectionPolicyParent(state.command, command, inspection, label, evaluationText("ordered condition locators")); !ok {
-			return outcome
-		}
-	}
-	return provedResult()
-}
-
-func conditionIndexLocator(command CommandLocator, index int) ConditionLocator {
-	state := &conditionLocatorState{
-		command: command.state,
-		index:   index,
-	}
-
-	locator := ConditionLocator{
-		state: state,
-	}
-	return locator
-}
-
-func conditionOutcomeExpectation(locator ConditionLocator, outcome cli.EvaluationOutcome) InspectionExpectation {
-	value := conditionOutcomeExpectationValue{
-		locator:  locator.state,
-		expected: outcome,
-	}
-	return value
-}
-
-func conditionSensitiveExpectation(locator ConditionLocator) InspectionExpectation {
-	value := conditionSensitiveExpectationValue{
-		locator: locator.state,
-	}
-	return value
-}
-
-func (conditionExpressionExpectation) schemaExpectation() {}
-
-func (conditionExpressionExpectation) referenceExpectation() {}
-
-func (conditionExpressionExpectation) inspectionExpectation() {}
-
-func (expectation conditionExpressionExpectation) evaluateResolved(resolution locatorResolution[cli.ConditionExpression], truncated bool) evaluationResult {
-	subject := evaluationText("condition expression")
-
-	if expectation.property == conditionExpressionExpectationExists {
-		if expectation.exists {
-			if resolution.status == locatorResolutionFound {
-				return provedResult()
-			}
-			return missingResult(subject, evaluationText("exists"), resolution.detail, truncated)
-		}
-		switch resolution.status {
-		case locatorResolutionAbsent:
-			if truncated {
-				return notProvableResult(subject, semanticRequirementAbsent, observed(semanticSubjectInspection, observationTruncated))
-			}
-			return provedResult()
-		case locatorResolutionFound:
-			return disprovedResult(subject, semanticRequirementAbsent, evaluationText("present"))
-		case locatorResolutionNotProvable:
-			return notProvableResult(subject, semanticRequirementAbsent, resolution.detail)
-		default:
-			return disprovedResult(subject, semanticRequirementAbsent, evaluationText("invalid or ambiguous locator"))
-		}
-	}
-
-	if resolution.status != locatorResolutionFound {
-		return missingResult(subject, expectation.propertyLabel(), resolution.detail, truncated)
-	}
-
-	value := resolution.value
-	switch expectation.property {
-	case conditionExpressionExpectationKind:
-		return equalFieldResult(subject, evaluationText("kind"), evaluationText(fmt.Sprint(expectation.kind)), evaluationText(fmt.Sprint(value.Kind)), value.Kind == expectation.kind)
-	case conditionExpressionExpectationPattern:
-		return equalFieldResult(subject, evaluationText("pattern"), evaluationText(expectation.pattern), evaluationText(value.Pattern), value.Pattern == expectation.pattern)
-	case conditionExpressionExpectationProducerKinds:
-		if slices.Equal(value.ProducerKinds, expectation.producerKinds) {
-			return provedResult()
-		}
-		return orderedCollectionMismatch(subject, "producer kinds", expectation.producerKinds, value.ProducerKinds)
-	case conditionExpressionExpectationChildCount:
-		return equalFieldResult(subject, evaluationText("child-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Children))), len(value.Children) == expectation.count)
-	case conditionExpressionExpectationOperandCount:
-		return equalFieldResult(subject, evaluationText("operand-count"), evaluationText(strconv.Itoa(expectation.count)), evaluationText(strconv.Itoa(len(value.Operands))), len(value.Operands) == expectation.count)
-	case conditionExpressionExpectationSensitive:
-		return equalFieldResult(subject, semanticRequirementSensitive, evaluationBool(expectation.sensitive), evaluationBool(value.Sensitive), value.Sensitive == expectation.sensitive)
+//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
+func (l ConditionExpressionLocator) schemaMember(s *cli.Schema) resolution[cli.ConditionExpression] {
+	subject := l.label()
+	switch coordinate := l.coordinate.(type) {
+	case *expressionFromDefault:
+		parent := coordinate.commandDefault.schemaMember(s)
+		expression := parent.project(parent.value.Condition, subject)
+		return optionalExpression(expression)
+	case *expressionFromCondition:
+		parent := coordinate.condition.schemaMember(s)
+		return parent.project(parent.value.record.Expression, subject)
+	case *expressionFromRule:
+		parent := coordinate.rule.schemaMember(s)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromAdvisory:
+		parent := coordinate.advisory.schemaMember(s)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromSuppression:
+		parent := coordinate.noticeSuppression.schemaMember(s)
+		return parent.project(parent.value.record.Condition, subject)
+	case *expressionFromSignal:
+		parent := coordinate.signalPolicy.schemaMember(s)
+		expression := parent.project(parent.value.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionChild:
+		parent := coordinate.parent.schemaMember(s)
+		children := parent.project(parent.value.Children, subject)
+		absent := observed(subjectConditionChild, observationAbsent)
+		return selectAt(children, coordinate.index, absent)
 	default:
-		panic("clitest: invalid condition-expression expectation")
+		panic("clitest: invalid expression coordinate")
 	}
 }
 
-func (expectation conditionExpressionExpectation) propertyLabel() evaluationField {
-	switch expectation.property {
-	case conditionExpressionExpectationKind:
-		return evaluationText("kind")
-	case conditionExpressionExpectationPattern:
-		return evaluationText("pattern")
-	case conditionExpressionExpectationProducerKinds:
-		return evaluationText("producer kinds")
-	case conditionExpressionExpectationChildCount:
-		return evaluationText("child-count")
-	case conditionExpressionExpectationOperandCount:
-		return evaluationText("operand-count")
-	case conditionExpressionExpectationSensitive:
-		return semanticRequirementSensitive
-	case conditionExpressionExpectationDestination:
-		return evaluationText("destination")
+func (l ConditionExpressionLocator) reference(ref cli.Reference) resolution[cli.ConditionExpression] {
+	if l.coordinate == nil {
+		subject := l.label()
+		detail := observed(subjectLocator, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	if !l.valid() {
+		detail := observed(subjectCondition, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subjectCondition,
+			detail:  detail,
+		}
+		return r
+	}
+	return l.referenceMember(ref)
+}
+
+//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
+func (l ConditionExpressionLocator) referenceMember(ref cli.Reference) resolution[cli.ConditionExpression] {
+	subject := l.label()
+	switch coordinate := l.coordinate.(type) {
+	case *expressionFromDefault:
+		parent := coordinate.commandDefault.referenceMember(ref)
+		expression := parent.project(parent.value.Condition, subject)
+		return optionalExpression(expression)
+	case *expressionFromCondition:
+		parent := coordinate.condition.referenceMember(ref)
+		return parent.project(parent.value.record.Expression, subject)
+	case *expressionFromRule:
+		parent := coordinate.rule.referenceMember(ref)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromAdvisory:
+		parent := coordinate.advisory.referenceMember(ref)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromSuppression:
+		parent := coordinate.noticeSuppression.referenceMember(ref)
+		return parent.project(parent.value.record.Condition, subject)
+	case *expressionFromSignal:
+		parent := coordinate.signalPolicy.referenceMember(ref)
+		expression := parent.project(parent.value.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionChild:
+		parent := coordinate.parent.referenceMember(ref)
+		children := parent.project(parent.value.Children, subject)
+		absent := observed(subjectConditionChild, observationAbsent)
+		return selectAt(children, coordinate.index, absent)
 	default:
-		return evaluationText("condition expression")
+		panic("clitest: invalid expression coordinate")
 	}
 }
 
-func (expectation conditionExpressionExpectation) evaluateDestination(resolution locatorResolution[cli.ConditionExpression], expected cli.ValueID, expectedStatus locatorResolutionStatus, truncated bool) evaluationResult {
-	subject := evaluationText("condition expression")
-	if resolution.status != locatorResolutionFound {
-		return missingResult(subject, evaluationText("destination"), resolution.detail, truncated)
+func (l ConditionExpressionLocator) inspection(i cli.Inspection) resolution[cli.ConditionExpression] {
+	if l.coordinate == nil {
+		subject := l.label()
+		detail := observed(subjectLocator, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
 	}
-	if expectedStatus != locatorResolutionFound {
-		return relationLocatorFailureOutcome("condition expression", "destination", "expected value locator", expectedStatus)
+	if !l.valid() {
+		detail := observed(subjectCondition, observationInvalidLocator)
+		r := resolution[cli.ConditionExpression]{
+			subject: subjectCondition,
+			detail:  detail,
+		}
+		return r
 	}
-	if resolution.value.Destination == expected {
-		return provedResult()
-	}
-	return disprovedResult(subject, evaluationText("destination matches expected value identity"), evaluationText("destination has different value identity"))
+	return l.inspectionMember(i)
 }
 
-func (expectation conditionExpressionExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaConditionExpressionLocator(expectation.locator, schema)
-	if expectation.property != conditionExpressionExpectationDestination {
-		return expectation.evaluateResolved(resolution, false)
+//nolint:dupl // Typed semantic-family code intentionally remains direct; generic callback or mode abstractions would recreate the rejected universal proof machinery.
+func (l ConditionExpressionLocator) inspectionMember(i cli.Inspection) resolution[cli.ConditionExpression] {
+	subject := l.label()
+	switch coordinate := l.coordinate.(type) {
+	case *expressionFromDefault:
+		parent := coordinate.commandDefault.inspectionMember(i)
+		expression := parent.project(parent.value.Condition, subject)
+		return optionalExpression(expression)
+	case *expressionFromCondition:
+		parent := coordinate.condition.inspectionMember(i)
+		return parent.project(parent.value.record.Expression, subject)
+	case *expressionFromRule:
+		parent := coordinate.rule.inspectionMember(i)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromAdvisory:
+		parent := coordinate.advisory.inspectionMember(i)
+		expression := parent.project(parent.value.record.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionFromSuppression:
+		parent := coordinate.noticeSuppression.inspectionMember(i)
+		return parent.project(parent.value.record.Condition, subject)
+	case *expressionFromSignal:
+		parent := coordinate.signalPolicy.inspectionMember(i)
+		expression := parent.project(parent.value.Activation, subject)
+		return optionalExpression(expression)
+	case *expressionChild:
+		parent := coordinate.parent.inspectionMember(i)
+		children := parent.project(parent.value.Children, subject)
+		absent := observed(subjectConditionChild, observationAbsent)
+		return selectAt(children, coordinate.index, absent)
+	default:
+		panic("clitest: invalid expression coordinate")
 	}
-	expected, status, _ := resolveSchemaValueID(expectation.destination, schema)
-	return expectation.evaluateDestination(resolution, expected, status, false)
 }
 
-func (expectation conditionExpressionExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceConditionExpressionLocator(expectation.locator, reference)
-	if expectation.property != conditionExpressionExpectationDestination {
-		return expectation.evaluateResolved(resolution, false)
+func (l ConditionLocator) label() evaluationField {
+	if l.coordinate == nil {
+		return subjectCondition
 	}
-	expected, status, _ := resolveReferenceValueID(expectation.destination, reference)
-	return expectation.evaluateDestination(resolution, expected, status, false)
+	command := l.coordinate.command.label()
+	condition := subjectAt(subjectCondition, l.coordinate.index)
+	return qualifySubject(command, condition)
 }
 
-func (expectation conditionExpressionExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionExpressionLocator(expectation.locator, inspection)
-	if expectation.property != conditionExpressionExpectationDestination {
-		return expectation.evaluateResolved(resolution, inspection.Truncated)
+func (l ConditionLocator) inspectionMember(i cli.Inspection) resolution[policyRecord[cli.ConditionInspection]] {
+	subject := l.label()
+	command := l.coordinate.command.inspectionRecord(i)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.ConditionInspection]{}, subject)
 	}
-	expected, status, _ := resolveInspectionValueID(expectation.destination, inspection)
-	return expectation.evaluateDestination(resolution, expected, status, inspection.Truncated)
+	count := len(command.value.Conditions)
+	position := selectPolicyIndex(l.coordinate.index, count, subjectCondition)
+	position = effectivePosition(position, command.value.ID, i)
+	return selectPolicyRecord(command.value.ID, position, subject, command.value.Conditions)
 }
 
-func (commandConditionsExpectation) schemaExpectation() {}
-
-func (commandConditionsExpectation) referenceExpectation() {}
-
-func (commandConditionsExpectation) inspectionExpectation() {}
-
-func (expectation commandConditionsExpectation) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.command, schema)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("conditions exactly"), command.detail)
+func (l ConditionLocator) inspection(i cli.Inspection) resolution[cli.ConditionInspection] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.ConditionInspection]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
 	}
-	return compareConditionStatesSchema(command.value, expectation.items, schema, qualifySubject(command.subject, evaluationText("conditions")))
+	r := l.inspectionMember(i)
+	return r.project(r.value.record, r.subject)
 }
 
-func (expectation commandConditionsExpectation) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.command, reference)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("conditions exactly"), command.detail)
+func (l ConditionLocator) schemaMember(s *cli.Schema) resolution[policyRecord[cli.ConditionSchema]] {
+	label := l.label()
+	command := l.coordinate.command.schemaRecord(s)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.ConditionSchema]{}, label)
 	}
-	return compareConditionStatesReference(command.value, expectation.items, reference, qualifySubject(command.subject, evaluationText("conditions")))
+	position := selectPolicyIndex(l.coordinate.index, len(command.value.Conditions), subjectCondition)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.Conditions)
 }
 
-func (expectation commandConditionsExpectation) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.command, inspection)
-	label, failure, ok := exactPolicyCollectionInspection(command, inspection, "conditions")
-	if !ok {
+func (l ConditionLocator) schema(s *cli.Schema) resolution[cli.ConditionSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.ConditionSchema]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	r := l.schemaMember(s)
+	return r.project(r.value.record, r.subject)
+}
+
+func (l ConditionLocator) referenceMember(ref cli.Reference) resolution[policyRecord[cli.ConditionSchema]] {
+	label := l.label()
+	command := l.coordinate.command.referenceRecord(ref)
+	if command.status != resolutionFound {
+		return command.project(policyRecord[cli.ConditionSchema]{}, label)
+	}
+	position := selectPolicyIndex(l.coordinate.index, len(command.value.Conditions), subjectCondition)
+	return selectPolicyRecord(command.value.ID, position, label, command.value.Conditions)
+}
+
+func (l ConditionLocator) reference(ref cli.Reference) resolution[cli.ConditionSchema] {
+	if subject, detail := l.invalid(); detail != nil {
+		r := resolution[cli.ConditionSchema]{
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	r := l.referenceMember(ref)
+	return r.project(r.value.record, r.subject)
+}
+
+func (expressionExistence) schemaExpectation()       {}
+func (expressionExistence) referenceExpectation()    {}
+func (expressionExistence) inspectionExpectation()   {}
+func (expressionDestination) schemaExpectation()     {}
+func (expressionDestination) referenceExpectation()  {}
+func (expressionDestination) inspectionExpectation() {}
+
+func (e expressionExistence) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	subject := r.subject
+	if e.expected {
+		if r.status == resolutionFound {
+			return provedResult
+		}
+		r.subject = subject
+		expected := evaluationText("exists")
+		return r.declarationFailure(expected)
+	}
+	switch r.status {
+	case resolutionAbsent:
+		return provedResult
+	case resolutionFound:
+		actual := evaluationText("present")
+		return disprovedResult(subject, requirementAbsent, actual)
+	case resolutionNotProvable:
+		return notProvableResult(subject, requirementAbsent, r.detail)
+	default:
+		actual := evaluationText("invalid or ambiguous locator")
+		return disprovedResult(subject, requirementAbsent, actual)
+	}
+}
+
+// Destination is optional for the composition and command-selection operations.
+// Resolve an independent target only when the expression publishes a destination.
+func (e expressionDestination) subjectFailure(r resolution[cli.ConditionExpression]) (evaluationResult, bool) {
+	name := evaluationText("destination")
+	value := e.destination.safeLabel()
+	requirement := property(name, value)
+	if r.status != resolutionFound {
+		outcome := r.declarationFailure(requirement)
+		return outcome, true
+	}
+	if r.value.Destination != 0 {
+		return evaluationResult{}, false
+	}
+	switch r.value.Kind {
+	case cli.ConditionExpressionAll, cli.ConditionExpressionAny, cli.ConditionExpressionNot, cli.ConditionExpressionCommandSelected:
+		actual := evaluationText("no value destination")
+		outcome := disprovedResult(r.subject, requirement, actual)
+		return outcome, true
+	default:
+		actual := evaluationText("expression destination is unavailable")
+		outcome := notProvableResult(r.subject, requirement, actual)
+		return outcome, true
+	}
+}
+
+func compareDestination(r resolution[cli.ConditionExpression], expected resolution[cli.ValueID]) evaluationResult {
+	subject := r.subject
+	name := evaluationText("destination")
+	expectedField := property(name, expected.subject)
+	if expected.status != resolutionFound {
+		expected.subject = subject
+		return expected.failure(expectedField)
+	}
+	if r.value.Destination == expected.value {
+		return provedResult
+	}
+	actual := evaluationText("destination has different value identity")
+	return disprovedResult(subject, expectedField, actual)
+}
+
+func (e expressionExistence) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.locator.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (e expressionExistence) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.locator.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (e expressionExistence) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.locator.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionExistence) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e expressionDestination) evaluateSchema(s *cli.Schema) evaluationResult {
+	r := e.locator.schemaMember(s)
+	if failure, failed := e.subjectFailure(r); failed {
 		return failure
 	}
-	return compareConditionStatesInspection(command.value, expectation.items, inspection, label)
+	expected := e.destination.schemaID(s)
+	expected.subject = e.destination.safeLabel()
+	return compareDestination(r, expected)
 }
 
-func (conditionExistenceExpectationValue) schemaExpectation() {}
-
-func (conditionExistenceExpectationValue) referenceExpectation() {}
-
-func (conditionExistenceExpectationValue) inspectionExpectation() {}
-
-func (expectation conditionExistenceExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	return declarationExistenceResult(resolveSchemaConditionLocator(expectation.locator, schema), expectation.expected)
-}
-
-func (expectation conditionExistenceExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	return declarationExistenceResult(resolveReferenceConditionLocator(expectation.locator, reference), expectation.expected)
-}
-
-func (expectation conditionExistenceExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	return declarationExistenceResult(resolveInspectionConditionLocator(expectation.locator, inspection), expectation.expected)
-}
-
-func (conditionEffectExpectationValue) schemaExpectation() {}
-
-func (conditionEffectExpectationValue) referenceExpectation() {}
-
-func (conditionEffectExpectationValue) inspectionExpectation() {}
-
-func (expectation conditionEffectExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaConditionLocator(expectation.locator, schema)
-	actual := resolution.value.Effect
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("effect %v", expectation.expected)), evaluationText(fmt.Sprintf("effect %v", actual)), actual == expectation.expected)
-}
-
-func (expectation conditionEffectExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceConditionLocator(expectation.locator, reference)
-	actual := resolution.value.Effect
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("effect %v", expectation.expected)), evaluationText(fmt.Sprintf("effect %v", actual)), actual == expectation.expected)
-}
-
-func (expectation conditionEffectExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionLocator(expectation.locator, inspection)
-	actual := resolution.value.Effect
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("effect %v", expectation.expected)), evaluationText(fmt.Sprintf("effect %v", actual)), actual == expectation.expected)
-}
-
-func (conditionReachabilityExpectationValue) schemaExpectation() {}
-
-func (conditionReachabilityExpectationValue) referenceExpectation() {}
-
-func (conditionReachabilityExpectationValue) inspectionExpectation() {}
-
-func (expectation conditionReachabilityExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaConditionLocator(expectation.locator, schema)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation conditionReachabilityExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceConditionLocator(expectation.locator, reference)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (expectation conditionReachabilityExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionLocator(expectation.locator, inspection)
-	actual := resolution.value.Reachability
-	return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, evaluationText(fmt.Sprintf("reachability %v", expectation.expected)), evaluationText(fmt.Sprintf("reachability %v", actual)), actual == expectation.expected)
-}
-
-func (conditionTargetExpectationValue) schemaExpectation() {}
-
-func (conditionTargetExpectationValue) referenceExpectation() {}
-
-func (conditionTargetExpectationValue) inspectionExpectation() {}
-
-func (expectation conditionTargetExpectationValue) evaluateSchema(schema *cli.Schema) evaluationResult {
-	resolution := resolveSchemaConditionLocator(expectation.locator, schema)
-	return declarationIdentityRelationResult(resolution.status, resolution.subject, resolution.detail, resolution.value.Target, expectation.expected, schema, nil, cli.Inspection{})
-}
-
-func (expectation conditionTargetExpectationValue) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	resolution := resolveReferenceConditionLocator(expectation.locator, reference)
-	return declarationIdentityRelationResult(resolution.status, resolution.subject, resolution.detail, resolution.value.Target, expectation.expected, nil, &reference, cli.Inspection{})
-}
-
-func (expectation conditionTargetExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionLocator(expectation.locator, inspection)
-	return declarationIdentityRelationResult(resolution.status, resolution.subject, resolution.detail, resolution.value.Target, expectation.expected, nil, nil, inspection)
-}
-
-func (conditionOutcomeExpectationValue) inspectionExpectation() {}
-
-//nolint:dupl // Condition and rule outcome families remain direct typed evaluators.
-func (expectation conditionOutcomeExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionLocator(expectation.locator, inspection)
-	if resolution.status != locatorResolutionFound {
-		return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Outcome)), resolution.value.Outcome == expectation.expected)
+func (e expressionDestination) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.referenceMember(reference)
+	if failure, failed := e.subjectFailure(r); failed {
+		return failure
 	}
-	if resolution.value.Outcome == expectation.expected {
-		return provedResult()
-	}
-	if resolution.value.Sensitive {
-		return disprovedResult(
-			qualifySubject(resolution.subject, evaluationText("outcome")),
-			evaluationText("redacted expected condition property"),
-			evaluationText("redacted observed condition property"),
-		)
-	}
-	return policyPropertyResult(resolution.status, resolution.subject, resolution.detail, evaluationText("outcome"), evaluationText(fmt.Sprint(expectation.expected)), evaluationText(fmt.Sprint(resolution.value.Outcome)), resolution.value.Outcome == expectation.expected)
+	expected := e.destination.referenceID(reference)
+	expected.subject = e.destination.safeLabel()
+	return compareDestination(r, expected)
 }
 
-func (conditionSensitiveExpectationValue) inspectionExpectation() {}
+func (e expressionDestination) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.locator.inspectionMember(i)
+	if failure, failed := e.subjectFailure(r); failed {
+		return failure
+	}
+	expected := e.destination.inspectionID(i)
+	expected.subject = e.destination.safeLabel()
+	return compareDestination(r, expected)
+}
 
-func (expectation conditionSensitiveExpectationValue) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	resolution := resolveInspectionConditionLocator(expectation.locator, inspection)
-	if resolution.status != locatorResolutionFound {
-		return declarationResolvedComparison(resolution.status, resolution.subject, resolution.detail, semanticRequirementSensitive, evaluationText(""), false)
+func (commandConditions) schemaExpectation() {}
+
+func (commandConditions) referenceExpectation() {}
+
+func (commandConditions) inspectionExpectation() {}
+
+func (e commandConditions) evaluateSchema(schema *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		requirement := evaluationText("conditions exactly")
+		return command.failure(requirement)
 	}
-	if resolution.value.Sensitive {
-		return provedResult()
+	name := evaluationText("conditions")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator ConditionLocator) resolution[policyPosition] {
+		r := locator.schemaMember(schema)
+		return r.identity(r.value.position)
 	}
-	return disprovedResult(resolution.subject, semanticRequirementSensitive, evaluationText("sensitive=false"))
+	return comparePolicyPositions(command.value.ID, len(command.value.Conditions), e.items, label, "conditions", resolve)
+}
+
+func (e commandConditions) evaluateReference(reference cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		requirement := evaluationText("conditions exactly")
+		return command.failure(requirement)
+	}
+	name := evaluationText("conditions")
+	label := qualifySubject(command.subject, name)
+	resolve := func(locator ConditionLocator) resolution[policyPosition] {
+		r := locator.referenceMember(reference)
+		return r.identity(r.value.position)
+	}
+	return comparePolicyPositions(command.value.ID, len(command.value.Conditions), e.items, label, "conditions", resolve)
+}
+
+func (e commandConditions) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	c := e.command.localCollection(inspection, "conditions")
+	if failure, failed := c.failure(); failed {
+		return failure
+	}
+	resolve := func(locator ConditionLocator) resolution[policyPosition] {
+		r := locator.inspectionMember(inspection)
+		return r.identity(r.value.position)
+	}
+	count := len(c.command.value.Conditions)
+	label := c.subject()
+	return comparePolicyPositions(c.command.value.ID, count, e.items, label, c.name, resolve)
+}
+
+func (e commandConditions) invalid() (evaluationResult, bool) {
+	return e.command.collectionFailure("conditions", subjectCondition, e.items)
+}
+
+func (conditionEffect) schemaExpectation() {}
+
+func (conditionEffect) referenceExpectation() {}
+
+func (conditionEffect) inspectionExpectation() {}
+
+func (e conditionEffect) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Effect, r.subject)
+	return compareEnum(value, "effect", e.expected)
+}
+
+func (e conditionEffect) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Effect, r.subject)
+	return compareEnum(value, "effect", e.expected)
+}
+
+func (e conditionEffect) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Effect, r.subject)
+	return compareEnum(value, "effect", e.expected)
+}
+
+func (e conditionEffect) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (conditionReachability) schemaExpectation() {}
+
+func (conditionReachability) referenceExpectation() {}
+
+func (conditionReachability) inspectionExpectation() {}
+
+func (e conditionReachability) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.locator.schema(schema)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e conditionReachability) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.locator.reference(reference)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e conditionReachability) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	value := r.project(r.value.Reachability, r.subject)
+	return compareEnum(value, "reachability", e.expected)
+}
+
+func (e conditionReachability) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (conditionTarget) schemaExpectation() {}
+
+func (conditionTarget) referenceExpectation() {}
+
+func (conditionTarget) inspectionExpectation() {}
+
+func (e conditionTarget) evaluateSchema(schema *cli.Schema) evaluationResult {
+	member := e.locator.schemaMember(schema)
+	r := member.project(member.value.record, member.subject)
+
+	if r.status != resolutionFound {
+		value := evaluationText("valid target declaration")
+		requirement := operandRequirement(value, e.expected)
+		return r.failure(requirement)
+	}
+	expected := schemaIdentity(e.expected, schema)
+	if expected.status == resolutionFound && expected.value == r.value.Target {
+		return provedResult
+	}
+	value := evaluationText("valid target declaration")
+	requirement := operandRequirement(value, e.expected)
+	if expected.status != resolutionFound {
+		expected.subject = r.subject
+		return expected.failure(requirement)
+	}
+	witness := schemaTargetWitness(r.value.Target, schema)
+	return disprovedResult(r.subject, requirement, witness)
+}
+
+func (e conditionTarget) evaluateReference(reference cli.Reference) evaluationResult {
+	member := e.locator.referenceMember(reference)
+	r := member.project(member.value.record, member.subject)
+
+	if r.status != resolutionFound {
+		value := evaluationText("valid target declaration")
+		requirement := operandRequirement(value, e.expected)
+		return r.failure(requirement)
+	}
+	expected := referenceIdentity(e.expected, reference)
+	if expected.status == resolutionFound && expected.value == r.value.Target {
+		return provedResult
+	}
+	value := evaluationText("valid target declaration")
+	requirement := operandRequirement(value, e.expected)
+	if expected.status != resolutionFound {
+		expected.subject = r.subject
+		return expected.failure(requirement)
+	}
+	witness := referenceTargetWitness(r.value.Target, reference)
+	return disprovedResult(r.subject, requirement, witness)
+}
+
+func (e conditionTarget) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	member := e.locator.inspectionMember(inspection)
+	r := member.project(member.value.record, member.subject)
+
+	if r.status != resolutionFound {
+		value := evaluationText("valid target declaration")
+		requirement := operandRequirement(value, e.expected)
+		return r.failure(requirement)
+	}
+	expected := inspectionIdentity(e.expected, inspection)
+	if expected.status == resolutionFound && expected.value == r.value.Target {
+		return provedResult
+	}
+	value := evaluationText("valid target declaration")
+	requirement := inspectionDeclarationRequirement(value, e.expected, inspection)
+	if expected.status != resolutionFound {
+		expected.subject = r.subject
+		return expected.failure(requirement)
+	}
+	witness := inspectionDeclarationWitness(r.value.Target, inspection)
+	return disprovedResult(r.subject, requirement, witness)
+}
+
+func (conditionOutcome) inspectionExpectation() {}
+
+func (e conditionOutcome) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	if r.status != resolutionFound {
+		name := evaluationText("outcome")
+		value := r.project(r.value.Outcome, r.subject)
+		return compareQualified(value, name, e.expected)
+	}
+	if r.value.Outcome == e.expected {
+		return provedResult
+	}
+	if r.value.Sensitive {
+		outcome := evaluationText("outcome")
+		subject := qualifySubject(r.subject, outcome)
+		expected := evaluationText("redacted expected condition property")
+		actual := evaluationText("redacted observed condition property")
+		return disprovedResult(subject, expected, actual)
+	}
+	name := evaluationText("outcome")
+	value := r.project(r.value.Outcome, r.subject)
+	return compareQualified(value, name, e.expected)
+}
+
+func (e conditionOutcome) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (conditionSensitive) inspectionExpectation() {}
+
+func (e conditionSensitive) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	r := e.locator.inspection(inspection)
+	if r.status != resolutionFound {
+		return r.failure(requirementSensitive)
+	}
+	if r.value.Sensitive {
+		return provedResult
+	}
+	actual := evaluationText("sensitive=false")
+	return disprovedResult(r.subject, requirementSensitive, actual)
+}
+
+func (e conditionSensitive) invalid() (evaluationResult, bool) {
+	return evaluationResult{}, false
+}
+
+func (e conditionTarget) invalid() (evaluationResult, bool) {
+	subject := e.locator.label()
+	value := evaluationText("valid target declaration")
+	requirement := operandRequirement(value, e.expected)
+	missing := observed(subjectCondition, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.locator); invalid {
+		return outcome, true
+	}
+	if !validDeclaration(e.expected) {
+		actual := observed(subjectDeclaration, observationLocatorDoesNotIdentify)
+		outcome := disprovedResult(subject, requirement, actual)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+func (e expressionDestination) invalid() (evaluationResult, bool) {
+	subject := e.locator.label()
+	name := evaluationText("destination")
+	value := e.destination.safeLabel()
+	requirement := property(name, value)
+	missing := observed(subjectCondition, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.locator); invalid {
+		return outcome, true
+	}
+	detail := observed(subjectValue, observationInvalidLocator)
+	return operandFailure(subject, requirement, detail, e.destination)
+}
+
+func (l ConditionLocator) valid() bool {
+	if l.coordinate == nil || l.coordinate.index < 0 {
+		return false
+	}
+	return l.coordinate.command.valid()
+}
+
+func (l ConditionLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	subject := l.label()
+	detail := observed(subjectCondition, observationInvalidLocator)
+	return subject, detail
+}
+
+func (l ConditionExpressionLocator) valid() bool {
+	switch c := l.coordinate.(type) {
+	case *expressionFromDefault:
+		return c != nil && c.commandDefault.valid()
+	case *expressionFromCondition:
+		return c != nil && c.condition.valid()
+	case *expressionFromRule:
+		return c != nil && c.rule.valid()
+	case *expressionFromAdvisory:
+		return c != nil && c.advisory.valid()
+	case *expressionFromSuppression:
+		return c != nil && c.noticeSuppression.valid()
+	case *expressionFromSignal:
+		return c != nil && c.signalPolicy.valid()
+	case *expressionChild:
+		return c != nil && c.index >= 0 && c.parent.valid()
+	default:
+		return false
+	}
+}
+
+func (l ConditionExpressionLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	detail := observed(subjectCondition, observationInvalidLocator)
+	return subjectCondition, detail
+}
+
+type conditionExistence struct {
+	locator  ConditionLocator
+	expected bool
+}
+
+func (conditionExistence) schemaExpectation() {}
+
+func (conditionExistence) referenceExpectation() {}
+
+func (conditionExistence) inspectionExpectation() {}
+
+func (e conditionExistence) evaluateSchema(schema *cli.Schema) evaluationResult {
+	member := e.locator.schemaMember(schema)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e conditionExistence) evaluateReference(reference cli.Reference) evaluationResult {
+	member := e.locator.referenceMember(reference)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e conditionExistence) evaluateInspection(inspection cli.Inspection) evaluationResult {
+	member := e.locator.inspectionMember(inspection)
+	r := member.project(member.value.record, member.subject)
+
+	return r.existence(e.expected)
+}
+
+func (e conditionExistence) invalid() (evaluationResult, bool) {
+	requirement := existenceRequirement(e.expected)
+	return coordinateFailure(e.locator, requirement)
+}
+
+type expressionKind struct {
+	expression ConditionExpressionLocator
+	kind       cli.ConditionExpressionKind
+}
+
+func (expressionKind) schemaExpectation() {}
+func (e expressionKind) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionKind) referenceExpectation() {}
+func (e expressionKind) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionKind) inspectionExpectation() {}
+func (e expressionKind) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionKind) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionKind) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := evaluationText("kind")
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Kind
+	if actual == e.kind {
+		return provedResult
+	}
+	subject := evaluationText("condition expression")
+	text := fmt.Sprint(e.kind)
+	want := evaluationText(text)
+	text = fmt.Sprint(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type expressionPattern struct {
+	expression ConditionExpressionLocator
+	pattern    string
+}
+
+func (expressionPattern) schemaExpectation() {}
+func (e expressionPattern) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionPattern) referenceExpectation() {}
+func (e expressionPattern) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionPattern) inspectionExpectation() {}
+func (e expressionPattern) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionPattern) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionPattern) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := evaluationText("pattern")
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Pattern
+	if actual == e.pattern {
+		return provedResult
+	}
+	subject := evaluationText("condition expression")
+	want := evaluationText(e.pattern)
+	seen := evaluationText(actual)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type expressionProducerKinds struct {
+	expression ConditionExpressionLocator
+	kinds      []cli.ValueProducerKind
+}
+
+func (expressionProducerKinds) schemaExpectation() {}
+func (e expressionProducerKinds) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionProducerKinds) referenceExpectation() {}
+func (e expressionProducerKinds) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionProducerKinds) inspectionExpectation() {}
+func (e expressionProducerKinds) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionProducerKinds) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionProducerKinds) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := evaluationText("producer kinds")
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	subject := evaluationText("condition expression")
+	return compareSequence(subject, "producer kinds", e.kinds, r.value.ProducerKinds)
+}
+
+type expressionChildCount struct {
+	expression ConditionExpressionLocator
+	count      int
+}
+
+func (expressionChildCount) schemaExpectation() {}
+func (e expressionChildCount) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionChildCount) referenceExpectation() {}
+func (e expressionChildCount) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionChildCount) inspectionExpectation() {}
+func (e expressionChildCount) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionChildCount) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionChildCount) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := evaluationText("child-count")
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	actual := len(r.value.Children)
+	if actual == e.count {
+		return provedResult
+	}
+	subject := evaluationText("condition expression")
+	text := strconv.Itoa(e.count)
+	want := evaluationText(text)
+	text = strconv.Itoa(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type expressionOperandCount struct {
+	expression ConditionExpressionLocator
+	count      int
+}
+
+func (expressionOperandCount) schemaExpectation() {}
+func (e expressionOperandCount) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionOperandCount) referenceExpectation() {}
+func (e expressionOperandCount) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionOperandCount) inspectionExpectation() {}
+func (e expressionOperandCount) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionOperandCount) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionOperandCount) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := evaluationText("operand-count")
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	actual := len(r.value.Operands)
+	if actual == e.count {
+		return provedResult
+	}
+	subject := evaluationText("condition expression")
+	text := strconv.Itoa(e.count)
+	want := evaluationText(text)
+	text = strconv.Itoa(actual)
+	seen := evaluationText(text)
+	return propertyMismatch(subject, name, want, seen)
+}
+
+type expressionSensitive struct {
+	expression ConditionExpressionLocator
+	sensitive  bool
+}
+
+func (expressionSensitive) schemaExpectation() {}
+func (e expressionSensitive) evaluateSchema(s *cli.Schema) evaluationResult {
+	resolved := e.expression.schema(s)
+	return e.evaluate(resolved)
+}
+
+func (expressionSensitive) referenceExpectation() {}
+func (e expressionSensitive) evaluateReference(r cli.Reference) evaluationResult {
+	resolved := e.expression.reference(r)
+	return e.evaluate(resolved)
+}
+
+func (expressionSensitive) inspectionExpectation() {}
+func (e expressionSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	resolved := e.expression.inspection(i)
+	return e.evaluate(resolved)
+}
+
+func (e expressionSensitive) invalid() (evaluationResult, bool) { return evaluationResult{}, false }
+
+func (e expressionSensitive) evaluate(r resolution[cli.ConditionExpression]) evaluationResult {
+	name := requirementSensitive
+	if r.status != resolutionFound {
+		return r.declarationFailure(name)
+	}
+	actual := r.value.Sensitive
+	if actual == e.sensitive {
+		return provedResult
+	}
+	subject := evaluationText("condition expression")
+	want := evaluationBool(e.sensitive)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, name, want, seen)
 }

@@ -26,181 +26,171 @@ type ExecutionAccess struct {
 
 // ExecutionAccessExactly snapshots expected and checks the exact command-owned
 // execution-access declaration exposed by Schema, Reference, or Inspection.
-func (locator CommandLocator) ExecutionAccessExactly(expected ExecutionAccess) DeclarationExpectation {
-	expectation := commandExecutionAccessExact{
-		locator:  locator.state,
-		expected: snapshotExpectedExecutionAccess(expected),
+func (l CommandLocator) ExecutionAccessExactly(expected ExecutionAccess) DeclarationExpectation {
+	expected.Values = slices.Clone(expected.Values)
+	expected.OptionalValues = slices.Clone(expected.OptionalValues)
+	expected.ValueStates = slices.Clone(expected.ValueStates)
+	e := commandExecutionAccess{
+		command: l,
+		access:  expected,
 	}
-	return expectation
+	return e
 }
 
-func snapshotExpectedExecutionAccess(expected ExecutionAccess) *expectedExecutionAccessState {
-	state := &expectedExecutionAccessState{
-		values:           cloneValueLocatorStates(expected.Values),
-		optionalValues:   cloneValueLocatorStates(expected.OptionalValues),
-		valueStates:      cloneValueLocatorStates(expected.ValueStates),
-		locale:           expected.Locale,
-		commandSelection: expected.CommandSelection,
-		workingDirectory: expected.WorkingDirectory,
-		stdin:            expected.Stdin,
-		stdout:           expected.Stdout,
-		stderr:           expected.Stderr,
-	}
-	return state
+type commandExecutionAccess struct {
+	command CommandLocator
+	access  ExecutionAccess
 }
 
-type expectedExecutionAccessState struct {
-	values         []*valueLocatorState
-	optionalValues []*valueLocatorState
-	valueStates    []*valueLocatorState
-
-	locale           bool
-	commandSelection bool
-	workingDirectory bool
-	stdin            bool
-	stdout           bool
-	stderr           bool
+// All required identities resolve before ordinary differences are reported.
+func (e commandExecutionAccess) compare(subject evaluationField, actual cli.ExecutionAccess, resolve func(ValueLocator) resolution[cli.ValueID]) evaluationResult {
+	name := evaluationText("execution access")
+	subject = qualifySubject(subject, name)
+	values := compareOrder(actual.Values, e.access.Values, resolve)
+	if values.unresolved != nil {
+		member := evaluationText("Values")
+		label := qualifySubject(subject, member)
+		expected := evaluationText("resolvable expected access")
+		return values.unresolved.result(label, expected)
+	}
+	optional := compareOrder(actual.OptionalValues, e.access.OptionalValues, resolve)
+	if optional.unresolved != nil {
+		member := evaluationText("OptionalValues")
+		label := qualifySubject(subject, member)
+		expected := evaluationText("resolvable expected access")
+		return optional.unresolved.result(label, expected)
+	}
+	states := compareOrder(actual.ValueStates, e.access.ValueStates, resolve)
+	if states.unresolved != nil {
+		member := evaluationText("ValueStates")
+		label := qualifySubject(subject, member)
+		expected := evaluationText("resolvable expected access")
+		return states.unresolved.result(label, expected)
+	}
+	if !values.matches() {
+		name := evaluationText("Values")
+		label := qualifySubject(subject, name)
+		return values.difference(label, "values")
+	}
+	if !optional.matches() {
+		name := evaluationText("OptionalValues")
+		label := qualifySubject(subject, name)
+		return optional.difference(label, "optional-values")
+	}
+	if !states.matches() {
+		name := evaluationText("ValueStates")
+		label := qualifySubject(subject, name)
+		return states.difference(label, "value-states")
+	}
+	return e.facilities(subject, actual)
 }
 
-type commandExecutionAccessExact struct {
-	locator  *commandLocatorState
-	expected *expectedExecutionAccessState
+func (e commandExecutionAccess) facilities(subject evaluationField, actual cli.ExecutionAccess) evaluationResult {
+	if e.access.Locale != actual.Locale {
+		return facilityMismatch(subject, "Locale", e.access.Locale, actual.Locale)
+	}
+	if e.access.CommandSelection != actual.CommandSelection {
+		return facilityMismatch(subject, "CommandSelection", e.access.CommandSelection, actual.CommandSelection)
+	}
+	if e.access.WorkingDirectory != actual.WorkingDirectory {
+		return facilityMismatch(subject, "WorkingDirectory", e.access.WorkingDirectory, actual.WorkingDirectory)
+	}
+	if e.access.Stdin != actual.Stdin {
+		return facilityMismatch(subject, "Stdin", e.access.Stdin, actual.Stdin)
+	}
+	if e.access.Stdout != actual.Stdout {
+		return facilityMismatch(subject, "Stdout", e.access.Stdout, actual.Stdout)
+	}
+	if e.access.Stderr != actual.Stderr {
+		return facilityMismatch(subject, "Stderr", e.access.Stderr, actual.Stderr)
+	}
+	return provedResult
 }
 
-func expectedExecutionAccessSchema(state *expectedExecutionAccessState, schema *cli.Schema) (cli.ExecutionAccess, locatorResolutionStatus, evaluationField) {
-	values, status, detail := expectedTypedValueIDsSchema(state.values, schema)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
-	}
-	optional, status, detail := expectedTypedValueIDsSchema(state.optionalValues, schema)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
-	}
-	valueStates, status, detail := expectedTypedValueIDsSchema(state.valueStates, schema)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
-	}
-	return executionAccessFromExpectedState(state, values, optional, valueStates), locatorResolutionFound, evaluationText("")
+func facilityMismatch(subject evaluationField, name string, expected, actual bool) evaluationResult {
+	field := evaluationText(name)
+	subject = qualifySubject(subject, field)
+	wantText := strconv.FormatBool(expected)
+	want := evaluationText(wantText)
+	seenText := strconv.FormatBool(actual)
+	seen := evaluationText(seenText)
+	return disprovedResult(subject, want, seen)
 }
 
-func expectedExecutionAccessReference(state *expectedExecutionAccessState, reference cli.Reference) (cli.ExecutionAccess, locatorResolutionStatus, evaluationField) {
-	values, status, detail := expectedTypedValueIDsReference(state.values, reference)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
+func (commandExecutionAccess) schemaExpectation() {}
+
+func (commandExecutionAccess) referenceExpectation() {}
+
+func (commandExecutionAccess) inspectionExpectation() {}
+
+func (e commandExecutionAccess) evaluateSchema(a *cli.Schema) evaluationResult {
+	command := e.command.schemaRecord(a)
+	if command.status != resolutionFound {
+		expected := evaluationText("execution access")
+		return command.failure(expected)
 	}
-	optional, status, detail := expectedTypedValueIDsReference(state.optionalValues, reference)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.schemaID(a)
 	}
-	valueStates, status, detail := expectedTypedValueIDsReference(state.valueStates, reference)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
-	}
-	return executionAccessFromExpectedState(state, values, optional, valueStates), locatorResolutionFound, evaluationText("")
+	return e.compare(command.subject, command.value.Access, resolve)
 }
 
-func expectedExecutionAccessInspection(state *expectedExecutionAccessState, inspection cli.Inspection) (cli.ExecutionAccess, locatorResolutionStatus, evaluationField) {
-	values, status, detail := expectedTypedValueIDsInspection(state.values, inspection)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
+func (e commandExecutionAccess) evaluateReference(a cli.Reference) evaluationResult {
+	command := e.command.referenceRecord(a)
+	if command.status != resolutionFound {
+		expected := evaluationText("execution access")
+		return command.failure(expected)
 	}
-	optional, status, detail := expectedTypedValueIDsInspection(state.optionalValues, inspection)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.referenceID(a)
 	}
-	valueStates, status, detail := expectedTypedValueIDsInspection(state.valueStates, inspection)
-	if status != locatorResolutionFound {
-		return cli.ExecutionAccess{}, status, detail
-	}
-	return executionAccessFromExpectedState(state, values, optional, valueStates), locatorResolutionFound, evaluationText("")
+	return e.compare(command.subject, command.value.Access, resolve)
 }
 
-func executionAccessFromExpectedState(state *expectedExecutionAccessState, values, optional, valueStates []cli.ValueID) cli.ExecutionAccess {
-	access := cli.ExecutionAccess{
-		Values:           values,
-		OptionalValues:   optional,
-		ValueStates:      valueStates,
-		Locale:           state.locale,
-		CommandSelection: state.commandSelection,
-		WorkingDirectory: state.workingDirectory,
-		Stdin:            state.stdin,
-		Stdout:           state.stdout,
-		Stderr:           state.stderr,
+func (e commandExecutionAccess) evaluateInspection(a cli.Inspection) evaluationResult {
+	command := e.command.inspectionRecord(a)
+	if command.status != resolutionFound {
+		expected := evaluationText("execution access")
+		return command.failure(expected)
 	}
-
-	return access
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.inspectionID(a)
+	}
+	return e.compare(command.subject, command.value.Access, resolve)
 }
 
-func compareExecutionAccess(label evaluationField, expected, actual cli.ExecutionAccess) evaluationResult {
-	base := qualifySubject(label, evaluationText("execution access"))
-	if !slices.Equal(expected.Values, actual.Values) {
-		return orderedCollectionMismatch(qualifySubject(base, evaluationText("Values")), "values", expected.Values, actual.Values)
+func (e commandExecutionAccess) invalid() (evaluationResult, bool) {
+	command := e.command.label()
+	member := evaluationText("execution access")
+	subject := qualifySubject(command, member)
+	requirement := evaluationText("resolvable expected access")
+	missing := observed(subjectCommand, observationInvalidLocator)
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.command); invalid {
+		return outcome, true
 	}
-	if !slices.Equal(expected.OptionalValues, actual.OptionalValues) {
-		return orderedCollectionMismatch(qualifySubject(base, evaluationText("OptionalValues")), "optional-values", expected.OptionalValues, actual.OptionalValues)
+	for _, list := range []struct {
+		name   string
+		states []ValueLocator
+	}{
+		{
+			name:   "Values",
+			states: e.access.Values,
+		},
+		{
+			name:   "OptionalValues",
+			states: e.access.OptionalValues,
+		},
+		{
+			name:   "ValueStates",
+			states: e.access.ValueStates,
+		},
+	} {
+		qualifier := evaluationText(list.name)
+		label := qualifySubject(subject, qualifier)
+		detail := observed(subjectValue, observationInvalidLocator)
+		if outcome, invalid := listFailure(label, requirement, detail, list.states); invalid {
+			return outcome, true
+		}
 	}
-	if !slices.Equal(expected.ValueStates, actual.ValueStates) {
-		return orderedCollectionMismatch(qualifySubject(base, evaluationText("ValueStates")), "value-states", expected.ValueStates, actual.ValueStates)
-	}
-	if result, mismatch := compareTypedField(base, "Locale", evaluationText(strconv.FormatBool(expected.Locale)), evaluationText(strconv.FormatBool(actual.Locale)), expected.Locale == actual.Locale); mismatch {
-		return result
-	}
-	if result, mismatch := compareTypedField(base, "CommandSelection", evaluationText(strconv.FormatBool(expected.CommandSelection)), evaluationText(strconv.FormatBool(actual.CommandSelection)), expected.CommandSelection == actual.CommandSelection); mismatch {
-		return result
-	}
-	if result, mismatch := compareTypedField(base, "WorkingDirectory", evaluationText(strconv.FormatBool(expected.WorkingDirectory)), evaluationText(strconv.FormatBool(actual.WorkingDirectory)), expected.WorkingDirectory == actual.WorkingDirectory); mismatch {
-		return result
-	}
-	if result, mismatch := compareTypedField(base, "Stdin", evaluationText(strconv.FormatBool(expected.Stdin)), evaluationText(strconv.FormatBool(actual.Stdin)), expected.Stdin == actual.Stdin); mismatch {
-		return result
-	}
-	if result, mismatch := compareTypedField(base, "Stdout", evaluationText(strconv.FormatBool(expected.Stdout)), evaluationText(strconv.FormatBool(actual.Stdout)), expected.Stdout == actual.Stdout); mismatch {
-		return result
-	}
-	if result, mismatch := compareTypedField(base, "Stderr", evaluationText(strconv.FormatBool(expected.Stderr)), evaluationText(strconv.FormatBool(actual.Stderr)), expected.Stderr == actual.Stderr); mismatch {
-		return result
-	}
-	return provedResult()
-}
-
-func (commandExecutionAccessExact) schemaExpectation() {}
-
-func (commandExecutionAccessExact) referenceExpectation() {}
-
-func (commandExecutionAccessExact) inspectionExpectation() {}
-
-func (expectation commandExecutionAccessExact) evaluateSchema(schema *cli.Schema) evaluationResult {
-	command := resolveSchemaCommandLocator(expectation.locator, schema)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("execution access"), command.detail)
-	}
-	access, status, detail := expectedExecutionAccessSchema(expectation.expected, schema)
-	if status != locatorResolutionFound {
-		return outcomeForValueStatus(status, qualifySubject(command.subject, evaluationText("execution access")), evaluationText("resolvable expected access"), detail)
-	}
-	return compareExecutionAccess(command.subject, access, command.value.Access)
-}
-
-func (expectation commandExecutionAccessExact) evaluateReference(reference cli.Reference, _ error) evaluationResult {
-	command := resolveReferenceCommandLocator(expectation.locator, reference)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("execution access"), command.detail)
-	}
-	access, status, detail := expectedExecutionAccessReference(expectation.expected, reference)
-	if status != locatorResolutionFound {
-		return outcomeForValueStatus(status, qualifySubject(command.subject, evaluationText("execution access")), evaluationText("resolvable expected access"), detail)
-	}
-	return compareExecutionAccess(command.subject, access, command.value.Access)
-}
-
-func (expectation commandExecutionAccessExact) evaluateInspection(inspection cli.Inspection, _ error) evaluationResult {
-	command := resolveInspectionCommandLocator(expectation.locator, inspection)
-	if command.status != locatorResolutionFound {
-		return outcomeForValueStatus(command.status, command.subject, evaluationText("execution access"), command.detail)
-	}
-	access, status, detail := expectedExecutionAccessInspection(expectation.expected, inspection)
-	if status != locatorResolutionFound {
-		return outcomeForValueStatus(status, qualifySubject(command.subject, evaluationText("execution access")), evaluationText("resolvable expected access"), detail)
-	}
-	return compareExecutionAccess(command.subject, access, command.value.Access)
+	return evaluationResult{}, false
 }
