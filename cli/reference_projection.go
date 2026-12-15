@@ -1329,7 +1329,13 @@ func (p *referenceProjection) term(record argumentTermRecord) (ArgumentTermRefer
 	endOfOptions := grammar.EndOfOptions()
 	hyphenValues := grammar.HyphenValues()
 	release := localizedReleaseLifecycle(formLocale, Locale(p.locale), record.lifecycle)
+	wrapper, spellings, _ := grammar.WrapperHelp()
 	item := ArgumentTermReference{
+		Delegated:         grammar.Delegated(),
+		PreferSubcommands: grammar.PreferSubcommands(),
+		WrapperHelp:       wrapper,
+		WrapperSpellings:  spellings,
+
 		ID:              id,
 		Form:            record.form,
 		Origin:          origin,

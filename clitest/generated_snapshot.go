@@ -164,6 +164,10 @@ func snapshotArgumentFormSelection(value cli.ArgumentFormSelection) cli.Argument
 
 func snapshotArgumentTermInspection(value cli.ArgumentTermInspection) cli.ArgumentTermInspection {
 	result := value
+	if value.WrapperSpellings != nil {
+		result.WrapperSpellings = make([]string, len(value.WrapperSpellings))
+		copy(result.WrapperSpellings, value.WrapperSpellings)
+	}
 	if value.TokenLanguage != nil {
 		var inner_ cli.TokenLanguageSyntax
 		inner_ = snapshotTokenLanguageSyntax(*value.TokenLanguage)
@@ -184,6 +188,10 @@ func snapshotArgumentTermInspection(value cli.ArgumentTermInspection) cli.Argume
 
 func snapshotArgumentTermReference(value cli.ArgumentTermReference) cli.ArgumentTermReference {
 	result := value
+	if value.WrapperSpellings != nil {
+		result.WrapperSpellings = make([]string, len(value.WrapperSpellings))
+		copy(result.WrapperSpellings, value.WrapperSpellings)
+	}
 	if value.TokenLanguage != nil {
 		var inner_ cli.TokenLanguageSyntax
 		inner_ = snapshotTokenLanguageSyntax(*value.TokenLanguage)
@@ -200,6 +208,10 @@ func snapshotArgumentTermReference(value cli.ArgumentTermReference) cli.Argument
 
 func snapshotArgumentTermSchema(value cli.ArgumentTermSchema) cli.ArgumentTermSchema {
 	result := value
+	if value.WrapperSpellings != nil {
+		result.WrapperSpellings = make([]string, len(value.WrapperSpellings))
+		copy(result.WrapperSpellings, value.WrapperSpellings)
+	}
 	if value.TokenLanguage != nil {
 		var inner_ cli.TokenLanguageSyntax
 		inner_ = snapshotTokenLanguageSyntax(*value.TokenLanguage)

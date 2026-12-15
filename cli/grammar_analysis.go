@@ -237,6 +237,7 @@ type grammarScanner struct {
 
 	current             CommandID
 	flagsEnabled        bool
+	delegated           bool
 	dashlessClosed      bool
 	genericEndOfOptions grammarTokenIndex
 	route               grammarRoute
@@ -310,8 +311,34 @@ func newScanner(ctx context.Context, operation *invocation, analysis *branch, in
 		scanner.rootAvailabilityPending = true
 	} else {
 		scanner.settleRootAvailability()
+		scanner.enterDelegationIfApplicable(model)
 	}
 	return scanner
+}
+
+func delegatedTermFor(view grammarView, command CommandID) (argumentTermGrammar, bool) {
+	forms := view.ArgumentForms(command)
+	if len(forms) != 1 {
+		return argumentTermGrammar{}, false
+	}
+	terms := forms[0].Terms()
+	if len(terms) != 1 || !terms[0].Delegated() {
+		return argumentTermGrammar{}, false
+	}
+	return terms[0], true
+}
+
+func (s *grammarScanner) enterDelegationIfApplicable(view grammarView) {
+	term, ok := delegatedTermFor(view, s.current)
+	if !ok {
+		return
+	}
+	s.flagsEnabled = false
+	s.dashlessClosed = true
+	if !term.PreferSubcommands() {
+		s.delegated = true
+		s.route = grammarRouteArguments
+	}
 }
 
 func (s *grammarScanner) settleRootAvailability() {
@@ -1076,6 +1103,7 @@ func (s *grammarScanner) scanHelpPathToken(view grammarView, dialect dialect, to
 	}
 	s.result.Selection.Steps = append(s.result.Selection.Steps, step)
 	s.index++
+	s.enterDelegationIfApplicable(view)
 	return tokenScanContinue
 }
 
@@ -1140,6 +1168,7 @@ func (s *grammarScanner) scanSelectingToken(view grammarView, dialect dialect, t
 	if s.flagFrontierValid {
 		s.flagFrontier.extend(settlement.view, s.current)
 	}
+	s.enterDelegationIfApplicable(settlement.view)
 	return tokenScanContinue
 }
 
@@ -1301,6 +1330,7 @@ func (s *grammarScanner) acceptSelectingMatch(view grammarView, match childMatch
 	}
 	s.result.Selection.Steps = append(s.result.Selection.Steps, step)
 	s.index++
+	s.enterDelegationIfApplicable(view)
 	return tokenScanContinue
 }
 
@@ -1561,6 +1591,18 @@ scanLoop:
 			break
 		}
 		token := s.args[s.index]
+		if s.delegated {
+			if !s.scanDelegatedToken(view) {
+				break
+			}
+			continue
+		}
+		if term, isDelegated := delegatedTermFor(view, s.current); isDelegated && term.PreferSubcommands() {
+			if !s.scanPreferSubcommands(view, mode) {
+				break
+			}
+			continue
+		}
 		if s.rootAvailabilityPending {
 			if _, exact := s.exactFrontendMatch(view, dialect, token); exact {
 				s.frontendSelector = grammarTokenAt(s.index)
@@ -1920,6 +1962,105 @@ func (s *grammarScanner) passThrough(paths []argumentPath) {
 	s.index = len(s.args)
 }
 
+func (s *grammarScanner) scanDelegatedToken(view grammarView) bool {
+	tokenIndex := grammarTokenAt(s.index)
+	_, settled := s.ensureArgumentFrontier(view, tokenIndex)
+	if !settled {
+		s.ownershipCertain = false
+		return false
+	}
+	accept := func(_ argumentPath, term argumentTermGrammar) bool {
+		return term.Kind() == ArgumentTermPassThrough
+	}
+	if !s.argumentFrontier.consume(s.args, s.index, s.genericEndOfOptions, accept) {
+		s.ownershipCertain = false
+		return false
+	}
+	s.index++
+	return true
+}
+
+func (s *grammarScanner) scanPreferSubcommands(view grammarView, mode grammarScanMode) bool {
+	type probeStep struct {
+		parent CommandID
+		entry  commandEntryGrammar
+		index  int
+	}
+	commitSteps := func(steps []probeStep) {
+		for _, step := range steps {
+			s.recordUnevaluatedDefaults()
+			ownership := tokenOwnership{
+				Role:         tokenRoleCommand,
+				Command:      step.parent,
+				CommandEntry: step.entry.id,
+				Match:        nameMatchKindExact,
+			}
+			claimToken(&s.result, step.index, ownership)
+			s.current = step.entry.target
+			s.result.Selection.Selected = s.current
+			s.result.Selection.Path = append(s.result.Selection.Path, s.current)
+			if s.flagFrontierValid {
+				s.flagFrontier.extend(view, s.current)
+			}
+			selection := selectionStep{
+				Entry:    step.entry.id,
+				Input:    s.result.Ownership[step.index].Origin,
+				Commands: []CommandID{step.parent, s.current},
+			}
+			s.result.Selection.Steps = append(s.result.Selection.Steps, selection)
+			s.index = step.index + 1
+		}
+	}
+
+	probeCmd := s.current
+	probeIdx := s.index
+	var tentative []probeStep
+	var bestSteps []probeStep
+	for probeIdx < len(s.args) {
+		word := s.args[probeIdx]
+		probeDialect, ok := view.Dialect(probeCmd)
+		if !ok || isHyphenLeadingToken(word) || probeDialect.isEndOfOptions(word) {
+			break
+		}
+		match := matchCommandChild(view, probeCmd, probeDialect, word)
+		if !match.found || match.ambiguous || match.match != nameMatchKindExact || match.entry.kind != CommandEntryCanonical || !match.enabled || commandMatchLifecycleIssue(s.analysis, match) != grammarIssueNone {
+			break
+		}
+		tentative = append(tentative, probeStep{
+			parent: probeCmd,
+			entry:  match.entry,
+			index:  probeIdx,
+		})
+		probeCmd = match.entry.target
+		probeIdx++
+		if childTerm, childDelegated := delegatedTermFor(view, probeCmd); childDelegated {
+			bestSteps = slices.Clone(tentative)
+			if !childTerm.PreferSubcommands() {
+				break
+			}
+		}
+	}
+
+	if mode == grammarScanStreaming && probeIdx == len(s.args) && len(tentative) != 0 {
+		// Wait for complete input or a breaking token before committing a tentative prefix.
+		return false
+	}
+	if mode == grammarScanPrefix && probeIdx == len(s.args) && len(tentative) != 0 {
+		commitSteps(tentative)
+		s.flagsEnabled = false
+		s.dashlessClosed = true
+		s.enterDelegationIfApplicable(view)
+		return true
+	}
+
+	commitSteps(bestSteps)
+	s.delegated = true
+	s.flagsEnabled = false
+	s.dashlessClosed = true
+	s.route = grammarRouteArguments
+	return true
+}
+
 func (s *grammarScanner) terminalAction(view grammarView, dialect dialect, token string) (ActionEntryID, nameMatchKind, bool) {
 	flag := matchActionFlagsFrontier(s.flagFrontier, dialect, token)
 	if flag.found && !flag.ambiguous && flag.enabled && flagMatchLifecycleIssue(s.analysis, flag) == grammarIssueNone {
@@ -1980,6 +2121,7 @@ func (s *grammarScanner) snapshot() grammarPrefixResult {
 		Grammar:             result,
 		Current:             s.current,
 		FlagsEnabled:        s.flagsEnabled,
+		delegated:           s.delegated,
 		dashlessClosed:      s.dashlessClosed,
 		GenericEndOfOptions: s.genericEndOfOptions,
 		FlagOccurrences:     occurrences,
@@ -2036,11 +2178,14 @@ func (s *grammarScanner) ready() bool {
 // response marker recognition. Common response acquisition must not close the
 // scope-entry selector window when every possible profile agrees on it.
 func (s *grammarScanner) responseRecognitionEnabled(next string) bool {
-	if !s.ready() || s.route == grammarRouteTerminalAction {
+	if !s.ready() || s.route == grammarRouteTerminalAction || s.delegated {
 		return false
 	}
 	grammar, ok := operationGrammarScope(s.operation, s.analysis, s.result.SelectedProfiles)
 	if !ok {
+		return false
+	}
+	if _, isDelegated := delegatedTermFor(grammar, s.current); isDelegated {
 		return false
 	}
 	current, ok := grammar.Dialect(s.current)
@@ -2618,6 +2763,7 @@ type grammarPrefixResult struct {
 	Grammar             grammarResult
 	Current             CommandID
 	FlagsEnabled        bool
+	delegated           bool
 	dashlessClosed      bool
 	GenericEndOfOptions grammarTokenIndex
 	FlagOccurrences     map[FlagID]int

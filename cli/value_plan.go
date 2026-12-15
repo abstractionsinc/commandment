@@ -550,6 +550,27 @@ func (b *valuePlanBuilder) addArgumentTerms(ctx context.Context, input scannerIn
 				inputs:   inputs,
 				evaluate: evaluatePassThrough,
 			}
+			if wrapperDest, spellings, hasWrapperHelp := term.WrapperHelp(); hasWrapperHelp && len(values) > 0 && slices.Contains(spellings, values[0]) {
+				if wrapperRecord, ok := model.Destination(wrapperDest); ok {
+					if wrapperDef, ok := wrapperRecord.Definition(); ok {
+						wrapperOrigins := origins[:1]
+						wrapperSource := b.state.commonOriginSource(wrapperOrigins)
+						wrapperPlan := valueCandidatePlan{
+							producerKind: ValueProducerKindPassThrough,
+							tier:         ResolutionTierExplicit,
+							order:        orderBase + uint64(allocationIndex) + 1,
+							origins:      wrapperOrigins,
+							declaration: candidateArgumentDeclaration{
+								term: term.id,
+							},
+							inputSource:  wrapperSource,
+							admission:    admission[:1],
+							contribution: b.state.typedWholeContribution(wrapperDest, wrapperDef, true),
+						}
+						b.plans[wrapperDest] = append(b.plans[wrapperDest], wrapperPlan)
+					}
+				}
+			}
 		case ArgumentTermTokens:
 			language, languageOK := term.TokenLanguage()
 			if !languageOK {

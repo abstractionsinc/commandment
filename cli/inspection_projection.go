@@ -331,6 +331,11 @@ func inspectTermRecord(value ArgumentTermReference) ArgumentTermInspection {
 	tokenLanguage := cloneTokenLanguageSyntax(value.TokenLanguage)
 	replacement := cloneReplacement(value.Replacement)
 	term := ArgumentTermInspection{
+		Delegated:         value.Delegated,
+		PreferSubcommands: value.PreferSubcommands,
+		WrapperHelp:       value.WrapperHelp,
+		WrapperSpellings:  takeReferenceSlice(value.WrapperSpellings),
+
 		ID:              value.ID,
 		Form:            value.Form,
 		Origin:          value.Origin,

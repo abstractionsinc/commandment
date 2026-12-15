@@ -309,6 +309,11 @@ type ArgumentFormReference struct {
 // ArgumentTermReference is the detached static presentation of one argument term, including
 // destination, grammar, sensitivity, completion, lifecycle, and visibility facts.
 type ArgumentTermReference struct {
+	Delegated         bool
+	PreferSubcommands bool
+	WrapperHelp       ValueID
+	WrapperSpellings  []string
+
 	ID     ArgumentTermID
 	Form   ArgumentFormID
 	Origin DeclarationOrigin

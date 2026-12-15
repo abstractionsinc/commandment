@@ -211,6 +211,15 @@ func (v *batchValidation) declarations() (declarationPosition, bool) {
 					return record.position, false
 				}
 			}
+			if value.wrapperHelpSet {
+				if !value.delegated || !validWrapperHelpSpellings(value.wrapperHelpSpellings) {
+					return record.position, false
+				}
+				wrapperIndex, ok := v.plan.destination(value.wrapperHelpDestination)
+				if !ok || v.plan.records[wrapperIndex].commandIndex != record.commandIndex {
+					return record.position, false
+				}
+			}
 			if !v.validCompletion(record.commandIndex, term.completion) {
 				return record.position, false
 			}

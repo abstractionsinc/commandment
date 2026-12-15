@@ -724,6 +724,11 @@ type ArgumentFormInspection struct {
 // retain attempted allocation for rejected candidates, while authoritative selected ownership
 // remains in Inspection.Tokens.
 type ArgumentTermInspection struct {
+	Delegated         bool
+	PreferSubcommands bool
+	WrapperHelp       ValueID
+	WrapperSpellings  []string
+
 	ID     ArgumentTermID
 	Form   ArgumentFormID
 	Origin DeclarationOrigin

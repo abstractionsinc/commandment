@@ -1,5 +1,7 @@
 package cli
 
+import "slices"
+
 func providerDestinationConstraintFailure(identity destinationIdentity) error {
 	switch identity.(type) {
 	case localDestinationTarget:
@@ -132,27 +134,37 @@ func (s *batchStaging) argumentInput(value batchArgumentTerm) argumentTermAccept
 		destinationSliceIndex := value.destination.sliceIndex()
 		destinationIndex = s.mustRecordIndex(declarationRecordDestination, destinationSliceIndex)
 	}
+	wrapperHelpDestIndex := -1
+	if value.wrapperHelpSet && value.wrapperHelpDestination.valid() {
+		wrapperSliceIndex := value.wrapperHelpDestination.sliceIndex()
+		wrapperHelpDestIndex = s.mustRecordIndex(declarationRecordDestination, wrapperSliceIndex)
+	}
 	formSliceIndex := value.form.sliceIndex()
 	formIndex := s.mustRecordIndex(declarationRecordArgumentForm, formSliceIndex)
 	input := argumentTermAcceptanceInput{
-		formIndex:        formIndex,
-		destinationIndex: destinationIndex,
-		kind:             value.kind,
-		name:             value.name,
-		count:            value.count,
-		tokenLanguage:    value.tokenLanguage,
-		literal:          value.literal,
-		optional:         value.optional,
-		allocation:       value.allocation,
-		hyphenValues:     value.hyphenValues,
-		hyphenValuesSet:  value.hyphenValuesSet,
-		description:      value.description,
-		descriptionSet:   value.descriptionSet,
-		hidden:           value.hidden,
-		release:          value.release,
-		releaseSet:       value.releaseSet,
-		sourceSensitive:  value.sourceSensitive,
-		endOfOptions:     value.endOfOptions,
+		formIndex:                   formIndex,
+		destinationIndex:            destinationIndex,
+		kind:                        value.kind,
+		name:                        value.name,
+		count:                       value.count,
+		tokenLanguage:               value.tokenLanguage,
+		literal:                     value.literal,
+		optional:                    value.optional,
+		allocation:                  value.allocation,
+		hyphenValues:                value.hyphenValues,
+		hyphenValuesSet:             value.hyphenValuesSet,
+		description:                 value.description,
+		descriptionSet:              value.descriptionSet,
+		hidden:                      value.hidden,
+		release:                     value.release,
+		releaseSet:                  value.releaseSet,
+		sourceSensitive:             value.sourceSensitive,
+		endOfOptions:                value.endOfOptions,
+		delegated:                   value.delegated,
+		preferSubcommands:           value.preferSubcommands,
+		wrapperHelpSet:              value.wrapperHelpSet,
+		wrapperHelpDestinationIndex: wrapperHelpDestIndex,
+		wrapperHelpSpellings:        slices.Clone(value.wrapperHelpSpellings),
 	}
 
 	return input
@@ -604,6 +616,23 @@ func (s *batchStaging) stage(rootInitial dialectInput) (int, error) {
 			return index, failure
 		}
 		s.candidate.ArgumentFormSelection(form, destination, recordValue.value, s.position)
+	}
+
+	for index := range len(declarations.order) {
+		record := declarations.order[index]
+		if record.kind != declarationRecordArgumentTerm {
+			continue
+		}
+		termValue := s.argumentInput(declarations.argumentTerms[record.familyIndex])
+		if !termValue.wrapperHelpSet {
+			continue
+		}
+		if termValue.wrapperHelpDestinationIndex < 0 || declarations.order[termValue.wrapperHelpDestinationIndex].commandIndex != record.commandIndex {
+			panic("cli: validated provider wrapper-help destination belongs to another command")
+		}
+		term := s.mustSlot(index).argumentTerm
+		wrapperDest := s.mustDestination(termValue.wrapperHelpDestinationIndex)
+		s.candidate.ArgumentTermWrapperHelp(term, wrapperDest, termValue.wrapperHelpSpellings)
 	}
 
 	s.stageExecution()

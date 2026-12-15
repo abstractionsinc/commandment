@@ -178,8 +178,11 @@ func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRe
 	}
 
 	input := argumentTermGrammarInput{
-		Allocation:   allocation,
-		HyphenValues: hyphenValues,
+		Allocation:           allocation,
+		HyphenValues:         hyphenValues,
+		Delegated:            value.delegated,
+		PreferSubcommands:    value.preferSubcommands,
+		WrapperHelpSpellings: value.wrapperHelpSpellings,
 	}
 	switch value.kind {
 	case argumentTermValue, argumentTermSequence, argumentTermRemainder, argumentTermPassThrough:
@@ -906,6 +909,40 @@ func (c *declarationCandidate) ArgumentTermGrammar(term argumentTermRef, input a
 	state.terms[record.form] = append(state.terms[record.form], grammarTerm)
 }
 
+func (c *declarationCandidate) ArgumentTermWrapperHelp(term argumentTermRef, destination acceptanceDestinationRef, spellings []string) {
+	state := c.grammarState()
+	if !term.OwnedBy(c.owner) || !destination.OwnedBy(c.owner) {
+		c.reject(0)
+		return
+	}
+	_, record, ok := c.argumentTermRecord(term)
+	if !ok {
+		c.reject(0)
+		return
+	}
+	if !validWrapperHelpSpellings(spellings) {
+		c.rejectStructural(record.meta.position)
+		return
+	}
+	terms := state.terms[record.form]
+	for index := range terms {
+		if terms[index].id != term.id {
+			continue
+		}
+		payload, isDest := terms[index].payload.(destinationArgumentTerm)
+		if !isDest || !payload.delegated {
+			c.rejectStructural(record.meta.position)
+			return
+		}
+		payload.wrapperHelpDestination = destination.id
+		payload.wrapperHelpSpellings = slices.Clone(spellings)
+		terms[index].payload = payload
+		state.terms[record.form] = terms
+		return
+	}
+	c.rejectStructural(record.meta.position)
+}
+
 func (c *declarationCandidate) buildGrammar() (grammarModel, bool, []rejection) {
 	return c.buildGrammarNamespace(CommandID(0))
 }
@@ -1025,8 +1062,89 @@ func (c *declarationCandidate) buildGrammarStructure() (grammarModel, bool, []re
 	}
 	model := acceptGrammarModel(input)
 	rejections := validateGrammarStructure(model)
+	delegatedRejections := validateDelegatedCommands(model, c.input)
+	rejections = append(rejections, delegatedRejections...)
 	decision := acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections)
 	return model, true, decision.rejections
+}
+
+func validateDelegatedCommands(model grammarModel, input declarationRecordInput) []rejection {
+	var rejections []rejection
+	commandsByID := make(map[CommandID]commandRecord, len(input.Commands))
+	for _, record := range input.Commands {
+		commandsByID[record.meta.id] = record
+	}
+	hasDefault := make(map[CommandID]bool, len(input.Defaults))
+	for _, record := range input.Defaults {
+		hasDefault[record.parent] = true
+	}
+	hasProvider := make(map[CommandID]bool, len(input.Providers))
+	for _, record := range input.Providers {
+		hasProvider[record.parent] = true
+	}
+	for command, forms := range model.formsByCommand {
+		for _, profile := range grammarBranches(model, command) {
+			var branchForms []argumentFormGrammar
+			var delegatedTerm argumentTermGrammar
+			var hasDelegated bool
+			for _, form := range forms {
+				if !grammarBranchContains(profile, form.profile) {
+					continue
+				}
+				branchForms = append(branchForms, form)
+				for _, term := range form.Terms() {
+					if term.Delegated() {
+						delegatedTerm = term
+						hasDelegated = true
+					}
+				}
+			}
+			if !hasDelegated {
+				continue
+			}
+			reject := func() {
+				rejections = append(rejections, rejection{
+					Kind:  rejectionStructuralInvalidity,
+					Order: uint64(delegatedTerm.position),
+				})
+			}
+			if len(branchForms) != 1 || len(branchForms[0].Terms()) != 1 {
+				reject()
+				continue
+			}
+			for _, flag := range model.flagsByCommand[command] {
+				if grammarBranchContains(profile, flag.profile) {
+					reject()
+					break
+				}
+			}
+			if record, ok := commandsByID[command]; ok && record.requireSubcommand {
+				reject()
+			}
+			if hasDefault[command] {
+				reject()
+			}
+			if !delegatedTerm.PreferSubcommands() {
+				if hasProvider[command] {
+					reject()
+				}
+				for _, entry := range model.entriesByParent[command] {
+					if grammarBranchContains(profile, entry.profile) {
+						reject()
+						break
+					}
+				}
+				continue
+			}
+			for _, entry := range model.entriesByParent[command] {
+				if grammarBranchContains(profile, entry.profile) && entry.kind != CommandEntryCanonical {
+					reject()
+					break
+				}
+			}
+		}
+	}
+	return rejections
 }
 
 func (c *declarationCandidate) rootCommand() (CommandID, bool) {

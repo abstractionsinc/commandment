@@ -568,18 +568,23 @@ type argumentTermDraft struct {
 	literal       string
 	completion    authoringCompletion
 
-	optional        bool
-	allocation      argumentAllocationPreference
-	hyphenValues    HyphenValueMode
-	hyphenValuesSet bool
-	description     string
-	descriptionSet  bool
-	hidden          bool
-	release         ReleaseLifecycle
-	releaseSet      bool
-	sourceSensitive bool
-	endOfOptions    bool
-	valid           bool
+	optional               bool
+	allocation             argumentAllocationPreference
+	hyphenValues           HyphenValueMode
+	hyphenValuesSet        bool
+	description            string
+	descriptionSet         bool
+	hidden                 bool
+	release                ReleaseLifecycle
+	releaseSet             bool
+	sourceSensitive        bool
+	endOfOptions           bool
+	delegated              bool
+	preferSubcommands      bool
+	wrapperHelpSet         bool
+	wrapperHelpDestination destinationRef
+	wrapperHelpSpellings   []string
+	valid                  bool
 }
 
 type argumentFormSelectionDraft struct {

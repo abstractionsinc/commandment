@@ -252,17 +252,22 @@ type batchArgumentTerm struct {
 	literal       string
 	completion    batchCompletion
 
-	optional        bool
-	allocation      argumentAllocationPreference
-	hyphenValues    HyphenValueMode
-	hyphenValuesSet bool
-	description     string
-	descriptionSet  bool
-	hidden          bool
-	release         ReleaseLifecycle
-	releaseSet      bool
-	sourceSensitive bool
-	endOfOptions    bool
+	optional               bool
+	allocation             argumentAllocationPreference
+	hyphenValues           HyphenValueMode
+	hyphenValuesSet        bool
+	description            string
+	descriptionSet         bool
+	hidden                 bool
+	release                ReleaseLifecycle
+	releaseSet             bool
+	sourceSensitive        bool
+	endOfOptions           bool
+	delegated              bool
+	preferSubcommands      bool
+	wrapperHelpSet         bool
+	wrapperHelpDestination batchDestinationRef
+	wrapperHelpSpellings   []string
 }
 
 type batchProvider struct {

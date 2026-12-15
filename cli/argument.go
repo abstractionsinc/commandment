@@ -1,26 +1,36 @@
 package cli
 
-type argumentTermAcceptanceInput struct {
-	formIndex        int
-	destinationIndex int
-	kind             argumentTermKind
-	name             string
-	count            CountRange
-	tokenLanguage    any
-	literal          string
-	completion       authoringCompletion
+import (
+	"slices"
+	"strings"
+	"unicode"
+)
 
-	optional        bool
-	allocation      argumentAllocationPreference
-	hyphenValues    HyphenValueMode
-	hyphenValuesSet bool
-	description     string
-	descriptionSet  bool
-	hidden          bool
-	release         ReleaseLifecycle
-	releaseSet      bool
-	sourceSensitive bool
-	endOfOptions    bool
+type argumentTermAcceptanceInput struct {
+	formIndex                   int
+	destinationIndex            int
+	kind                        argumentTermKind
+	name                        string
+	count                       CountRange
+	tokenLanguage               any
+	literal                     string
+	completion                  authoringCompletion
+	optional                    bool
+	allocation                  argumentAllocationPreference
+	hyphenValues                HyphenValueMode
+	hyphenValuesSet             bool
+	description                 string
+	descriptionSet              bool
+	hidden                      bool
+	release                     ReleaseLifecycle
+	releaseSet                  bool
+	sourceSensitive             bool
+	endOfOptions                bool
+	delegated                   bool
+	preferSubcommands           bool
+	wrapperHelpSet              bool
+	wrapperHelpDestinationIndex int
+	wrapperHelpSpellings        []string
 }
 
 func (p declarationPlan) term(record declarationRecord) (argumentTermAcceptanceInput, bool) {
@@ -57,27 +67,39 @@ func (p declarationPlan) term(record declarationRecord) (argumentTermAcceptanceI
 	} else {
 		completion = value.completion.snapshot()
 	}
+	wrapperHelpDestinationIndex := -1
+	if value.wrapperHelpSet {
+		var wrapperOK bool
+		wrapperHelpDestinationIndex, wrapperOK = p.indexes.destinations[value.wrapperHelpDestination]
+		if !wrapperOK {
+			return argumentTermAcceptanceInput{}, false
+		}
+	}
 	result := argumentTermAcceptanceInput{
-		formIndex:        formIndex,
-		destinationIndex: destinationIndex,
-		kind:             value.kind,
-		name:             value.name,
-		count:            value.count,
-		tokenLanguage:    value.tokenLanguage,
-		literal:          value.literal,
-		completion:       completion,
-
-		optional:        value.optional,
-		allocation:      value.allocation,
-		hyphenValues:    value.hyphenValues,
-		hyphenValuesSet: value.hyphenValuesSet,
-		description:     value.description,
-		descriptionSet:  value.descriptionSet,
-		hidden:          value.hidden,
-		release:         value.release,
-		releaseSet:      value.releaseSet,
-		sourceSensitive: value.sourceSensitive,
-		endOfOptions:    value.endOfOptions,
+		formIndex:                   formIndex,
+		destinationIndex:            destinationIndex,
+		kind:                        value.kind,
+		name:                        value.name,
+		count:                       value.count,
+		tokenLanguage:               value.tokenLanguage,
+		literal:                     value.literal,
+		completion:                  completion,
+		optional:                    value.optional,
+		allocation:                  value.allocation,
+		hyphenValues:                value.hyphenValues,
+		hyphenValuesSet:             value.hyphenValuesSet,
+		description:                 value.description,
+		descriptionSet:              value.descriptionSet,
+		hidden:                      value.hidden,
+		release:                     value.release,
+		releaseSet:                  value.releaseSet,
+		sourceSensitive:             value.sourceSensitive,
+		endOfOptions:                value.endOfOptions,
+		delegated:                   value.delegated,
+		preferSubcommands:           value.preferSubcommands,
+		wrapperHelpSet:              value.wrapperHelpSet,
+		wrapperHelpDestinationIndex: wrapperHelpDestinationIndex,
+		wrapperHelpSpellings:        slices.Clone(value.wrapperHelpSpellings),
 	}
 	return result, true
 }
@@ -119,7 +141,7 @@ func (a *Arguments[C]) Form(declare func(*ArgumentFormBuilder[C])) ArgumentFormD
 	}
 
 	previousMode := a.authoring.mode
-	validMode := previousMode != argumentAuthoringModeImplicit
+	validMode := previousMode == argumentAuthoringModeUnset || previousMode == argumentAuthoringModeExplicit
 	if previousMode == argumentAuthoringModeUnset {
 		a.authoring.mode = argumentAuthoringModeExplicit
 	}
@@ -216,6 +238,138 @@ func (a *Arguments[C]) Remainder(destination destinationLike[C, []string], name 
 func (a *Arguments[C]) PassThrough(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
 	form := a.implicitForm()
 	return form.PassThrough(destination, name, count)
+}
+
+type delegatedArguments[C any] struct {
+	config *C
+	state  *declarationSession
+	form   argumentFormDraftRef
+	term   argumentTermDraftRef
+}
+
+// Delegate declares a zero-or-more terminal pass-through argument with immediate ownership of all
+// tokens following command selection.
+func (a *Arguments[C]) Delegate(destination destinationLike[C, []string], name string) delegatedArguments[C] {
+	if a == nil || a.session == nil || a.authoring == nil {
+		panicBuilderMisuse()
+	}
+	validMode := a.authoring.mode == argumentAuthoringModeUnset
+	if validMode {
+		a.authoring.mode = argumentAuthoringModeDelegated
+	}
+	handle := destinationHandleOf(destination)
+	count := Count.AtLeast(0)
+	var formRef argumentFormDraftRef
+	var termRef argumentTermDraftRef
+	a.session.use(func(draft *declarationDraft, command commandRef) {
+		formRef = stageArgumentFormOnDraft(a.session, a.profile, draft, command, validMode)
+		destinationRef, destOK := draft.stagedDestinationRef(handle)
+		term := argumentTermDraft{
+			kind:      argumentTermPassThrough,
+			name:      name,
+			count:     count,
+			delegated: true,
+			valid:     validMode && handle != nil && destOK && formRef.ownedBy(draft.identity),
+		}
+		position := draft.nextPosition()
+		termRef = draft.stageArgumentTerm(command, a.profile, formRef, position, term, destinationRef)
+	})
+	result := delegatedArguments[C]{
+		config: a.Config,
+		state:  a.session,
+		form:   formRef,
+		term:   termRef,
+	}
+	return result
+}
+
+// WrapperHelp records exact initial tail spellings that set storage to true without removing or
+// rewriting the first delegated token.
+func (d delegatedArguments[C]) WrapperHelp(storage *bool, spellings ...string) {
+	if d.state == nil || !d.term.issued() {
+		panicBuilderMisuse()
+	}
+	binding, boundOK := bindConfigurationStorage(d.config, storage)
+	boolValue := Value.Bool()
+	normalized, err := normalizeValueLanguage[bool](boolValue)
+	if err != nil {
+		panic(err)
+	}
+	definition, complete, uses := normalized.scalarDefinition()
+	destination := destinationDraft{
+		kind:               destinationDeclarationValue,
+		storage:            storage,
+		binding:            binding,
+		languageValid:      true,
+		definition:         definition,
+		definitionComplete: complete,
+		domainUses:         uses,
+		valid:              storage != nil && boundOK,
+	}
+	destination.valid = validEmbeddedDestinationDraft(destination)
+	copiedSpellings := slices.Clone(spellings)
+	validSpellings := validWrapperHelpSpellings(copiedSpellings)
+	d.state.use(func(draft *declarationDraft, _ commandRef) {
+		if !d.term.ownedBy(draft.identity) {
+			panic("cli: issued delegated argument reference changed owner")
+		}
+		record, ok := draft.argumentTerms.resolve(draft, d.term)
+		if !ok {
+			panic("cli: issued delegated argument draft cannot resolve")
+		}
+		if record.wrapperHelpSet || !record.delegated || !validSpellings || !destination.valid {
+			record.valid = false
+			return
+		}
+		position := draft.nextPosition()
+		destRef, _ := d.state.stageDestinationAt(record.profile, position, destination)
+		record.wrapperHelpSet = true
+		record.wrapperHelpDestination = destRef
+		record.wrapperHelpSpellings = copiedSpellings
+	})
+}
+
+// PreferSubcommands allows canonical child command continuations before delegated tail transfer.
+func (d delegatedArguments[C]) PreferSubcommands() {
+	applyPrefer := func(term *argumentTermDraft) {
+		if !term.delegated || term.preferSubcommands {
+			term.valid = false
+			return
+		}
+		term.preferSubcommands = true
+	}
+	mutateArgumentTerm(d.state, d.term, applyPrefer)
+}
+
+// DelegateCompletionBy attaches semantic completion delegation to this delegated argument.
+func (d delegatedArguments[C]) DelegateCompletionBy(delegate CompletionDelegator[C], options ...SourceOption) argumentDelegationCompletion[C] {
+	authoring := delegationCompletionAuthoring(delegate, nil, options)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
+	completion := argumentDelegationCompletion[C]{
+		state: d.state,
+		term:  d.term,
+	}
+	return completion
+}
+
+func validWrapperHelpSpellings(spellings []string) bool {
+	if len(spellings) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(spellings))
+	for _, spelling := range spellings {
+		if spelling == "--" || !isHyphenLeadingToken(spelling) {
+			return false
+		}
+		if strings.ContainsRune(spelling, '\x00') || strings.ContainsRune(spelling, '=') || strings.IndexFunc(spelling, unicode.IsSpace) >= 0 {
+			return false
+		}
+		if _, duplicate := seen[spelling]; duplicate {
+			return false
+		}
+		seen[spelling] = struct{}{}
+	}
+	return true
 }
 
 // String declares a string positional value using the built-in string language.
@@ -407,6 +561,7 @@ const (
 	argumentAuthoringModeUnset argumentAuthoringMode = iota
 	argumentAuthoringModeImplicit
 	argumentAuthoringModeExplicit
+	argumentAuthoringModeDelegated
 )
 
 func (a *Arguments[C]) implicitForm() *ArgumentFormBuilder[C] {
@@ -421,7 +576,7 @@ func (a *Arguments[C]) implicitForm() *ArgumentFormBuilder[C] {
 	}
 
 	if !a.authoring.implicitForm.valid() {
-		validMode := a.authoring.mode != argumentAuthoringModeExplicit
+		validMode := a.authoring.mode == argumentAuthoringModeUnset || a.authoring.mode == argumentAuthoringModeImplicit
 		if a.authoring.mode == argumentAuthoringModeUnset {
 			a.authoring.mode = argumentAuthoringModeImplicit
 		}
@@ -883,9 +1038,13 @@ type literalArgumentTerm struct {
 	endOfOptions bool
 }
 type destinationArgumentTerm struct {
-	kind         ArgumentTermKind
-	destination  ValueID
-	hyphenValues HyphenValueMode
+	kind                   ArgumentTermKind
+	destination            ValueID
+	hyphenValues           HyphenValueMode
+	delegated              bool
+	preferSubcommands      bool
+	wrapperHelpDestination ValueID
+	wrapperHelpSpellings   []string
 }
 type tokensArgumentTerm struct {
 	destination  ValueID
@@ -909,19 +1068,22 @@ type argumentTermGrammar struct {
 }
 
 type argumentTermGrammarInput struct {
-	ID             ArgumentTermID
-	Kind           ArgumentTermKind
-	Destination    ValueID
-	HasDestination bool
-	Count          semanticCountRange
-	Literal        string
-	Allocation     argumentAllocationPreference
-	EndOfOptions   bool
-	HyphenValues   HyphenValueMode
-	TokenName      string
-	TokenSyntax    []string
-	TokenLanguage  tokenLanguage
-	Position       declarationPosition
+	ID                   ArgumentTermID
+	Kind                 ArgumentTermKind
+	Destination          ValueID
+	HasDestination       bool
+	Count                semanticCountRange
+	Literal              string
+	Allocation           argumentAllocationPreference
+	EndOfOptions         bool
+	HyphenValues         HyphenValueMode
+	TokenName            string
+	TokenSyntax          []string
+	TokenLanguage        tokenLanguage
+	Delegated            bool
+	PreferSubcommands    bool
+	WrapperHelpSpellings []string
+	Position             declarationPosition
 }
 
 func (m HyphenValueMode) valid() bool {
@@ -1036,9 +1198,12 @@ func acceptArgumentTermGrammar(input argumentTermGrammarInput) argumentTermGramm
 		}
 	default:
 		payload = destinationArgumentTerm{
-			kind:         input.Kind,
-			destination:  input.Destination,
-			hyphenValues: hyphen,
+			kind:                 input.Kind,
+			destination:          input.Destination,
+			hyphenValues:         hyphen,
+			delegated:            input.Delegated,
+			preferSubcommands:    input.PreferSubcommands,
+			wrapperHelpSpellings: slices.Clone(input.WrapperHelpSpellings),
 		}
 	}
 	grammar := argumentTermGrammar{
@@ -1116,6 +1281,24 @@ func (t argumentTermGrammar) TokenSyntax() []string {
 	return append([]string(nil), payload.syntax...)
 }
 
+func (t argumentTermGrammar) Delegated() bool {
+	payload, ok := t.payload.(destinationArgumentTerm)
+	return ok && payload.delegated
+}
+
+func (t argumentTermGrammar) PreferSubcommands() bool {
+	payload, ok := t.payload.(destinationArgumentTerm)
+	return ok && payload.delegated && payload.preferSubcommands
+}
+
+func (t argumentTermGrammar) WrapperHelp() (ValueID, []string, bool) {
+	payload, ok := t.payload.(destinationArgumentTerm)
+	if !ok || !payload.delegated || !payload.wrapperHelpDestination.present() || len(payload.wrapperHelpSpellings) == 0 {
+		return 0, nil, false
+	}
+	return payload.wrapperHelpDestination, slices.Clone(payload.wrapperHelpSpellings), true
+}
+
 type argumentFormGrammar struct {
 	id       ArgumentFormID
 	command  CommandID
@@ -1128,9 +1311,15 @@ type argumentFormGrammar struct {
 func cloneArgumentTermGrammars(input []argumentTermGrammar) []argumentTermGrammar {
 	result := append([]argumentTermGrammar(nil), input...)
 	for i := range result {
-		if payload, ok := result[i].payload.(tokensArgumentTerm); ok {
+		switch payload := result[i].payload.(type) {
+		case tokensArgumentTerm:
 			payload.syntax = append([]string(nil), payload.syntax...)
 			result[i].payload = payload
+		case destinationArgumentTerm:
+			if len(payload.wrapperHelpSpellings) != 0 {
+				payload.wrapperHelpSpellings = slices.Clone(payload.wrapperHelpSpellings)
+				result[i].payload = payload
+			}
 		}
 	}
 	return result

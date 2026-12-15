@@ -703,6 +703,11 @@ type ArgumentFormSchema struct {
 // Commandment redaction requirements. TokenLanguage and Completion are optional capability
 // projections for the term.
 type ArgumentTermSchema struct {
+	Delegated         bool
+	PreferSubcommands bool
+	WrapperHelp       ValueID
+	WrapperSpellings  []string
+
 	ID     ArgumentTermID
 	Form   ArgumentFormID
 	Origin DeclarationOrigin

@@ -563,11 +563,16 @@ func (op *completionOperation) complete(ctx context.Context) (Completion, error)
 			return analysis
 		}
 		cursor := op.input.analysisCursorArgument
+		cursorText := op.invocation.analysis.args[cursor]
+		cursorPrefix, ok := op.delegatedCursorPrefix(completionPrefix, op.query())
+		if !ok {
+			return analysis
+		}
 		search := argumentSearch{
 			operation: op.invocation,
-			prefix:    completionPrefix,
+			prefix:    cursorPrefix,
 			cursor:    cursor,
-			text:      op.invocation.analysis.args[cursor],
+			text:      cursorText,
 			demands:   demands,
 			languages: valueLanguages,
 		}
@@ -2121,4 +2126,38 @@ func appendStaticCompletionGroup(result Completion, id string) Completion {
 		ID: id,
 	})
 	return result
+}
+
+func (op *completionOperation) delegatedCursorPrefix(prefix grammarPrefixResult, cursorText string) (grammarPrefixResult, bool) {
+	if !prefix.Selecting() {
+		return prefix, true
+	}
+	grammarScope, ok := operationGrammarScope(op.invocation, op.invocation.analysis, prefix.Grammar.SelectedProfiles)
+	if !ok {
+		return prefix, true
+	}
+	term, isDelegated := delegatedTermFor(grammarScope, prefix.Current)
+	if !isDelegated || !term.PreferSubcommands() {
+		return prefix, true
+	}
+	dialect, ok := grammarScope.Dialect(prefix.Current)
+	if !ok {
+		return prefix, false
+	}
+	if !isHyphenLeadingToken(cursorText) && !dialect.isEndOfOptions(cursorText) {
+		query, valid := normalizeName(dialect.commandNormalization, cursorText)
+		for _, entry := range grammarScope.CommandEntries(prefix.Current) {
+			if entry.kind != CommandEntryCanonical || !commandEntryEnabled(grammarScope, entry) {
+				continue
+			}
+			name, normalized := normalizeName(dialect.commandNormalization, entry.name)
+			if valid && normalized && strings.HasPrefix(name, query) {
+				return prefix, false
+			}
+		}
+	}
+	prefix.route = grammarRouteArguments
+	prefix.delegated = true
+	prefix.FlagsEnabled = false
+	return prefix, true
 }

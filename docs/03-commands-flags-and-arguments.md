@@ -406,4 +406,16 @@ Use `Schema` or `clitest.Schema` for static accepted grammar. Use `Inspect` when
 
 If a child reuses one inherited long spelling, mark that local spelling with `ShadowInherited()`. For example, `cb.Flags.String(&cb.Config.Format).Long("format").ShadowInherited()` gives this command its own `--format`. The parent and siblings keep their meanings. The mark requires an inherited match and does not resolve ambiguous abbreviations.
 
+A wrapper can hand off immediately after selection. In its declaration, bind the tail to a string slice and the optional Help observation to a separate boolean.
+
+```go
+args := cb.Values.Sequence(&cb.Config.Args, cli.Value.String())
+tail := cb.Arguments.Delegate(args, "ARG")
+tail.WrapperHelp(&cb.Config.Help, "-h", "--help")
+```
+
+For `alienctl compose --help up`, the boolean is true and the slice contains both `--help` and `up`. For `alienctl compose up --help`, the boolean is false. The handler decides whether to show wrapper Help. Empty input is valid. The wrapper also receives literal `--` and inherited flag names.
+
+When executable plugins form a known command tree, use `tail.PreferSubcommands()` to select the deepest executable canonical continuation. If only `foo` and `foo bar baz` can run, `foo bar other` runs `foo` with both remaining arguments. Use ordinary `PassThrough` when the frontend should continue parsing its own flags before handoff.
+
 Continue with [Values and Configuration](04-values-and-configuration.md) when the language is established and you need to decide how typed configuration gets its final value.

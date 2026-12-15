@@ -359,6 +359,10 @@ func freezeProviderArgumentTerm(draft *providerBatchDraft, value argumentTermDra
 	if value.completion.declared {
 		completion = freezeProviderCompletion(draft, value.completion)
 	}
+	var wrapperHelpDest batchDestinationRef
+	if value.wrapperHelpDestination.valid() {
+		wrapperHelpDest = batchRefAt[batchDestination](value.wrapperHelpDestination.index)
+	}
 	formRef := batchRefAt[batchArgumentForm](value.form.index)
 	term := batchArgumentTerm{
 		form:          formRef,
@@ -370,17 +374,22 @@ func freezeProviderArgumentTerm(draft *providerBatchDraft, value argumentTermDra
 		literal:       value.literal,
 		completion:    completion,
 
-		optional:        value.optional,
-		allocation:      value.allocation,
-		hyphenValues:    value.hyphenValues,
-		hyphenValuesSet: value.hyphenValuesSet,
-		description:     value.description,
-		descriptionSet:  value.descriptionSet,
-		hidden:          value.hidden,
-		release:         value.release,
-		releaseSet:      value.releaseSet,
-		sourceSensitive: value.sourceSensitive,
-		endOfOptions:    value.endOfOptions,
+		optional:               value.optional,
+		allocation:             value.allocation,
+		hyphenValues:           value.hyphenValues,
+		hyphenValuesSet:        value.hyphenValuesSet,
+		description:            value.description,
+		descriptionSet:         value.descriptionSet,
+		hidden:                 value.hidden,
+		release:                value.release,
+		releaseSet:             value.releaseSet,
+		sourceSensitive:        value.sourceSensitive,
+		endOfOptions:           value.endOfOptions,
+		delegated:              value.delegated,
+		preferSubcommands:      value.preferSubcommands,
+		wrapperHelpSet:         value.wrapperHelpSet,
+		wrapperHelpDestination: wrapperHelpDest,
+		wrapperHelpSpellings:   slices.Clone(value.wrapperHelpSpellings),
 	}
 
 	return term

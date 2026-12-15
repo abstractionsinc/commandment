@@ -592,4 +592,8 @@ end
 
 `result`, `replace`, and `spacing` occur exactly once. Item indexes are contiguous from zero. Replacement records exist only when the item marks a replacement present. Optional presentation, native, message, and delegation records appear only when the request negotiated the corresponding capability. Records fields use the same escaping and canonical integer rules as requests.
 
+## Complete a delegated tail
+
+Register `DelegateCompletionBy` on the delegated term when the downstream tool provides completion. With `PreferSubcommands`, a viable canonical child prefix stays with Commandment. An operand that cannot name a child transfers to the downstream completer. Preserve its argument boundaries and cursor.
+
 Continue with [Evolving a CLI](08-evolving-a-cli.md) for the release model that completion can project, or [Testing Shell Integrations with shelltest](13-testing-shell-integrations-with-shelltest.md) when the shell/editor boundary is the thing you need to prove.

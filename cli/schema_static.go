@@ -530,7 +530,13 @@ func (p *projectionSource) projectActionsAndGrammar(result *Schema) error {
 		count := countRange(grammar.count)
 		endOfOptions := grammar.EndOfOptions()
 		hyphenValues := grammar.HyphenValues()
+		wrapper, spellings, _ := grammar.WrapperHelp()
 		public := ArgumentTermSchema{
+			Delegated:         grammar.Delegated(),
+			PreferSubcommands: grammar.PreferSubcommands(),
+			WrapperHelp:       wrapper,
+			WrapperSpellings:  spellings,
+
 			ID:              record.meta.id,
 			Form:            record.form,
 			Origin:          origin,

@@ -564,6 +564,23 @@ func (s *staticAcceptance) stage(rootInitial dialectInput, rootExecution command
 		s.candidate.ArgumentFormSelection(form, destination, selection.value, position)
 	}
 
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		if record.kind != declarationRecordArgumentTerm {
+			continue
+		}
+		termValue, valid := s.plan.term(record)
+		if !valid || !termValue.wrapperHelpSet {
+			continue
+		}
+		if s.plan.records[termValue.wrapperHelpDestinationIndex].commandIndex != record.commandIndex {
+			return errStaticDeclarationRejected
+		}
+		term := s.mustSlot(index).argumentTerm
+		wrapperDest := s.mustDestination(termValue.wrapperHelpDestinationIndex)
+		s.candidate.ArgumentTermWrapperHelp(term, wrapperDest, termValue.wrapperHelpSpellings)
+	}
+
 	s.stageExecution(rootExecution)
 
 	if err := s.stageConditions(); err != nil {
