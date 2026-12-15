@@ -343,11 +343,12 @@ func (s *batchStaging) stage(rootInitial dialectInput) (int, error) {
 				panic("cli: validated provider batch cannot be published")
 			}
 			spellingGrammar := flagSpellingGrammar{
-				kind:      kind,
-				text:      spellingValue.text,
-				mode:      mode,
-				forms:     forms,
-				sensitive: sensitive,
+				kind:            kind,
+				text:            spellingValue.text,
+				mode:            mode,
+				forms:           forms,
+				sensitive:       sensitive,
+				shadowInherited: s.slots[index].spellingConfig.shadowInherited,
 			}
 			s.candidate.FlagSpellingGrammar(spelling, spellingGrammar)
 			definitionRef := s.mustDestination(flagValue.destinationIndex)

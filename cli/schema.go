@@ -649,6 +649,8 @@ type FlagSchema struct {
 // identifies the spelling, Flag identifies its owning semantic flag, and Replacement is
 // deliberately spelling-local and therefore narrower than flag replacement.
 type FlagSpellingSchema struct {
+	ShadowInherited bool
+
 	ID     FlagSpellingID
 	Flag   FlagID
 	Origin DeclarationOrigin

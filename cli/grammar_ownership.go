@@ -414,19 +414,20 @@ func sameNormalizedLexicalIdentity(left, right lexicalLanguage) bool {
 
 // lexicalOwner is one effective declaration in one recognition scope.
 type lexicalOwner struct {
-	subject    uint64
-	order      declarationPosition
-	position   declarationPosition
-	provider   CommandProviderID
-	command    CommandID // declaration owner
-	scope      CommandID // recognition namespace
-	group      lexicalGroup
-	kind       lexicalOwnerKind
-	language   lexicalLanguage
-	conditions ownershipConditions
-	canonical  bool
-	ordinary   bool // participates in undashed complete-token competition
-	initial    bool // positional literal reachable at the initial argument frontier
+	subject         uint64
+	order           declarationPosition
+	position        declarationPosition
+	provider        CommandProviderID
+	command         CommandID // declaration owner
+	scope           CommandID // recognition namespace
+	group           lexicalGroup
+	kind            lexicalOwnerKind
+	language        lexicalLanguage
+	conditions      ownershipConditions
+	canonical       bool
+	ordinary        bool // participates in undashed complete-token competition
+	initial         bool // positional literal reachable at the initial argument frontier
+	shadowInherited bool
 }
 
 // lexicalConflict is one attributed complete-token conflict. Participants are
@@ -1045,18 +1046,19 @@ func scopeFlagOwners(index ownershipIndex, scope CommandID, branch scopeBranch, 
 				subject := subjectForFlag(spelling.id)
 				ordinary := spelling.kind == FlagSpellingLiteral && !isHyphenLeadingToken(spelling.text)
 				owner := lexicalOwner{
-					subject:    subject,
-					order:      spelling.position,
-					position:   spelling.position,
-					provider:   provider,
-					command:    flag.command,
-					scope:      scope,
-					group:      lexicalGroupFlag,
-					kind:       lexicalOwnerFlag,
-					language:   language,
-					conditions: conditions,
-					canonical:  true,
-					ordinary:   ordinary,
+					subject:         subject,
+					order:           spelling.position,
+					position:        spelling.position,
+					provider:        provider,
+					command:         flag.command,
+					scope:           scope,
+					group:           lexicalGroupFlag,
+					kind:            lexicalOwnerFlag,
+					language:        language,
+					conditions:      conditions,
+					canonical:       true,
+					ordinary:        ordinary,
+					shadowInherited: spelling.shadowInherited,
 				}
 				result = append(result, owner)
 			}
@@ -1305,8 +1307,29 @@ func (o lexicalOwner) ordinaryFlag() bool {
 	}
 }
 
+func shadowsInheritedFlag(scope CommandID, left, right lexicalOwner) bool {
+	if left.kind != lexicalOwnerFlag || right.kind != lexicalOwnerFlag {
+		return false
+	}
+	if !sameNormalizedLexicalIdentity(left.language, right.language) {
+		return false
+	}
+	leftLocal := left.command == scope
+	rightLocal := right.command == scope
+	if leftLocal && !rightLocal && left.shadowInherited {
+		return true
+	}
+	if rightLocal && !leftLocal && right.shadowInherited {
+		return true
+	}
+	return false
+}
+
 func fixedConflict(scope CommandID, left, right lexicalOwner) (lexicalConflict, bool) {
 	if left.subject == right.subject {
+		return lexicalConflict{}, false
+	}
+	if shadowsInheritedFlag(scope, left, right) {
 		return lexicalConflict{}, false
 	}
 	if _, ok := left.conditions.intersect(right.conditions); !ok {

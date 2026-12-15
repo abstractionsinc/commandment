@@ -9,6 +9,8 @@ Changes intended for the next release belong under a dated version heading
 before publication. The maintainer selects the version according to
 [CONTRIBUTING.md](CONTRIBUTING.md#release-significance).
 
+- Added local long spelling shadowing.
+
 ## [v1.0.0-rc.2] - 2026-10-25
 
 - Expanded the README into an example-driven overview of the CLI programming model.

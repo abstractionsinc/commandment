@@ -402,4 +402,8 @@ How that source is loaded belongs to the host boundary. A normal process host ca
 
 Use `Schema` or `clitest.Schema` for static accepted grammar. Use `Inspect` when conditions, dynamic providers, lifecycle, or resolved input affect the effective invocation. Use `Complete` for partial editor input. Use process tests only when process behavior itself is the contract.
 
+## Choose who owns the next token
+
+If a child reuses one inherited long spelling, mark that local spelling with `ShadowInherited()`. For example, `cb.Flags.String(&cb.Config.Format).Long("format").ShadowInherited()` gives this command its own `--format`. The parent and siblings keep their meanings. The mark requires an inherited match and does not resolve ambiguous abbreviations.
+
 Continue with [Values and Configuration](04-values-and-configuration.md) when the language is established and you need to decide how typed configuration gets its final value.

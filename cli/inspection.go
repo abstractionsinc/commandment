@@ -670,6 +670,8 @@ type FlagInspection struct {
 // FlagSpellingInspection is the exact invocation-time spelling record, preserving spelling-local
 // lifecycle/hidden state and whether that spelling is present in the analyzed input.
 type FlagSpellingInspection struct {
+	ShadowInherited bool
+
 	ID     FlagSpellingID
 	Flag   FlagID
 	Origin DeclarationOrigin

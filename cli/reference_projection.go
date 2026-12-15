@@ -1251,6 +1251,8 @@ func (p *referenceProjection) spelling(record flagSpellingRecord) (FlagSpellingR
 	commandLocale := p.commandLocale(flag.command)
 	release := localizedReleaseLifecycle(commandLocale, Locale(p.locale), record.lifecycle)
 	reference := FlagSpellingReference{
+		ShadowInherited: grammar.shadowInherited,
+
 		ID:             id,
 		Flag:           record.flag,
 		Origin:         origin,

@@ -485,10 +485,52 @@ func matchSelectedPathFlag(model grammarView, path []CommandID, dialect dialect,
 	for _, set := range flagSets {
 		flags = append(flags, set...)
 	}
-	return matchFlags(flags, dialect, token)
+	return matchFlags(flags, CommandID(0), dialect, token)
 }
 
-func matchFlags(flags []flagGrammar, dialect dialect, token string) flagMatch {
+func shadowedFlagNames(flags []flagGrammar, current CommandID, dialect dialect) map[string]struct{} {
+	if !current.present() {
+		return nil
+	}
+	var localCounts map[string]int
+	var marked map[string]int
+	for _, flag := range flags {
+		if flag.command != current {
+			continue
+		}
+		for _, spelling := range flag.spellings {
+			name, ok := normalizeName(dialect.flagNormalization, spelling.text)
+			if !ok {
+				continue
+			}
+			if localCounts == nil {
+				localCounts = make(map[string]int)
+			}
+			localCounts[name]++
+			if spelling.shadowInherited {
+				if marked == nil {
+					marked = make(map[string]int)
+				}
+				marked[name]++
+			}
+		}
+	}
+	if len(marked) == 0 {
+		return nil
+	}
+	var shadowed map[string]struct{}
+	for name, count := range marked {
+		if count == 1 && localCounts[name] == 1 {
+			if shadowed == nil {
+				shadowed = make(map[string]struct{})
+			}
+			shadowed[name] = struct{}{}
+		}
+	}
+	return shadowed
+}
+
+func matchFlags(flags []flagGrammar, current CommandID, dialect dialect, token string) flagMatch {
 	type candidate struct {
 		flag     flagGrammar
 		spelling flagSpellingGrammar
@@ -496,6 +538,7 @@ func matchFlags(flags []flagGrammar, dialect dialect, token string) flagMatch {
 		form     flagValueForm
 		attached string
 	}
+	shadowed := shadowedFlagNames(flags, current, dialect)
 	var exactAttached, exactPlain, prefixPlain []candidate
 	mode := dialect.flagNormalization
 	normalizedToken, validNormalization := normalizeName(mode, token)
@@ -528,12 +571,14 @@ func matchFlags(flags []flagGrammar, dialect dialect, token string) flagMatch {
 		for _, spelling := range flag.spellings {
 			text := spelling.text
 			normalizedSpelling, _ := normalizeName(mode, text)
-			if len(token) > len(text) {
+			_, isShadowed := shadowed[normalizedSpelling]
+			inheritedShadowed := isShadowed && flag.command != current
+			if !inheritedShadowed && len(token) > len(text) {
 				if attached, ok := attachedCandidate(flag, spelling, normalizedSpelling); ok {
 					exactAttached = append(exactAttached, attached)
 				}
 			}
-			if normalizedToken == normalizedSpelling {
+			if !inheritedShadowed && normalizedToken == normalizedSpelling {
 				if spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional ||
 					spelling.Allows(flagValueFormSeparate) {
 					exactCandidate := candidate{
@@ -645,6 +690,7 @@ type flagLexicalCandidate struct {
 }
 
 type flagMatchIndex struct {
+	current    CommandID
 	flags      []flagGrammar
 	candidates []flagLexicalCandidate
 	exactPlain map[string][]int
@@ -677,13 +723,15 @@ type flagFrontierCacheKey struct {
 	parent  *flagFrontierSnapshot
 }
 
-func indexFlagMatches(flags []flagGrammar, dialect dialect) flagMatchIndex {
+func indexFlagMatches(flags []flagGrammar, current CommandID, dialect dialect) flagMatchIndex {
 	index := flagMatchIndex{
+		current:    current,
 		flags:      flags,
 		exactPlain: make(map[string][]int),
 		attached:   make(map[string][]int),
 		shortExact: make(map[string][]int),
 	}
+	shadowed := shadowedFlagNames(flags, current, dialect)
 	mode := dialect.flagNormalization
 	for _, flag := range flags {
 		for _, spelling := range flag.spellings {
@@ -698,13 +746,15 @@ func indexFlagMatches(flags []flagGrammar, dialect dialect) flagMatchIndex {
 				name:     name,
 			}
 			index.candidates = append(index.candidates, candidate)
-			if spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional || spelling.Allows(flagValueFormSeparate) {
+			_, isShadowed := shadowed[name]
+			inheritedShadowed := isShadowed && flag.command != current
+			if !inheritedShadowed && (spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional || spelling.Allows(flagValueFormSeparate)) {
 				index.exactPlain[name] = append(index.exactPlain[name], candidateIndex)
 			}
 			if spelling.kind == FlagSpellingShort {
 				index.shortExact[name] = append(index.shortExact[name], candidateIndex)
 			}
-			if spelling.Allows(flagValueFormAssigned) || spelling.Allows(flagValueFormJoined) {
+			if !inheritedShadowed && (spelling.Allows(flagValueFormAssigned) || spelling.Allows(flagValueFormJoined)) {
 				index.attached[name] = append(index.attached[name], candidateIndex)
 			}
 		}
@@ -750,7 +800,7 @@ func flagGrammarEnabled(model grammarView, flag flagGrammar) bool {
 func matchFlagsIndexed(model grammarView, index flagMatchIndex, dialect dialect, token string) flagMatch {
 	normalizedToken, validNormalization := normalizeName(dialect.flagNormalization, token)
 	if !validNormalization {
-		result := matchFlags(index.flags, dialect, token)
+		result := matchFlags(index.flags, index.current, dialect, token)
 		if result.found && !result.ambiguous && result.flag.id.present() {
 			result.enabled = flagGrammarEnabled(model, result.flag)
 		}
@@ -955,8 +1005,8 @@ func buildFlagFrontierSnapshot(scope analysisOperationGrammarScope, parent *flag
 		snapshot.actions = append(snapshot.actions, namespace.actions...)
 	}
 	if dialect, ok := scope.Dialect(command); ok {
-		snapshot.activeIndex = indexFlagMatches(snapshot.active, dialect)
-		snapshot.selectedIndex = indexFlagMatches(snapshot.selected, dialect)
+		snapshot.activeIndex = indexFlagMatches(snapshot.active, command, dialect)
+		snapshot.selectedIndex = indexFlagMatches(snapshot.selected, CommandID(0), dialect)
 		snapshot.actionIndex = indexActionFlagMatches(snapshot.actions, dialect)
 	}
 	return snapshot
@@ -975,6 +1025,7 @@ func (s analysisOperationGrammarScope) cachedFlagFrontier(parent *flagFrontierSn
 }
 
 type selectedPathFlagFrontier struct {
+	current  CommandID
 	active   []flagGrammar
 	actions  []semanticActionFlagGrammar
 	selected []flagGrammar
@@ -986,6 +1037,7 @@ func selectedPathFlagFrontierFromSnapshot(snapshot *flagFrontierSnapshot) select
 		return selectedPathFlagFrontier{}
 	}
 	result := selectedPathFlagFrontier{
+		current:  snapshot.activeIndex.current,
 		active:   snapshot.active,
 		actions:  snapshot.actions,
 		selected: snapshot.selected,
@@ -1004,6 +1056,9 @@ func buildSelectedPathFlagFrontier(model grammarView, path []CommandID) selected
 		return selectedPathFlagFrontierFromSnapshot(snapshot)
 	}
 	var frontier selectedPathFlagFrontier
+	if len(path) != 0 {
+		frontier.current = path[len(path)-1]
+	}
 	for index, command := range path {
 		last := index == len(path)-1
 		flags := model.Flags(command)
@@ -1033,6 +1088,7 @@ func (f *selectedPathFlagFrontier) extend(model grammarView, command CommandID) 
 		*f = selectedPathFlagFrontierFromSnapshot(cachedSnapshot)
 		return
 	}
+	f.current = command
 	keptFlags := f.active[:0]
 	for _, flag := range f.active {
 		if flag.placement == FlagPlacementSubtree {
@@ -1068,6 +1124,7 @@ func (f *selectedPathFlagFrontier) clone() selectedPathFlagFrontier {
 		return *f
 	}
 	result := selectedPathFlagFrontier{
+		current:  f.current,
 		active:   append([]flagGrammar(nil), f.active...),
 		actions:  append([]semanticActionFlagGrammar(nil), f.actions...),
 		selected: append([]flagGrammar(nil), f.selected...),
@@ -1080,14 +1137,14 @@ func matchFlagsFrontier(model grammarView, frontier selectedPathFlagFrontier, di
 	if frontier.snapshot != nil {
 		return matchFlagsIndexed(model, frontier.snapshot.activeIndex, dialect, token)
 	}
-	return matchFlags(frontier.active, dialect, token)
+	return matchFlags(frontier.active, frontier.current, dialect, token)
 }
 
 func matchSelectedFlagsFrontier(model grammarView, frontier selectedPathFlagFrontier, dialect dialect, token string) flagMatch {
 	if frontier.snapshot != nil {
 		return matchFlagsIndexed(model, frontier.snapshot.selectedIndex, dialect, token)
 	}
-	return matchFlags(frontier.selected, dialect, token)
+	return matchFlags(frontier.selected, CommandID(0), dialect, token)
 }
 
 func matchActionFlagsFrontier(frontier selectedPathFlagFrontier, dialect dialect, token string) flagMatch {

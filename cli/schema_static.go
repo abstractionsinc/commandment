@@ -483,6 +483,8 @@ func (p *projectionSource) projectActionsAndGrammar(result *Schema) error {
 		}
 		origin := p.declarationOrigin(flag.command)
 		result.FlagSpellings[record.meta.id] = FlagSpellingSchema{
+			ShadowInherited: grammar.shadowInherited,
+
 			ID:             record.meta.id,
 			Flag:           record.flag,
 			Origin:         origin,

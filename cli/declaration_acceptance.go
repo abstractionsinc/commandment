@@ -310,11 +310,12 @@ func (s *staticAcceptance) stage(rootInitial dialectInput, rootExecution command
 				return errStaticDeclarationRejected
 			}
 			spellingGrammar := flagSpellingGrammar{
-				kind:      kind,
-				text:      spellingValue.text,
-				mode:      mode,
-				forms:     forms,
-				sensitive: sensitive,
+				kind:            kind,
+				text:            spellingValue.text,
+				mode:            mode,
+				forms:           forms,
+				sensitive:       sensitive,
+				shadowInherited: s.slots[index].spellingConfig.shadowInherited,
 			}
 			s.candidate.FlagSpellingGrammar(spelling, spellingGrammar)
 			definitionRef := s.mustDestination(flagValue.destinationIndex)
@@ -617,6 +618,7 @@ type spellingAcceptanceConfig struct {
 	implicit          bool
 	sensitive         bool
 	hidden            bool
+	shadowInherited   bool
 	hasRelease        bool
 	lifecycle         ReleaseLifecycle
 	fixedValue        any

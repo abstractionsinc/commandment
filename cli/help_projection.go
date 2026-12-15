@@ -679,6 +679,11 @@ func (p *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 	for index, command := range p.grammar.Selection.Path {
 		pathRank[command] = index
 	}
+	var shadowed map[string]struct{}
+	targetDialect, hasTargetDialect := p.grammarModel.Dialect(p.target)
+	if hasTargetDialect {
+		shadowed = shadowedFlagNames(p.frontier.flags, p.target, targetDialect)
+	}
 	for _, flag := range p.frontier.flags {
 		id := flag.id
 		state := p.states[flagConditionTarget(id)]
@@ -699,7 +704,7 @@ func (p *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 		if err != nil || !referenceAvailable(life) {
 			continue
 		}
-		spellings, err := p.flagSpellings(flag)
+		spellings, err := p.flagSpellings(flag, shadowed, targetDialect)
 		if err != nil {
 			return nil, err
 		}
@@ -903,7 +908,7 @@ func (p *helpProjection) flagSensitive(flag flagRecord) bool {
 	return ok && record.sensitive
 }
 
-func (p *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellingID, error) {
+func (p *helpProjection) flagSpellings(flag flagGrammar, shadowed map[string]struct{}, targetDialect dialect) ([]FlagSpellingID, error) {
 	grammarSpellings := flag.Spellings()
 	grammarByID := make(map[FlagSpellingID]flagSpellingGrammar, len(grammarSpellings))
 	for _, spelling := range grammarSpellings {
@@ -923,6 +928,13 @@ func (p *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellingID, erro
 	}
 	result := make([]FlagSpellingID, 0, len(grammarSpellings))
 	for _, spelling := range grammarSpellings {
+		if flag.command != p.target && len(shadowed) != 0 {
+			if name, ok := normalizeName(targetDialect.flagNormalization, spelling.text); ok {
+				if _, isShadowed := shadowed[name]; isShadowed {
+					continue
+				}
+			}
+		}
 		record, ok := p.model.FlagSpelling(spelling.id)
 		if !ok {
 			panic("cli: completed Help projection cannot resolve required declaration state")

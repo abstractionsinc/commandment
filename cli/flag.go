@@ -597,6 +597,12 @@ func (d FlagSpellingDeclaration[C, T]) Hidden() FlagSpellingDeclaration[C, T] {
 	return configureFlagSpellingHidden(d)
 }
 
+// ShadowInherited marks this exact long command-local spelling to shadow an inherited ancestor
+// flag spelling of the same normalized name within this command's scope.
+func (d FlagSpellingDeclaration[C, T]) ShadowInherited() FlagSpellingDeclaration[C, T] {
+	return configureFlagSpellingShadowInherited(d)
+}
+
 func (f *Flags[C]) embedded[T any](storage *T, producer flagProducerKind, destination destinationDraft) FlagDeclaration[C, T] {
 	if f == nil || f.session == nil {
 		panicBuilderMisuse()
@@ -734,6 +740,15 @@ func configureFlagSpellingHidden[C, T any](spelling FlagSpellingDeclaration[C, T
 	return spelling
 }
 
+func configureFlagSpellingShadowInherited[C, T any](spelling FlagSpellingDeclaration[C, T]) FlagSpellingDeclaration[C, T] {
+	directive := flagSpellingDirectiveDraft{
+		kind:  flagSpellingDirectiveShadowInherited,
+		valid: true,
+	}
+	stageFlagSpellingDirective(spelling.state, spelling.spelling, directive)
+	return spelling
+}
+
 func configureFlagSpellingRelease[C, T any](spelling FlagSpellingDeclaration[C, T], lifecycle ReleaseLifecycle) FlagSpellingDeclaration[C, T] {
 	directive := flagSpellingDirectiveDraft{
 		kind:      flagSpellingDirectiveRelease,
@@ -814,6 +829,7 @@ const (
 	flagSpellingDirectiveImplicitValue
 	flagSpellingDirectiveSensitive
 	flagSpellingDirectiveHidden
+	flagSpellingDirectiveShadowInherited
 	flagSpellingDirectiveRelease
 )
 
@@ -946,15 +962,16 @@ func (fixedFlagSpellingValue) flagSpellingValue()    {}
 func (implicitFlagSpellingValue) flagSpellingValue() {}
 
 type flagSpellingGrammar struct {
-	id        FlagSpellingID
-	flag      FlagID
-	kind      FlagSpellingKind
-	text      string
-	forms     []flagValueForm
-	mode      FlagValueMode
-	sensitive bool
-	value     flagSpellingValue
-	position  declarationPosition
+	id              FlagSpellingID
+	flag            FlagID
+	kind            FlagSpellingKind
+	text            string
+	forms           []flagValueForm
+	mode            FlagValueMode
+	sensitive       bool
+	shadowInherited bool
+	value           flagSpellingValue
+	position        declarationPosition
 }
 
 func (s flagSpellingGrammar) valid() bool {
@@ -1099,6 +1116,9 @@ func (f flagGrammar) valid() bool {
 	}
 	for _, spelling := range f.spellings {
 		if spelling.flag != f.id {
+			return false
+		}
+		if spelling.shadowInherited && (spelling.kind != FlagSpellingLong || f.placement != FlagPlacementCommand) {
 			return false
 		}
 	}

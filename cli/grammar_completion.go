@@ -72,11 +72,20 @@ func analyzeCompletionSyntax(operation *invocation, prefix grammarPrefixResult) 
 	if prefix.Arguments() && dialect.flagOrder != FlagOrderInterspersed {
 		return result
 	}
-	for _, flag := range activeFlags(model, prefix.Grammar.Selection.Path) {
+	flags := activeFlags(model, prefix.Grammar.Selection.Path)
+	shadowed := shadowedFlagNames(flags, prefix.Current, dialect)
+	for _, flag := range flags {
 		if maximum, bounded := flag.occurrences.Maximum(); bounded && prefix.FlagOccurrences[flag.id] >= maximum {
 			continue
 		}
 		for _, spelling := range flag.spellings {
+			if flag.command != prefix.Current && len(shadowed) != 0 {
+				if name, ok := normalizeName(dialect.flagNormalization, spelling.text); ok {
+					if _, isShadowed := shadowed[name]; isShadowed {
+						continue
+					}
+				}
+			}
 			spellingCandidate := completionSyntaxCandidate{
 				kind:     completionSyntaxCandidateFlagSpelling,
 				flag:     spelling.id,

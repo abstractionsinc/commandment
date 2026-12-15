@@ -291,6 +291,8 @@ func inspectFlagRecord(value FlagReference) FlagInspection {
 func inspectSpellingRecord(value FlagSpellingReference, flagHidden bool) FlagSpellingInspection {
 	replacement := cloneReplacement(value.Replacement)
 	spelling := FlagSpellingInspection{
+		ShadowInherited: value.ShadowInherited,
+
 		ID:             value.ID,
 		Flag:           value.Flag,
 		Origin:         value.Origin,

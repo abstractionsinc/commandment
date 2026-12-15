@@ -275,6 +275,11 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 		config.sensitive = true
 	case flagSpellingDirectiveHidden:
 		config.hidden = true
+	case flagSpellingDirectiveShadowInherited:
+		if config.shadowInherited {
+			return spellingAcceptanceConfig{}, false
+		}
+		config.shadowInherited = true
 	case flagSpellingDirectiveRelease:
 		if config.hasRelease {
 			return spellingAcceptanceConfig{}, false
@@ -288,6 +293,9 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 }
 
 func prepareFlagSpellingGrammar(kind flagSpellingKind, producer flagProducerKind, config spellingAcceptanceConfig) (FlagValueMode, []flagValueForm, bool, bool) {
+	if config.shadowInherited && kind != flagSpellingLong {
+		return FlagValueModeUnknown, nil, false, false
+	}
 	if producer == flagProducerCount {
 		if config.formsSet {
 			return FlagValueModeUnknown, nil, false, false

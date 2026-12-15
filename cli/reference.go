@@ -270,6 +270,8 @@ type FlagReference struct {
 // FlagSpellingReference is the exact detached spelling record for a flag. Spelling-local
 // hidden/lifecycle/replacement facts remain distinct from the parent flag.
 type FlagSpellingReference struct {
+	ShadowInherited bool
+
 	ID     FlagSpellingID
 	Flag   FlagID
 	Origin DeclarationOrigin
