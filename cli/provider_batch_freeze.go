@@ -856,6 +856,7 @@ func (d *providerBatchDraft) freezeDeclarations(input declarationPlan) (batchDec
 			dependencies := freezeProviderDependencies(d, value.dependencies)
 			declarations.providers[record.familyIndex] = batchProvider{
 				dependencies: dependencies,
+				discovery:    value.discovery,
 			}
 		case declarationRecordSignalClear:
 			declarations.signalClears[record.familyIndex] = batchSignalClear{}

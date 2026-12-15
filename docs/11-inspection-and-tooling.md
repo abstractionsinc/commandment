@@ -151,4 +151,8 @@ The public operations are designed so useful tooling does not need to reach into
 
 If a tool requires private implementation data merely to answer a normal consumer question, first ask whether the public Schema, Reference, Inspection, Completion, or Diagnostics artifact already owns the fact. If none can express an important supported consumer question, that is an API/product-design issue rather than a reason for the tool to couple to internals.
 
+## Trace an invocation back to its provider
+
+Use `Discovery` on the provider declaration to identify candidate-driven lookup. Look for `ShadowInherited` on the spelling and `Delegated`, `PreferSubcommands`, `WrapperHelp` and `WrapperSpellings` on the argument term. Inspect a concrete request to see a batch’s `EntriesBeforeFlags` setting.
+
 Continue with [Testing with clitest](12-testing-with-clitest.md) when the same observations need to become durable semantic assertions.

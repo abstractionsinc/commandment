@@ -272,6 +272,7 @@ type batchArgumentTerm struct {
 
 type batchProvider struct {
 	dependencies []batchDestinationDependency
+	discovery    bool
 }
 
 type batchValueDirective struct {

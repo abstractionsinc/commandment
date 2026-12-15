@@ -1127,6 +1127,8 @@ func (p *referenceProjection) defaultEntry(record defaultRecord) (CommandDefault
 func projectProviderReference(record providerRecord) CommandProviderReference {
 	dependencies := dependencyIDs(record.definition.dependencies)
 	provider := CommandProviderReference{
+		Discovery: record.definition.discovery,
+
 		ID:               record.meta.id,
 		Parent:           record.parent,
 		DeclarationIndex: int(record.meta.position),

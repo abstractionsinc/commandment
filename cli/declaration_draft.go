@@ -738,6 +738,7 @@ type commandProviderDraft struct {
 
 	dependencies []authoringDestinationDependency
 	provide      commandProviderFunc
+	discovery    bool
 	valid        bool
 }
 

@@ -138,6 +138,12 @@ func (s *Subcommands[C]) CommandsFrom(provider CommandProvider[C], dependencies 
 	declareCommandProvider(s, provider, dependencies)
 }
 
+// DiscoverFrom declares a candidate-driven command discovery provider evaluated when an unresolved
+// command name candidate is encountered in this command's namespace.
+func (s *Subcommands[C]) DiscoverFrom(discover CommandDiscovery[C], dependencies ...Dependency) {
+	declareCommandDiscovery(s, discover, dependencies)
+}
+
 // HelpGroup declares a titled group of subcommands through the callback.
 func (s *Subcommands[C]) HelpGroup(title string, declare func(*Subcommands[C])) helpGroupDeclaration {
 	return declareSubcommandHelpGroup(s, title, declare)

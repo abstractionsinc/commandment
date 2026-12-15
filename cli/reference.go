@@ -178,6 +178,8 @@ type CommandDefaultReference struct {
 // CommandProviderReference describes one statically declared command provider and its value
 // dependencies. Reference does not execute the provider or contain unmaterialized provider output.
 type CommandProviderReference struct {
+	Discovery bool
+
 	ID     CommandProviderID
 	Parent CommandID
 

@@ -60,3 +60,80 @@ func TestProviderShortcutSelectsTheCanonicalPathWithoutAddingInput(t *testing.T)
 		t.Fatalf("role calls=%q, want exactly [reader]", names)
 	}
 }
+
+func TestDiscoverySkipsAnExactBuiltInAndRetainsTheCandidate(t *testing.T) {
+	t.Parallel()
+	var names []string
+	discover := func(_ context.Context, batch *cli.CommandBatch[struct{}], candidate cli.CommandCandidate) error {
+		names = append(names, candidate.Name)
+		if candidate.Name == "fixture:index:Thing" {
+			command := cli.Command[struct{}]{
+				Name: "fixture:index:Thing",
+			}
+			batch.Command(command)
+		}
+		return nil
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "do",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			builtin := cli.Command[struct{}]{
+				Name: "show-resources",
+			}
+			root.Subcommands.Command(builtin)
+			root.Subcommands.DiscoverFrom(discover)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	builtin := cli.InspectionRequest{
+		Args: []string{"show-resources"},
+	}
+	known := clitest.Inspect(t.Context(), app, builtin)
+	known.Require(t, clitest.SelectionPathExactly(clitest.RootCommand(), clitest.Command("show-resources")))
+	if len(names) != 0 {
+		t.Fatalf("built-in caused discovery of %q", names)
+	}
+	request := cli.InspectionRequest{
+		Args: []string{"fixture:index:Thing"},
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
+	path := clitest.SelectionPathExactly(clitest.RootCommand(), clitest.Command("fixture:index:Thing"))
+	proof.Require(t, path, clitest.TokenAt(0).Text("fixture:index:Thing"))
+	if len(names) != 1 || names[0] != "fixture:index:Thing" {
+		t.Fatalf("discovery calls=%q, want one original candidate", names)
+	}
+}
+
+func TestDiscoveryUsesOnlyAnUnownedCommandPrefix(t *testing.T) {
+	t.Parallel()
+	type config struct{ Output string }
+	var candidates []cli.CommandCandidate
+	discover := func(_ context.Context, _ *cli.CommandBatch[config], candidate cli.CommandCandidate) error {
+		candidates = append(candidates, candidate)
+		return nil
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.String(&root.Config.Output).Long("output")
+			builtin := cli.Command[struct{}]{Name: "show"}
+			root.Subcommands.Command(builtin)
+			root.Subcommands.DiscoverFrom(discover)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	requests := []cli.CompletionRequest{
+		{Args: []string{"--output", "pkg:index:X"}, Cursor: cli.CompletionCursor{Argument: 1, Byte: 11}},
+		{Args: []string{"show"}, Cursor: cli.CompletionCursor{Byte: 4}},
+		{Args: []string{"pkg:index:X"}, Cursor: cli.CompletionCursor{Byte: 4}},
+	}
+	for _, request := range requests {
+		if _, err := app.Complete(t.Context(), request); err != nil {
+			t.Fatalf("Complete(%q) failed: %v", request.Args, err)
+		}
+	}
+	want := cli.CommandCandidate{Name: "pkg:", Partial: true}
+	if len(candidates) != 1 || candidates[0] != want {
+		t.Fatalf("discovery calls=%v, want only %v", candidates, want)
+	}
+}

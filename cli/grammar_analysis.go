@@ -247,6 +247,7 @@ type grammarScanner struct {
 	ownershipCertain    bool
 	pendingFlagValue    *flagOccurrence
 	demandedNamespaces  map[CommandID]struct{}
+	demandedDiscoveries map[discoverySlotKey]struct{}
 	index               int
 	rescan              grammarRescan
 	skipArgument        grammarTokenIndex
@@ -407,6 +408,9 @@ func (s *grammarScanner) clone() *grammarScanner {
 			cloned.demandedNamespaces[command] = struct{}{}
 		}
 	}
+	if len(s.demandedDiscoveries) != 0 {
+		cloned.demandedDiscoveries = maps.Clone(s.demandedDiscoveries)
+	}
 	// The fork must settle against its own copied result, not the source
 	// scanner's result and not a value-copy of this local scanner.
 	cloned.grammar = &cloned.result
@@ -453,15 +457,31 @@ func (s *grammarScanner) settleCurrentCommandNamespace(view grammarView, dialect
 	}
 	parentProviders := s.analysis.model.ProvidersForParent(s.current)
 	providers := effectiveProviderRecords(parentProviders, s.current, s.result.SelectedProfiles)
-	if len(providers) == 0 {
+	var hasOrdinary, hasDiscovery bool
+	for _, provider := range providers {
+		if provider.definition.discovery {
+			hasDiscovery = true
+		} else {
+			hasOrdinary = true
+		}
+	}
+	if hasOrdinary && !s.settleOrdinaryNamespace(&settlement, token, matchChildPolicy) {
 		return settlement
 	}
+	exactMatch := settlement.match.found && settlement.match.match == nameMatchKindExact
+	if !exactMatch && hasDiscovery && !s.genericEndOfOptions.present() && token != "" && !isHyphenLeadingToken(token) && !settlement.dialect.isEndOfOptions(token) {
+		s.settleDiscoveryNamespace(&settlement, token, matchChildPolicy)
+	}
+	return settlement
+}
+
+func (s *grammarScanner) settleOrdinaryNamespace(settlement *commandNamespaceSettlement, token string, matchChildPolicy func(grammarView, CommandID, dialect, string) childMatch) bool {
 	if _, alreadyDemanded := s.demandedNamespaces[s.current]; alreadyDemanded {
-		return settlement
+		return true
 	}
 	if s.establishedOnly {
 		settlement.settled = false
-		return settlement
+		return false
 	}
 	if s.demandedNamespaces == nil {
 		s.demandedNamespaces = make(map[CommandID]struct{})
@@ -478,9 +498,49 @@ func (s *grammarScanner) settleCurrentCommandNamespace(view grammarView, dialect
 		s.result.IncompleteNamespaces = appendUniqueCommandID(s.result.IncompleteNamespaces, s.current)
 	}
 	if !materialization.Changed {
-		return settlement
+		return true
 	}
+	return s.refreshAfterNamespaceMaterialization(settlement, token, matchChildPolicy)
+}
 
+func (s *grammarScanner) settleDiscoveryNamespace(settlement *commandNamespaceSettlement, token string, matchChildPolicy func(grammarView, CommandID, dialect, string) childMatch) {
+	key := discoverySlotKey{
+		owner:   s.current,
+		name:    token,
+		partial: false,
+	}
+	if _, alreadyDemanded := s.demandedDiscoveries[key]; alreadyDemanded {
+		return
+	}
+	if s.establishedOnly {
+		settlement.settled = false
+		return
+	}
+	if s.demandedDiscoveries == nil {
+		s.demandedDiscoveries = make(map[discoverySlotKey]struct{})
+	}
+	s.demandedDiscoveries[key] = struct{}{}
+	grammar := grammarDemandSnapshot(s.result)
+	discoveryRequest := grammarNamespaceDemand{
+		Command: s.current,
+		Grammar: grammar,
+		Candidate: CommandCandidate{
+			Name:    token,
+			Partial: false,
+		},
+		Discovery: true,
+	}
+	materialization := s.demands.namespace(s.analysis, s.ctx, s.operation, discoveryRequest)
+	settlement.namespaceComplete = settlement.namespaceComplete && materialization.Complete
+	if !materialization.Complete {
+		s.result.IncompleteNamespaces = appendUniqueCommandID(s.result.IncompleteNamespaces, s.current)
+	}
+	if materialization.Changed {
+		s.refreshAfterNamespaceMaterialization(settlement, token, matchChildPolicy)
+	}
+}
+
+func (s *grammarScanner) refreshAfterNamespaceMaterialization(settlement *commandNamespaceSettlement, token string, matchChildPolicy func(grammarView, CommandID, dialect, string) childMatch) bool {
 	refreshed, ok := s.analysis.model.EffectiveGrammar()
 	if !ok {
 		missingDialectToken := grammarTokenAt(s.index)
@@ -491,7 +551,7 @@ func (s *grammarScanner) settleCurrentCommandNamespace(view grammarView, dialect
 		}
 		s.appendIssue(issue)
 		settlement.settled = false
-		return settlement
+		return false
 	}
 	s.model = refreshed
 	s.flagFrontierValid = false
@@ -506,15 +566,15 @@ func (s *grammarScanner) settleCurrentCommandNamespace(view grammarView, dialect
 		}
 		s.appendIssue(issue)
 		settlement.settled = false
-		return settlement
+		return false
 	}
-	tokenIndex = grammarTokenAt(s.index)
+	tokenIndex := grammarTokenAt(s.index)
 	settlement.view, settlement.settled = s.commandAvailability(settlement.view, s.current, settlement.dialect, token, tokenIndex)
 	if !settlement.settled {
-		return settlement
+		return false
 	}
 	settlement.match = matchChildPolicy(settlement.view, s.current, settlement.dialect, token)
-	return settlement
+	return true
 }
 
 // initialCluster is a command-scope lexical window, not a separate parser.
@@ -2645,8 +2705,10 @@ type grammarNamespaceMaterialization struct {
 // only ownership already committed before the unresolved child token; it does
 // not include or guess ownership for that token or later input.
 type grammarNamespaceDemand struct {
-	Command CommandID
-	Grammar grammarResult
+	Command   CommandID
+	Grammar   grammarResult
+	Candidate CommandCandidate
+	Discovery bool
 }
 
 // grammarNamespaceDemandFunc materializes one dynamic namespace demand against

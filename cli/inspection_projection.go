@@ -248,6 +248,8 @@ func inspectDefaultRecord(value CommandDefaultReference) CommandDefaultInspectio
 func inspectProviderRecord(value CommandProviderReference) CommandProviderInspection {
 	dependencies := takeReferenceSlice(value.Dependencies)
 	provider := CommandProviderInspection{
+		Discovery: value.Discovery,
+
 		ID:               value.ID,
 		Parent:           value.Parent,
 		DeclarationIndex: value.DeclarationIndex,

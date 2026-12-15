@@ -93,10 +93,17 @@ type providerNamespaceSlot struct {
 	panicValue any
 }
 
+type discoverySlotKey struct {
+	owner   CommandID
+	name    string
+	partial bool
+}
+
 type providerState struct {
 	mu sync.Mutex
 
-	namespaces map[CommandID]*providerNamespaceSlot
+	namespaces  map[CommandID]*providerNamespaceSlot
+	discoveries map[discoverySlotKey]*providerNamespaceSlot
 }
 
 func (s *providerState) namespace(owner CommandID) *providerNamespaceSlot {
@@ -116,6 +123,23 @@ func (s *providerState) namespace(owner CommandID) *providerNamespaceSlot {
 	return slot
 }
 
+func (s *providerState) discovery(key discoverySlotKey) *providerNamespaceSlot {
+	if s == nil {
+		panic("cli: nil provider state")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.discoveries == nil {
+		s.discoveries = make(map[discoverySlotKey]*providerNamespaceSlot)
+	}
+	slot := s.discoveries[key]
+	if slot == nil {
+		slot = &providerNamespaceSlot{}
+		s.discoveries[key] = slot
+	}
+	return slot
+}
+
 func (b *branch) materializeNamespace(ctx context.Context, op *invocation, demand grammarNamespaceDemand) providerNamespaceOutcome {
 	if op == nil || b == nil {
 		panic("cli: invalid provider demand")
@@ -123,7 +147,17 @@ func (b *branch) materializeNamespace(ctx context.Context, op *invocation, deman
 	release := b.work.enter()
 	defer release()
 
-	slot := b.providers.namespace(demand.Command)
+	var slot *providerNamespaceSlot
+	if demand.Discovery {
+		key := discoverySlotKey{
+			owner:   demand.Command,
+			name:    demand.Candidate.Name,
+			partial: demand.Candidate.Partial,
+		}
+		slot = b.providers.discovery(key)
+	} else {
+		slot = b.providers.namespace(demand.Command)
+	}
 
 	slot.mu.Lock()
 	var leader bool
@@ -153,7 +187,7 @@ func (b *branch) materializeNamespace(ctx context.Context, op *invocation, deman
 					panicValue = recovered
 				}
 			}()
-			outcome, commit = b.evaluateNamespace(ctx, op, demand.Command, demand.Grammar)
+			outcome, commit = b.evaluateNamespace(ctx, op, demand)
 		}()
 
 		switch {
@@ -241,8 +275,8 @@ func (s *providerState) outcomes() map[CommandID]providerNamespaceOutcome {
 		return nil
 	}
 	s.mu.Lock()
-	slots := make(map[CommandID]*providerNamespaceSlot, len(s.namespaces))
-	maps.Copy(slots, s.namespaces)
+	slots := maps.Clone(s.namespaces)
+	discoverySlots := maps.Clone(s.discoveries)
 	s.mu.Unlock()
 
 	outcomes := make(map[CommandID]providerNamespaceOutcome, len(slots))
@@ -253,7 +287,57 @@ func (s *providerState) outcomes() map[CommandID]providerNamespaceOutcome {
 		}
 		slot.mu.Unlock()
 	}
+	mergeDiscoveryOutcomes(outcomes, discoverySlots)
 	return outcomes
+}
+
+func compareDiscoverySlotKey(left, right discoverySlotKey) int {
+	if left.owner != right.owner {
+		return cmp.Compare(left.owner, right.owner)
+	}
+	if left.name != right.name {
+		return cmp.Compare(left.name, right.name)
+	}
+	if left.partial == right.partial {
+		return 0
+	}
+	if !left.partial {
+		return -1
+	}
+	return 1
+}
+
+func mergeDiscoveryOutcomes(outcomes map[CommandID]providerNamespaceOutcome, discoverySlots map[discoverySlotKey]*providerNamespaceSlot) {
+	if len(discoverySlots) == 0 {
+		return
+	}
+	keys := make([]discoverySlotKey, 0, len(discoverySlots))
+	for key := range discoverySlots {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, compareDiscoverySlotKey)
+	for _, key := range keys {
+		slot := discoverySlots[key]
+		slot.mu.Lock()
+		settled := slot.phase == providerSlotSettled
+		var cloned providerNamespaceOutcome
+		if settled {
+			cloned = slot.outcome.clone()
+		}
+		slot.mu.Unlock()
+		if !settled {
+			continue
+		}
+		if existing, ok := outcomes[key.owner]; ok {
+			existing.changed = existing.changed || cloned.changed
+			existing.complete = existing.complete && cloned.complete
+			existing.results = append(existing.results, cloned.results...)
+			existing.dependencyFailure = joinOrdered(existing.dependencyFailure, cloned.dependencyFailure)
+			outcomes[key.owner] = existing
+		} else {
+			outcomes[key.owner] = cloned
+		}
+	}
 }
 
 func providerBlockedDependencies(namespaces map[CommandID]providerNamespaceOutcome) []ValueID {
@@ -277,10 +361,18 @@ func providerBlockedDependencies(namespaces map[CommandID]providerNamespaceOutco
 	return blocked
 }
 
-func (b *branch) evaluateNamespace(ctx context.Context, op *invocation, owner CommandID, grammar grammarResult) (providerNamespaceOutcome, *providerCommit) {
+func (b *branch) evaluateNamespace(ctx context.Context, op *invocation, demand grammarNamespaceDemand) (providerNamespaceOutcome, *providerCommit) {
+	owner := demand.Command
+	grammar := demand.Grammar
 	model := b.model
 	parentProviders := model.ProvidersForParent(owner)
-	providers := effectiveProviderRecords(parentProviders, owner, grammar.SelectedProfiles)
+	allProviders := effectiveProviderRecords(parentProviders, owner, grammar.SelectedProfiles)
+	providers := make([]providerRecord, 0, len(allProviders))
+	for _, record := range allProviders {
+		if record.definition.discovery == demand.Discovery {
+			providers = append(providers, record)
+		}
+	}
 	if len(providers) == 0 {
 		outcome := providerNamespaceOutcome{
 			complete: true,
@@ -355,6 +447,7 @@ func (b *branch) evaluateNamespace(ctx context.Context, op *invocation, owner Co
 				localBindings: localBindings,
 				config:        configuration,
 				dependencies:  dependencies,
+				candidate:     demand.Candidate,
 			}
 			batch, err := callback(ctx, call)
 			if err != nil {

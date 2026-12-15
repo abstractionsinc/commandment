@@ -1353,7 +1353,7 @@ func (s *batchStaging) stageProviders() {
 			requirement := acceptDependencyRequirement(id, dependency.optional)
 			dependencies = append(dependencies, requirement)
 		}
-		definition := acceptProviderDefinition(dependencies)
+		definition := acceptProviderDefinition(dependencies, value.discovery)
 		s.candidate.ProviderDefinition(provider, definition, nil, s.position)
 	}
 }

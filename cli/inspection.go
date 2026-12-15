@@ -619,6 +619,7 @@ type CommandDefaultInspection struct {
 // CommandEntries. Rejected staged output is not assigned committed declaration identity.
 type CommandProviderInspection struct {
 	EntriesBeforeFlags bool
+	Discovery          bool
 
 	ID     CommandProviderID
 	Parent CommandID

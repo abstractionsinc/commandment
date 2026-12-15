@@ -12,9 +12,8 @@ import (
 type CommandProvider[C any] func(context.Context, *CommandBatch[C]) error
 
 // CommandBatch is the callback-scoped declaration surface for one CommandProvider evaluation.
-// Config and Dependencies describe that operation-local evaluation; Command, Alias, Shortcut, and
-// Localization stage one atomic provider batch, so callback failure or invalid output commits none
-// of it. The zero value and retained, concurrent, or post-callback use are invalid. CommandBatch
+// Config and Dependencies describe that evaluation. Entries, placement and localization commit together. Callback failure or invalid output discards the batch.
+// The zero value and retained, concurrent, or post-callback use are invalid. CommandBatch
 // values are noncomparable.
 type CommandBatch[C any] struct {
 	Config       *C
@@ -56,18 +55,47 @@ func (b *CommandBatch[C]) EntriesBeforeFlags() {
 	})
 }
 
+// CommandCandidate describes an unresolved command name candidate presented to a
+// Subcommands.DiscoverFrom callback while command selection is open.
+type CommandCandidate struct {
+	Name    string
+	Partial bool
+}
+
+// CommandDiscovery contributes dynamic commands for one unresolved candidate name in the owning
+// command namespace.
+type CommandDiscovery[C any] func(context.Context, *CommandBatch[C], CommandCandidate) error
+
 func declareCommandProvider[C any](subcommands *Subcommands[C], provider CommandProvider[C], dependencies []Dependency) {
-	if subcommands == nil || subcommands.session == nil {
-		panicBuilderMisuse()
-	}
-	pending, dependenciesOK := dependencyDescriptors(dependencies)
-	valid := provider != nil && dependenciesOK
 	var provide commandProviderFunc
-	if valid {
+	if provider != nil {
 		provide = func(ctx context.Context, call providerCall) (providerBatch, error) {
 			return captureProviderBatch(ctx, call, provider)
 		}
-	} else {
+	}
+	stageCommandProvider(subcommands, provide, dependencies, false)
+}
+
+func declareCommandDiscovery[C any](subcommands *Subcommands[C], discover CommandDiscovery[C], dependencies []Dependency) {
+	var provide commandProviderFunc
+	if discover != nil {
+		provide = func(ctx context.Context, call providerCall) (providerBatch, error) {
+			adapted := func(ctx context.Context, batch *CommandBatch[C]) error {
+				return discover(ctx, batch, call.candidate)
+			}
+			return captureProviderBatch(ctx, call, adapted)
+		}
+	}
+	stageCommandProvider(subcommands, provide, dependencies, true)
+}
+
+func stageCommandProvider[C any](subcommands *Subcommands[C], provide commandProviderFunc, dependencies []Dependency, discovery bool) {
+	if subcommands == nil || subcommands.session == nil {
+		panicBuilderMisuse()
+	}
+	pending, valid := dependencyDescriptors(dependencies)
+	if provide == nil || !valid {
+		valid = false
 		pending = nil
 	}
 	subcommands.session.use(func(draft *declarationDraft, command commandRef) {
@@ -80,6 +108,7 @@ func declareCommandProvider[C any](subcommands *Subcommands[C], provider Command
 			helpGroup:    subcommands.helpGroup,
 			dependencies: frozen,
 			provide:      provide,
+			discovery:    discovery,
 			valid:        valid && ok,
 		}
 		draft.providers.append(draft, record)
@@ -110,7 +139,7 @@ func (s *staticAcceptance) stageProviders() error {
 			dependencies = append(dependencies, requirement)
 		}
 		provide := value.provide
-		definition := acceptProviderDefinition(dependencies)
+		definition := acceptProviderDefinition(dependencies, value.discovery)
 		position := s.plan.positionFor(index)
 		s.candidate.ProviderDefinition(provider, definition, provide, position)
 	}
@@ -126,18 +155,21 @@ type providerCall struct {
 
 	config       any
 	dependencies Dependencies
+	candidate    CommandCandidate
 }
 
 type commandProviderFunc func(context.Context, providerCall) (providerBatch, error)
 
 type providerDefinition struct {
 	dependencies []dependencyRequirement
+	discovery    bool
 	valid        bool
 }
 
-func acceptProviderDefinition(dependencies []dependencyRequirement) providerDefinition {
+func acceptProviderDefinition(dependencies []dependencyRequirement, discovery bool) providerDefinition {
 	definition := providerDefinition{
 		dependencies: append([]dependencyRequirement(nil), dependencies...),
+		discovery:    discovery,
 		valid:        true,
 	}
 

@@ -523,6 +523,8 @@ type CommandDefaultSchema struct {
 // and Profile records branch ownership. Accepted provider output receives operation-local identity
 // only when a materializing operation commits it.
 type CommandProviderSchema struct {
+	Discovery bool
+
 	ID     CommandProviderID
 	Parent CommandID
 

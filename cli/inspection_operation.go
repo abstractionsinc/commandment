@@ -108,7 +108,7 @@ func inspectApplication(ctx context.Context, app Application, request Inspection
 	applyStructuralConditionInspection(result, effectiveModel, grammar, valueAnalysis{}, false)
 
 	publications := operation.invocation.ProviderPublications()
-	applyProviderMaterialization(result, providerNamespaces, publications)
+	applyProviderMaterialization(result, effectiveModel, providerNamespaces, publications)
 	if materializationFailure != nil || grammar.failed() {
 		dependencyValues := operation.invocation.analysis.dependencySnapshot()
 		projectValueAnalysis(result, effectiveModel, dependencyValues)
@@ -299,7 +299,7 @@ func dynamicDomainOutcomesComplete(outcomes map[int]dynamicDomainOutcome, demand
 	return true
 }
 
-func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]providerNamespaceOutcome, publications []providerPublication) {
+func applyProviderMaterialization(result *Inspection, model *model, namespaces map[CommandID]providerNamespaceOutcome, publications []providerPublication) {
 	providerCommands := make(map[CommandID]struct{})
 	acceptedEntries := acceptedProviderEntries(publications)
 	for owner, materialized := range namespaces {
@@ -354,6 +354,24 @@ func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]p
 				}
 			}
 			result.CommandProviders[outcome.provider] = provider
+		}
+	}
+	if model != nil {
+		for id, command := range result.Commands {
+			if command.NamespaceCompleteness != CommandNamespaceUnresolved {
+				continue
+			}
+			var hasOrdinary bool
+			for _, provider := range model.ProvidersForParent(id) {
+				if !provider.definition.discovery {
+					hasOrdinary = true
+					break
+				}
+			}
+			if !hasOrdinary {
+				command.NamespaceCompleteness = CommandNamespaceComplete
+				result.Commands[id] = command
+			}
 		}
 	}
 	markProviderDeclarationOrigins(result, providerCommands)
@@ -533,7 +551,7 @@ func (o *inspectionOperation) earlyFailure(grammar *grammarResult, failure error
 		}
 		providerNamespaces := invocation.analysis.providers.outcomes()
 		publications := invocation.ProviderPublications()
-		applyProviderMaterialization(&result, providerNamespaces, publications)
+		applyProviderMaterialization(&result, invocation.analysis.model, providerNamespaces, publications)
 		values = invocation.analysis.dependencySnapshot()
 		projectValueAnalysis(&result, invocation.analysis.model, values)
 	}

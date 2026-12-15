@@ -522,6 +522,10 @@ func (op *completionOperation) complete(ctx context.Context) (Completion, error)
 		}
 	}
 
+	if defaultAnalysis.Settled && !defaultAnalysis.StructuralOwner && shortcutState.tailFailure == nil {
+		op.demandCompletionDiscovery(ctx, &completionPrefix, demands)
+	}
+
 	// Default-scope settlement may demand and atomically accept another provider
 	// batch. Observe the final op-effective frontier before any
 	// presentation or target callback observes the declaration graph. The common
@@ -2126,6 +2130,53 @@ func appendStaticCompletionGroup(result Completion, id string) Completion {
 		ID: id,
 	})
 	return result
+}
+
+func (op *completionOperation) demandCompletionDiscovery(ctx context.Context, prefix *grammarPrefixResult, demands grammarDemands) {
+	if demands.namespace == nil || prefix.delegated || prefix.GenericEndOfOptions.present() {
+		return
+	}
+	query := op.query()
+	if !completionCursorMaySelectCommand(*prefix, query) {
+		return
+	}
+	parentProviders := op.invocation.analysis.model.ProvidersForParent(prefix.Current)
+	providers := effectiveProviderRecords(parentProviders, prefix.Current, prefix.Grammar.SelectedProfiles)
+	var hasDiscovery bool
+	for _, provider := range providers {
+		if provider.definition.discovery {
+			hasDiscovery = true
+			break
+		}
+	}
+	if !hasDiscovery {
+		return
+	}
+	view, ok := operationGrammarScope(op.invocation, op.invocation.analysis, prefix.Grammar.SelectedProfiles)
+	if !ok {
+		return
+	}
+	dialect, ok := view.Dialect(prefix.Current)
+	if !ok || dialect.isEndOfOptions(query) {
+		return
+	}
+	match := matchChild(view, prefix.Current, dialect, query)
+	if match.found && match.match == nameMatchKindExact {
+		return
+	}
+	discoveryRequest := grammarNamespaceDemand{
+		Command: prefix.Current,
+		Grammar: grammarDemandSnapshot(prefix.Grammar),
+		Candidate: CommandCandidate{
+			Name:    query,
+			Partial: true,
+		},
+		Discovery: true,
+	}
+	materialization := demands.namespace(op.invocation.analysis, ctx, op.invocation, discoveryRequest)
+	if !materialization.Complete {
+		prefix.Grammar.IncompleteNamespaces = appendUniqueCommandID(prefix.Grammar.IncompleteNamespaces, prefix.Current)
+	}
 }
 
 func (op *completionOperation) delegatedCursorPrefix(prefix grammarPrefixResult, cursorText string) (grammarPrefixResult, bool) {

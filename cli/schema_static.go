@@ -802,6 +802,8 @@ func (p *projectionSource) projectStaticRelations(result *Schema) error {
 	for _, record := range p.records.providers {
 		dependencies := dependencyIDs(record.definition.dependencies)
 		result.CommandProviders[record.meta.id] = CommandProviderSchema{
+			Discovery: record.definition.discovery,
+
 			ID:               record.meta.id,
 			Parent:           record.parent,
 			DeclarationIndex: int(record.meta.position),

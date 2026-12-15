@@ -592,7 +592,9 @@ end
 
 `result`, `replace`, and `spacing` occur exactly once. Item indexes are contiguous from zero. Replacement records exist only when the item marks a replacement present. Optional presentation, native, message, and delegation records appear only when the request negotiated the corresponding capability. Records fields use the same escaping and canonical integer rules as requests.
 
-## Complete a delegated tail
+## Complete a discovered command or a delegated tail
+
+A discovery callback receives `CommandCandidate.Partial` for an unfinished name. With the cursor immediately after `pkg:` in `pkg:index:Thing`, use `pkg:` as the query. A pending flag value belongs to the flag. An exact known command needs no discovery.
 
 Register `DelegateCompletionBy` on the delegated term when the downstream tool provides completion. With `PreferSubcommands`, a viable canonical child prefix stays with Commandment. An operand that cannot name a child transfers to the downstream completer. Preserve its argument boundaries and cursor.
 
