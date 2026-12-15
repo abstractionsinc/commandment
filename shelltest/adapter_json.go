@@ -2,591 +2,555 @@ package shelltest
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"io"
-	"slices"
-	"strconv"
-	"unicode/utf8"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
 
-func decodeShellAdapterJSONRequest(reader io.Reader) (shellAdapterRequest, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, bridgeRequestFrameLimit+1))
-	if err != nil {
-		failure := failureError{
-			subject: "read shell completion JSON",
-			detail:  boundedFailureDetail(err.Error()),
-		}
-		return shellAdapterRequest{}, failure
+func decodeJSONRequest(data []byte) (adapterRequest, error) {
+	reader := bytes.NewReader(data)
+	decoder := jsontext.NewDecoder(reader)
+	request := adapterRequest{
+		matching: prefixMatching,
 	}
-	if len(data) > bridgeRequestFrameLimit || !utf8.Valid(data) {
-		return shellAdapterRequest{}, errShellAdapter
+	if _, err := readJSONToken(decoder, jsontext.KindBeginObject); err != nil {
+		return adapterRequest{}, err
 	}
 
-	decoder := jsontext.NewDecoder(bytes.NewReader(data))
-	request := shellAdapterRequest{
-		input: cli.CompletionInputObservation{
-			Topology: cli.CompletionArgvTopologyUncertain,
-			Cursor: cli.CompletionObservedCursor{
-				Space: cli.CompletionCursorSpaceObservedWordBytes,
-			},
-		},
-		matching: shellAdapterMatchingPrefix,
-	}
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginObject {
-		return shellAdapterRequest{}, errShellAdapter
-	}
-
-	var shellSeen, inputSeen, responseSeen, matchingSeen, capabilitiesSeen, nativeCapabilitiesSeen bool
+	var shellSeen, inputSeen bool
 	for decoder.PeekKind() != jsontext.KindEndObject {
-		name, err := decoder.ReadToken()
-		if err != nil || name.Kind() != jsontext.KindString {
-			return shellAdapterRequest{}, errShellAdapter
+		name, err := readJSONString(decoder)
+		if err != nil {
+			return adapterRequest{}, err
 		}
-		switch name.String() {
+		switch name {
 		case "shell":
-			if shellSeen {
-				return shellAdapterRequest{}, errShellAdapter
-			}
 			shellSeen = true
-			family, version, err := decodeShellAdapterJSONShell(decoder)
+			shell, err := decodeJSONShell(decoder)
 			if err != nil {
-				return shellAdapterRequest{}, err
+				return adapterRequest{}, err
 			}
-			request.shellFamily = family
-			request.shellVersion = version
+			request.shell = shell
 		case "input":
-			if inputSeen {
-				return shellAdapterRequest{}, errShellAdapter
-			}
 			inputSeen = true
-			input, err := decodeShellAdapterJSONInput(decoder)
+			input, err := decodeJSONInput(decoder)
 			if err != nil {
-				return shellAdapterRequest{}, err
+				return adapterRequest{}, err
 			}
 			request.input = input
 		case "response_encoding":
-			if responseSeen {
-				return shellAdapterRequest{}, errShellAdapter
-			}
-			responseSeen = true
-			value, err := readShellAdapterJSONString(decoder)
+			value, err := readJSONString(decoder)
 			if err != nil {
-				return shellAdapterRequest{}, err
+				return adapterRequest{}, err
 			}
-			request.responseCodec = shellAdapterCodecFromToken(value)
-			if request.responseCodec == shellAdapterCodecUnknown {
-				return shellAdapterRequest{}, errShellAdapter
+			request.responseCodec = parseCodec(value)
+			if request.responseCodec == unknownCodec {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 		case "matching":
-			if matchingSeen {
-				return shellAdapterRequest{}, errShellAdapter
-			}
-			matchingSeen = true
-			value, err := readShellAdapterJSONString(decoder)
+			value, err := readJSONString(decoder)
 			if err != nil {
-				return shellAdapterRequest{}, err
+				return adapterRequest{}, err
 			}
 			var ok bool
-			request.matching, ok = shellAdapterMatchingFromToken(value)
+			request.matching, ok = parseMatching(value)
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 		case "capabilities":
-			if capabilitiesSeen {
-				return shellAdapterRequest{}, errShellAdapter
+			apply := func(token string) {
+				applyCapability(&request.capabilities, token)
 			}
-			capabilitiesSeen = true
-			if err := decodeShellAdapterJSONCapabilities(decoder, &request.capabilities); err != nil {
-				return shellAdapterRequest{}, err
+			if err := decodeCapabilityTokens(decoder, apply); err != nil {
+				return adapterRequest{}, err
 			}
 		case "native_capabilities":
-			if nativeCapabilitiesSeen {
-				return shellAdapterRequest{}, errShellAdapter
+			apply := func(token string) {
+				applyNativeCapability(&request.capabilities.Native, token)
 			}
-			nativeCapabilitiesSeen = true
-			if err := decodeShellAdapterJSONNativeCapabilities(decoder, &request.capabilities); err != nil {
-				return shellAdapterRequest{}, err
+			if err := decodeCapabilityTokens(decoder, apply); err != nil {
+				return adapterRequest{}, err
 			}
 		default:
-			return shellAdapterRequest{}, errShellAdapter
+			return adapterRequest{}, errInvalidAdapterProtocol
 		}
 	}
 	if _, err := decoder.ReadToken(); err != nil {
-		return shellAdapterRequest{}, errShellAdapter
+		return adapterRequest{}, errInvalidAdapterProtocol
 	}
 	if _, err := decoder.ReadToken(); !errors.Is(err, io.EOF) {
-		return shellAdapterRequest{}, errShellAdapter
+		return adapterRequest{}, errInvalidAdapterProtocol
 	}
-	if !shellSeen || !inputSeen || request.shellFamily == "" || len(request.input.Words) == 0 {
-		return shellAdapterRequest{}, errShellAdapter
+	if !shellSeen {
+		return adapterRequest{}, errInvalidAdapterProtocol
+	}
+	if !inputSeen {
+		return adapterRequest{}, errInvalidAdapterProtocol
 	}
 	return request, nil
 }
 
-func decodeShellAdapterJSONShell(decoder *jsontext.Decoder) (string, string, error) {
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginObject {
-		return "", "", errShellAdapter
+func decodeJSONShell(decoder *jsontext.Decoder) (cli.CompletionShell, error) {
+	if _, err := readJSONToken(decoder, jsontext.KindBeginObject); err != nil {
+		return cli.CompletionShell{}, err
 	}
-	var family, version string
-	var familySeen, versionSeen bool
+	var shell cli.CompletionShell
+	var versionSeen bool
 	for decoder.PeekKind() != jsontext.KindEndObject {
-		name, err := decoder.ReadToken()
-		if err != nil || name.Kind() != jsontext.KindString {
-			return "", "", errShellAdapter
+		name, err := readJSONString(decoder)
+		if err != nil {
+			return cli.CompletionShell{}, err
 		}
-		switch name.String() {
+		switch name {
 		case "family":
-			if familySeen {
-				return "", "", errShellAdapter
-			}
-			familySeen = true
-			family, err = readShellAdapterJSONString(decoder)
+			family, err := readJSONString(decoder)
 			if err != nil {
-				return "", "", err
+				return cli.CompletionShell{}, err
 			}
+			shell.Family = cli.ShellFamily(family)
 		case "version":
-			if versionSeen {
-				return "", "", errShellAdapter
-			}
 			versionSeen = true
-			version, err = readShellAdapterJSONString(decoder)
+			shell.Version, err = readJSONString(decoder)
 			if err != nil {
-				return "", "", err
+				return cli.CompletionShell{}, err
 			}
 		default:
-			return "", "", errShellAdapter
+			return cli.CompletionShell{}, errInvalidAdapterProtocol
 		}
 	}
-	if _, err := decoder.ReadToken(); err != nil || !familySeen || !versionSeen || family == "" {
-		return "", "", errShellAdapter
+	if _, err := decoder.ReadToken(); err != nil {
+		return cli.CompletionShell{}, errInvalidAdapterProtocol
 	}
-	return family, version, nil
+	if !versionSeen {
+		return cli.CompletionShell{}, errInvalidAdapterProtocol
+	}
+	if shell.Family == "" {
+		return cli.CompletionShell{}, errInvalidAdapterProtocol
+	}
+	return shell, nil
 }
 
-func decodeShellAdapterJSONInput(decoder *jsontext.Decoder) (cli.CompletionInputObservation, error) {
+func decodeJSONInput(decoder *jsontext.Decoder) (cli.CompletionInputObservation, error) {
 	input := cli.CompletionInputObservation{
 		Topology: cli.CompletionArgvTopologyUncertain,
-		Cursor: cli.CompletionObservedCursor{
-			Space: cli.CompletionCursorSpaceObservedWordBytes,
-		},
 	}
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginObject {
-		return cli.CompletionInputObservation{}, errShellAdapter
+	if _, err := readJSONToken(decoder, jsontext.KindBeginObject); err != nil {
+		return cli.CompletionInputObservation{}, err
 	}
-	var wordsSeen, cursorSeen, topologySeen, prefixSeen bool
+	var cursorSeen bool
 	for decoder.PeekKind() != jsontext.KindEndObject {
-		name, err := decoder.ReadToken()
-		if err != nil || name.Kind() != jsontext.KindString {
-			return cli.CompletionInputObservation{}, errShellAdapter
+		name, err := readJSONString(decoder)
+		if err != nil {
+			return cli.CompletionInputObservation{}, err
 		}
-		switch name.String() {
+		switch name {
 		case "words":
-			if wordsSeen {
-				return cli.CompletionInputObservation{}, errShellAdapter
-			}
-			wordsSeen = true
-			words, err := decodeShellAdapterJSONWords(decoder)
+			words, err := decodeJSONWords(decoder)
 			if err != nil {
 				return cli.CompletionInputObservation{}, err
 			}
 			input.Words = words
 		case "cursor":
-			if cursorSeen {
-				return cli.CompletionInputObservation{}, errShellAdapter
-			}
 			cursorSeen = true
-			cursor, err := decodeShellAdapterJSONCursor(decoder)
+			cursor, err := decodeJSONCursor(decoder)
 			if err != nil {
 				return cli.CompletionInputObservation{}, err
 			}
 			input.Cursor = cursor
 		case "topology":
-			if topologySeen {
-				return cli.CompletionInputObservation{}, errShellAdapter
-			}
-			topologySeen = true
-			value, err := readShellAdapterJSONString(decoder)
+			value, err := readJSONString(decoder)
 			if err != nil {
 				return cli.CompletionInputObservation{}, err
 			}
 			var ok bool
-			input.Topology, ok = shellAdapterTopologyFromToken(value)
+			input.Topology, ok = parseTopology(value)
 			if !ok {
-				return cli.CompletionInputObservation{}, errShellAdapter
+				return cli.CompletionInputObservation{}, errInvalidAdapterProtocol
 			}
 		case "exact_argv_prefix":
-			if prefixSeen {
-				return cli.CompletionInputObservation{}, errShellAdapter
-			}
-			prefixSeen = true
-			value, err := readShellAdapterJSONNonnegativeInt(decoder)
+			value, err := readJSONPrefix(decoder)
 			if err != nil {
 				return cli.CompletionInputObservation{}, err
 			}
 			input.ExactArgvPrefix = value
 		default:
-			return cli.CompletionInputObservation{}, errShellAdapter
+			return cli.CompletionInputObservation{}, errInvalidAdapterProtocol
 		}
 	}
-	if _, err := decoder.ReadToken(); err != nil || !wordsSeen || !cursorSeen || len(input.Words) == 0 {
-		return cli.CompletionInputObservation{}, errShellAdapter
+	if _, err := decoder.ReadToken(); err != nil {
+		return cli.CompletionInputObservation{}, errInvalidAdapterProtocol
+	}
+	if !cursorSeen {
+		return cli.CompletionInputObservation{}, errInvalidAdapterProtocol
+	}
+	if len(input.Words) == 0 {
+		return cli.CompletionInputObservation{}, errInvalidAdapterProtocol
 	}
 	return input, nil
 }
 
-func decodeShellAdapterJSONWords(decoder *jsontext.Decoder) ([]cli.CompletionObservedWord, error) {
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginArray {
-		return nil, errShellAdapter
+func decodeJSONWords(decoder *jsontext.Decoder) ([]cli.CompletionObservedWord, error) {
+	if _, err := readJSONToken(decoder, jsontext.KindBeginArray); err != nil {
+		return nil, err
 	}
-	words := make([]cli.CompletionObservedWord, 0)
+	var words []cli.CompletionObservedWord
 	for decoder.PeekKind() != jsontext.KindEndArray {
-		if len(words) >= shellAdapterWordLimit {
-			return nil, errShellAdapter
+		if len(words) >= adapterWordLimit {
+			return nil, errInvalidAdapterProtocol
 		}
-		word, err := decodeShellAdapterJSONWord(decoder)
+		word, err := decodeJSONWord(decoder)
 		if err != nil {
 			return nil, err
 		}
 		words = append(words, word)
 	}
 	if _, err := decoder.ReadToken(); err != nil {
-		return nil, errShellAdapter
+		return nil, errInvalidAdapterProtocol
 	}
 	return words, nil
 }
 
-func decodeShellAdapterJSONWord(decoder *jsontext.Decoder) (cli.CompletionObservedWord, error) {
+func decodeJSONWord(decoder *jsontext.Decoder) (cli.CompletionObservedWord, error) {
 	word := cli.CompletionObservedWord{
 		Fidelity: cli.CompletionInputFidelityLexical,
 	}
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginObject {
-		return cli.CompletionObservedWord{}, errShellAdapter
+	if _, err := readJSONToken(decoder, jsontext.KindBeginObject); err != nil {
+		return cli.CompletionObservedWord{}, err
 	}
-	var valueSeen, fidelitySeen bool
+	var valueSeen bool
 	for decoder.PeekKind() != jsontext.KindEndObject {
-		name, err := decoder.ReadToken()
-		if err != nil || name.Kind() != jsontext.KindString {
-			return cli.CompletionObservedWord{}, errShellAdapter
+		name, err := readJSONString(decoder)
+		if err != nil {
+			return cli.CompletionObservedWord{}, err
 		}
-		switch name.String() {
+		switch name {
 		case "value":
-			if valueSeen {
-				return cli.CompletionObservedWord{}, errShellAdapter
-			}
 			valueSeen = true
-			word.Value, err = readShellAdapterJSONString(decoder)
+			word.Value, err = readJSONString(decoder)
 			if err != nil {
 				return cli.CompletionObservedWord{}, err
 			}
 		case "fidelity":
-			if fidelitySeen {
-				return cli.CompletionObservedWord{}, errShellAdapter
-			}
-			fidelitySeen = true
-			value, err := readShellAdapterJSONString(decoder)
+			value, err := readJSONString(decoder)
 			if err != nil {
 				return cli.CompletionObservedWord{}, err
 			}
 			var ok bool
-			word.Fidelity, ok = shellAdapterFidelityFromToken(value)
+			word.Fidelity, ok = parseFidelity(value)
 			if !ok {
-				return cli.CompletionObservedWord{}, errShellAdapter
+				return cli.CompletionObservedWord{}, errInvalidAdapterProtocol
 			}
 		default:
-			return cli.CompletionObservedWord{}, errShellAdapter
+			return cli.CompletionObservedWord{}, errInvalidAdapterProtocol
 		}
 	}
-	if _, err := decoder.ReadToken(); err != nil || !valueSeen {
-		return cli.CompletionObservedWord{}, errShellAdapter
+	if _, err := decoder.ReadToken(); err != nil {
+		return cli.CompletionObservedWord{}, errInvalidAdapterProtocol
+	}
+	if !valueSeen {
+		return cli.CompletionObservedWord{}, errInvalidAdapterProtocol
 	}
 	return word, nil
 }
 
-func decodeShellAdapterJSONCursor(decoder *jsontext.Decoder) (cli.CompletionObservedCursor, error) {
+func decodeJSONCursor(decoder *jsontext.Decoder) (cli.CompletionObservedCursor, error) {
 	cursor := cli.CompletionObservedCursor{
 		Space: cli.CompletionCursorSpaceObservedWordBytes,
 	}
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginObject {
-		return cli.CompletionObservedCursor{}, errShellAdapter
+	if _, err := readJSONToken(decoder, jsontext.KindBeginObject); err != nil {
+		return cli.CompletionObservedCursor{}, err
 	}
-	var wordSeen, byteSeen, spaceSeen bool
+	var wordSeen, byteSeen bool
 	for decoder.PeekKind() != jsontext.KindEndObject {
-		name, err := decoder.ReadToken()
-		if err != nil || name.Kind() != jsontext.KindString {
-			return cli.CompletionObservedCursor{}, errShellAdapter
+		name, err := readJSONString(decoder)
+		if err != nil {
+			return cli.CompletionObservedCursor{}, err
 		}
-		switch name.String() {
+		switch name {
 		case "word":
-			if wordSeen {
-				return cli.CompletionObservedCursor{}, errShellAdapter
-			}
 			wordSeen = true
-			cursor.Word, err = readShellAdapterJSONNonnegativeInt(decoder)
+			cursor.Word, err = readJSONIndex(decoder)
 			if err != nil {
 				return cli.CompletionObservedCursor{}, err
 			}
 		case "byte":
-			if byteSeen {
-				return cli.CompletionObservedCursor{}, errShellAdapter
-			}
 			byteSeen = true
-			cursor.Byte, err = readShellAdapterJSONNonnegativeInt(decoder)
+			cursor.Byte, err = readJSONIndex(decoder)
 			if err != nil {
 				return cli.CompletionObservedCursor{}, err
 			}
 		case "space":
-			if spaceSeen {
-				return cli.CompletionObservedCursor{}, errShellAdapter
-			}
-			spaceSeen = true
-			value, err := readShellAdapterJSONString(decoder)
+			value, err := readJSONString(decoder)
 			if err != nil {
 				return cli.CompletionObservedCursor{}, err
 			}
 			var ok bool
-			cursor.Space, ok = shellAdapterCursorSpaceFromToken(value)
+			cursor.Space, ok = parseCursorSpace(value)
 			if !ok {
-				return cli.CompletionObservedCursor{}, errShellAdapter
+				return cli.CompletionObservedCursor{}, errInvalidAdapterProtocol
 			}
 		default:
-			return cli.CompletionObservedCursor{}, errShellAdapter
+			return cli.CompletionObservedCursor{}, errInvalidAdapterProtocol
 		}
 	}
-	if _, err := decoder.ReadToken(); err != nil || !wordSeen || !byteSeen {
-		return cli.CompletionObservedCursor{}, errShellAdapter
+	if _, err := decoder.ReadToken(); err != nil {
+		return cli.CompletionObservedCursor{}, errInvalidAdapterProtocol
+	}
+	if !wordSeen {
+		return cli.CompletionObservedCursor{}, errInvalidAdapterProtocol
+	}
+	if !byteSeen {
+		return cli.CompletionObservedCursor{}, errInvalidAdapterProtocol
 	}
 	return cursor, nil
 }
 
-func decodeShellAdapterJSONCapabilities(decoder *jsontext.Decoder, capabilities *cli.CompletionClientCapabilities) error {
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginArray {
-		return errShellAdapter
+func decodeCapabilityTokens(decoder *jsontext.Decoder, apply func(string)) error {
+	if _, err := readJSONToken(decoder, jsontext.KindBeginArray); err != nil {
+		return err
 	}
 	for decoder.PeekKind() != jsontext.KindEndArray {
-		value, err := readShellAdapterJSONString(decoder)
+		value, err := readJSONString(decoder)
 		if err != nil {
 			return err
 		}
-		applyShellAdapterCapability(capabilities, value)
+		apply(value)
 	}
 	if _, err := decoder.ReadToken(); err != nil {
-		return errShellAdapter
+		return errInvalidAdapterProtocol
 	}
 	return nil
 }
 
-func decodeShellAdapterJSONNativeCapabilities(decoder *jsontext.Decoder, capabilities *cli.CompletionClientCapabilities) error {
-	start, err := decoder.ReadToken()
-	if err != nil || start.Kind() != jsontext.KindBeginArray {
-		return errShellAdapter
-	}
-	for decoder.PeekKind() != jsontext.KindEndArray {
-		value, err := readShellAdapterJSONString(decoder)
-		if err != nil {
-			return err
-		}
-		applyShellAdapterNativeCapability(capabilities, value)
-	}
-	if _, err := decoder.ReadToken(); err != nil {
-		return errShellAdapter
-	}
-	return nil
-}
-
-func readShellAdapterJSONString(decoder *jsontext.Decoder) (string, error) {
+// readJSONToken admits exactly one token of the required wire kind.
+func readJSONToken(decoder *jsontext.Decoder, kind jsontext.Kind) (jsontext.Token, error) {
 	token, err := decoder.ReadToken()
-	if err != nil || token.Kind() != jsontext.KindString {
-		return "", errShellAdapter
+	if err != nil {
+		return jsontext.Token{}, errInvalidAdapterProtocol
+	}
+	if token.Kind() != kind {
+		return jsontext.Token{}, errInvalidAdapterProtocol
+	}
+	return token, nil
+}
+
+func readJSONString(decoder *jsontext.Decoder) (string, error) {
+	token, err := readJSONToken(decoder, jsontext.KindString)
+	if err != nil {
+		return "", err
 	}
 	return token.String(), nil
 }
 
-func readShellAdapterJSONNonnegativeInt(decoder *jsontext.Decoder) (int, error) {
-	token, err := decoder.ReadToken()
-	if err != nil || token.Kind() != jsontext.KindNumber {
-		return 0, errShellAdapter
+func readJSONPrefix(decoder *jsontext.Decoder) (int, error) {
+	token, err := readJSONToken(decoder, jsontext.KindNumber)
+	if err != nil {
+		return 0, err
 	}
 	text := token.String()
-	if !canonicalShellAdapterNonnegativeInteger(text) {
-		return 0, errShellAdapter
-	}
-	value, err := strconv.Atoi(text)
-	if err != nil {
-		return 0, errShellAdapter
+	value, ok := parseArgvPrefix(text)
+	if !ok {
+		return 0, errInvalidAdapterProtocol
 	}
 	return value, nil
 }
 
-func canonicalShellAdapterNonnegativeInteger(text string) bool {
-	if text == "0" {
-		return true
+func readJSONIndex(decoder *jsontext.Decoder) (int, error) {
+	token, err := readJSONToken(decoder, jsontext.KindNumber)
+	if err != nil {
+		return 0, err
 	}
-	if text == "" || text[0] < '1' || text[0] > '9' {
-		return false
+	text := token.String()
+	value, ok := parseIndex(text)
+	if !ok {
+		return 0, errInvalidAdapterProtocol
 	}
-	for _, r := range text[1:] {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+	return value, nil
 }
 
-type shellAdapterJSONResponse struct {
-	Failed     bool                        `json:"failed"`
-	Replace    shellAdapterJSONReplace     `json:"replace"`
-	Spacing    string                      `json:"spacing"`
-	Items      []shellAdapterJSONItem      `json:"items"`
-	Groups     []shellAdapterJSONGroup     `json:"groups,omitempty"`
-	Messages   []shellAdapterJSONMessage   `json:"messages,omitempty"`
-	Native     []string                    `json:"native,omitempty"`
-	Delegation *shellAdapterJSONDelegation `json:"delegation,omitempty"`
+type jsonResponse struct {
+	Failed     bool            `json:"failed"`
+	Replace    jsonReplace     `json:"replace"`
+	Spacing    string          `json:"spacing"`
+	Items      []jsonItem      `json:"items"`
+	Groups     []jsonGroup     `json:"groups,omitempty"`
+	Messages   []jsonMessage   `json:"messages,omitempty"`
+	Native     []string        `json:"native,omitempty"`
+	Delegation *jsonDelegation `json:"delegation,omitempty"`
 }
 
 type (
-	shellAdapterJSONReplace struct {
+	jsonReplace struct {
 		Argument int `json:"argument"`
 		Start    int `json:"start"`
 		End      int `json:"end"`
 	}
-	shellAdapterJSONRange struct {
+	jsonRange struct {
 		Start int `json:"start"`
 		End   int `json:"end"`
 	}
-	shellAdapterJSONItem struct {
-		Value            string                  `json:"value"`
-		Replacement      []string                `json:"replacement,omitempty"`
-		Spacing          string                  `json:"spacing"`
-		DisplayText      string                  `json:"display_text,omitempty"`
-		Description      string                  `json:"description,omitempty"`
-		Detail           string                  `json:"detail,omitempty"`
-		Kind             string                  `json:"kind,omitempty"`
-		Group            string                  `json:"group,omitempty"`
-		MatchRanges      []shellAdapterJSONRange `json:"match_ranges,omitempty"`
-		CommitCharacters []string                `json:"commit_characters,omitempty"`
+	jsonItem struct {
+		Value            string      `json:"value"`
+		Replacement      []string    `json:"replacement,omitempty"`
+		Spacing          string      `json:"spacing"`
+		DisplayText      string      `json:"display_text,omitempty"`
+		Description      string      `json:"description,omitempty"`
+		Detail           string      `json:"detail,omitempty"`
+		Kind             string      `json:"kind,omitempty"`
+		Group            string      `json:"group,omitempty"`
+		MatchRanges      []jsonRange `json:"match_ranges,omitempty"`
+		CommitCharacters []string    `json:"commit_characters,omitempty"`
 	}
 )
 
 type (
-	shellAdapterJSONGroup struct {
+	jsonGroup struct {
 		ID    string `json:"id"`
 		Label string `json:"label"`
 	}
-	shellAdapterJSONMessage struct {
+	jsonMessage struct {
 		Kind string `json:"kind"`
 		Text string `json:"text"`
 	}
-	shellAdapterJSONDelegation struct {
-		Args   []string                         `json:"args"`
-		Cursor shellAdapterJSONDelegationCursor `json:"cursor"`
+	jsonDelegation struct {
+		Args   []string   `json:"args"`
+		Cursor jsonCursor `json:"cursor"`
 	}
-	shellAdapterJSONDelegationCursor struct {
+	jsonCursor struct {
 		Argument int `json:"argument"`
 		Byte     int `json:"byte"`
 	}
 )
 
-func encodeShellAdapterJSONResponse(writer io.Writer, response shellAdapterResponse) error {
-	spacing, ok := shellAdapterSpacingToken(response.spacing)
+func (r adapterResponse) encodeJSON(writer *boundedWriter) error {
+	spacing, ok := spacingToken(r.spacing)
 	if !ok {
-		return errShellAdapter
+		return errInvalidAdapterProtocol
 	}
-	wire := shellAdapterJSONResponse{
-		Failed: response.failed,
-		Replace: shellAdapterJSONReplace{
-			Argument: response.replace.Argument,
-			Start:    response.replace.Start,
-			End:      response.replace.End,
-		},
+	replace := jsonReplace{
+		Argument: r.replace.Argument,
+		Start:    r.replace.Start,
+		End:      r.replace.End,
+	}
+	items := make([]jsonItem, len(r.items))
+	wire := jsonResponse{
+		Failed:  r.failed,
+		Replace: replace,
 		Spacing: spacing,
-		Items:   make([]shellAdapterJSONItem, 0, len(response.items)),
+		Items:   items,
 	}
-	for _, item := range response.items {
-		itemSpacing, ok := shellAdapterSpacingToken(item.spacing)
-		if !ok || item.replacementSet && len(item.replacement) == 0 {
-			return errShellAdapter
+	for index, item := range r.items {
+		spacing, ok := spacingToken(item.spacing)
+		if !ok {
+			return errInvalidAdapterProtocol
 		}
-		kind := ""
+		var kind string
 		if item.kind != cli.CompletionCandidateUnknown {
-			kind, ok = shellAdapterCandidateKindToken(item.kind)
+			kind, ok = candidateKindToken(item.kind)
 			if !ok {
-				return errShellAdapter
+				return errInvalidAdapterProtocol
 			}
 		}
-		wireItem := shellAdapterJSONItem{
+		wireItem := jsonItem{
 			Value:            item.value,
-			Spacing:          itemSpacing,
+			Replacement:      item.replacement,
+			Spacing:          spacing,
 			DisplayText:      item.displayText,
 			Description:      item.description,
 			Detail:           item.detail,
 			Kind:             kind,
 			Group:            item.group,
-			CommitCharacters: slices.Clone(item.commitCharacters),
+			CommitCharacters: item.commitCharacters,
 		}
-		if item.replacementSet {
-			wireItem.Replacement = slices.Clone(item.replacement)
+		if len(item.matchRanges) != 0 {
+			wireItem.MatchRanges = make([]jsonRange, len(item.matchRanges))
 		}
-		wireItem.MatchRanges = make([]shellAdapterJSONRange, len(item.matchRanges))
 		for index, matchRange := range item.matchRanges {
-			wireItem.MatchRanges[index] = shellAdapterJSONRange{
+			wireItem.MatchRanges[index] = jsonRange{
 				Start: matchRange.Start,
 				End:   matchRange.End,
 			}
 		}
-		wire.Items = append(wire.Items, wireItem)
+		wire.Items[index] = wireItem
 	}
-	wire.Groups = make([]shellAdapterJSONGroup, len(response.groups))
-	for index, group := range response.groups {
-		wire.Groups[index] = shellAdapterJSONGroup{
+	if len(r.groups) != 0 {
+		wire.Groups = make([]jsonGroup, len(r.groups))
+	}
+	for index, group := range r.groups {
+		wire.Groups[index] = jsonGroup{
 			ID:    group.ID,
 			Label: group.Label,
 		}
 	}
-	for _, message := range response.messages {
-		kind, ok := shellAdapterMessageKindToken(message.Kind)
-		if !ok || kind == shellAdapterUnknownToken {
-			return errShellAdapter
+	if len(r.messages) != 0 {
+		wire.Messages = make([]jsonMessage, len(r.messages))
+	}
+	for index, message := range r.messages {
+		kind, ok := messageKindToken(message.Kind)
+		if !ok {
+			return errInvalidAdapterProtocol
 		}
-		wire.Messages = append(wire.Messages, shellAdapterJSONMessage{
+		wire.Messages[index] = jsonMessage{
 			Kind: kind,
 			Text: message.Text,
-		})
-	}
-	for _, native := range response.native {
-		token, ok := shellAdapterNativeKindToken(native)
-		if !ok || token == shellAdapterUnknownToken {
-			return errShellAdapter
-		}
-		wire.Native = append(wire.Native, token)
-	}
-	if response.delegation != nil {
-		wire.Delegation = &shellAdapterJSONDelegation{
-			Args: slices.Clone(response.delegation.Args),
-			Cursor: shellAdapterJSONDelegationCursor{
-				Argument: response.delegation.Cursor.Argument,
-				Byte:     response.delegation.Cursor.Byte,
-			},
 		}
 	}
-	encoder := json.NewEncoder(writer)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(wire); err != nil {
-		failure := failureError{
-			subject: "encode shell completion JSON",
-			detail:  boundedFailureDetail(err.Error()),
+	if len(r.native) != 0 {
+		wire.Native = make([]string, len(r.native))
+	}
+	for index, native := range r.native {
+		token, ok := nativeKindToken(native)
+		if !ok {
+			return errInvalidAdapterProtocol
+		}
+		wire.Native[index] = token
+	}
+	if r.delegation != nil {
+		cursor := jsonCursor{
+			Argument: r.delegation.Cursor.Argument,
+			Byte:     r.delegation.Cursor.Byte,
+		}
+		wire.Delegation = &jsonDelegation{
+			Args:   r.delegation.Args,
+			Cursor: cursor,
+		}
+	}
+	// The strict encoder is the UTF-8 authority for every projected field.
+	// Retain the existing nil-slice and JavaScript-separator wire spelling.
+	escaping := jsontext.EscapeForJS(true)
+	encoder := jsontext.NewEncoder(writer, escaping)
+	nilSlices := json.FormatNilSliceAsNull(true)
+	if err := json.MarshalEncode(encoder, &wire, nilSlices); err != nil {
+		if writer.exceeded {
+			message := err.Error()
+			detail := boundedFailureDetail(message)
+			failure := adapterEncodingError{
+				cause:      err,
+				diagnostic: detail,
+			}
+			return failure
+		}
+		detail := errInvalidAdapterProtocol.Error()
+		cause := errors.Join(errInvalidAdapterProtocol, err)
+		failure := adapterEncodingError{
+			diagnostic: detail,
+			cause:      cause,
 		}
 		return failure
 	}
 	return nil
 }
+
+type adapterEncodingError struct {
+	diagnostic string
+	cause      error
+}
+
+func (e adapterEncodingError) Error() string {
+	return failureText("encode shell completion JSON", e.diagnostic, nil)
+}
+
+func (e adapterEncodingError) Unwrap() error { return e.cause }

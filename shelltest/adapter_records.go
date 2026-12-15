@@ -2,172 +2,217 @@ package shelltest
 
 import (
 	"bytes"
-	"io"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
 
 const (
-	shellAdapterHexNibbleBits      = 4
-	shellAdapterHexAlphaOffset     = 10
-	shellAdapterRecordWriteSubject = "write shell adapter record"
+	hexNibbleBits  = 4
+	hexAlphaOffset = 10
 )
 
-func decodeShellAdapterRecordsRequest(reader io.Reader) (shellAdapterRequest, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, bridgeRequestFrameLimit+1))
-	if err != nil || len(data) > bridgeRequestFrameLimit {
-		return shellAdapterRequest{}, errShellAdapter
+func decodeRecordsRequest(data []byte) (adapterRequest, error) {
+	request := adapterRequest{
+		matching: prefixMatching,
 	}
-	request := shellAdapterRequest{
-		matching: shellAdapterMatchingPrefix,
-	}
-	var shellSeen, inputSeen, matchingSeen, responseSeen bool
-	ended := false
+	const (
+		initialRecord = iota
+		responseRecord
+		shellRecord
+		inputRecord
+		wordRecord
+		matchingRecord
+		capabilityRecord
+		nativeRecord
+	)
+	var stage int
 	for len(data) != 0 {
-		lineEnd := bytes.IndexByte(data, '\n')
-		if lineEnd < 0 || ended {
-			return shellAdapterRequest{}, errShellAdapter
-		}
-		line := data[:lineEnd]
-		data = data[lineEnd+1:]
-		kind, fields, fieldCount, ok := splitShellAdapterRecord(line)
+		line, remaining, ok := bytes.Cut(data, []byte{'\n'})
 		if !ok {
-			return shellAdapterRequest{}, errShellAdapter
+			return adapterRequest{}, errInvalidAdapterProtocol
+		}
+		data = remaining
+		kind, fields, fieldCount, ok := splitRecord(line)
+		if !ok {
+			return adapterRequest{}, errInvalidAdapterProtocol
 		}
 		if kind == "end" {
-			if fieldCount != 0 || len(data) != 0 {
-				return shellAdapterRequest{}, errShellAdapter
+			if fieldCount != 0 {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			ended = true
-			break
+			if len(data) != 0 {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			if stage < wordRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			return request, nil
 		}
 
 		switch kind {
 		case "response-encoding":
-			if responseSeen || fieldCount != 1 {
-				return shellAdapterRequest{}, errShellAdapter
+			if stage != initialRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			responseSeen = true
-			value, err := unescapeShellAdapterField(fields[0])
+			if fieldCount != 1 {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			stage = responseRecord
+			value, err := unescapeField(fields[0])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.responseCodec = shellAdapterCodecFromToken(value)
-			if request.responseCodec == shellAdapterCodecUnknown {
-				return shellAdapterRequest{}, errShellAdapter
+			request.responseCodec = parseCodec(value)
+			if request.responseCodec == unknownCodec {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 		case "shell":
-			if shellSeen || fieldCount != 2 {
-				return shellAdapterRequest{}, errShellAdapter
+			if stage != initialRecord && stage != responseRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			shellSeen = true
-			family, err := unescapeShellAdapterField(fields[0])
-			if err != nil || family == "" {
-				return shellAdapterRequest{}, errShellAdapter
+			const shellRecordFields = 2
+			if fieldCount != shellRecordFields {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			version, err := unescapeShellAdapterField(fields[1])
+			stage = shellRecord
+			family, err := unescapeField(fields[0])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.shellFamily = family
-			request.shellVersion = version
+			if family == "" {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			version, err := unescapeField(fields[1])
+			if err != nil {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			request.shell = cli.CompletionShell{
+				Family:  cli.ShellFamily(family),
+				Version: version,
+			}
 		case "input":
-			if inputSeen || fieldCount != 5 {
-				return shellAdapterRequest{}, errShellAdapter
+			if stage != shellRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			inputSeen = true
-			values, err := unescapeShellAdapterFields(fields[:fieldCount])
+			const inputRecordFields = 5
+			if fieldCount != inputRecordFields {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			stage = inputRecord
+			values, err := unescapeFields(fields[:fieldCount])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 			var ok bool
-			request.input.Topology, ok = shellAdapterTopologyFromToken(values[0])
+			request.input.Topology, ok = parseTopology(values[0])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.input.ExactArgvPrefix, ok = parseShellAdapterInt(values[1])
+			request.input.ExactArgvPrefix, ok = parseArgvPrefix(values[1])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.input.Cursor.Word, ok = parseShellAdapterInt(values[2])
+			request.input.Cursor.Word, ok = parseIndex(values[2])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.input.Cursor.Byte, ok = parseShellAdapterInt(values[3])
+			request.input.Cursor.Byte, ok = parseIndex(values[3])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.input.Cursor.Space, ok = shellAdapterCursorSpaceFromToken(values[4])
+			request.input.Cursor.Space, ok = parseCursorSpace(values[4])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 		case "word":
-			if fieldCount != 3 || len(request.input.Words) >= shellAdapterWordLimit {
-				return shellAdapterRequest{}, errShellAdapter
+			if stage != inputRecord && stage != wordRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			values, err := unescapeShellAdapterFields(fields[:fieldCount])
+			const wordRecordFields = 3
+			if fieldCount != wordRecordFields {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			if len(request.input.Words) >= adapterWordLimit {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			stage = wordRecord
+			values, err := unescapeFields(fields[:fieldCount])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			index, ok := parseShellAdapterInt(values[0])
-			if !ok || index != len(request.input.Words) {
-				return shellAdapterRequest{}, errShellAdapter
-			}
-			fidelity, ok := shellAdapterFidelityFromToken(values[2])
+			index, ok := parseIndex(values[0])
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.input.Words = append(request.input.Words, cli.CompletionObservedWord{
+			if index != len(request.input.Words) {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			fidelity, ok := parseFidelity(values[2])
+			if !ok {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			word := cli.CompletionObservedWord{
 				Value:    values[1],
 				Fidelity: fidelity,
-			})
+			}
+			request.input.Words = append(request.input.Words, word)
 		case "matching":
-			if matchingSeen || fieldCount != 1 {
-				return shellAdapterRequest{}, errShellAdapter
+			if stage != wordRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			matchingSeen = true
-			value, err := unescapeShellAdapterField(fields[0])
+			if fieldCount != 1 {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
+			stage = matchingRecord
+			value, err := unescapeField(fields[0])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			request.matching, ok = shellAdapterMatchingFromToken(value)
+			request.matching, ok = parseMatching(value)
 			if !ok {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
 		case "capability":
+			if stage < wordRecord || stage > capabilityRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
 			if fieldCount != 1 {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			value, err := unescapeShellAdapterField(fields[0])
+			stage = capabilityRecord
+			value, err := unescapeField(fields[0])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			applyShellAdapterCapability(&request.capabilities, value)
+			applyCapability(&request.capabilities, value)
 		case "native-capability":
+			if stage < wordRecord || stage > nativeRecord {
+				return adapterRequest{}, errInvalidAdapterProtocol
+			}
 			if fieldCount != 1 {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			value, err := unescapeShellAdapterField(fields[0])
+			stage = nativeRecord
+			value, err := unescapeField(fields[0])
 			if err != nil {
-				return shellAdapterRequest{}, errShellAdapter
+				return adapterRequest{}, errInvalidAdapterProtocol
 			}
-			applyShellAdapterNativeCapability(&request.capabilities, value)
+			applyNativeCapability(&request.capabilities.Native, value)
 		default:
-			return shellAdapterRequest{}, errShellAdapter
+			return adapterRequest{}, errInvalidAdapterProtocol
 		}
 	}
-	if !ended || !shellSeen || !inputSeen || len(request.input.Words) == 0 {
-		return shellAdapterRequest{}, errShellAdapter
-	}
-	return request, nil
+	return adapterRequest{}, errInvalidAdapterProtocol
 }
 
-func splitShellAdapterRecord(line []byte) (string, [5][]byte, int, bool) {
+func splitRecord(line []byte) (string, [5][]byte, int, bool) {
 	var fields [5][]byte
-	if len(line) == 0 || bytes.IndexByte(line, 0) >= 0 {
+	if len(line) == 0 {
+		return "", fields, 0, false
+	}
+	if bytes.IndexByte(line, 0) >= 0 {
 		return "", fields, 0, false
 	}
 	kindBytes, remaining, found := bytes.Cut(line, []byte{'\t'})
@@ -175,28 +220,29 @@ func splitShellAdapterRecord(line []byte) (string, [5][]byte, int, bool) {
 		return string(line), fields, 0, true
 	}
 	kind := string(kindBytes)
-	count := 0
+	if kind == "" {
+		return "", fields, 0, false
+	}
+	var count int
 	for {
 		if count == len(fields) {
 			return "", fields, 0, false
 		}
-		next := bytes.IndexByte(remaining, '\t')
-		if next < 0 {
-			fields[count] = remaining
-			count++
+		field, rest, found := bytes.Cut(remaining, []byte{'\t'})
+		fields[count] = field
+		count++
+		if !found {
 			break
 		}
-		fields[count] = remaining[:next]
-		count++
-		remaining = remaining[next+1:]
+		remaining = rest
 	}
-	return kind, fields, count, kind != ""
+	return kind, fields, count, true
 }
 
-func unescapeShellAdapterFields(fields [][]byte) ([]string, error) {
+func unescapeFields(fields [][]byte) ([]string, error) {
 	values := make([]string, len(fields))
 	for index, field := range fields {
-		value, err := unescapeShellAdapterField(field)
+		value, err := unescapeField(field)
 		if err != nil {
 			return nil, err
 		}
@@ -205,232 +251,233 @@ func unescapeShellAdapterFields(fields [][]byte) ([]string, error) {
 	return values, nil
 }
 
-func encodeShellAdapterRecordsResponse(writer io.Writer, response shellAdapterResponse) error {
-	spacing, ok := shellAdapterSpacingToken(response.spacing)
+func (r adapterResponse) encodeRecords(writer *boundedWriter) error {
+	spacing, ok := spacingToken(r.spacing)
 	if !ok {
-		return errShellAdapter
+		return errInvalidAdapterProtocol
 	}
-	if err := writeShellAdapterRecord(writer, "result", strconv.FormatBool(response.failed)); err != nil {
+	failed := strconv.FormatBool(r.failed)
+	if err := writeRecord(writer, "result", failed); err != nil {
 		return err
 	}
-	if err := writeShellAdapterRecord(writer, "replace", strconv.Itoa(response.replace.Argument), strconv.Itoa(response.replace.Start), strconv.Itoa(response.replace.End)); err != nil {
+	argument := strconv.Itoa(r.replace.Argument)
+	start := strconv.Itoa(r.replace.Start)
+	end := strconv.Itoa(r.replace.End)
+	if err := writeRecord(writer, "replace", argument, start, end); err != nil {
 		return err
 	}
-	if err := writeShellAdapterRecord(writer, "spacing", spacing); err != nil {
+	if err := writeRecord(writer, "spacing", spacing); err != nil {
 		return err
 	}
-	for index, item := range response.items {
-		itemSpacing, ok := shellAdapterSpacingToken(item.spacing)
-		if !ok || item.replacementSet && len(item.replacement) == 0 {
-			return errShellAdapter
+	for index, item := range r.items {
+		id := strconv.Itoa(index)
+		spacing, ok := spacingToken(item.spacing)
+		if !ok {
+			return errInvalidAdapterProtocol
 		}
-		if err := writeShellAdapterRecord(writer, "item", strconv.Itoa(index), item.value, strconv.FormatBool(item.replacementSet), itemSpacing); err != nil {
+		present := item.replacement != nil
+		hasReplacement := strconv.FormatBool(present)
+		if err := writeRecord(writer, "item", id, item.value, hasReplacement, spacing); err != nil {
 			return err
 		}
-		if item.replacementSet {
-			for replacementIndex, value := range item.replacement {
-				if err := writeShellAdapterRecord(writer, "item-replacement", strconv.Itoa(index), strconv.Itoa(replacementIndex), value); err != nil {
-					return err
-				}
+		for i, value := range item.replacement {
+			position := strconv.Itoa(i)
+			if err := writeRecord(writer, "item-replacement", id, position, value); err != nil {
+				return err
 			}
 		}
 		if item.displayText != "" {
-			if err := writeShellAdapterRecord(writer, "item-display", strconv.Itoa(index), item.displayText); err != nil {
+			if err := writeRecord(writer, "item-display", id, item.displayText); err != nil {
 				return err
 			}
 		}
 		if item.description != "" {
-			if err := writeShellAdapterRecord(writer, "item-description", strconv.Itoa(index), item.description); err != nil {
+			if err := writeRecord(writer, "item-description", id, item.description); err != nil {
 				return err
 			}
 		}
 		if item.detail != "" {
-			if err := writeShellAdapterRecord(writer, "item-detail", strconv.Itoa(index), item.detail); err != nil {
+			if err := writeRecord(writer, "item-detail", id, item.detail); err != nil {
 				return err
 			}
 		}
 		if item.kind != cli.CompletionCandidateUnknown {
-			kind, ok := shellAdapterCandidateKindToken(item.kind)
+			kind, ok := candidateKindToken(item.kind)
 			if !ok {
-				return errShellAdapter
+				return errInvalidAdapterProtocol
 			}
-			if err := writeShellAdapterRecord(writer, "item-kind", strconv.Itoa(index), kind); err != nil {
+			if err := writeRecord(writer, "item-kind", id, kind); err != nil {
 				return err
 			}
 		}
 		if item.group != "" {
-			if err := writeShellAdapterRecord(writer, "item-group", strconv.Itoa(index), item.group); err != nil {
+			if err := writeRecord(writer, "item-group", id, item.group); err != nil {
 				return err
 			}
 		}
-		for rangeIndex, matchRange := range item.matchRanges {
-			if err := writeShellAdapterRecord(writer, "item-match-range", strconv.Itoa(index), strconv.Itoa(rangeIndex), strconv.Itoa(matchRange.Start), strconv.Itoa(matchRange.End)); err != nil {
+		for i, matchRange := range item.matchRanges {
+			match := strconv.Itoa(i)
+			start := strconv.Itoa(matchRange.Start)
+			end := strconv.Itoa(matchRange.End)
+			if err := writeRecord(writer, "item-match-range", id, match, start, end); err != nil {
 				return err
 			}
 		}
-		for characterIndex, character := range item.commitCharacters {
-			if utf8.RuneCountInString(character) != 1 {
-				return errShellAdapter
-			}
-			if err := writeShellAdapterRecord(writer, "item-commit-character", strconv.Itoa(index), strconv.Itoa(characterIndex), character); err != nil {
-				return err
-			}
-		}
-	}
-	for index, group := range response.groups {
-		if err := writeShellAdapterRecord(writer, "group", strconv.Itoa(index), group.ID, group.Label); err != nil {
-			return err
-		}
-	}
-	for index, message := range response.messages {
-		kind, ok := shellAdapterMessageKindToken(message.Kind)
-		if !ok || kind == shellAdapterUnknownToken {
-			return errShellAdapter
-		}
-		if err := writeShellAdapterRecord(writer, "message", strconv.Itoa(index), kind, message.Text); err != nil {
-			return err
-		}
-	}
-	for index, native := range response.native {
-		kind, ok := shellAdapterNativeKindToken(native)
-		if !ok || kind == shellAdapterUnknownToken {
-			return errShellAdapter
-		}
-		if err := writeShellAdapterRecord(writer, "native", strconv.Itoa(index), kind); err != nil {
-			return err
-		}
-	}
-	if response.delegation != nil {
-		if err := writeShellAdapterRecord(writer, "delegation", strconv.Itoa(response.delegation.Cursor.Argument), strconv.Itoa(response.delegation.Cursor.Byte)); err != nil {
-			return err
-		}
-		for index, arg := range response.delegation.Args {
-			if err := writeShellAdapterRecord(writer, "delegation-arg", strconv.Itoa(index), arg); err != nil {
+		for i, character := range item.commitCharacters {
+			commit := strconv.Itoa(i)
+			if err := writeRecord(writer, "item-commit-character", id, commit, character); err != nil {
 				return err
 			}
 		}
 	}
-	return writeShellAdapterRecord(writer, "end")
+	for index, group := range r.groups {
+		id := strconv.Itoa(index)
+		if err := writeRecord(writer, "group", id, group.ID, group.Label); err != nil {
+			return err
+		}
+	}
+	for index, message := range r.messages {
+		id := strconv.Itoa(index)
+		kind, ok := messageKindToken(message.Kind)
+		if !ok {
+			return errInvalidAdapterProtocol
+		}
+		if err := writeRecord(writer, "message", id, kind, message.Text); err != nil {
+			return err
+		}
+	}
+	for index, native := range r.native {
+		id := strconv.Itoa(index)
+		kind, ok := nativeKindToken(native)
+		if !ok {
+			return errInvalidAdapterProtocol
+		}
+		if err := writeRecord(writer, "native", id, kind); err != nil {
+			return err
+		}
+	}
+	if r.delegation != nil {
+		argument := strconv.Itoa(r.delegation.Cursor.Argument)
+		offset := strconv.Itoa(r.delegation.Cursor.Byte)
+		if err := writeRecord(writer, "delegation", argument, offset); err != nil {
+			return err
+		}
+		for index, arg := range r.delegation.Args {
+			id := strconv.Itoa(index)
+			if err := writeRecord(writer, "delegation-arg", id, arg); err != nil {
+				return err
+			}
+		}
+	}
+	return writeRecord(writer, "end")
 }
 
-func writeShellAdapterRecord(writer io.Writer, kind string, fields ...string) error {
-	if kind == "" || strings.ContainsAny(kind, "\t\r\n") {
-		return errShellAdapter
-	}
-	if _, err := io.WriteString(writer, kind); err != nil {
-		failure := failureError{
-			subject: shellAdapterRecordWriteSubject,
-			cause:   err,
-		}
-		return failure
+func writeRecord(writer *boundedWriter, kind string, fields ...string) error {
+	if _, err := writer.WriteString(kind); err != nil {
+		return err
 	}
 	for _, field := range fields {
-		encoded, err := escapeShellAdapterField(field)
-		if err != nil {
+		if err := writer.WriteByte('\t'); err != nil {
 			return err
 		}
-		if _, err := io.WriteString(writer, "\t"+encoded); err != nil {
-			failure := failureError{
-				subject: shellAdapterRecordWriteSubject,
-				cause:   err,
-			}
-			return failure
+		if err := writeField(writer, field); err != nil {
+			return err
 		}
 	}
-	if _, err := io.WriteString(writer, "\n"); err != nil {
-		failure := failureError{
-			subject: shellAdapterRecordWriteSubject,
-			cause:   err,
-		}
-		return failure
-	}
-	return nil
+	return writer.WriteByte('\n')
 }
 
-func parseShellAdapterInt(value string) (int, bool) {
-	if !canonicalShellAdapterNonnegativeInteger(value) {
-		return 0, false
-	}
-	parsed, err := strconv.Atoi(value)
-	if err != nil {
-		return 0, false
-	}
-	return parsed, true
-}
-
-func escapeShellAdapterField(value string) (string, error) {
-	var b strings.Builder
+// Write printable runs directly to the bounded frame. Escaping does not
+// allocate an unbounded temporary record or field.
+func writeField(writer *boundedWriter, value string) error {
+	var start int
 	for i := range len(value) {
 		c := value[i]
-		if c == 0 {
-			return "", errShellAdapter
+		if c >= 0x20 && c <= 0x7e && c != '\\' {
+			continue
 		}
+		if c == 0 {
+			return errInvalidAdapterProtocol
+		}
+		if _, err := writer.WriteString(value[start:i]); err != nil {
+			return err
+		}
+		var escaped string
 		switch c {
 		case '\\':
-			b.WriteString("\\\\")
+			escaped = "\\\\"
 		case '\t':
-			b.WriteString("\\t")
+			escaped = "\\t"
 		case '\n':
-			b.WriteString("\\n")
+			escaped = "\\n"
 		case '\r':
-			b.WriteString("\\r")
+			escaped = "\\r"
 		default:
-			if c >= 0x20 && c <= 0x7e {
-				b.WriteByte(c)
-			} else {
-				b.WriteString("\\x")
-				b.WriteByte("0123456789ABCDEF"[c>>4])
-				b.WriteByte("0123456789ABCDEF"[c&0x0f])
+			const hex = "0123456789ABCDEF"
+			encoded := [4]byte{'\\', 'x', hex[c>>4], hex[c&0x0f]}
+			if _, err := writer.Write(encoded[:]); err != nil {
+				return err
 			}
+			start = i + 1
+			continue
 		}
+		if _, err := writer.WriteString(escaped); err != nil {
+			return err
+		}
+		start = i + 1
 	}
-	return b.String(), nil
+	_, err := writer.WriteString(value[start:])
+	return err
 }
 
-func unescapeShellAdapterField(input []byte) (string, error) {
-	out := make([]byte, 0, len(input))
+func unescapeField(input []byte) (string, error) {
+	var out strings.Builder
+	out.Grow(len(input))
 	for i := 0; i < len(input); i++ {
 		c := input[i]
-		if c == 0 || c < 0x20 || c > 0x7e {
-			return "", errShellAdapter
+		if c < 0x20 || c > 0x7e {
+			return "", errInvalidAdapterProtocol
 		}
 		if c != '\\' {
-			out = append(out, c)
+			out.WriteByte(c)
 			continue
 		}
 		i++
 		if i >= len(input) {
-			return "", errShellAdapter
+			return "", errInvalidAdapterProtocol
 		}
 		switch input[i] {
 		case '\\':
-			out = append(out, '\\')
+			out.WriteByte('\\')
 		case 't':
-			out = append(out, '\t')
+			out.WriteByte('\t')
 		case 'n':
-			out = append(out, '\n')
+			out.WriteByte('\n')
 		case 'r':
-			out = append(out, '\r')
+			out.WriteByte('\r')
 		case 'x':
 			if i+2 >= len(input) {
-				return "", errShellAdapter
+				return "", errInvalidAdapterProtocol
 			}
-			hi, ok1 := upperHex(input[i+1])
-			lo, ok2 := upperHex(input[i+2])
-			if !ok1 || !ok2 {
-				return "", errShellAdapter
+			hi, ok := upperHex(input[i+1])
+			if !ok {
+				return "", errInvalidAdapterProtocol
 			}
-			value := hi<<shellAdapterHexNibbleBits | lo
+			lo, ok := upperHex(input[i+2])
+			if !ok {
+				return "", errInvalidAdapterProtocol
+			}
+			value := hi<<hexNibbleBits | lo
 			if value == 0 {
-				return "", errShellAdapter
+				return "", errInvalidAdapterProtocol
 			}
-			out = append(out, value)
+			out.WriteByte(value)
 			i += 2
 		default:
-			return "", errShellAdapter
+			return "", errInvalidAdapterProtocol
 		}
 	}
-	return string(out), nil
+	return out.String(), nil
 }
 
 func upperHex(c byte) (byte, bool) {
@@ -438,13 +485,13 @@ func upperHex(c byte) (byte, bool) {
 	case c >= '0' && c <= '9':
 		return c - '0', true
 	case c >= 'A' && c <= 'F':
-		return c - 'A' + shellAdapterHexAlphaOffset, true
+		return c - 'A' + hexAlphaOffset, true
 	default:
 		return 0, false
 	}
 }
 
-func shellAdapterSpacingToken(value cli.CompletionSpacing) (string, bool) {
+func spacingToken(value cli.CompletionSpacing) (string, bool) {
 	switch value {
 	case cli.CompletionSpacingDefault:
 		return "default", true
@@ -457,10 +504,7 @@ func shellAdapterSpacingToken(value cli.CompletionSpacing) (string, bool) {
 	}
 }
 
-func shellAdapterCandidateKindToken(value cli.CompletionCandidateKind) (string, bool) {
-	if value == cli.CompletionCandidateUnknown {
-		return shellAdapterUnknownToken, true
-	}
+func candidateKindToken(value cli.CompletionCandidateKind) (string, bool) {
 	switch value {
 	case cli.CompletionCandidateValue, cli.CompletionCandidateCommand, cli.CompletionCandidateCommandAlias, cli.CompletionCandidateCommandShortcut, cli.CompletionCandidateAction, cli.CompletionCandidateFlag, cli.CompletionCandidateKeyword, cli.CompletionCandidateFile, cli.CompletionCandidateDirectory, cli.CompletionCandidateExecutable, cli.CompletionCandidateResource, cli.CompletionCandidateNamespace, cli.CompletionCandidateUser, cli.CompletionCandidateHost, cli.CompletionCandidateEnvironmentVariable, cli.CompletionCandidateURL:
 		return string(value), true
@@ -469,10 +513,8 @@ func shellAdapterCandidateKindToken(value cli.CompletionCandidateKind) (string, 
 	}
 }
 
-func shellAdapterMessageKindToken(value cli.CompletionMessageKind) (string, bool) {
+func messageKindToken(value cli.CompletionMessageKind) (string, bool) {
 	switch value {
-	case cli.CompletionMessageUnknown:
-		return shellAdapterUnknownToken, true
 	case cli.CompletionMessageInformation:
 		return "information", true
 	case cli.CompletionMessageWarning:
@@ -484,10 +526,8 @@ func shellAdapterMessageKindToken(value cli.CompletionMessageKind) (string, bool
 	}
 }
 
-func shellAdapterNativeKindToken(value cli.CompletionNativeKind) (string, bool) {
+func nativeKindToken(value cli.CompletionNativeKind) (string, bool) {
 	switch value {
-	case cli.CompletionNativeUnknown:
-		return shellAdapterUnknownToken, true
 	case cli.CompletionNativePaths:
 		return "paths", true
 	case cli.CompletionNativeFiles:

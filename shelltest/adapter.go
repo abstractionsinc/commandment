@@ -1,55 +1,44 @@
 package shelltest
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"errors"
-	"io"
-	"os"
-	"path/filepath"
-	"runtime"
-	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/abstractionsinc/commandment/cli"
 )
 
-const (
-	shellAdapterWordLimit    = 65_536
-	shellAdapterUnknownToken = "unknown"
-	responseFileReadSubject  = "read completion response file"
-)
+const adapterWordLimit = 65_536
 
-type shellAdapterCodec uint8
+type adapterCodec uint8
 
 const (
-	shellAdapterCodecUnknown shellAdapterCodec = iota
-	shellAdapterCodecJSON
-	shellAdapterCodecRecords
+	unknownCodec adapterCodec = iota
+	jsonCodec
+	recordsCodec
 )
 
-type shellAdapterMatching uint8
+type adapterMatching uint8
 
 const (
-	shellAdapterMatchingPrefix shellAdapterMatching = iota + 1
-	shellAdapterMatchingValuePrefix
-	shellAdapterMatchingClient
+	prefixMatching adapterMatching = iota + 1
+	valuePrefixMatching
+	clientMatching
 )
 
-type shellAdapterRequest struct {
-	responseCodec shellAdapterCodec
-	shellFamily   string
-	shellVersion  string
+type adapterRequest struct {
+	responseCodec adapterCodec
+	shell         cli.CompletionShell
 	input         cli.CompletionInputObservation
-	matching      shellAdapterMatching
+	matching      adapterMatching
 	capabilities  cli.CompletionClientCapabilities
 }
 
-type shellAdapterItem struct {
+type adapterItem struct {
 	value            string
 	replacement      []string
-	replacementSet   bool
 	spacing          cli.CompletionSpacing
 	displayText      string
 	description      string
@@ -60,130 +49,129 @@ type shellAdapterItem struct {
 	commitCharacters []string
 }
 
-type shellAdapterResponse struct {
+type adapterResponse struct {
 	failed     bool
 	replace    cli.CompletionSpan
 	spacing    cli.CompletionSpacing
-	items      []shellAdapterItem
+	items      []adapterItem
 	groups     []cli.CompletionGroup
 	messages   []cli.CompletionMessage
 	native     []cli.CompletionNativeKind
 	delegation *cli.CompletionDelegation
 }
 
-func decodeShellAdapterRequest(input []byte) (shellAdapterRequest, error) {
-	reader := bufio.NewReader(bytes.NewReader(input))
-	prelude, err := reader.ReadString('\n')
+func parseArgvPrefix(raw string) (int, bool) {
+	digits, negative := strings.CutPrefix(raw, "-")
+	if negative && digits == "0" {
+		return 0, false
+	}
+	if !canonicalDigits(digits) {
+		return 0, false
+	}
+	value, err := strconv.Atoi(raw)
 	if err != nil {
-		failure := failureError{
-			subject: "decode shell completion prelude",
-			detail:  boundedFailureDetail(err.Error()),
-		}
-		return shellAdapterRequest{}, failure
+		return 0, false
 	}
-	var codec shellAdapterCodec
-	switch prelude {
-	case "json\n":
-		codec = shellAdapterCodecJSON
-	case "records\n":
-		codec = shellAdapterCodecRecords
-	default:
-		failure := failureError{
-			subject: "invalid shell completion prelude",
-		}
-		return shellAdapterRequest{}, failure
+	return value, true
+}
+
+func parseIndex(raw string) (int, bool) {
+	if !canonicalDigits(raw) {
+		return 0, false
 	}
-	var request shellAdapterRequest
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func canonicalDigits(text string) bool {
+	if text == "0" {
+		return true
+	}
+	if text == "" {
+		return false
+	}
+	if text[0] < '1' || text[0] > '9' {
+		return false
+	}
+	for _, r := range text[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeAdapterRequest(input []byte) (adapterRequest, error) {
+	prelude, payload, ok := bytes.Cut(input, []byte{'\n'})
+	if !ok {
+		return adapterRequest{}, errMissingAdapterPrelude
+	}
+	codec := parseCodec(string(prelude))
+	var request adapterRequest
+	var err error
 	switch codec {
-	case shellAdapterCodecJSON:
-		request, err = decodeShellAdapterJSONRequest(reader)
-	case shellAdapterCodecRecords:
-		request, err = decodeShellAdapterRecordsRequest(reader)
+	case jsonCodec:
+		request, err = decodeJSONRequest(payload)
+	case recordsCodec:
+		request, err = decodeRecordsRequest(payload)
 	default:
-		panic("shelltest: invalid shell adapter codec")
+		return adapterRequest{}, errInvalidAdapterPrelude
 	}
 	if err != nil {
-		return shellAdapterRequest{}, err
+		return adapterRequest{}, err
 	}
-	if request.responseCodec == shellAdapterCodecUnknown {
+	if request.responseCodec == unknownCodec {
 		request.responseCodec = codec
 	}
-	if request.responseCodec != shellAdapterCodecJSON && request.responseCodec != shellAdapterCodecRecords {
-		failure := failureError{
-			subject: "invalid shell completion response encoding",
+	if codec == recordsCodec {
+		if !utf8.ValidString(string(request.shell.Family)) {
+			return adapterRequest{}, errInvalidShellIdentity
 		}
-		return shellAdapterRequest{}, failure
+		if !utf8.ValidString(request.shell.Version) {
+			return adapterRequest{}, errInvalidShellIdentity
+		}
 	}
-	if request.shellFamily == "" {
-		failure := failureError{
-			subject: "invalid shell completion shell identity",
-		}
-		return shellAdapterRequest{}, failure
+	cursor := request.input.Cursor
+	if cursor.Word >= len(request.input.Words) {
+		return adapterRequest{}, errInvalidAdapterCursor
 	}
-	if len(request.input.Words) == 0 || len(request.input.Words) > shellAdapterWordLimit {
-		failure := failureError{
-			subject: "invalid shell completion observed words",
-		}
-		return shellAdapterRequest{}, failure
-	}
-	if request.input.Cursor.Word < 0 || request.input.Cursor.Word >= len(request.input.Words) || request.input.Cursor.Byte < 0 || request.input.Cursor.Byte > len(request.input.Words[request.input.Cursor.Word].Value) {
-		failure := failureError{
-			subject: "invalid shell completion cursor",
-		}
-		return shellAdapterRequest{}, failure
-	}
-	if request.input.ExactArgvPrefix < 0 || request.input.ExactArgvPrefix > len(request.input.Words) {
-		failure := failureError{
-			subject: "invalid shell completion exact argv prefix",
-		}
-		return shellAdapterRequest{}, failure
+	word := request.input.Words[cursor.Word]
+	if cursor.Byte > len(word.Value) {
+		return adapterRequest{}, errInvalidAdapterCursor
 	}
 	switch request.input.Topology {
+	case cli.CompletionArgvTopologyUnknown:
+		// Successful codec decoding establishes a known topology.
 	case cli.CompletionArgvTopologyExact:
 		request.input.ExactArgvPrefix = len(request.input.Words)
 	case cli.CompletionArgvTopologyPrefixExact:
+		if request.input.ExactArgvPrefix < 0 || request.input.ExactArgvPrefix > len(request.input.Words) {
+			return adapterRequest{}, errInvalidExactPrefix
+		}
 	case cli.CompletionArgvTopologyUncertain:
 		if request.input.ExactArgvPrefix != 0 {
-			failure := failureError{
-				subject: "invalid uncertain shell completion topology",
-			}
-			return shellAdapterRequest{}, failure
-		}
-	default:
-		failure := failureError{
-			subject: "invalid shell completion topology",
-		}
-		return shellAdapterRequest{}, failure
-	}
-	if request.input.Cursor.Space == cli.CompletionCursorSpaceArgumentBytes {
-		word := request.input.Words[request.input.Cursor.Word]
-		if request.input.Cursor.Word >= request.input.ExactArgvPrefix || word.Fidelity != cli.CompletionInputFidelityExact {
-			failure := failureError{
-				subject: "invalid argument-byte shell completion cursor",
-			}
-			return shellAdapterRequest{}, failure
+			return adapterRequest{}, errInvalidUncertainTopology
 		}
 	}
-	if request.matching == 0 {
-		request.matching = shellAdapterMatchingPrefix
+	if cursor.Space == cli.CompletionCursorSpaceArgumentBytes {
+		if cursor.Word >= request.input.ExactArgvPrefix {
+			return adapterRequest{}, errInvalidArgumentCursor
+		}
+		if word.Fidelity != cli.CompletionInputFidelityExact {
+			return adapterRequest{}, errInvalidArgumentCursor
+		}
 	}
 	return request, nil
 }
 
-func (request shellAdapterRequest) completionRequest(environ []string, workingDirectory, activationName, activationExpected string) (cli.CompletionRequest, error) {
-	activationValue, present := environmentValue(environ, activationName)
-	if !present || activationValue != activationExpected {
-		failure := failureError{
-			subject: "completion activation value mismatch",
-		}
-		return cli.CompletionRequest{}, failure
-	}
-	semanticEnvironment := removeEnvironment(environ, activationName)
-	env, err := cli.EnvFromEnviron(semanticEnvironment)
+func (r adapterRequest) completionRequest(environ []string, workingDirectory string) (cli.CompletionRequest, error) {
+	env, err := cli.EnvFromEnviron(environ)
 	if err != nil {
-		failure := failureError{
-			subject: "invalid completion process environment",
-			cause:   err,
+		failure := adapterEnvironmentError{
+			cause: err,
 		}
 		return cli.CompletionRequest{}, failure
 	}
@@ -191,120 +179,126 @@ func (request shellAdapterRequest) completionRequest(environ []string, workingDi
 		Mode: cli.CompletionMatchModePrefix,
 		Case: cli.CompletionCaseSmart,
 	}
-	switch request.matching {
-	case shellAdapterMatchingPrefix:
-	case shellAdapterMatchingValuePrefix:
+	switch r.matching {
+	case prefixMatching:
+	case valuePrefixMatching:
 		match.Fields = []cli.CompletionMatchField{cli.CompletionMatchFieldValue}
-	case shellAdapterMatchingClient:
+	case clientMatching:
 		match.Mode = cli.CompletionMatchModeUnfiltered
 		match.Fields = []cli.CompletionMatchField{cli.CompletionMatchFieldValue}
 	default:
-		failure := failureError{
-			subject: "invalid shell completion matching mode",
-		}
-		return cli.CompletionRequest{}, failure
+		panic("shelltest: invalid admitted shell completion matching mode")
 	}
-	observation := request.input
-	observation.Words = slices.Clone(request.input.Words)
-	completionRequest := cli.CompletionRequest{
-		ObservedInput: &observation,
-		Trigger: cli.CompletionTrigger{
-			Kind: cli.CompletionTriggerInvoked,
-		},
+	// The decoder owns the words. This synchronous exchange transfers them
+	// to Completion; no other bridge consumer retains or reuses the input.
+	responseFiles := cli.ResponseFileAccess{
+		Load: loadResponseFile,
+	}
+	trigger := cli.CompletionTrigger{
+		Kind: cli.CompletionTriggerInvoked,
+	}
+	client := cli.CompletionClient{
+		Name:         string(r.shell.Family),
+		Version:      r.shell.Version,
+		Shell:        r.shell,
+		Match:        match,
+		Ranking:      cli.CompletionRankingModeRelevance,
+		Capabilities: r.capabilities,
+	}
+	request := cli.CompletionRequest{
+		ObservedInput:    &r.input,
+		Trigger:          trigger,
 		Env:              env,
 		WorkingDirectory: workingDirectory,
-		ResponseFiles:    processResponseFileAccess(),
+		ResponseFiles:    responseFiles,
 		Visibility:       cli.CompletionVisibilityPublic,
-		Client: cli.CompletionClient{
-			Name:    request.shellFamily,
-			Version: request.shellVersion,
-			Shell: cli.CompletionShell{
-				Family:  cli.ShellFamily(request.shellFamily),
-				Version: request.shellVersion,
-			},
-			Match:        match,
-			Ranking:      cli.CompletionRankingModeRelevance,
-			Capabilities: request.capabilities,
-		},
-		Limit: 0,
+		Client:           client,
 	}
-	return completionRequest, nil
+	return request, nil
 }
 
-func projectShellAdapterResponse(completion cli.Completion, failed bool, capabilities cli.CompletionClientCapabilities) shellAdapterResponse {
-	response := shellAdapterResponse{
+// The detached Completion belongs to this handler through encoding. Project
+// only the admitted wire fields without manufacturing another ownership copy.
+func (r adapterRequest) response(completion cli.Completion, failed bool) adapterResponse {
+	var items []adapterItem
+	if len(completion.Items) != 0 {
+		items = make([]adapterItem, len(completion.Items))
+	}
+	for index, item := range completion.Items {
+		projected := adapterItem{
+			value:       item.Value,
+			replacement: item.Replacement,
+			spacing:     item.Spacing,
+			displayText: item.DisplayText,
+		}
+		if r.capabilities.Descriptions {
+			projected.description = item.Description
+		}
+		if r.capabilities.Details {
+			projected.detail = item.Detail
+		}
+		if r.capabilities.Groups {
+			projected.group = item.GroupID
+		}
+		if r.capabilities.CandidateKinds {
+			projected.kind = item.Kind
+		}
+		if r.capabilities.MatchRanges {
+			projected.matchRanges = item.Match.Ranges
+		}
+		if r.capabilities.CommitCharacters && len(item.CommitCharacters) != 0 {
+			projected.commitCharacters = make([]string, len(item.CommitCharacters))
+			for i, character := range item.CommitCharacters {
+				projected.commitCharacters[i] = string(character)
+			}
+		}
+		items[index] = projected
+	}
+	response := adapterResponse{
 		failed:  failed,
 		replace: completion.Replace,
 		spacing: completion.Spacing,
-		items:   make([]shellAdapterItem, 0, len(completion.Items)),
+		items:   items,
 	}
-	for _, item := range completion.Items {
-		projected := shellAdapterItem{
-			value:          item.Value,
-			spacing:        item.Spacing,
-			displayText:    item.DisplayText,
-			replacementSet: item.Replacement != nil,
-		}
-		if item.Replacement != nil {
-			projected.replacement = slices.Clone(item.Replacement)
-		}
-		if capabilities.Descriptions {
-			projected.description = item.Description
-		}
-		if capabilities.Details {
-			projected.detail = item.Detail
-		}
-		if capabilities.Groups {
-			projected.group = item.GroupID
-		}
-		if capabilities.CandidateKinds {
-			projected.kind = item.Kind
-		}
-		if capabilities.MatchRanges {
-			projected.matchRanges = slices.Clone(item.Match.Ranges)
-		}
-		if capabilities.CommitCharacters {
-			projected.commitCharacters = make([]string, 0, len(item.CommitCharacters))
-			for _, character := range item.CommitCharacters {
-				projected.commitCharacters = append(projected.commitCharacters, string(character))
-			}
-		}
-		response.items = append(response.items, projected)
+	if r.capabilities.Groups {
+		response.groups = completion.Groups
 	}
-	if capabilities.Groups {
-		response.groups = slices.Clone(completion.Groups)
-	}
-	if capabilities.Messages {
-		response.messages = slices.Clone(completion.Messages)
+	if r.capabilities.Messages {
+		response.messages = completion.Messages
 	}
 	for _, native := range completion.NativeRequests {
-		if shellAdapterNativeCapabilityAllows(capabilities.Native, native.Kind) {
+		if allowsNative(r.capabilities.Native, native.Kind) {
 			response.native = append(response.native, native.Kind)
 		}
 	}
-	if capabilities.Delegation && completion.Delegation != nil {
-		delegation := *completion.Delegation
-		delegation.Args = slices.Clone(completion.Delegation.Args)
-		response.delegation = &delegation
+	if r.capabilities.Delegation {
+		response.delegation = completion.Delegation
 	}
 	return response
 }
 
-func encodeShellAdapterResponse(writer io.Writer, codec shellAdapterCodec, response shellAdapterResponse) error {
-	switch codec {
-	case shellAdapterCodecJSON:
-		return encodeShellAdapterJSONResponse(writer, response)
-	case shellAdapterCodecRecords:
-		return encodeShellAdapterRecordsResponse(writer, response)
-	default:
-		failure := failureError{
-			subject: "invalid shell completion response encoding",
-		}
-		return failure
+// encode owns the complete bounded frame. No codec publishes
+// a prefix to the transport. A failed encoding discards the whole frame.
+func (r adapterResponse) encode(codec adapterCodec) ([]byte, error) {
+	writer := boundedWriter{
+		limit: bridgeResponseFrameLimit,
 	}
+	var err error
+	switch codec {
+	case jsonCodec:
+		err = r.encodeJSON(&writer)
+	case recordsCodec:
+		err = r.encodeRecords(&writer)
+	default:
+		err = errInvalidResponseEncoding
+	}
+	if err != nil {
+		return nil, err
+	}
+	return writer.bytes()
 }
 
-func shellAdapterNativeCapabilityAllows(capabilities cli.CompletionNativeCapabilities, kind cli.CompletionNativeKind) bool {
+func allowsNative(capabilities cli.CompletionNativeCapabilities, kind cli.CompletionNativeKind) bool {
 	switch kind {
 	case cli.CompletionNativePaths:
 		return capabilities.Paths
@@ -325,7 +319,7 @@ func shellAdapterNativeCapabilityAllows(capabilities cli.CompletionNativeCapabil
 	}
 }
 
-func applyShellAdapterCapability(capabilities *cli.CompletionClientCapabilities, token string) {
+func applyCapability(capabilities *cli.CompletionClientCapabilities, token string) {
 	switch token {
 	case "descriptions":
 		capabilities.Descriptions = true
@@ -346,37 +340,37 @@ func applyShellAdapterCapability(capabilities *cli.CompletionClientCapabilities,
 	}
 }
 
-func applyShellAdapterNativeCapability(capabilities *cli.CompletionClientCapabilities, token string) {
+func applyNativeCapability(capabilities *cli.CompletionNativeCapabilities, token string) {
 	switch token {
 	case "paths":
-		capabilities.Native.Paths = true
+		capabilities.Paths = true
 	case "files":
-		capabilities.Native.Files = true
+		capabilities.Files = true
 	case "directories":
-		capabilities.Native.Directories = true
+		capabilities.Directories = true
 	case "executables":
-		capabilities.Native.Executables = true
+		capabilities.Executables = true
 	case "users":
-		capabilities.Native.Users = true
+		capabilities.Users = true
 	case "hosts":
-		capabilities.Native.Hosts = true
+		capabilities.Hosts = true
 	case "environment-variables":
-		capabilities.Native.EnvironmentVariables = true
+		capabilities.EnvironmentVariables = true
 	}
 }
 
-func shellAdapterCodecFromToken(token string) shellAdapterCodec {
+func parseCodec(token string) adapterCodec {
 	switch token {
 	case "json":
-		return shellAdapterCodecJSON
+		return jsonCodec
 	case "records":
-		return shellAdapterCodecRecords
+		return recordsCodec
 	default:
-		return shellAdapterCodecUnknown
+		return unknownCodec
 	}
 }
 
-func shellAdapterTopologyFromToken(token string) (cli.CompletionArgvTopology, bool) {
+func parseTopology(token string) (cli.CompletionArgvTopology, bool) {
 	switch token {
 	case "exact":
 		return cli.CompletionArgvTopologyExact, true
@@ -389,7 +383,7 @@ func shellAdapterTopologyFromToken(token string) (cli.CompletionArgvTopology, bo
 	}
 }
 
-func shellAdapterFidelityFromToken(token string) (cli.CompletionInputFidelity, bool) {
+func parseFidelity(token string) (cli.CompletionInputFidelity, bool) {
 	switch token {
 	case "exact":
 		return cli.CompletionInputFidelityExact, true
@@ -402,7 +396,7 @@ func shellAdapterFidelityFromToken(token string) (cli.CompletionInputFidelity, b
 	}
 }
 
-func shellAdapterCursorSpaceFromToken(token string) (cli.CompletionCursorSpace, bool) {
+func parseCursorSpace(token string) (cli.CompletionCursorSpace, bool) {
 	switch token {
 	case "argument-bytes":
 		return cli.CompletionCursorSpaceArgumentBytes, true
@@ -413,81 +407,40 @@ func shellAdapterCursorSpaceFromToken(token string) (cli.CompletionCursorSpace, 
 	}
 }
 
-func shellAdapterMatchingFromToken(token string) (shellAdapterMatching, bool) {
+func parseMatching(token string) (adapterMatching, bool) {
 	switch token {
 	case "prefix":
-		return shellAdapterMatchingPrefix, true
+		return prefixMatching, true
 	case "value-prefix":
-		return shellAdapterMatchingValuePrefix, true
+		return valuePrefixMatching, true
 	case "client":
-		return shellAdapterMatchingClient, true
+		return clientMatching, true
 	default:
 		return 0, false
 	}
 }
 
-func processResponseFileAccess() cli.ResponseFileAccess {
-	loader := func(ctx context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
-		if err := ctx.Err(); err != nil {
-			failure := failureError{
-				subject: responseFileReadSubject,
-				cause:   err,
-			}
-			return cli.ResponseFile{}, failure
-		}
-		path := request.Path
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(request.Base, path)
-		}
-		path, err := filepath.Abs(path)
-		if err != nil {
-			failure := failureError{
-				subject: responseFileReadSubject,
-				cause:   err,
-			}
-			return cli.ResponseFile{}, failure
-		}
-		// #nosec G304 -- the public ResponseFileAccess request supplies the exact process path to acquire.
-		data, err := os.ReadFile(path)
-		if err != nil {
-			failure := failureError{
-				subject: responseFileReadSubject,
-				detail:  path,
-				cause:   err,
-			}
-			return cli.ResponseFile{}, failure
-		}
-		if err := ctx.Err(); err != nil {
-			failure := failureError{
-				subject: responseFileReadSubject,
-				cause:   err,
-			}
-			return cli.ResponseFile{}, failure
-		}
-		result := cli.ResponseFile{
-			Key:         path,
-			Location:    path,
-			IncludeBase: filepath.Dir(path),
-			Content:     data,
-		}
-		return result, nil
-	}
-	access := cli.ResponseFileAccess{
-		Load: loader,
-	}
-	return access
+var errInvalidAdapterProtocol = errors.New("shelltest: invalid shell completion adapter protocol")
+
+var (
+	errInvalidAdapterCursor    = errors.New("shelltest: invalid shell completion cursor")
+	errMissingAdapterPrelude   = errors.New("shelltest: decode shell completion prelude")
+	errInvalidAdapterPrelude   = errors.New("shelltest: invalid shell completion prelude")
+	errInvalidResponseEncoding = errors.New("shelltest: invalid shell completion response encoding")
+	errInvalidShellIdentity    = errors.New("shelltest: invalid shell completion shell identity")
+
+	errInvalidExactPrefix       = errors.New("shelltest: invalid shell completion exact argv prefix")
+	errInvalidUncertainTopology = errors.New("shelltest: invalid uncertain shell completion topology")
+	errInvalidArgumentCursor    = errors.New("shelltest: invalid argument-byte shell completion cursor")
+	errActivationMismatch       = errors.New("shelltest: completion activation value mismatch")
+)
+
+type adapterEnvironmentError struct {
+	cause error
 }
 
-func removeEnvironment(environment []string, name string) []string {
-	result := make([]string, 0, len(environment))
-	for _, entry := range environment {
-		entryName, _, ok := strings.Cut(entry, "=")
-		if ok && (entryName == name || (runtime.GOOS == windowsOS && strings.EqualFold(entryName, name))) {
-			continue
-		}
-		result = append(result, entry)
-	}
-	return result
+func (e adapterEnvironmentError) Error() string {
+	return failureText("invalid completion process environment", "", e.cause)
 }
 
-var errShellAdapter = errors.New("shelltest: invalid shell completion adapter protocol")
+func (e adapterEnvironmentError) Unwrap() error { return e.cause }

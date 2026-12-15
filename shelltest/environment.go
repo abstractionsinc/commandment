@@ -8,51 +8,74 @@ import (
 	"strings"
 )
 
-const frameworkEnvironmentCapacityReserve = 16
+const (
+	// windowsOS is the Go runtime GOOS spelling used where a platform branch is
+	// expressed in shared source.
+	windowsOS                = "windows"
+	frameworkHomeDirectory   = "home"
+	frameworkConfigDirectory = "xdg-config"
+	frameworkCacheDirectory  = "xdg-cache"
+	frameworkDataDirectory   = "xdg-data"
+	frameworkStateDirectory  = "xdg-state"
+	frameworkZdotDirectory   = "zdotdir"
+	frameworkInputFile       = "inputrc"
+	frameworkHistoryFile     = "history"
+	frameworkStartupFile     = "empty-startup"
+)
 
-func frameworkEnvironment(workspace string) ([]string, error) {
-	home := filepath.Join(workspace, "home")
-	config := filepath.Join(workspace, "xdg-config")
-	cache := filepath.Join(workspace, "xdg-cache")
-	data := filepath.Join(workspace, "xdg-data")
-	state := filepath.Join(workspace, "xdg-state")
-	zdotdir := filepath.Join(workspace, "zdotdir")
-	inputrc := filepath.Join(workspace, "inputrc")
-	histfile := filepath.Join(workspace, "history")
-	emptyStartup := filepath.Join(workspace, "empty-startup")
-
-	for _, directory := range []string{home, config, cache, data, state, zdotdir} {
-		if err := os.MkdirAll(directory, privateDirectoryMode); err != nil {
-			failure := &failureError{
-				subject: "create deterministic shell directory",
-				detail:  directory,
-				cause:   err,
+// prepareFrameworkEnvironment owns fixed startup paths through the same
+// contained filesystem primitives as setup files. The probe and shell each
+// receive empty startup files, but neither pass truncates an existing object.
+func prepareFrameworkEnvironment(workspace string) error {
+	for _, directory := range []string{frameworkHomeDirectory, frameworkConfigDirectory, frameworkCacheDirectory, frameworkDataDirectory, frameworkStateDirectory, frameworkZdotDirectory} {
+		if err := ensureWorkspaceDirectory(workspace, directory); err != nil {
+			failure := workspaceError{
+				operation: createShellDirectory,
+				path:      directory,
+				cause:     err,
 			}
-			return nil, failure
+			return failure
 		}
 	}
-	for _, file := range []string{inputrc, histfile, emptyStartup} {
-		if err := os.WriteFile(file, nil, privateFileMode); err != nil {
-			failure := &failureError{
-				subject: "create deterministic shell startup file",
-				detail:  file,
-				cause:   err,
+	for _, file := range []string{frameworkInputFile, frameworkHistoryFile, frameworkStartupFile} {
+		if err := replaceWorkspaceFile(workspace, file); err != nil {
+			failure := workspaceError{
+				operation: createShellStartupFile,
+				path:      file,
+				cause:     err,
 			}
-			return nil, failure
+			return failure
 		}
 	}
+	return nil
+}
 
-	base := make([]string, 0, len(os.Environ())+frameworkEnvironmentCapacityReserve)
-	for _, entry := range os.Environ() {
+func frameworkEnvironment(workspace string) []string {
+	home := filepath.Join(workspace, frameworkHomeDirectory)
+	config := filepath.Join(workspace, frameworkConfigDirectory)
+	cache := filepath.Join(workspace, frameworkCacheDirectory)
+	data := filepath.Join(workspace, frameworkDataDirectory)
+	state := filepath.Join(workspace, frameworkStateDirectory)
+	zdotdir := filepath.Join(workspace, frameworkZdotDirectory)
+	inputrc := filepath.Join(workspace, frameworkInputFile)
+	histfile := filepath.Join(workspace, frameworkHistoryFile)
+	emptyStartup := filepath.Join(workspace, frameworkStartupFile)
+
+	environment := os.Environ()
+	base := make([]string, 0, len(environment))
+	for _, entry := range environment {
 		name, _, ok := strings.Cut(entry, "=")
-		if !ok || name == "" {
+		if !ok {
+			continue
+		}
+		if name == "" {
 			continue
 		}
 		if strings.HasPrefix(name, "BASH_FUNC_") {
 			continue
 		}
 		switch environmentKey(name) {
-		case environmentKey("ENV"), environmentKey("BASH_ENV"), environmentKey("HOME"), environmentKey("XDG_CONFIG_HOME"), environmentKey("XDG_CACHE_HOME"), environmentKey("XDG_DATA_HOME"), environmentKey("XDG_STATE_HOME"), environmentKey("ZDOTDIR"), environmentKey("INPUTRC"), environmentKey("HISTFILE"), environmentKey("PROMPT_COMMAND"), environmentKey("PS1"), environmentKey("PS2"), environmentKey("PS3"), environmentKey("PS4"):
+		case "ENV", "BASH_ENV", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "ZDOTDIR", "INPUTRC", "HISTFILE", "PROMPT_COMMAND", "PS1", "PS2", "PS3", "PS4":
 			continue
 		}
 		base = append(base, entry)
@@ -72,45 +95,51 @@ func frameworkEnvironment(workspace string) ([]string, error) {
 		"TERM=xterm-256color",
 	}
 	if runtime.GOOS == windowsOS {
-		overrides = append(overrides,
-			"USERPROFILE="+home,
-			"APPDATA="+config,
-			"LOCALAPPDATA="+data,
-		)
+		overrides = append(overrides, "USERPROFILE="+home, "APPDATA="+config, "LOCALAPPDATA="+data)
 	}
-	return overlayEnvironment(base, overrides...), nil
+	return overlayEnvironment(base, overrides...)
 }
 
-func shellEnvironment(workspace, helperDirectory string, plan setupPlan) ([]string, error) {
-	base, err := frameworkEnvironment(workspace)
-	if err != nil {
+func shellEnvironment(workspace string, plan setupPlan) ([]string, error) {
+	if err := prepareFrameworkEnvironment(workspace); err != nil {
 		return nil, err
 	}
-	for _, entry := range plan.environment {
-		base = overlayEnvironment(base, entry.name+"="+entry.value)
-	}
+	base := frameworkEnvironment(workspace)
 	pathValue, _ := environmentValue(base, "PATH")
-	pathEntry := helperDirectory
+	pathKey := environmentKey("PATH")
+	overrides := make([]string, len(plan.environment)+1)
+	for index, entry := range plan.environment {
+		overrides[index] = entry.name + "=" + entry.value
+		key := environmentKey(entry.name)
+		if key == pathKey {
+			pathValue = entry.value
+		}
+	}
+	pathEntry := filepath.Join(workspace, helperDirectory)
 	if pathValue != "" {
 		pathEntry += string(os.PathListSeparator) + pathValue
 	}
-	base = overlayEnvironment(base, "PATH="+pathEntry)
-	return base, nil
+	overrides[len(plan.environment)] = "PATH=" + pathEntry
+	environment := overlayEnvironment(base, overrides...)
+	return environment, nil
 }
 
 func overlayEnvironment(base []string, overrides ...string) []string {
 	values := make(map[string]string, len(base)+len(overrides))
 	order := make([]string, 0, len(base)+len(overrides))
 	add := func(entry string) {
-		name, value, ok := strings.Cut(entry, "=")
-		if !ok || name == "" {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			return
+		}
+		if name == "" {
 			return
 		}
 		key := environmentKey(name)
 		if _, exists := values[key]; !exists {
 			order = append(order, key)
 		}
-		values[key] = name + "=" + value
+		values[key] = entry
 	}
 	for _, entry := range base {
 		add(entry)
@@ -118,18 +147,35 @@ func overlayEnvironment(base []string, overrides ...string) []string {
 	for _, entry := range overrides {
 		add(entry)
 	}
-	result := make([]string, 0, len(order))
-	for _, key := range order {
-		result = append(result, values[key])
+	result := make([]string, len(order))
+	for index, key := range order {
+		result[index] = values[key]
 	}
 	return result
+}
+
+func removeEnvironment(environment []string, name string) []string {
+	key := environmentKey(name)
+	remove := func(entry string) bool {
+		entryName, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			return false
+		}
+		entryKey := environmentKey(entryName)
+		return entryKey == key
+	}
+	return slices.DeleteFunc(environment, remove)
 }
 
 func environmentValue(environment []string, name string) (string, bool) {
 	key := environmentKey(name)
 	for _, e := range slices.Backward(environment) {
 		entryName, value, ok := strings.Cut(e, "=")
-		if ok && environmentKey(entryName) == key {
+		if !ok {
+			continue
+		}
+		entryKey := environmentKey(entryName)
+		if entryKey == key {
 			return value, true
 		}
 	}
@@ -137,7 +183,10 @@ func environmentValue(environment []string, name string) (string, bool) {
 }
 
 func validEnvironmentName(name string) bool {
-	return name != "" && !strings.ContainsAny(name, "=\x00")
+	if name == "" {
+		return false
+	}
+	return !strings.ContainsAny(name, "=\x00")
 }
 
 func environmentKey(name string) string {

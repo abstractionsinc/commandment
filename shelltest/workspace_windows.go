@@ -3,14 +3,19 @@
 package shelltest
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+const boundaryHelperPath = boundaryDirectory + `\gate.exe`
 
 type fileAttributeTagInfo struct {
 	attributes uint32
@@ -25,341 +30,527 @@ type fileCaseSensitiveInfo struct {
 	flags uint32
 }
 
-func prepareOperationWorkspace(workspace string) error {
-	root, err := openWorkspaceRoot(workspace)
+func prepareWorkspace(workspace string) (result error) {
+	root, err := openRoot(workspace)
 	if err != nil {
-		failure := failureError{
-			subject: "open operation workspace",
-			cause:   err,
+		failure := workspaceError{
+			operation: openWorkspace,
+			cause:     err,
 		}
 		return failure
 	}
-	defer func() { _ = windows.CloseHandle(root) }()
-	if err := rejectWorkspaceReparse(root); err != nil {
+	defer func() {
+		if err := windows.CloseHandle(root); err != nil {
+			failure := workspaceError{
+				operation: closeWorkspace,
+				cause:     err,
+			}
+			result = errors.Join(result, failure)
+		}
+	}()
+	if err := rejectReparsePoint(root); err != nil {
 		return err
 	}
 	return nil
 }
 
-func createWorkspaceFile(workspace, relative string, content []byte, _ os.FileMode) error {
-	return withWorkspaceParent(workspace, relative, func(parent windows.Handle, name string) error {
-		handle, err := createWorkspaceFileChild(parent, name)
-		if err != nil {
-			failure := failureError{
-				subject: "create workspace file",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		file := os.NewFile(uintptr(handle), name)
-		if file == nil {
-			_ = windows.CloseHandle(handle)
-			failure := failureError{
-				subject: "create workspace file handle",
-				detail:  relative,
-			}
-			return failure
-		}
-		remove := true
-		defer func() {
-			if remove {
-				_ = markWorkspacePathForDeletion(handle)
-			}
-			_ = file.Close()
-		}()
-		if _, err := file.Write(content); err != nil {
-			failure := failureError{
-				subject: "write workspace file",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		if err := file.Sync(); err != nil {
-			failure := failureError{
-				subject: "flush workspace file",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		if err := file.Close(); err != nil {
-			failure := failureError{
-				subject: "close workspace file",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		remove = false
-		return nil
-	})
+func createWorkspaceFile(workspace, relative string, source io.Reader) error {
+	materialize := func(parent windows.Handle, name string) error {
+		return materializeLeaf(parent, name, relative, source, dataFile)
+	}
+	return withWorkspaceParent(workspace, relative, materialize)
 }
 
-func copyWorkspaceExecutable(workspace, relative, source string) error {
+func ensureWorkspaceDirectory(workspace, relative string) error {
+	operation := func(parent windows.Handle, name string) error {
+		handle, err := openDirectoryChild(parent, name)
+		if objectMissing(err) {
+			handle, err = createDirectoryChild(parent, name)
+		}
+		if err != nil {
+			failure := workspaceError{
+				operation: prepareStartupPath,
+				path:      relative,
+				cause:     err,
+			}
+			return failure
+		}
+		reparseErr := rejectReparsePoint(handle)
+		if reparseErr != nil {
+			reparseErr = workspaceError{
+				operation: prepareStartupPath,
+				path:      relative,
+				cause:     reparseErr,
+			}
+		}
+		closeErr := windows.CloseHandle(handle)
+		if closeErr != nil {
+			closeErr = workspaceError{
+				operation: closeWorkspaceDirectory,
+				path:      relative,
+				cause:     closeErr,
+			}
+		}
+		if reparseErr != nil && closeErr != nil {
+			return errors.Join(reparseErr, closeErr)
+		}
+		if reparseErr != nil {
+			return reparseErr
+		}
+		return closeErr
+	}
+	return withWorkspaceParent(workspace, relative, operation)
+}
+
+func replaceWorkspaceFile(workspace, relative string) error {
+	operation := func(parent windows.Handle, name string) error {
+		handle, err := openFileChild(parent, name)
+		if err == nil {
+			if err := rejectReparsePoint(handle); err != nil {
+				failure := workspaceError{
+					operation: prepareStartupPath,
+					path:      relative,
+					cause:     err,
+				}
+				closeErr := windows.CloseHandle(handle)
+				if closeErr != nil {
+					closeErr = workspaceError{
+						operation: closePathForRemoval,
+						path:      relative,
+						cause:     closeErr,
+					}
+					return errors.Join(failure, closeErr)
+				}
+				return failure
+			}
+			deleteErr := markForDeletion(handle)
+			if deleteErr != nil {
+				deleteErr = workspaceError{
+					operation: prepareStartupPath,
+					path:      relative,
+					cause:     deleteErr,
+				}
+			}
+			closeErr := windows.CloseHandle(handle)
+			if closeErr != nil {
+				closeErr = workspaceError{
+					operation: closePathForRemoval,
+					path:      relative,
+					cause:     closeErr,
+				}
+			}
+			if deleteErr != nil && closeErr != nil {
+				return errors.Join(deleteErr, closeErr)
+			}
+			if deleteErr != nil {
+				return deleteErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		} else if !objectMissing(err) {
+			failure := workspaceError{
+				operation: prepareStartupPath,
+				path:      relative,
+				cause:     err,
+			}
+			return failure
+		}
+		source := bytes.NewReader(nil)
+		return materializeLeaf(parent, name, relative, source, dataFile)
+	}
+	return withWorkspaceParent(workspace, relative, operation)
+}
+
+func copyWorkspaceExecutable(workspace, relative, source string) (result error) {
 	input, err := os.Open(source) // #nosec G304 -- source is os.Executable(), not caller-authored workspace input.
 	if err != nil {
-		failure := failureError{
-			subject: "open helper executable source",
-			cause:   err,
+		failure := workspaceError{
+			operation: openHelperSource,
+			cause:     err,
 		}
 		return failure
 	}
-	defer func() { _ = input.Close() }()
+	defer func() {
+		if err := input.Close(); err != nil {
+			failure := workspaceError{
+				operation: closeHelperSource,
+				cause:     err,
+			}
+			result = errors.Join(result, failure)
+		}
+	}()
+	operation := func(parent windows.Handle, name string) error {
+		return materializeLeaf(parent, name, relative, input, helperExecutable)
+	}
+	return withWorkspaceParent(workspace, relative, operation)
+}
 
-	return withWorkspaceParent(workspace, relative, func(parent windows.Handle, name string) error {
-		handle, err := createWorkspaceFileChild(parent, name)
-		if err != nil {
-			failure := failureError{
-				subject: "create helper executable",
-				detail:  relative,
-				cause:   err,
-			}
+// materializeLeaf owns the exclusive-create, content, sync, close and
+// rollback transaction for one contained leaf on Windows. The duplicate
+// rollback handle survives an output Close that reports failure.
+func materializeLeaf(parent windows.Handle, name, relative string, source io.Reader, kind leafKind) (result error) {
+	handle, err := createFileChild(parent, name)
+	if err != nil {
+		failure := leafError{
+			operation: createLeaf,
+			kind:      kind,
+			path:      relative,
+			cause:     err,
+		}
+		return failure
+	}
+	file := os.NewFile(uintptr(handle), name)
+	if file == nil {
+		removeErr := markForDeletion(handle)
+		closeErr := windows.CloseHandle(handle)
+		failure := leafError{
+			operation: adoptLeaf,
+			kind:      kind,
+			path:      relative,
+		}
+		if removeErr == nil && closeErr == nil {
 			return failure
 		}
-		output := os.NewFile(uintptr(handle), name)
-		if output == nil {
-			_ = windows.CloseHandle(handle)
-			failure := failureError{
-				subject: "create helper executable handle",
-				detail:  relative,
+		if removeErr != nil {
+			removeErr = workspaceError{
+				operation: rollbackWorkspaceLeaf,
+				path:      relative,
+				cause:     removeErr,
 			}
+		}
+		if closeErr != nil {
+			closeErr = leafError{
+				operation: closeLeaf,
+				kind:      kind,
+				path:      relative,
+				cause:     closeErr,
+			}
+		}
+		return errors.Join(failure, removeErr, closeErr)
+	}
+	rollback, err := duplicateRollbackHandle(handle)
+	if err != nil {
+		removeErr := markForDeletion(handle)
+		closeErr := file.Close()
+		failure := workspaceError{
+			operation: retainRollbackHandle,
+			path:      relative,
+			cause:     err,
+		}
+		if removeErr == nil && closeErr == nil {
 			return failure
 		}
-		remove := true
-		defer func() {
-			if remove {
-				_ = markWorkspacePathForDeletion(handle)
+		if removeErr != nil {
+			removeErr = workspaceError{
+				operation: rollbackWorkspaceLeaf,
+				path:      relative,
+				cause:     removeErr,
 			}
-			_ = output.Close()
-		}()
-		if _, err := io.Copy(output, input); err != nil {
-			failure := failureError{
-				subject: "copy helper executable",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
 		}
-		if err := output.Sync(); err != nil {
-			failure := failureError{
-				subject: "flush helper executable",
-				detail:  relative,
-				cause:   err,
+		if closeErr != nil {
+			closeErr = leafError{
+				operation: closeLeaf,
+				kind:      kind,
+				path:      relative,
+				cause:     closeErr,
 			}
-			return failure
 		}
-		if err := output.Close(); err != nil {
-			failure := failureError{
-				subject: "close helper executable",
-				detail:  relative,
-				cause:   err,
+		return errors.Join(failure, removeErr, closeErr)
+	}
+	remove := true
+	defer func() {
+		var failures []error
+		if remove {
+			if err := markForDeletion(rollback); err != nil {
+				failure := workspaceError{
+					operation: rollbackWorkspaceLeaf,
+					path:      relative,
+					cause:     err,
+				}
+				failures = append(failures, failure)
 			}
-			return failure
 		}
-		remove = false
-		return nil
-	})
+		if err := windows.CloseHandle(rollback); err != nil {
+			failure := workspaceError{
+				operation: releaseRollbackHandle,
+				path:      relative,
+				cause:     err,
+			}
+			failures = append(failures, failure)
+		}
+		if file != nil {
+			if err := file.Close(); err != nil {
+				failure := leafError{
+					operation: closeLeaf,
+					kind:      kind,
+					path:      relative,
+					cause:     err,
+				}
+				failures = append(failures, failure)
+			}
+		}
+		if len(failures) != 0 {
+			causes := make([]error, 1+len(failures))
+			causes[0] = result
+			copy(causes[1:], failures)
+			result = errors.Join(causes...)
+		}
+	}()
+	if _, err := io.Copy(file, source); err != nil {
+		failure := leafError{
+			operation: writeLeaf,
+			kind:      kind,
+			path:      relative,
+			cause:     err,
+		}
+		return failure
+	}
+	if err := file.Sync(); err != nil {
+		failure := leafError{
+			operation: flushLeaf,
+			kind:      kind,
+			path:      relative,
+			cause:     err,
+		}
+		return failure
+	}
+	err = file.Close()
+	file = nil
+	if err != nil {
+		failure := leafError{
+			operation: closeLeaf,
+			kind:      kind,
+			path:      relative,
+			cause:     err,
+		}
+		return failure
+	}
+	remove = false
+	return nil
+}
+
+// DuplicateHandle keeps rollback's deletion capability alive independently
+// of os.File.Close, including when Close reports failure after releasing its
+// original kernel handle. The duplicate is always explicitly closed.
+func duplicateRollbackHandle(handle windows.Handle) (windows.Handle, error) {
+	var rollback windows.Handle
+	process := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(process, handle, process, &rollback, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return 0, err //nolint:wrapcheck // Leaf transaction owns rollback-handle acquisition failure.
+	}
+	return rollback, nil
 }
 
 func removeWorkspaceFile(workspace, relative string) error {
-	return withWorkspaceParent(workspace, relative, func(parent windows.Handle, name string) error {
-		handle, err := openWorkspaceFileChild(parent, name)
-		if err != nil {
-			failure := failureError{
-				subject: "open workspace path for removal",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		defer func() { _ = windows.CloseHandle(handle) }()
-		if err := markWorkspacePathForDeletion(handle); err != nil {
-			failure := failureError{
-				subject: "remove workspace path",
-				detail:  relative,
-				cause:   err,
-			}
-			return failure
-		}
-		return nil
-	})
+	return removePath(workspace, relative, openFileChild)
 }
 
 func removeWorkspaceDirectory(workspace, relative string) error {
-	return withWorkspaceParent(workspace, relative, func(parent windows.Handle, name string) error {
-		handle, err := openWorkspaceDirectoryChild(parent, name)
+	return removePath(workspace, relative, openDirectoryChild)
+}
+
+func removePath(workspace, relative string, open func(windows.Handle, string) (windows.Handle, error)) error {
+	remove := func(parent windows.Handle, name string) (result error) {
+		handle, err := open(parent, name)
 		if err != nil {
-			failure := failureError{
-				subject: "open workspace path for removal",
-				detail:  relative,
-				cause:   err,
+			failure := workspaceError{
+				operation: openPathForRemoval,
+				path:      relative,
+				cause:     err,
 			}
 			return failure
 		}
-		defer func() { _ = windows.CloseHandle(handle) }()
-		if err := markWorkspacePathForDeletion(handle); err != nil {
-			failure := failureError{
-				subject: "remove workspace path",
-				detail:  relative,
-				cause:   err,
+		defer func() {
+			if err := windows.CloseHandle(handle); err != nil {
+				failure := workspaceError{
+					operation: closePathForRemoval,
+					path:      relative,
+					cause:     err,
+				}
+				result = errors.Join(result, failure)
+			}
+		}()
+		if err := markForDeletion(handle); err != nil {
+			failure := workspaceError{
+				operation: removeWorkspacePath,
+				path:      relative,
+				cause:     err,
 			}
 			return failure
 		}
 		return nil
-	})
+	}
+	return withWorkspaceParent(workspace, relative, remove)
 }
 
-func withWorkspaceParent(workspace, relative string, operation func(windows.Handle, string) error) error {
-	root, err := openWorkspaceRoot(workspace)
+func withWorkspaceParent(workspace, relative string, operation func(windows.Handle, string) error) (result error) {
+	root, err := openRoot(workspace)
 	if err != nil {
-		failure := failureError{
-			subject: "open operation workspace",
-			cause:   err,
+		failure := workspaceError{
+			operation: openWorkspace,
+			cause:     err,
 		}
 		return failure
 	}
-	defer func() { _ = windows.CloseHandle(root) }()
-	if err := rejectWorkspaceReparse(root); err != nil {
+	var owned []windows.Handle
+	defer func() {
+		var failures []error
+		for _, handle := range slices.Backward(owned) {
+			if err := windows.CloseHandle(handle); err != nil {
+				failure := workspaceError{
+					operation: closeWorkspaceDirectory,
+					cause:     err,
+				}
+				failures = append(failures, failure)
+			}
+		}
+		if err := windows.CloseHandle(root); err != nil {
+			failure := workspaceError{
+				operation: closeWorkspace,
+				cause:     err,
+			}
+			failures = append(failures, failure)
+		}
+		if len(failures) != 0 {
+			causes := make([]error, 1+len(failures))
+			causes[0] = result
+			copy(causes[1:], failures)
+			result = errors.Join(causes...)
+		}
+	}()
+	if err := rejectReparsePoint(root); err != nil {
 		return err
 	}
 
-	parts := strings.Split(filepath.Clean(relative), string(filepath.Separator))
-	if len(parts) == 0 || parts[len(parts)-1] == "" {
-		failure := failureError{
-			subject: "invalid empty workspace path",
-		}
-		return failure
+	clean := filepath.Clean(relative)
+	parts := strings.Split(clean, string(filepath.Separator))
+	leaf := parts[len(parts)-1]
+	if leaf == "" {
+		return errEmptyWorkspacePath
 	}
 	parent := root
-	owned := make([]windows.Handle, 0, len(parts)-1)
-	defer func() {
-		for index := len(owned) - 1; index >= 0; index-- {
-			_ = windows.CloseHandle(owned[index])
-		}
-	}()
+	owned = make([]windows.Handle, 0, len(parts)-1)
 
 	for _, component := range parts[:len(parts)-1] {
-		directory, openErr := openWorkspaceDirectoryChild(parent, component)
+		directory, openErr := openDirectoryChild(parent, component)
 		if openErr != nil {
-			if !workspaceObjectMissing(openErr) {
-				failure := failureError{
-					subject: "open workspace directory",
-					detail:  component,
-					cause:   openErr,
+			if !objectMissing(openErr) {
+				failure := workspaceError{
+					operation: openWorkspaceDirectory,
+					path:      component,
+					cause:     openErr,
 				}
 				return failure
 			}
-			directory, openErr = createWorkspaceDirectoryChild(parent, component)
+			directory, openErr = createDirectoryChild(parent, component)
 			if openErr != nil {
-				failure := failureError{
-					subject: "create workspace directory",
-					detail:  component,
-					cause:   openErr,
+				failure := workspaceError{
+					operation: createWorkspaceDirectory,
+					path:      component,
+					cause:     openErr,
 				}
 				return failure
 			}
 		}
-		if err := rejectWorkspaceReparse(directory); err != nil {
-			_ = windows.CloseHandle(directory)
-			return err
+		if err := rejectReparsePoint(directory); err != nil {
+			closeErr := windows.CloseHandle(directory)
+			if closeErr == nil {
+				return err
+			}
+			failure := workspaceError{
+				operation: closeWorkspaceDirectory,
+				path:      component,
+				cause:     closeErr,
+			}
+			return errors.Join(err, failure)
 		}
 		owned = append(owned, directory)
 		parent = directory
 	}
 
-	return operation(parent, parts[len(parts)-1])
+	return operation(parent, leaf)
 }
 
-func openWorkspaceRoot(workspace string) (windows.Handle, error) {
+func openRoot(workspace string) (windows.Handle, error) {
 	path := filepath.Clean(workspace)
-	if strings.HasPrefix(path, `\\`) {
-		path = `\??\UNC\` + strings.TrimPrefix(path, `\\`)
+	if tail, ok := strings.CutPrefix(path, `\\`); ok {
+		path = `\??\UNC\` + tail
 	} else {
 		path = `\??\` + path
 	}
 	name, err := windows.NewNTUnicodeString(path)
 	if err != nil {
-		return 0, err
+		return 0, err //nolint:wrapcheck // Contained path owner adds the path and operation subject.
 	}
-	attributes, err := workspaceObjectAttributes(0, name)
+	attributes, err := objectAttributes(0, name)
 	if err != nil {
 		return 0, err
 	}
-	return ntOpenWorkspaceDirectoryObject(&attributes, windows.FILE_OPEN)
+	return ntOpenDirectory(&attributes, windows.FILE_OPEN)
 }
 
-func openWorkspaceFileChild(parent windows.Handle, name string) (windows.Handle, error) {
-	objectName, err := windows.NewNTUnicodeString(name)
+func openFileChild(parent windows.Handle, name string) (windows.Handle, error) {
+	attributes, err := childAttributes(parent, name)
 	if err != nil {
 		return 0, err
 	}
-	attributes, err := workspaceObjectAttributes(parent, objectName)
-	if err != nil {
-		return 0, err
-	}
-	return ntOpenWorkspaceFileObject(&attributes, windows.FILE_OPEN)
+	return ntOpenFile(&attributes, windows.FILE_OPEN)
 }
 
-func openWorkspaceDirectoryChild(parent windows.Handle, name string) (windows.Handle, error) {
-	objectName, err := windows.NewNTUnicodeString(name)
+func openDirectoryChild(parent windows.Handle, name string) (windows.Handle, error) {
+	attributes, err := childAttributes(parent, name)
 	if err != nil {
 		return 0, err
 	}
-	attributes, err := workspaceObjectAttributes(parent, objectName)
-	if err != nil {
-		return 0, err
-	}
-	return ntOpenWorkspaceDirectoryObject(&attributes, windows.FILE_OPEN)
+	return ntOpenDirectory(&attributes, windows.FILE_OPEN)
 }
 
-func createWorkspaceFileChild(parent windows.Handle, name string) (windows.Handle, error) {
+func createFileChild(parent windows.Handle, name string) (windows.Handle, error) {
+	return createChild(parent, name, ntOpenFile)
+}
+
+func createDirectoryChild(parent windows.Handle, name string) (windows.Handle, error) {
+	return createChild(parent, name, ntOpenDirectory)
+}
+
+func childAttributes(parent windows.Handle, name string) (windows.OBJECT_ATTRIBUTES, error) {
 	objectName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return 0, err
+		return windows.OBJECT_ATTRIBUTES{}, err //nolint:wrapcheck // Contained path owner adds path and operation.
 	}
-	attributes, err := workspaceObjectAttributes(parent, objectName)
+	return objectAttributes(parent, objectName)
+}
+
+func createChild(parent windows.Handle, name string, open func(*windows.OBJECT_ATTRIBUTES, uint32) (windows.Handle, error)) (windows.Handle, error) {
+	attributes, err := childAttributes(parent, name)
 	if err != nil {
 		return 0, err
 	}
-	handle, err := ntOpenWorkspaceFileObject(&attributes, windows.FILE_CREATE)
+	handle, err := open(&attributes, windows.FILE_CREATE)
 	if err != nil {
 		return 0, err
 	}
-	if err := rejectWorkspaceReparse(handle); err != nil {
-		_ = windows.CloseHandle(handle)
-		return 0, err
+	if err := rejectReparsePoint(handle); err != nil {
+		closeErr := windows.CloseHandle(handle)
+		if closeErr != nil {
+			closeErr = workspaceError{
+				operation: closeWorkspaceChild,
+				path:      name,
+				cause:     closeErr,
+			}
+		}
+		return 0, errors.Join(err, closeErr)
 	}
 	return handle, nil
 }
 
-func createWorkspaceDirectoryChild(parent windows.Handle, name string) (windows.Handle, error) {
-	objectName, err := windows.NewNTUnicodeString(name)
-	if err != nil {
-		return 0, err
-	}
-	attributes, err := workspaceObjectAttributes(parent, objectName)
-	if err != nil {
-		return 0, err
-	}
-	handle, err := ntOpenWorkspaceDirectoryObject(&attributes, windows.FILE_CREATE)
-	if err != nil {
-		return 0, err
-	}
-	if err := rejectWorkspaceReparse(handle); err != nil {
-		_ = windows.CloseHandle(handle)
-		return 0, err
-	}
-	return handle, nil
-}
-
-func workspaceObjectAttributes(parent windows.Handle, name *windows.NTUnicodeString) (windows.OBJECT_ATTRIBUTES, error) {
+func objectAttributes(parent windows.Handle, name *windows.NTUnicodeString) (windows.OBJECT_ATTRIBUTES, error) {
 	flags := uint32(windows.OBJ_DONT_REPARSE)
 	if parent == 0 {
 		flags |= windows.OBJ_CASE_INSENSITIVE
 	} else {
-		caseSensitive, err := workspaceDirectoryCaseSensitive(parent)
+		caseSensitive, err := directoryCaseSensitive(parent)
 		if err != nil {
 			return windows.OBJECT_ATTRIBUTES{}, err
 		}
@@ -376,70 +567,73 @@ func workspaceObjectAttributes(parent windows.Handle, name *windows.NTUnicodeStr
 	return attributes, nil
 }
 
-func workspaceDirectoryCaseSensitive(handle windows.Handle) (bool, error) {
+func directoryCaseSensitive(handle windows.Handle) (bool, error) {
 	var info fileCaseSensitiveInfo
+	// #nosec G103 -- Win32 fills this typed case-sensitivity record.
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileCaseSensitiveInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		failure := failureError{
-			subject: "inspect workspace directory case semantics",
-			cause:   err,
+		failure := workspaceError{
+			operation: inspectWorkspaceCase,
+			cause:     err,
 		}
 		return false, failure
 	}
 	return info.flags&windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0, nil
 }
 
-func ntOpenWorkspaceFileObject(attributes *windows.OBJECT_ATTRIBUTES, disposition uint32) (windows.Handle, error) {
+func ntOpenFile(attributes *windows.OBJECT_ATTRIBUTES, disposition uint32) (windows.Handle, error) {
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_NON_DIRECTORY_FILE)
-	return ntOpenWorkspaceObject(attributes, windows.FILE_ATTRIBUTE_NORMAL, 0, disposition, options)
+	return ntOpenObject(attributes, windows.FILE_ATTRIBUTE_NORMAL, 0, disposition, options)
 }
 
-func ntOpenWorkspaceDirectoryObject(attributes *windows.OBJECT_ATTRIBUTES, disposition uint32) (windows.Handle, error) {
+func ntOpenDirectory(attributes *windows.OBJECT_ATTRIBUTES, disposition uint32) (windows.Handle, error) {
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_DIRECTORY_FILE)
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
-	return ntOpenWorkspaceObject(attributes, windows.FILE_ATTRIBUTE_DIRECTORY, share, disposition, options)
+	return ntOpenObject(attributes, windows.FILE_ATTRIBUTE_DIRECTORY, share, disposition, options)
 }
 
-func ntOpenWorkspaceObject(attributes *windows.OBJECT_ATTRIBUTES, fileAttributes, share, disposition, options uint32) (windows.Handle, error) {
+func ntOpenObject(attributes *windows.OBJECT_ATTRIBUTES, fileAttributes, share, disposition, options uint32) (windows.Handle, error) {
 	access := uint32(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.DELETE)
 	var status windows.IO_STATUS_BLOCK
 	var handle windows.Handle
 	var allocation int64
 	err := windows.NtCreateFile(&handle, access, attributes, &status, &allocation, fileAttributes, share, disposition, options, 0, 0)
 	if err != nil {
-		return 0, err
+		return 0, err //nolint:wrapcheck // Native status is classified by the contained path owner.
 	}
 	return handle, nil
 }
 
-func rejectWorkspaceReparse(handle windows.Handle) error {
+func rejectReparsePoint(handle windows.Handle) error {
 	var info fileAttributeTagInfo
+	// #nosec G103 -- Win32 fills this typed reparse-tag record.
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		failure := failureError{
-			subject: "inspect workspace filesystem object",
-			cause:   err,
+		failure := workspaceError{
+			operation: inspectWorkspaceObject,
+			cause:     err,
 		}
 		return failure
 	}
 	if info.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		failure := failureError{
-			subject: "workspace path contains a reparse point",
-		}
-		return failure
+		return errWorkspaceReparsePoint
 	}
 	return nil
 }
 
-func workspaceObjectMissing(err error) bool {
-	status, ok := err.(windows.NTStatus)
+func objectMissing(err error) bool {
+	status, ok := errors.AsType[windows.NTStatus](err)
 	if !ok {
 		return false
 	}
 	return status == windows.STATUS_OBJECT_NAME_NOT_FOUND || status == windows.STATUS_OBJECT_PATH_NOT_FOUND
 }
 
-func markWorkspacePathForDeletion(handle windows.Handle) error {
+func markForDeletion(handle windows.Handle) error {
 	info := fileDispositionInfo{
 		deleteFile: 1,
 	}
+	// #nosec G103 -- Win32 consumes the typed disposition record.
+	//nolint:wrapcheck // Leaf transaction owns deletion and rollback classification.
 	return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
 }
+
+var errWorkspaceReparsePoint = errors.New("shelltest: workspace path contains a reparse point")

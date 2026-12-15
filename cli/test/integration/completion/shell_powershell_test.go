@@ -30,6 +30,11 @@ func testPowerShell(t *testing.T, matrix []completionMatrixRow) {
 		requireRuntimeVersion(t, result, "7.6.6")
 		requireScreenContains(t, result, "fallback-")
 		requireScreenExcludes(t, result, "fallback-native")
+
+		result = shelltest.Complete(t, compileShellValueApplication(t, completeReplacementDegradation), powerShellTarget(runtimePath), shelltest.Input{
+			BeforeCursor: "alienctl pick-",
+		})
+		requireReplacementDegradation(t, result, "7.6.6")
 	})
 }
 
@@ -51,7 +56,8 @@ func powerShellTarget(executable string) shelltest.Target[shellObservation] {
 		Prepare: func(setup shelltest.Setup) error {
 			integration := setup.IntegrationFile("completion.ps1")
 			setup.File("fallback-native.txt", "native fallback control\n")
-			setup.Args("-NoLogo", "-NoProfile", "-NoExit", "-Command", ". "+powerShellQuote(integration))
+			setup.Args("-NoLogo", "-NoProfile", "-NoExit", "-Command", ". "+powerShellQuote(integration)+`; Set-PSReadLineKeyHandler -Chord F12 -ScriptBlock { & $env:SHELLTEST_BOUNDARY_HELPER }`)
+			setup.Env("SHELLTEST_BOUNDARY_HELPER", setup.CompletionBoundary("\x1b[24~"))
 			return nil
 		},
 		Interpret: interpretShellObservation,

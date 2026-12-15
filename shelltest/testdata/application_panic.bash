@@ -1,0 +1,6 @@
+source @SHELLTEST_QUOTED_INTEGRATION@
+PS1='audit> '
+fn=$(complete -p alienctl)
+[[ $fn =~ -F[[:space:]]+([^[:space:]]+) ]] || exit 1
+fn=${BASH_REMATCH[1]}
+@SHELLTEST_STARTUP@@SHELLTEST_BOUNDARY@

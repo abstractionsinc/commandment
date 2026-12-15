@@ -1,209 +1,145 @@
-package shelltest
+//go:build !windows
+
+package shelltest_test
 
 import (
-	"errors"
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/shelltest"
 )
 
-func TestVerifyRuntimePreservesSelectedLaunchSpellingAndRequiresObservedVersionToken(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == windowsOS {
-		t.Skip("fixture uses POSIX shell")
-	}
-	workspace := t.TempDir()
-	targetPath := filepath.Join(workspace, "runtime-target")
-	if err := writeExecutableFixture(targetPath, "#!/bin/sh\nprintf 'shell version 4.2\\n'\n"); err != nil {
+//go:embed testdata/startup_path_validation.bash
+var startupPathValidationSource string
+
+func writeNativeExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o700); err != nil { //nolint:gosec // Private executable owned by the test.
 		t.Fatal(err)
-	}
-	runtimePath := filepath.Join(workspace, "runtime")
-	if err := os.Symlink(targetPath, runtimePath); err != nil {
-		t.Fatal(err)
-	}
-	verified, err := verifyRuntime(t.Context(), workspace, Runtime{
-		Executable:  runtimePath,
-		VersionArgs: []string{"--version"},
-		ParseVersion: func(output string) (string, error) {
-			if !strings.Contains(output, "shell version") {
-				return "", errors.New("missing version")
-			}
-			return "4.2", nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := filepath.Abs(runtimePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if verified.executable != want || verified.version != "4.2" {
-		t.Fatalf("verified runtime = %#v, want executable %q version 4.2", verified, want)
-	}
-	if err := verifyRuntimeExecutable(verified); err != nil {
-		t.Fatalf("verified runtime changed unexpectedly: %v", err)
-	}
-	if err := writeExecutableFixture(targetPath, "#!/bin/sh\nprintf 'shell version 4.3\\n'\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyRuntimeExecutable(verified); err == nil || !strings.Contains(err.Error(), "changed after version verification") {
-		t.Fatalf("mutated runtime verification error = %v", err)
-	}
-	_, err = verifyRuntime(t.Context(), workspace, Runtime{
-		Executable:   runtimePath,
-		VersionArgs:  []string{"--version"},
-		ParseVersion: func(string) (string, error) { return "not-observed", nil },
-	})
-	if err == nil || !strings.Contains(err.Error(), "not observed verbatim") {
-		t.Fatalf("unobserved parser token error = %v", err)
 	}
 }
 
-func TestSnapshotTargetClonesVersionArgumentsAndAcceptsEmptyInput(t *testing.T) {
+// A wrapper records the exact launch spelling in both native executions. It
+// invokes the real Bash runtime for the version probe and the real editor.
+func TestRuntimeIdentityUsesExactLaunchSpelling(t *testing.T) {
 	t.Parallel()
-	args := []string{"--version"}
-	target := Target[struct{}]{
-		Provider: cli.Shell.Bash,
-		Runtime: Runtime{
-			Executable:   "runtime",
-			VersionArgs:  args,
-			ParseVersion: func(string) (string, error) { return "v", nil },
-		},
-		Interpret: func(Observation) (struct{}, error) { return struct{}{}, nil },
-	}
-	got, err := snapshotTarget(target, Input{})
-	if err != nil {
+	bash := bashRuntime(t)
+	dir := t.TempDir()
+	physical, selected := filepath.Join(dir, "runtime"), filepath.Join(dir, "selected")
+	probeRecord, shellRecord := filepath.Join(dir, "probe"), filepath.Join(dir, "shell")
+	writeNativeExecutable(t, physical, "if [ \"$1\" = --version ]; then printf '%s' \"$0\" > "+shellQuote(probeRecord)+"; else printf '%s' \"$0\" > "+shellQuote(shellRecord)+"; fi\nexec "+shellQuote(bash)+" \"$@\"\n")
+	if err := os.Symlink(physical, selected); err != nil {
 		t.Fatal(err)
 	}
-	args[0] = "changed"
-	if got.Runtime.VersionArgs[0] != "--version" {
-		t.Fatalf("VersionArgs not snapshotted: %#v", got.Runtime.VersionArgs)
+	target := bashTarget(t, selected, cli.Shell.Bash)
+	prepare, interpret := target.Prepare, target.Interpret
+	var version string
+	target.Prepare = func(setup shelltest.Setup) error {
+		selectedExecutable := setup.Executable()
+		if selectedExecutable != selected {
+			return fmt.Errorf("selected launch spelling lost: %q", selectedExecutable)
+		}
+		version = setup.Version()
+		return prepare(setup)
 	}
+	target.Interpret = func(o shelltest.Observation) (string, error) {
+		observedVersion := o.Version()
+		if version == "" || observedVersion != version {
+			return "", fmt.Errorf("runtime version changed: %q, %q", version, observedVersion)
+		}
+		return interpret(o)
+	}
+	app := completionApplication(t)
+	input := shelltest.Input{
+		BeforeCursor: "alienctl re",
+	}
+	got := shelltest.Complete(t, app, target, input)
+	if !strings.Contains(got, "remote") {
+		t.Fatalf("real shell lost completion: %q", got)
+	}
+	nativeFileText(t, probeRecord, selected)
+	nativeFileText(t, shellRecord, selected)
 }
 
-func TestSnapshotTargetRejectsInvalidDeclarations(t *testing.T) {
+// Probe-created startup paths are replaced through the actual second-phase
+// environment preparation. Verify the outside canary and actual shell files.
+func TestRuntimeProbeStartupPathContainment(t *testing.T) {
 	t.Parallel()
-	valid := Target[struct{}]{
-		Provider: cli.Shell.Bash,
-		Runtime: Runtime{
-			Executable:   "runtime",
-			VersionArgs:  []string{"--version"},
-			ParseVersion: func(string) (string, error) { return "v", nil },
-		},
-		Interpret: func(Observation) (struct{}, error) { return struct{}{}, nil },
-	}
-	tests := []struct {
-		name   string
-		target Target[struct{}]
-		input  Input
+
+	cases := []struct {
+		name, change string
 	}{
 		{
-			name: "zero-target",
+			name:   "ordinary file",
+			change: `printf 'probe history' > "$HISTFILE"`,
 		},
 		{
-			name:   "missing-executable",
-			target: func() Target[struct{}] { value := valid; value.Runtime.Executable = ""; return value }(),
+			name:   "symbolic link",
+			change: `rm "$INPUTRC" && ln -s "$CANARY" "$INPUTRC"`,
 		},
 		{
-			name:   "missing-version-args",
-			target: func() Target[struct{}] { value := valid; value.Runtime.VersionArgs = nil; return value }(),
+			name:   "hard link",
+			change: `rm "$INPUTRC" && ln "$CANARY" "$INPUTRC"`,
 		},
-		{
-			name:   "missing-version-parser",
-			target: func() Target[struct{}] { value := valid; value.Runtime.ParseVersion = nil; return value }(),
-		},
-		{
-			name:   "missing-interpret",
-			target: func() Target[struct{}] { value := valid; value.Interpret = nil; return value }(),
-		},
-		{name: "invalid-before-cursor", target: valid, input: Input{
-			BeforeCursor: string([]byte{0xff}),
-		}},
-		{name: "invalid-after-cursor", target: valid, input: Input{
-			AfterCursor: string([]byte{0xff}),
-		}},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if _, err := snapshotTarget(test.target, test.input); err == nil {
-				t.Fatal("invalid declaration accepted")
+			target, record := startupContainmentTarget(t, tc.change)
+			app := completionApplication(t)
+			input := shelltest.Input{
+				BeforeCursor: "alienctl re",
+			}
+			got := shelltest.Complete(t, app, target, input)
+			nativeFileText(t, record, "verified")
+			if !strings.Contains(got, "remote") {
+				t.Fatalf("real shell completion missing: %q", got)
 			}
 		})
 	}
 }
 
-func writeExecutableFixture(path, contents string) error {
-	if err := os.WriteFile(path, []byte(contents), privateFileMode); err != nil {
-		return fmt.Errorf("write executable fixture: %w", err)
+func startupContainmentTarget(t *testing.T, change string) (shelltest.Target[string], string) {
+	t.Helper()
+	bash := bashRuntime(t)
+	dir := t.TempDir()
+	canary, path, record := filepath.Join(dir, "canary"), filepath.Join(dir, "runtime"), filepath.Join(dir, "startup")
+	const text = "outside must survive"
+	if err := os.WriteFile(canary, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	// #nosec G302 -- the fixture must be executable and remains private to the test.
-	if err := os.Chmod(path, 0o700); err != nil {
-		return fmt.Errorf("make executable fixture runnable: %w", err)
+	t.Cleanup(func() {
+		data, err := os.ReadFile(canary) //nolint:gosec // Test-owned canary.
+		if err != nil || string(data) != text {
+			t.Errorf("outside canary changed: %q, %v", data, err)
+		}
+	})
+	writeNativeExecutable(t, path, "if [ \"$1\" = --version ]; then set -e; CANARY="+shellQuote(canary)+"; "+change+"; fi\nexec "+shellQuote(bash)+" \"$@\"\n")
+	target := bashTarget(t, path, cli.Shell.Bash)
+	target.Prepare = func(setup shelltest.Setup) error {
+		integration := setup.IntegrationFile("completion.bash")
+		quotedRecord := shellQuote(record)
+		quotedIntegration := shellQuote(integration)
+		boundary := bashBoundary(t)
+		pairs := []string{
+			"@SHELLTEST_RECORD@", quotedRecord,
+			"@SHELLTEST_INTEGRATION@", quotedIntegration,
+			"@SHELLTEST_BOUNDARY@", boundary,
+		}
+		replacer := strings.NewReplacer(pairs...)
+		script := replacer.Replace(startupPathValidationSource)
+		setup.Env("TEST_ENVIRONMENT", "override")
+		gate := setup.CompletionBoundary("\x1d")
+		setup.Env("SHELLTEST_BOUNDARY_HELPER", gate)
+		startupValue := setup.File("bashrc", script)
+		setup.Args("--noprofile", "--rcfile", startupValue, "-i")
+		return nil
 	}
-	return nil
-}
-
-func TestBoundedRuntimeProbeOutputMarksOverflowWithoutGrowingPastLimit(t *testing.T) {
-	t.Parallel()
-	output := boundedOutput{
-		limit: 4,
-	}
-	if written, err := output.Write([]byte("abcdef")); err != nil || written != 6 {
-		t.Fatalf("Write() = %d, %v", written, err)
-	}
-	if !output.exceeded {
-		t.Fatal("overflow was not recorded")
-	}
-	if got := output.String(); got != "abcd" {
-		t.Fatalf("bounded output = %q, want %q", got, "abcd")
-	}
-}
-
-func TestValidateGeneratedCompletionRejectsUnmaterializableGenerationFacts(t *testing.T) {
-	t.Parallel()
-	workspace := t.TempDir()
-	valid := cli.ShellCompletionGeneration{
-		ApplicationName:       "alienctl",
-		ActivationEnvironment: "COMMANDMENT_COMPLETE",
-		ActivationValue:       "adapter",
-	}
-	for _, test := range []struct {
-		name   string
-		mutate func(*cli.ShellCompletionGeneration)
-	}{
-		{
-			name:   "empty-application",
-			mutate: func(g *cli.ShellCompletionGeneration) { g.ApplicationName = "" },
-		},
-		{
-			name:   "path-application",
-			mutate: func(g *cli.ShellCompletionGeneration) { g.ApplicationName = "bin/alienctl" },
-		},
-		{
-			name:   "empty-activation",
-			mutate: func(g *cli.ShellCompletionGeneration) { g.ActivationEnvironment = "" },
-		},
-		{
-			name:   "empty-value",
-			mutate: func(g *cli.ShellCompletionGeneration) { g.ActivationValue = "" },
-		},
-	} {
-		name := test.name
-		mutate := test.mutate
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			generation := valid
-			mutate(&generation)
-			if _, err := validateGeneratedCompletion(workspace, nil, generation); err == nil {
-				t.Fatal("invalid generation facts accepted")
-			}
-		})
-	}
+	return target, record
 }

@@ -57,16 +57,20 @@ if !strings.Contains(screen, "scan") {
 }
 ```
 
-A Bash target normally uses `Prepare` to source the generated integration before the interactive shell starts.
+A Bash target uses the required `Prepare` callback to source the generated integration and install a native completion-boundary binding before the interactive shell starts.
 
 ```go
 prepareBash := func(setup shelltest.Setup) error {
 	integration := setup.IntegrationFile("completion.bash")
-	rc := setup.File("bashrc", "source "+shellQuote(integration)+"\n")
+	gate := setup.CompletionBoundary("\x1d")
+	setup.Env("SHELLTEST_BOUNDARY_HELPER", gate)
+	rc := setup.File("bashrc", "source "+shellQuote(integration)+"\n"+nativeReadlineBinding)
 	setup.Args("--noprofile", "--rcfile", rc, "-i")
 	return nil
 }
 ```
+
+Here `nativeReadlineBinding` is adapter-owned startup text that installs a synchronous Readline key binding for Control-] and invokes the gate from that binding. It must leave the completed presentation intact while the gate holds the editor. Bash `bind -x` clears the displayed edit before executing a bound command, so it is not a suitable replacement. The repository example builds its native binding with `cc` using [native fixture source](../shelltest/testdata/readline_boundary.c). A consumer must supply a suitable binding for its own editor and runtime.
 
 `Interpret` should reduce the resulting `shelltest.Observation` to the stable fact the test wants to assert. The complete [completion/shell](../examples/completion/shell/) test contains the version parser, safe Bash quoting, preparation, interpretation, target construction, `Complete` call, and assertion together.
 
@@ -74,7 +78,7 @@ The complete generic contracts live in GoDoc. The design rule is to keep one tar
 
 ## Preparation is setup, not a persistent shell-control API
 
-The setup capability passed to `Prepare` belongs to that target preparation. Use it to install generated integration, write required files, configure environment, or supply arguments needed by the proof.
+The setup capability passed to `Prepare` belongs to that target preparation. Use it to install generated integration, write required files, configure environment, or supply arguments needed by the proof. Declare exactly one completion boundary. The engine sends its probe after the causal application exchange, captures the presentation while the editor is held, and releases the gate before cleanup. An elapsed quiet period is not a completion verdict.
 
 Do not retain preparation capabilities after the callback returns. Do not use them as an alternate way to mutate an already-running shell session.
 

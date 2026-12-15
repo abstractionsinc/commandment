@@ -29,7 +29,8 @@ func TestBashCompletesScanThroughARealShell(t *testing.T) {
 	input := shelltest.Input{
 		BeforeCursor: "alienctl sc",
 	}
-	screen := shelltest.Complete(t, app, bashTarget(bash), input)
+	target := bashTarget(t, bash)
+	screen := shelltest.Complete(t, app, target, input)
 	if !strings.Contains(screen, "scan") {
 		t.Fatalf("settled Bash screen does not contain scan: %q", screen)
 	}
@@ -47,35 +48,46 @@ func parseBashVersion(output string) (string, error) {
 	return fields[0], nil
 }
 
-func prepareBash(setup shelltest.Setup) error {
-	integration := setup.IntegrationFile("completion.bash")
-	rc := setup.File("bashrc", "source "+shellQuote(integration)+"\n")
-	setup.Env("SHELL", "/bin/sh")
-	setup.Args("--noprofile", "--rcfile", rc, "-i")
+func prepareBash(t *testing.T, s shelltest.Setup) error {
+	t.Helper()
+	integration := s.IntegrationFile("completion.bash")
+	path := shellQuote(integration)
+	binding := bashBoundary(t)
+	script := "source " + path + "\n" + binding
+	rc := s.File("bashrc", script)
+	helper := s.CompletionBoundary("\x1d")
+	s.Env("SHELL", "/bin/sh")
+	s.Env("SHELLTEST_BOUNDARY_HELPER", helper)
+	s.Args("--noprofile", "--rcfile", rc, "-i")
 	return nil
 }
 
-func interpretBash(observation shelltest.Observation) (string, error) {
-	if observation.Version() == "" {
+func interpretBash(o shelltest.Observation) (string, error) {
+	if o.Version() == "" {
 		return "", errors.New("missing verified Bash runtime version")
 	}
-	lines := observation.ScreenLines()
+	lines := o.ScreenLines()
 	if lines == nil {
 		return "", errors.New("settled Bash screen unavailable")
 	}
-	return strings.Join(lines, "\n"), nil
+	screen := strings.Join(lines, "\n")
+	return screen, nil
 }
 
-func bashTarget(executable string) shelltest.Target[string] {
+func bashTarget(t *testing.T, executable string) shelltest.Target[string] {
+	t.Helper()
 	runtimeConfig := shelltest.Runtime{
 		Executable:   executable,
 		VersionArgs:  []string{"--version"},
 		ParseVersion: parseBashVersion,
 	}
+	prepare := func(s shelltest.Setup) error {
+		return prepareBash(t, s)
+	}
 	target := shelltest.Target[string]{
 		Provider:  cli.Shell.Bash,
 		Runtime:   runtimeConfig,
-		Prepare:   prepareBash,
+		Prepare:   prepare,
 		Interpret: interpretBash,
 	}
 	return target

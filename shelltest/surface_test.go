@@ -1,9 +1,10 @@
-package shelltest
+package shelltest_test
 
 import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
+	"github.com/abstractionsinc/commandment/shelltest"
 )
 
 func TestExportedSurfaceIsExact(t *testing.T) {
@@ -20,14 +22,19 @@ func TestExportedSurfaceIsExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := token.NewFileSet()
-	exports := map[string]struct{}{}
-	methods := map[string][]string{}
-	fields := map[string][]string{}
+	exports := make(map[string]struct{})
+	methods := make(map[string][]string)
+	fields := make(map[string][]string)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+		if entry.IsDir() {
 			continue
 		}
-		file, err := parser.ParseFile(set, filepath.Clean(entry.Name()), nil, 0)
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		path := filepath.Clean(name)
+		file, err := parser.ParseFile(set, path, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,11 +72,8 @@ func TestExportedSurfaceIsExact(t *testing.T) {
 			}
 		}
 	}
-	gotExports := make([]string, 0, len(exports))
-	for name := range exports {
-		gotExports = append(gotExports, name)
-	}
-	slices.Sort(gotExports)
+	keys := maps.Keys(exports)
+	gotExports := slices.Sorted(keys)
 	wantExports := []string{
 		"Complete", "CompleteForGenerationTarget", "Input", "InterpretFunc", "Observation",
 		"PrepareFunc", "Runtime", "RuntimeVersionParser", "Setup", "Target",
@@ -96,7 +100,7 @@ func TestExportedSurfaceIsExact(t *testing.T) {
 	}
 	wantMethods := map[string][]string{
 		"Observation": {"EditorInput", "ScreenLines", "Version"},
-		"Setup":       {"Args", "Env", "Executable", "File", "IntegrationFile", "Version"},
+		"Setup":       {"Args", "CompletionBoundary", "Env", "Executable", "File", "IntegrationFile", "Version"},
 	}
 	for name := range wantMethods {
 		slices.Sort(wantMethods[name])
@@ -136,33 +140,34 @@ func receiverName(expr ast.Expr) string {
 
 func TestExportedSignaturesMatchAcceptedGrammar(t *testing.T) {
 	t.Parallel()
-	var _ RuntimeVersionParser = func(string) (string, error) { return "", nil }
-	var _ PrepareFunc = func(Setup) error { return nil }
-	var _ InterpretFunc[int] = func(Observation) (int, error) { return 0, nil }
-	requireSignature[func(testing.TB, cli.Application, Target[int], Input) int](Complete[int])
-	requireSignature[func(testing.TB, cli.Application, Target[int], string, Input) int](CompleteForGenerationTarget[int])
-	requireSignature[func(Setup) string](Setup.Executable)
-	requireSignature[func(Setup) string](Setup.Version)
-	requireSignature[func(Setup, string) string](Setup.IntegrationFile)
-	requireSignature[func(Setup, string, string) string](Setup.File)
-	requireSignature[func(Setup, string, string)](Setup.Env)
-	requireSignature[func(Setup, ...string)](Setup.Args)
-	requireSignature[func(Observation) string](Observation.Version)
-	requireSignature[func(Observation) (Input, bool)](Observation.EditorInput)
-	requireSignature[func(Observation) []string](Observation.ScreenLines)
+	var _ shelltest.RuntimeVersionParser = func(string) (string, error) { return "", nil }
+	var _ shelltest.PrepareFunc = func(shelltest.Setup) error { return nil }
+	var _ shelltest.InterpretFunc[int] = func(shelltest.Observation) (int, error) { return 0, nil }
+	requireSignature[func(testing.TB, cli.Application, shelltest.Target[int], shelltest.Input) int](shelltest.Complete[int])
+	requireSignature[func(testing.TB, cli.Application, shelltest.Target[int], string, shelltest.Input) int](shelltest.CompleteForGenerationTarget[int])
+	requireSignature[func(shelltest.Setup) string](shelltest.Setup.Executable)
+	requireSignature[func(shelltest.Setup) string](shelltest.Setup.Version)
+	requireSignature[func(shelltest.Setup, string) string](shelltest.Setup.IntegrationFile)
+	requireSignature[func(shelltest.Setup, string) string](shelltest.Setup.CompletionBoundary)
+	requireSignature[func(shelltest.Setup, string, string) string](shelltest.Setup.File)
+	requireSignature[func(shelltest.Setup, string, string)](shelltest.Setup.Env)
+	requireSignature[func(shelltest.Setup, ...string)](shelltest.Setup.Args)
+	requireSignature[func(shelltest.Observation) string](shelltest.Observation.Version)
+	requireSignature[func(shelltest.Observation) (shelltest.Input, bool)](shelltest.Observation.EditorInput)
+	requireSignature[func(shelltest.Observation) []string](shelltest.Observation.ScreenLines)
 
-	_ = Runtime{
+	_ = shelltest.Runtime{
 		Executable:   "runtime",
 		VersionArgs:  []string{"--version"},
 		ParseVersion: func(string) (string, error) { return "1", nil },
 	}
-	_ = Target[int]{
+	_ = shelltest.Target[int]{
 		Provider:  cli.Shell.Bash,
-		Runtime:   Runtime{},
+		Runtime:   shelltest.Runtime{},
 		Prepare:   nil,
 		Interpret: nil,
 	}
-	_ = Input{
+	_ = shelltest.Input{
 		BeforeCursor: "before",
 		AfterCursor:  "after",
 	}

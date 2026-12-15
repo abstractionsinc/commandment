@@ -3,41 +3,40 @@ package shelltest
 import "strings"
 
 const (
-	windowsOS                   = "windows"
-	shelltestFailureDetailLimit = 4096
+	failureDetailLimit = 4096
+	truncationMarker   = "\u2026[truncated]"
 )
 
-type failureError struct {
-	subject string
-	detail  string
-	cause   error
-}
-
-func (err failureError) Error() string {
-	var message strings.Builder
-	message.WriteString("shelltest: ")
-	message.WriteString(err.subject)
-	if err.detail != "" {
-		message.WriteString(": ")
-		message.WriteString(err.detail)
+func failureText(subject, detail string, cause error) string {
+	const prefix = "shelltest: "
+	size := len(prefix) + len(subject)
+	if detail != "" {
+		size += len(": ") + len(detail)
 	}
-	if err.cause != nil {
+	var causeText string
+	if cause != nil {
+		causeText = cause.Error()
+		size += len(": ") + len(causeText)
+	}
+	var message strings.Builder
+	message.Grow(size)
+	message.WriteString(prefix)
+	message.WriteString(subject)
+	if detail != "" {
 		message.WriteString(": ")
-		message.WriteString(err.cause.Error())
+		message.WriteString(detail)
+	}
+	if cause != nil {
+		message.WriteString(": ")
+		message.WriteString(causeText)
 	}
 	return message.String()
 }
 
-func (err failureError) Unwrap() error { return err.cause }
-
 func boundedFailureDetail(detail string) string {
-	if len(detail) <= shelltestFailureDetailLimit {
+	if len(detail) <= failureDetailLimit {
 		return detail
 	}
-	const marker = "…[truncated]"
-	limit := shelltestFailureDetailLimit - len(marker)
-	if limit < 0 {
-		return marker
-	}
-	return detail[:limit] + marker
+	const limit = failureDetailLimit - len(truncationMarker)
+	return detail[:limit] + truncationMarker
 }

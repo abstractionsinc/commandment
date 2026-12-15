@@ -1,7 +1,9 @@
 package shelltest
 
 import (
-	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,13 +22,6 @@ type Setup struct {
 	session *setupSession
 }
 
-type setupSessionState uint8
-
-const (
-	setupSessionActive setupSessionState = iota + 1
-	setupSessionClosed
-)
-
 type setupSession struct {
 	mu   sync.Mutex
 	uses sync.WaitGroup
@@ -34,19 +29,18 @@ type setupSession struct {
 	workspace   string
 	executable  string
 	version     string
-	integration []byte
+	integration string
 	reserved    []string
 
-	files       []setupFile
-	environment []setupEnvironment
-	args        []string
-	failure     error
+	plan    setupPlan
+	failure error
 
-	state setupSessionState
-	inUse bool
+	active bool
+	inUse  bool
 }
 
 type setupPlan struct {
+	boundary    completionBoundary
 	files       []setupFile
 	environment []setupEnvironment
 	args        []string
@@ -54,7 +48,7 @@ type setupPlan struct {
 
 type setupFile struct {
 	name    string
-	content []byte
+	content string
 }
 
 type setupEnvironment struct {
@@ -62,33 +56,36 @@ type setupEnvironment struct {
 	value string
 }
 
-func runSetup(prepare PrepareFunc, workspace string, verified verifiedRuntime, generated generatedCompletion) (setupPlan, error) {
-	if prepare == nil {
-		return setupPlan{}, nil
+func runSetup(prepare PrepareFunc, workspace string, verified verifiedRuntime, generated generatedIntegration) (setupPlan, error) {
+	reserved := []string{
+		generated.helper,
+		generated.bootstrap,
+		generated.armMarker,
+		frameworkInputFile,
+		frameworkHistoryFile,
+		frameworkStartupFile,
+		boundaryDirectory,
 	}
-
 	session := &setupSession{
 		workspace:   workspace,
 		executable:  verified.executable,
 		version:     verified.version,
-		integration: generated.integration,
-		reserved:    generated.reserved,
-		state:       setupSessionActive,
+		integration: generated.script,
+		reserved:    reserved,
+		active:      true,
 	}
 
-	var callbackErr error
+	setup := Setup{
+		session: session,
+	}
+	var err error
 	func() {
-		defer func() {
-			session.close()
-		}()
-		callbackErr = prepare(Setup{
-			session: session,
-		})
+		defer session.close()
+		err = prepare(setup)
 	}()
-	if callbackErr != nil {
-		failure := &failureError{
-			subject: "prepare target",
-			cause:   callbackErr,
+	if err != nil {
+		failure := &prepareError{
+			cause: err,
 		}
 		return setupPlan{}, failure
 	}
@@ -96,120 +93,148 @@ func runSetup(prepare PrepareFunc, workspace string, verified verifiedRuntime, g
 		return setupPlan{}, session.failure
 	}
 
-	plan := setupPlan{
-		files:       session.files,
-		environment: session.environment,
-		args:        session.args,
+	if session.plan.boundary.probe == "" {
+		return setupPlan{}, errBoundaryRequired
 	}
-	return plan, nil
+	return session.plan, nil
 }
 
-func (session *setupSession) close() {
-	session.mu.Lock()
-	if session.state == setupSessionClosed {
-		session.mu.Unlock()
-		return
-	}
-	crossedBoundary := session.inUse
-	session.state = setupSessionClosed
-	session.mu.Unlock()
+func (s *setupSession) close() {
+	s.mu.Lock()
+	crossedBoundary := s.inUse
+	s.active = false
+	s.mu.Unlock()
 
-	session.uses.Wait()
-	if crossedBoundary && session.failure == nil {
-		session.failure = &failureError{
-			subject: "Setup operation crossed Prepare callback boundary",
-		}
+	s.uses.Wait()
+	if crossedBoundary && s.failure == nil {
+		s.failure = errSetupCrossedBoundary
 	}
-	session.integration = nil
-	session.reserved = nil
+	s.integration = ""
+	s.reserved = nil
 }
 
 // Executable returns the exact resolved executable used for both the version probe and the real shell process.
-func (setup Setup) Executable() string {
-	session := setup.acquire()
-	defer setup.release(session)
+func (s Setup) Executable() string {
+	session := s.acquire()
+	defer session.release()
 	return session.executable
 }
 
 // Version returns the verified semantic runtime version derived from the exact probe.
-func (setup Setup) Version() string {
-	session := setup.acquire()
-	defer setup.release(session)
+func (s Setup) Version() string {
+	session := s.acquire()
+	defer session.release()
 	return session.version
 }
 
 // IntegrationFile declares materialization of the exact production-generated completion integration at name and returns its future absolute path.
-func (setup Setup) IntegrationFile(name string) string {
-	session := setup.acquire()
-	defer setup.release(session)
+func (s Setup) IntegrationFile(name string) string {
+	session := s.acquire()
+	defer session.release()
 	return session.declareFile(name, session.integration)
 }
 
 // File declares one case-local test-owned text file and returns its future absolute path. The file is materialized only after PrepareFunc returns.
-func (setup Setup) File(name, contents string) string {
-	session := setup.acquire()
-	defer setup.release(session)
+func (s Setup) File(name, contents string) string {
+	session := s.acquire()
+	defer session.release()
 	if !utf8.ValidString(contents) {
-		session.recordFailure(&failureError{
-			subject: "test file contents are not valid UTF-8",
-		})
+		session.recordFailure(errInvalidFileText)
 		return ""
 	}
-	return session.declareFile(name, []byte(contents))
+	return session.declareFile(name, contents)
 }
 
 // Env declares one shell-runtime environment binding. Repeating the same value is idempotent; a conflicting duplicate invalidates setup.
-func (setup Setup) Env(name, value string) {
-	session := setup.acquire()
-	defer setup.release(session)
-	if !validEnvironmentName(name) || strings.IndexByte(value, 0) >= 0 {
-		session.recordFailure(&failureError{
-			subject: "invalid environment declaration",
-			detail:  strconv.Quote(name),
-		})
+func (s Setup) Env(name, value string) {
+	session := s.acquire()
+	defer session.release()
+	if !validEnvironmentName(name) {
+		failure := &setupDeclarationError{
+			condition: invalidSetupEnvironment,
+			name:      name,
+		}
+		session.recordFailure(failure)
+		return
+	}
+	if strings.IndexByte(value, 0) >= 0 {
+		failure := &setupDeclarationError{
+			condition: invalidSetupEnvironment,
+			name:      name,
+		}
+		session.recordFailure(failure)
 		return
 	}
 	key := environmentKey(name)
-	for _, existing := range session.environment {
-		if environmentKey(existing.name) != key {
+	for _, existing := range session.plan.environment {
+		existingKey := environmentKey(existing.name)
+		if existingKey != key {
 			continue
 		}
 		if existing.value != value {
-			session.recordFailure(&failureError{
-				subject: "conflicting environment declaration",
-				detail:  strconv.Quote(name),
-			})
+			failure := &setupDeclarationError{
+				condition: conflictingSetupEnvironment,
+				name:      name,
+			}
+			session.recordFailure(failure)
 		}
 		return
 	}
-	session.environment = append(session.environment, setupEnvironment{
+	entry := setupEnvironment{
 		name:  name,
 		value: value,
-	})
+	}
+	session.plan.environment = append(session.plan.environment, entry)
 }
 
 // Args appends provider-owned shell startup arguments. It cannot replace argv[0].
-func (setup Setup) Args(args ...string) {
-	session := setup.acquire()
-	defer setup.release(session)
+func (s Setup) Args(args ...string) {
+	session := s.acquire()
+	defer session.release()
 	for _, arg := range args {
 		if strings.IndexByte(arg, 0) >= 0 {
-			session.recordFailure(&failureError{
-				subject: "shell startup argument contains NUL",
-			})
+			session.recordFailure(errStartupArgumentNUL)
 			return
 		}
 	}
-	session.args = append(session.args, args...)
+	session.plan.args = append(session.plan.args, args...)
 }
 
-func (setup Setup) acquire() *setupSession {
-	if setup.session == nil {
+// CompletionBoundary declares the required native editor probe and returns the
+// future absolute path of the framework-owned gate executable. The probe must
+// contain 1 to 64 bytes. Declare it exactly once during Prepare. Bind the probe
+// to invoke the gate synchronously, without arguments, after the real completion
+// action and rendering finish and before changing the presentation. The engine
+// sends the probe, captures while the gate holds the editor, and releases it.
+func (s Setup) CompletionBoundary(probe string) string {
+	session := s.acquire()
+	defer session.release()
+	if len(probe) == 0 || len(probe) > boundaryProbeLimit {
+		session.recordFailure(errInvalidBoundaryProbe)
+		return ""
+	}
+	if session.plan.boundary.probe != "" {
+		session.recordFailure(errDuplicateBoundary)
+		return ""
+	}
+	var token [boundaryNonceSize]byte
+	rand.Read(token[:])
+	nonce := hex.EncodeToString(token[:])
+	session.plan.boundary = completionBoundary{
+		probe:  probe,
+		marker: boundaryMarkerPrefix + nonce,
+	}
+	path := filepath.Join(session.workspace, boundaryHelperPath)
+	return path
+}
+
+func (s Setup) acquire() *setupSession {
+	if s.session == nil {
 		panic("shelltest: invalid Setup")
 	}
-	session := setup.session
+	session := s.session
 	session.mu.Lock()
-	if session.state != setupSessionActive {
+	if !session.active {
 		session.mu.Unlock()
 		panic("shelltest: Setup used outside Prepare callback")
 	}
@@ -223,75 +248,85 @@ func (setup Setup) acquire() *setupSession {
 	return session
 }
 
-func (setup Setup) release(session *setupSession) {
-	session.mu.Lock()
-	session.inUse = false
-	session.mu.Unlock()
-	session.uses.Done()
+func (s *setupSession) release() {
+	s.mu.Lock()
+	s.inUse = false
+	s.mu.Unlock()
+	s.uses.Done()
 }
 
-func (session *setupSession) declareFile(name string, content []byte) string {
-	clean, err := validateSetupFileName(name)
-	if err != nil {
-		session.recordFailure(err)
+func (s *setupSession) declareFile(name, content string) string {
+	clean, ok := cleanSetupPath(name)
+	if !ok {
+		failure := &setupDeclarationError{
+			condition: invalidSetupFile,
+			name:      name,
+		}
+		s.recordFailure(failure)
 		return ""
 	}
-	for _, existing := range session.files {
-		if setupFileNamesCollide(existing.name, clean) {
-			session.recordFailure(&failureError{
-				subject: "setup file collision",
-				detail:  strconv.Quote(existing.name) + " and " + strconv.Quote(clean),
-			})
+	for _, existing := range s.plan.files {
+		if pathsCollide(existing.name, clean) {
+			failure := &setupDeclarationError{
+				condition: collidingSetupFile,
+				name:      existing.name,
+				other:     clean,
+			}
+			s.recordFailure(failure)
 			return ""
 		}
 	}
-	for _, reserved := range session.reserved {
-		if setupFileNamesCollide(reserved, clean) {
-			session.recordFailure(&failureError{
-				subject: "setup file collides with framework path",
-				detail:  strconv.Quote(clean),
-			})
+	for _, reserved := range s.reserved {
+		if pathsCollide(reserved, clean) {
+			failure := &setupDeclarationError{
+				condition: reservedSetupFile,
+				name:      clean,
+			}
+			s.recordFailure(failure)
 			return ""
 		}
 	}
 
-	absolute := filepath.Join(session.workspace, clean)
+	absolute := filepath.Join(s.workspace, clean)
 	file := setupFile{
 		name:    clean,
-		content: bytes.Clone(content),
+		content: content,
 	}
-	session.files = append(session.files, file)
+	s.plan.files = append(s.plan.files, file)
 	return absolute
 }
 
-func (session *setupSession) recordFailure(err error) {
-	if session.failure == nil {
-		session.failure = err
+func (s *setupSession) recordFailure(err error) {
+	if s.failure == nil {
+		s.failure = err
 	}
 }
 
-func validateSetupFileName(name string) (string, error) {
-	if name == "" || strings.IndexByte(name, 0) >= 0 || filepath.IsAbs(name) || filepath.VolumeName(name) != "" {
-		failure := &failureError{
-			subject: "invalid setup file name",
-			detail:  strconv.Quote(name),
-		}
-		return "", failure
+func cleanSetupPath(name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	if strings.IndexByte(name, 0) >= 0 {
+		return "", false
+	}
+	if filepath.IsAbs(name) {
+		return "", false
+	}
+	if filepath.VolumeName(name) != "" {
+		return "", false
 	}
 	clean := filepath.Clean(name)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		failure := &failureError{
-			subject: "invalid setup file name",
-			detail:  strconv.Quote(name),
-		}
-		return "", failure
+	if clean == "." || clean == ".." {
+		return "", false
 	}
-	return clean, nil
+	prefix := ".." + string(filepath.Separator)
+	if strings.HasPrefix(clean, prefix) {
+		return "", false
+	}
+	return clean, true
 }
 
-func setupFileNamesCollide(left, right string) bool {
-	left = filepath.Clean(left)
-	right = filepath.Clean(right)
+func pathsCollide(left, right string) bool {
 	if left == right {
 		return true
 	}
@@ -299,16 +334,72 @@ func setupFileNamesCollide(left, right string) bool {
 	return strings.HasPrefix(left, right+separator) || strings.HasPrefix(right, left+separator)
 }
 
-func materializeSetup(workspace string, plan setupPlan) error {
-	for _, file := range plan.files {
-		if err := createWorkspaceFile(workspace, file.name, file.content, privateFileMode); err != nil {
-			failure := &failureError{
-				subject: "materialize setup file",
-				detail:  strconv.Quote(file.name),
-				cause:   err,
+func (p setupPlan) materialize(workspace string) error {
+	for _, file := range p.files {
+		source := strings.NewReader(file.content)
+		if err := createWorkspaceFile(workspace, file.name, source); err != nil {
+			failure := &setupFileError{
+				name:  file.name,
+				cause: err,
 			}
 			return failure
 		}
 	}
 	return nil
 }
+
+var (
+	errBoundaryRequired     = errors.New("shelltest: completion boundary is required")
+	errSetupCrossedBoundary = errors.New("shelltest: Setup operation crossed Prepare callback boundary")
+	errInvalidFileText      = errors.New("shelltest: test file contents are not valid UTF-8")
+	errStartupArgumentNUL   = errors.New("shelltest: shell startup argument contains NUL")
+	errInvalidBoundaryProbe = errors.New("shelltest: invalid completion boundary probe")
+	errDuplicateBoundary    = errors.New("shelltest: duplicate completion boundary declaration")
+)
+
+type prepareError struct {
+	cause error
+}
+
+func (e *prepareError) Error() string {
+	return failureText("prepare target", "", e.cause)
+}
+
+func (e *prepareError) Unwrap() error { return e.cause }
+
+type setupCondition string
+
+const (
+	invalidSetupEnvironment     setupCondition = "invalid environment declaration"
+	conflictingSetupEnvironment setupCondition = "conflicting environment declaration"
+	collidingSetupFile          setupCondition = "setup file collision"
+	reservedSetupFile           setupCondition = "setup file collides with framework path"
+	invalidSetupFile            setupCondition = "invalid setup file name"
+)
+
+type setupDeclarationError struct {
+	condition setupCondition
+	name      string
+	other     string
+}
+
+func (e *setupDeclarationError) Error() string {
+	detail := strconv.Quote(e.name)
+	if e.condition == collidingSetupFile {
+		other := strconv.Quote(e.other)
+		detail += " and " + other
+	}
+	return failureText(string(e.condition), detail, nil)
+}
+
+type setupFileError struct {
+	name  string
+	cause error
+}
+
+func (e *setupFileError) Error() string {
+	detail := strconv.Quote(e.name)
+	return failureText("materialize setup file", detail, e.cause)
+}
+
+func (e *setupFileError) Unwrap() error { return e.cause }

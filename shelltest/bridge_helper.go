@@ -11,15 +11,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 )
 
 const (
-	bridgeBootstrapLimit   = 256
-	bridgeUsageExitCode    = 2
+	bootstrapSuffix        = ".shelltest-bootstrap"
+	captureBootstrap       = "commandment-shelltest-capture-v1\n"
+	helperSidecarLimit     = 256
+	helperUsageExitCode    = 2
 	bridgeDialTimeout      = 5 * time.Second
 	bridgeAdmissionTimeout = 2 * time.Second
 	bridgeRequestTimeout   = 10 * time.Second
@@ -27,83 +26,105 @@ const (
 	bridgeAckTimeout       = 5 * time.Second
 )
 
+const (
+	bridgeHost             = "127.0.0.1"
+	bridgeBootstrapVersion = "commandment-shelltest-bridge-v1"
+)
+
 type bridgeBootstrap struct {
 	endpoint   string
 	capability bridgeCapability
 }
 
-func materializeBridgeHelper(workspace string, generation generatedCompletion, bridge *applicationBridge) (string, error) {
+func (b *bridge) materializeHelper(workspace string, generated generatedIntegration) error {
 	executable, err := os.Executable()
 	if err != nil {
-		failure := failureError{
-			subject: "resolve shelltest helper executable",
-			cause:   err,
+		failure := bridgeHelperError{
+			operation: resolveBridgeHelper,
+			cause:     err,
 		}
-		return "", failure
+		return failure
 	}
-	relative := filepath.Join("bin", generation.generation.ApplicationName)
-	if err := copyWorkspaceExecutable(workspace, relative, executable); err != nil {
-		failure := failureError{
-			subject: "copy shelltest helper executable",
-			cause:   err,
+	if err := copyWorkspaceExecutable(workspace, generated.helper, executable); err != nil {
+		failure := bridgeHelperError{
+			operation: copyBridgeHelper,
+			cause:     err,
 		}
-		return "", failure
+		return failure
 	}
-	bootstrap := encodeBridgeBootstrap(bridgeBootstrap{
-		endpoint:   bridge.endpoint,
-		capability: bridge.capability,
-	})
-	if len(bootstrap) > bridgeBootstrapLimit {
-		failure := failureError{
-			subject: "application bridge bootstrap exceeds limit",
+	bootstrap := b.bootstrap.encode()
+	if len(bootstrap) > helperSidecarLimit {
+		return errBridgeBootstrapLimit
+	}
+	source := bytes.NewReader(bootstrap)
+	if err := createWorkspaceFile(workspace, generated.bootstrap, source); err != nil {
+		failure := bridgeHelperError{
+			operation: createBridgeBootstrap,
+			cause:     err,
 		}
-		return "", failure
+		return failure
 	}
-	if err := createWorkspaceFile(workspace, relative+bridgeBootstrapSuffix, bootstrap, privateFileMode); err != nil {
-		failure := failureError{
-			subject: "create application bridge bootstrap",
-			cause:   err,
-		}
-		return "", failure
-	}
-	return filepath.Join(workspace, relative), nil
+	b.workspace = workspace
+	b.armMarker = generated.armMarker
+	return nil
 }
 
-func encodeBridgeBootstrap(bootstrap bridgeBootstrap) []byte {
-	return []byte("commandment-shelltest-bridge-v1\n" + bootstrap.endpoint + "\n" + hex.EncodeToString(bootstrap.capability[:]) + "\n")
+func (b bridgeBootstrap) encode() []byte {
+	const bootstrapNewlines = 3
+	capabilitySize := hex.EncodedLen(len(b.capability))
+	encoded := make([]byte, 0, len(bridgeBootstrapVersion)+len(b.endpoint)+capabilitySize+bootstrapNewlines)
+	encoded = append(encoded, bridgeBootstrapVersion...)
+	encoded = append(encoded, '\n')
+	encoded = append(encoded, b.endpoint...)
+	encoded = append(encoded, '\n')
+	encoded = hex.AppendEncode(encoded, b.capability[:])
+	return append(encoded, '\n')
 }
 
 func decodeBridgeBootstrap(data []byte) (bridgeBootstrap, error) {
-	if len(data) == 0 || len(data) > bridgeBootstrapLimit {
-		failure := failureError{
-			subject: "invalid application bridge bootstrap",
-		}
-		return bridgeBootstrap{}, failure
+	version, rest, ok := bytes.Cut(data, []byte{'\n'})
+	if !ok {
+		return bridgeBootstrap{}, errInvalidBridgeBootstrap
 	}
-	parts := bytes.Split(data, []byte{'\n'})
-	if len(parts) != 4 || string(parts[0]) != "commandment-shelltest-bridge-v1" || len(parts[3]) != 0 {
-		failure := failureError{
-			subject: "invalid application bridge bootstrap",
-		}
-		return bridgeBootstrap{}, failure
+	if !bytes.Equal(version, []byte(bridgeBootstrapVersion)) {
+		return bridgeBootstrap{}, errInvalidBridgeBootstrap
 	}
-	endpoint := string(parts[1])
+	endpointBytes, rest, ok := bytes.Cut(rest, []byte{'\n'})
+	if !ok {
+		return bridgeBootstrap{}, errInvalidBridgeBootstrap
+	}
+	encoded, trailing, ok := bytes.Cut(rest, []byte{'\n'})
+	if !ok {
+		return bridgeBootstrap{}, errInvalidBridgeBootstrap
+	}
+	if len(trailing) != 0 {
+		return bridgeBootstrap{}, errInvalidBridgeBootstrap
+	}
+	endpoint := string(endpointBytes)
 	address, err := netip.ParseAddrPort(endpoint)
-	if err != nil || address.Addr() != netip.MustParseAddr("127.0.0.1") || address.Port() == 0 {
-		failure := failureError{
-			subject: "invalid application bridge endpoint",
-		}
-		return bridgeBootstrap{}, failure
+	if err != nil {
+		return bridgeBootstrap{}, errInvalidBridgeEndpoint
 	}
-	capabilityBytes, err := hex.DecodeString(string(parts[2]))
-	if err != nil || len(capabilityBytes) != bridgeCapabilityBytes || strings.ToLower(string(parts[2])) != string(parts[2]) {
-		failure := failureError{
-			subject: "invalid application bridge capability",
-		}
-		return bridgeBootstrap{}, failure
+	host := address.Addr()
+	if host.String() != bridgeHost {
+		return bridgeBootstrap{}, errInvalidBridgeEndpoint
+	}
+	if address.Port() == 0 {
+		return bridgeBootstrap{}, errInvalidBridgeEndpoint
 	}
 	var capability bridgeCapability
-	copy(capability[:], capabilityBytes)
+	size := hex.EncodedLen(len(capability))
+	if len(encoded) != size {
+		return bridgeBootstrap{}, errInvalidBridgeCapability
+	}
+	for _, value := range encoded {
+		if value >= 'A' && value <= 'F' {
+			return bridgeBootstrap{}, errInvalidBridgeCapability
+		}
+	}
+	if _, err := hex.Decode(capability[:], encoded); err != nil {
+		return bridgeBootstrap{}, errInvalidBridgeCapability
+	}
 	bootstrap := bridgeBootstrap{
 		endpoint:   endpoint,
 		capability: capability,
@@ -117,7 +138,7 @@ func init() {
 	if err != nil {
 		return
 	}
-	path := executable + bridgeBootstrapSuffix
+	path := executable + bootstrapSuffix
 	// #nosec G304 -- the sidecar path is derived only from os.Executable().
 	file, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -125,106 +146,207 @@ func init() {
 	}
 	if err != nil {
 		helperDiagnostic("bootstrap", err)
-		os.Exit(bridgeUsageExitCode)
+		os.Exit(helperUsageExitCode)
 	}
-	data, readErr := io.ReadAll(io.LimitReader(file, bridgeBootstrapLimit+1))
+	reader := io.LimitReader(file, helperSidecarLimit+1)
+	data, readErr := io.ReadAll(reader)
 	closeErr := file.Close()
 	if readErr != nil {
 		helperDiagnostic("bootstrap read", readErr)
-		os.Exit(bridgeUsageExitCode)
 	}
 	if closeErr != nil {
 		helperDiagnostic("bootstrap close", closeErr)
-		os.Exit(bridgeUsageExitCode)
 	}
-	if len(data) > bridgeBootstrapLimit {
+	if readErr != nil || closeErr != nil {
+		os.Exit(helperUsageExitCode)
+	}
+	if len(data) > helperSidecarLimit {
 		helperDiagnostic("bootstrap exceeds limit", nil)
-		os.Exit(bridgeUsageExitCode)
+		os.Exit(helperUsageExitCode)
+	}
+	if bytes.Equal(data, []byte(captureBootstrap)) {
+		status := runNativeCapture()
+		os.Exit(status)
+	}
+	if payload, ok := bytes.CutPrefix(data, []byte(boundaryBootstrapPrefix)); ok {
+		status := runBoundaryHelper(payload)
+		os.Exit(status)
 	}
 	bootstrap, err := decodeBridgeBootstrap(data)
 	if err != nil {
 		helperDiagnostic("bootstrap decode", err)
-		os.Exit(bridgeUsageExitCode)
+		os.Exit(helperUsageExitCode)
 	}
-	os.Exit(runBridgeHelper(bootstrap))
+	status := runBridgeHelper(bootstrap)
+	os.Exit(status)
 }
 
 func runBridgeHelper(bootstrap bridgeBootstrap) int {
 	workingDirectory, err := os.Getwd()
 	if err != nil {
 		helperDiagnostic("working directory", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	stdin, err := io.ReadAll(io.LimitReader(os.Stdin, bridgeStdinLimit+1))
-	if err != nil || len(stdin) > bridgeStdinLimit {
+	executable, err := os.Executable()
+	if err != nil {
+		helperDiagnostic("helper executable", err)
+		return helperUsageExitCode
+	}
+	markerFile, err := os.Open(executable + bootstrapSuffix + ".arm") //nolint:gosec // helper-owned private sidecar path.
+	var encodedEpoch []byte
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			helperDiagnostic("arm marker open", err)
+			return helperUsageExitCode
+		}
+	} else {
+		var ok bool
+		encodedEpoch, ok = readHelperMarker(markerFile)
+		if !ok {
+			return helperUsageExitCode
+		}
+	}
+	reader := io.LimitReader(os.Stdin, bridgeStdinLimit+1)
+	stdin, err := io.ReadAll(reader)
+	if err != nil {
 		helperDiagnostic("stdin", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	processRequest := bridgeProcessRequest{
-		args:             slices.Clone(os.Args),
-		environ:          slices.Clone(os.Environ()),
+	if len(stdin) > bridgeStdinLimit {
+		helperDiagnostic("stdin", nil)
+		return helperUsageExitCode
+	}
+
+	environment := os.Environ()
+	epoch := string(encodedEpoch)
+	request := helperRequest{
+		args:             os.Args,
+		environ:          environment,
 		workingDirectory: workingDirectory,
 		stdin:            stdin,
+		encodedEpoch:     epoch,
 	}
-	request, err := encodeBridgeProcessRequest(processRequest)
+	payload, err := request.encode()
 	if err != nil {
 		helperDiagnostic("request", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	parent := context.Background()
+	ctx, cancel := context.WithTimeout(parent, bridgeDialTimeout)
 	defer cancel()
-	connection, err := (&net.Dialer{}).DialContext(ctx, "tcp4", bootstrap.endpoint)
+	var dialer net.Dialer
+	connection, err := dialer.DialContext(ctx, "tcp4", bootstrap.endpoint)
 	if err != nil {
 		helperDiagnostic("connect", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
 	defer func() { _ = connection.Close() }()
-	if err := connection.SetWriteDeadline(time.Now().Add(bridgeAdmissionTimeout)); err != nil {
-		return bridgeUsageExitCode
+	admissionTime := time.Now()
+	admissionDeadline := admissionTime.Add(bridgeAdmissionTimeout)
+	if err := connection.SetWriteDeadline(admissionDeadline); err != nil {
+		return helperUsageExitCode
 	}
 	if err := writeAll(connection, bootstrap.capability[:]); err != nil {
 		helperDiagnostic("capability", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	if err := connection.SetWriteDeadline(time.Now().Add(bridgeRequestTimeout)); err != nil {
-		return bridgeUsageExitCode
+	requestTime := time.Now()
+	requestDeadline := requestTime.Add(bridgeRequestTimeout)
+	if err := connection.SetWriteDeadline(requestDeadline); err != nil {
+		return helperUsageExitCode
 	}
-	if err := writeBridgeFrame(connection, request, bridgeRequestFrameLimit); err != nil {
+	if err := writeBridgeFrame(connection, payload, bridgeRequestFrameLimit); err != nil {
 		helperDiagnostic("request", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	if err := connection.SetReadDeadline(time.Now().Add(bridgeResponseTimeout)); err != nil {
-		return bridgeUsageExitCode
+	responseTime := time.Now()
+	responseDeadline := responseTime.Add(bridgeResponseTimeout)
+	if err := connection.SetReadDeadline(responseDeadline); err != nil {
+		return helperUsageExitCode
 	}
 	response, err := readBridgeFrame(connection, bridgeResponseFrameLimit)
 	if err != nil {
 		helperDiagnostic("response", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
-	if len(response) != 0 {
-		if err := writeAll(os.Stdout, response); err != nil {
-			helperDiagnostic("stdout", err)
-			return bridgeUsageExitCode
-		}
+	if err := writeAll(os.Stdout, response); err != nil {
+		helperDiagnostic("stdout", err)
+		return helperUsageExitCode
 	}
-	if err := connection.SetWriteDeadline(time.Now().Add(bridgeAckTimeout)); err != nil {
-		return bridgeUsageExitCode
+	ackTime := time.Now()
+	ackDeadline := ackTime.Add(bridgeAckTimeout)
+	if err := connection.SetWriteDeadline(ackDeadline); err != nil {
+		return helperUsageExitCode
 	}
 	if err := writeBridgeFrame(connection, []byte{1}, bridgeAckFrameLimit); err != nil {
 		helperDiagnostic("acknowledgement", err)
-		return bridgeUsageExitCode
+		return helperUsageExitCode
 	}
 	return 0
 }
 
-func helperDiagnostic(subject string, err error) {
-	detail := ""
-	if err != nil {
-		detail = boundedFailureDetail(err.Error())
+// readHelperMarker consumes the helper-owned arm sidecar and reports each
+// independent read, close and limit failure before the helper proceeds.
+func readHelperMarker(markerFile *os.File) ([]byte, bool) {
+	reader := io.LimitReader(markerFile, helperSidecarLimit+1)
+	encodedEpoch, readErr := io.ReadAll(reader)
+	closeErr := markerFile.Close()
+	if readErr != nil {
+		helperDiagnostic("arm marker read", readErr)
 	}
+	if closeErr != nil {
+		helperDiagnostic("arm marker close", closeErr)
+	}
+	if readErr != nil || closeErr != nil {
+		return nil, false
+	}
+	if len(encodedEpoch) > helperSidecarLimit {
+		helperDiagnostic("arm marker read", errArmMarkerLimit)
+		return nil, false
+	}
+	return encodedEpoch, true
+}
+
+func helperDiagnostic(subject string, err error) {
+	var detail string
+	if err != nil {
+		detail = err.Error()
+	}
+	writeHelperDiagnostic(subject, detail)
+}
+
+func writeHelperDiagnostic(subject, detail string) {
+	detail = boundedFailureDetail(detail)
 	if detail == "" {
 		_, _ = fmt.Fprintf(os.Stderr, "shelltest helper: %s\n", subject)
 		return
 	}
 	_, _ = fmt.Fprintf(os.Stderr, "shelltest helper: %s: %s\n", subject, detail)
 }
+
+var (
+	errBridgeBootstrapLimit    = errors.New("shelltest: application bridge bootstrap exceeds limit")
+	errInvalidBridgeBootstrap  = errors.New("shelltest: invalid application bridge bootstrap")
+	errInvalidBridgeEndpoint   = errors.New("shelltest: invalid application bridge endpoint")
+	errInvalidBridgeCapability = errors.New("shelltest: invalid application bridge capability")
+	errArmMarkerLimit          = errors.New("shelltest: arm marker exceeds limit")
+)
+
+type bridgeHelperOperation string
+
+const (
+	resolveBridgeHelper   bridgeHelperOperation = "resolve shelltest helper executable"
+	copyBridgeHelper      bridgeHelperOperation = "copy shelltest helper executable"
+	createBridgeBootstrap bridgeHelperOperation = "create application bridge bootstrap"
+)
+
+type bridgeHelperError struct {
+	operation bridgeHelperOperation
+	cause     error
+}
+
+func (e bridgeHelperError) Error() string {
+	return failureText(string(e.operation), "", e.cause)
+}
+
+func (e bridgeHelperError) Unwrap() error { return e.cause }

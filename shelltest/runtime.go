@@ -1,7 +1,6 @@
 package shelltest
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -9,10 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
+	"syscall"
 )
 
 // RuntimeVersionParser derives the semantic runtime version from bounded probe output.
@@ -27,11 +26,6 @@ type Runtime struct {
 	ParseVersion RuntimeVersionParser
 }
 
-const (
-	runtimeProbeOutputLimit = 1 << 20
-	runtimeProbeTimeout     = 10 * time.Second
-)
-
 type verifiedRuntime struct {
 	executable  string
 	version     string
@@ -40,153 +34,115 @@ type verifiedRuntime struct {
 
 type executableFingerprint struct {
 	info   os.FileInfo
-	size   int64
-	mode   os.FileMode
 	digest [sha256.Size]byte
 }
 
-func verifyRuntime(parent context.Context, workspace string, runtime Runtime) (verifiedRuntime, error) {
-	resolved, err := exec.LookPath(runtime.Executable)
+func (r Runtime) verify(parent context.Context, workspace string) (verifiedRuntime, error) {
+	resolved, err := exec.LookPath(r.Executable)
 	if err != nil {
-		failure := &failureError{
-			subject: "resolve runtime executable",
-			detail:  strconv.Quote(runtime.Executable),
-			cause:   err,
+		failure := &runtimeExecutableError{
+			operation:  resolveExecutable,
+			executable: r.Executable,
+			cause:      err,
 		}
 		return verifiedRuntime{}, failure
 	}
-	resolved, err = filepath.Abs(resolved)
+	absolute, err := filepath.Abs(resolved)
 	if err != nil {
-		failure := &failureError{
-			subject: "resolve absolute runtime executable",
-			detail:  strconv.Quote(resolved),
-			cause:   err,
+		failure := &runtimeExecutableError{
+			operation:  resolveAbsoluteExecutable,
+			executable: resolved,
+			cause:      err,
 		}
 		return verifiedRuntime{}, failure
 	}
+	resolved = absolute
 
-	fingerprint, err := fingerprintExecutable(resolved)
+	before, err := fingerprintExecutable(resolved)
 	if err != nil {
 		return verifiedRuntime{}, err
 	}
 
-	probeEnvironment, err := frameworkEnvironment(workspace)
+	if err := prepareFrameworkEnvironment(workspace); err != nil {
+		return verifiedRuntime{}, err
+	}
+	env := frameworkEnvironment(workspace)
+	output, err := probeVersion(parent, resolved, r.VersionArgs, workspace, env)
 	if err != nil {
 		return verifiedRuntime{}, err
 	}
-	ctx, cancel := context.WithTimeout(parent, runtimeProbeTimeout)
-	defer cancel()
 
-	//nolint:gosec // Runtime.Executable is the explicitly supplied shell runtime under test.
-	command := exec.CommandContext(ctx, resolved, runtime.VersionArgs...)
-	command.Dir = workspace
-	command.Env = probeEnvironment
-	output := &boundedOutput{
-		limit: runtimeProbeOutputLimit,
-	}
-	command.Stdout = output
-	command.Stderr = output
-	if err := command.Run(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			failure := &failureError{
-				subject: "probe runtime version",
-				cause:   ctx.Err(),
-			}
-			return verifiedRuntime{}, failure
-		}
-		failure := &failureError{
-			subject: "probe runtime version",
-			detail:  boundedFailureDetail("output=" + strconv.Quote(output.String())),
-			cause:   err,
-		}
-		return verifiedRuntime{}, failure
-	}
-	if output.exceeded {
-		failure := &failureError{
-			subject: "probe runtime version output exceeded byte limit",
-			detail:  strconv.Itoa(runtimeProbeOutputLimit),
-		}
-		return verifiedRuntime{}, failure
-	}
-
-	probedFingerprint, err := fingerprintExecutable(resolved)
+	after, err := fingerprintExecutable(resolved)
 	if err != nil {
 		return verifiedRuntime{}, err
 	}
-	if !fingerprint.equal(probedFingerprint) {
-		failure := &failureError{
-			subject: "runtime executable changed during version probe",
-		}
-		return verifiedRuntime{}, failure
+	if !before.equal(after) {
+		return verifiedRuntime{}, errRuntimeChangedDuringProbe
 	}
 
-	probeOutput := output.String()
-	version, err := runtime.ParseVersion(probeOutput)
+	version, err := r.parseVersion(output)
 	if err != nil {
-		failure := &failureError{
-			subject: "parse runtime version",
-			cause:   err,
-		}
-		return verifiedRuntime{}, failure
-	}
-	if version == "" {
-		failure := &failureError{
-			subject: "parse runtime version returned an empty token",
-		}
-		return verifiedRuntime{}, failure
-	}
-	if !strings.Contains(probeOutput, version) {
-		failure := &failureError{
-			subject: "parsed runtime version was not observed verbatim in probe output",
-			detail:  boundedFailureDetail(strconv.Quote(version)),
-		}
-		return verifiedRuntime{}, failure
+		return verifiedRuntime{}, err
 	}
 
 	verified := verifiedRuntime{
 		executable:  resolved,
 		version:     version,
-		fingerprint: fingerprint,
+		fingerprint: before,
 	}
 	return verified, nil
 }
 
-func fingerprintExecutable(path string) (executableFingerprint, error) {
-	//nolint:gosec // path is the exact executable spelling selected by exec.LookPath for runtime verification.
-	file, err := os.Open(path)
+func fingerprintExecutable(path string) (_ executableFingerprint, result error) {
+	flags := os.O_RDONLY
+	if runtime.GOOS != windowsOS {
+		// An executable must be a regular file. Do not block opening an
+		// unadmitted FIFO if the verified path changes before launch.
+		flags |= syscall.O_NONBLOCK
+	}
+	file, err := os.OpenFile(path, flags, 0) //nolint:gosec // Exact executable spelling selected by exec.LookPath.
 	if err != nil {
-		failure := &failureError{
-			subject: "open runtime executable",
-			detail:  strconv.Quote(path),
-			cause:   err,
+		failure := &runtimeExecutableError{
+			operation:  openExecutable,
+			executable: path,
+			cause:      err,
 		}
 		return executableFingerprint{}, failure
 	}
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if err := file.Close(); err != nil {
+			failure := runtimeExecutableError{
+				operation: closeExecutable,
+				cause:     err,
+			}
+			result = errors.Join(result, failure)
+		}
+	}()
 
 	info, err := file.Stat()
 	if err != nil {
-		failure := &failureError{
-			subject: "stat runtime executable",
-			detail:  strconv.Quote(path),
-			cause:   err,
+		failure := &runtimeExecutableError{
+			operation:  statExecutable,
+			executable: path,
+			cause:      err,
 		}
 		return executableFingerprint{}, failure
 	}
-	if !info.Mode().IsRegular() {
-		failure := &failureError{
-			subject: "runtime executable is not a regular file",
-			detail:  strconv.Quote(path),
+	mode := info.Mode()
+	if !mode.IsRegular() {
+		failure := &runtimeExecutableError{
+			operation:  nonregularExecutable,
+			executable: path,
 		}
 		return executableFingerprint{}, failure
 	}
 
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
-		failure := &failureError{
-			subject: "hash runtime executable",
-			detail:  strconv.Quote(path),
-			cause:   err,
+		failure := &runtimeExecutableError{
+			operation:  hashExecutable,
+			executable: path,
+			cause:      err,
 		}
 		return executableFingerprint{}, failure
 	}
@@ -195,61 +151,123 @@ func fingerprintExecutable(path string) (executableFingerprint, error) {
 
 	fingerprint := executableFingerprint{
 		info:   info,
-		size:   info.Size(),
-		mode:   info.Mode(),
 		digest: digest,
 	}
 	return fingerprint, nil
 }
 
-func (left executableFingerprint) equal(right executableFingerprint) bool {
-	if left.info == nil || right.info == nil {
+func (f executableFingerprint) equal(right executableFingerprint) bool {
+	if !os.SameFile(f.info, right.info) {
 		return false
 	}
-	return os.SameFile(left.info, right.info) && left.size == right.size && left.mode == right.mode && left.digest == right.digest
+	if f.info.Size() != right.info.Size() {
+		return false
+	}
+	if f.info.Mode() != right.info.Mode() {
+		return false
+	}
+	return f.digest == right.digest
 }
 
-func verifyRuntimeExecutable(runtime verifiedRuntime) error {
-	fingerprint, err := fingerprintExecutable(runtime.executable)
+func (r verifiedRuntime) verifyExecutable() error {
+	fingerprint, err := fingerprintExecutable(r.executable)
 	if err != nil {
 		return err
 	}
-	if !runtime.fingerprint.equal(fingerprint) {
-		failure := &failureError{
-			subject: "runtime executable changed after version verification",
-		}
-		return failure
+	if !r.fingerprint.equal(fingerprint) {
+		return errRuntimeChanged
 	}
 	return nil
 }
 
-type boundedOutput struct {
-	mu       sync.Mutex
-	buffer   bytes.Buffer
-	limit    int
-	exceeded bool
+// awaitDone observes a lifetime-owned completion event. A waiting
+// deadline never creates another native waiter.
+func awaitDone(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
-func (output *boundedOutput) Write(data []byte) (int, error) {
-	output.mu.Lock()
-	defer output.mu.Unlock()
+func (r Runtime) parseVersion(probeOutput string) (string, error) {
+	version, err := r.ParseVersion(probeOutput)
+	if err != nil {
+		failure := &versionParserError{
+			cause: err,
+		}
+		return "", failure
+	}
+	if version == "" {
+		return "", errEmptyVersion
+	}
+	if !strings.Contains(probeOutput, version) {
+		quoted := strconv.Quote(version)
+		detail := boundedFailureDetail(quoted)
+		failure := &unobservedVersionError{
+			token: detail,
+		}
+		return "", failure
+	}
 
-	remaining := output.limit - output.buffer.Len()
-	if remaining <= 0 {
-		output.exceeded = true
-		return len(data), nil
-	}
-	written := len(data)
-	if len(data) > remaining {
-		output.exceeded = true
-		data = data[:remaining]
-	}
-	_, _ = output.buffer.Write(data)
-	return written, nil
+	retained := strings.Clone(version)
+	return retained, nil
 }
 
-func (output *boundedOutput) String() string {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	return output.buffer.String()
+var (
+	errRuntimeChangedDuringProbe = errors.New("shelltest: runtime executable changed during version probe")
+	errRuntimeChanged            = errors.New("shelltest: runtime executable changed after version verification")
+	errEmptyVersion              = errors.New("shelltest: parse runtime version returned an empty token")
+)
+
+type runtimeExecutableOperation string
+
+const (
+	resolveExecutable         runtimeExecutableOperation = "resolve runtime executable"
+	resolveAbsoluteExecutable runtimeExecutableOperation = "resolve absolute runtime executable"
+	openExecutable            runtimeExecutableOperation = "open runtime executable"
+	statExecutable            runtimeExecutableOperation = "stat runtime executable"
+	nonregularExecutable      runtimeExecutableOperation = "runtime executable is not a regular file"
+	hashExecutable            runtimeExecutableOperation = "hash runtime executable"
+	closeExecutable           runtimeExecutableOperation = "close runtime executable"
+)
+
+type runtimeExecutableError struct {
+	operation  runtimeExecutableOperation
+	executable string
+	cause      error
+}
+
+func (e runtimeExecutableError) Error() string {
+	var detail string
+	if e.operation != closeExecutable {
+		detail = strconv.Quote(e.executable)
+	}
+	return failureText(string(e.operation), detail, e.cause)
+}
+
+func (e runtimeExecutableError) Unwrap() error { return e.cause }
+
+type versionParserError struct {
+	cause error
+}
+
+func (e *versionParserError) Error() string {
+	return failureText("parse runtime version", "", e.cause)
+}
+
+func (e *versionParserError) Unwrap() error { return e.cause }
+
+type unobservedVersionError struct {
+	token string
+}
+
+func (e *unobservedVersionError) Error() string {
+	return failureText("parsed runtime version was not observed verbatim in probe output", e.token, nil)
 }

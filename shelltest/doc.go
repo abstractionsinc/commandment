@@ -4,11 +4,14 @@
 // and clitest.Complete cannot prove without a real shell process.
 //
 // A Target combines a Commandment shell-completion provider with Runtime process
-// discovery, callback-scoped Setup preparation, and observation interpretation.
+// discovery, required callback-scoped Setup preparation, and observation interpretation.
+// Prepare declares a native editor completion boundary; the engine holds that
+// boundary while it captures presentation and verifies the exchange.
 // Complete drives one editor interaction and returns the interpreted result.
 // CompleteForGenerationTarget is the narrower variant for a test that must select
-// an explicit shell completion generation target rather than using the target's
-// detected runtime version.
+// an explicit shell completion generation target for generation compatibility
+// rather than using default production generation. The verified runtime version
+// is proof input; it is not the completion generation target.
 //
 // Setup and Observation values supplied to callbacks are scoped to those callbacks
 // and must not be retained. Runtime process ownership, PTY/editor interaction,

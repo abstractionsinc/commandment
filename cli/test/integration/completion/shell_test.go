@@ -46,7 +46,7 @@ func TestCompletionMatrix(t *testing.T) {
 func TestShellCompletion(t *testing.T) {
 	t.Parallel()
 	if flag.Lookup("integration").Value.String() != "true" {
-		t.Skip("real-shell completion tests require make test-shell-completion")
+		t.Skip("real-shell completion tests require make test-cli-shell-completion")
 	}
 
 	matrix := completionMatrix(t)
@@ -239,7 +239,7 @@ func completionMatrix(t *testing.T) []completionMatrixRow {
 
 func compileShellCommandApplication(t *testing.T) cli.Application {
 	t.Helper()
-	app, err := cli.Compile(cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "alienctl",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Command(cli.Command[struct{}]{
@@ -255,7 +255,8 @@ func compileShellCommandApplication(t *testing.T) cli.Application {
 				},
 			})
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,12 +265,13 @@ func compileShellCommandApplication(t *testing.T) cli.Application {
 
 func compileShellValueApplication(t *testing.T, complete cli.ValueCompleter[specimenConfig]) cli.Application {
 	t.Helper()
-	app, err := cli.Compile(cli.Definition[specimenConfig]{
+	definition := cli.Definition[specimenConfig]{
 		Name: "alienctl",
 		Declare: func(root *cli.CommandBuilder[specimenConfig]) {
 			root.Arguments.String(&root.Config.specimen, "specimen").CompleteBy(complete)
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,6 +280,29 @@ func compileShellValueApplication(t *testing.T, complete cli.ValueCompleter[spec
 
 func completeNoCandidates(_ context.Context, _ *specimenConfig, _ cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
 	return cli.CompletionContribution{}, nil
+}
+
+func completeReplacementDegradation(context.Context, *specimenConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+	return cli.CompletionContribution{
+		Candidates: []cli.CompletionCandidate{
+			{Value: "pick-invalid", Replacement: []string{"pick-invalid-one", "pick-invalid-two"}},
+			{Value: "pick-valid", Replacement: []string{"pick-valid"}},
+		},
+	}, nil
+}
+
+func requireReplacementDegradation(t *testing.T, observation shellObservation, version string) {
+	t.Helper()
+	requireRuntimeVersion(t, observation, version)
+	requireScreenContains(t, observation, "pick-valid")
+	requireScreenExcludes(t, observation,
+		"pick-invalid",
+		"pick-invalid-one",
+		"pick-invalid-two",
+		"item-replacement",
+		"split=$'",
+		"group=$'",
+	)
 }
 
 func interpretShellObservation(observation shelltest.Observation) (shellObservation, error) {

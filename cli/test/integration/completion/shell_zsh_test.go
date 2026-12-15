@@ -24,17 +24,35 @@ func testZsh(t *testing.T, matrix []completionMatrixRow) {
 		})
 		requireRuntimeVersion(t, result, "4.0.1")
 		requireScreenContains(t, result, "analyze")
+		requireScreenExcludes(t, result, "split=$'", "group=$'")
+
+		// A multi-entry structural replacement is not representable as one Zsh
+		// completion value. The adapter skips only that item and keeps the peer.
+		result = shelltest.Complete(t, compileShellValueApplication(t, completeZshReplacementDegradation), zshListingTarget(runtimePath), shelltest.Input{
+			BeforeCursor: "alienctl pick-",
+		})
+		requireRuntimeVersion(t, result, "4.0.1")
+		requireScreenContains(t, result, "pick-valid")
+		requireScreenExcludes(t, result, "pick-invalid", "split=$'", "group=$'")
 	})
 
 	t.Run("5.9.2", func(t *testing.T) {
 		t.Parallel()
 		runtimePath := completionRuntime(t, matrix, "zsh", "5.9.2")
-		result := shelltest.Complete(t, compileShellValueApplication(t, completeZshSpecimens), zshTarget(runtimePath), shelltest.Input{
+		result := shelltest.Complete(t, compileShellValueApplication(t, completeZshSpecimens), zshListingTarget(runtimePath), shelltest.Input{
 			BeforeCursor: "alienctl c",
 		})
 		requireRuntimeVersion(t, result, "5.9.2")
 		requireScreenContains(t, result, "primary bovine", "duplicate bovine", "Lifeforms % literal", "Evidence % literal")
 		requireScreenOccurrences(t, result, "cow", 2)
+		requireScreenExcludes(t, result, "split=$'", "group=$'")
+
+		result = shelltest.Complete(t, compileShellValueApplication(t, completeZshReplacementDegradation), zshListingTarget(runtimePath), shelltest.Input{
+			BeforeCursor: "alienctl pick-",
+		})
+		requireRuntimeVersion(t, result, "5.9.2")
+		requireScreenContains(t, result, "pick-valid")
+		requireScreenExcludes(t, result, "pick-invalid", "split=$'", "group=$'")
 	})
 }
 
@@ -72,6 +90,14 @@ func completeZshSpecimens(context.Context, *specimenConfig, cli.ValueCompletionR
 }
 
 func zshTarget(executable string) shelltest.Target[shellObservation] {
+	return zshTargetWithListing(executable, false)
+}
+
+func zshListingTarget(executable string) shelltest.Target[shellObservation] {
+	return zshTargetWithListing(executable, true)
+}
+
+func zshTargetWithListing(executable string, listing bool) shelltest.Target[shellObservation] {
 	runtime := shelltest.Runtime{
 		Executable:  executable,
 		VersionArgs: []string{"--version"},
@@ -119,11 +145,23 @@ func zshTarget(executable string) shelltest.Target[shellObservation] {
 			rc.WriteString("source ")
 			rc.WriteString(zshQuote(integration))
 			rc.WriteByte('\n')
-			rc.WriteString("zle -C __commandment_shelltest_widget .complete-word _main_complete\n")
-			rc.WriteString("bindkey '^I' __commandment_shelltest_widget\n")
-			rc.WriteString("bindkey -M main '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
-			rc.WriteString("bindkey -M emacs '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
-			rc.WriteString("bindkey -M viins '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
+			if listing {
+				rc.WriteString("bindkey '^I' list-choices\n")
+				rc.WriteString("bindkey -M main '^I' list-choices 2>/dev/null || true\n")
+				rc.WriteString("bindkey -M emacs '^I' list-choices 2>/dev/null || true\n")
+				rc.WriteString("bindkey -M viins '^I' list-choices 2>/dev/null || true\n")
+			} else {
+				rc.WriteString("zle -C __commandment_shelltest_widget .complete-word _main_complete\n")
+				rc.WriteString("bindkey '^I' __commandment_shelltest_widget\n")
+				rc.WriteString("bindkey -M main '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
+				rc.WriteString("bindkey -M emacs '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
+				rc.WriteString("bindkey -M viins '^I' __commandment_shelltest_widget 2>/dev/null || true\n")
+			}
+			rc.WriteString(`__shelltest_boundary() { "$SHELLTEST_BOUNDARY_HELPER" }
+zle -N __shelltest_boundary
+bindkey '^]' __shelltest_boundary
+`)
+			setup.Env("SHELLTEST_BOUNDARY_HELPER", setup.CompletionBoundary("\x1d"))
 			setup.File("zdotdir/.zshrc", rc.String())
 			setup.Env("SHELL", "/bin/sh")
 			setup.Args("-i")
@@ -175,4 +213,13 @@ func zshQuotedList(values []string) string {
 
 func zshQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func completeZshReplacementDegradation(context.Context, *specimenConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+	return cli.CompletionContribution{
+		Candidates: []cli.CompletionCandidate{
+			{Value: "pick-invalid", Replacement: []string{"pick-invalid-one", "pick-invalid-two"}},
+			{Value: "pick-valid", Replacement: []string{"pick-valid"}},
+		},
+	}, nil
 }

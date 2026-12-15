@@ -1,12 +1,9 @@
 package shelltest
 
 import (
-	"bytes"
-	"fmt"
-	"strconv"
+	"errors"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
@@ -14,38 +11,52 @@ import (
 )
 
 const (
-	terminalRows                    = 48
-	terminalColumns                 = 160
-	terminalScreenCellLimit         = terminalRows * terminalColumns * 2
-	terminalPendingLimit            = 4096
-	terminalCellTextLimit           = 256
-	terminalQueryResponseLimit      = 64
-	terminalDiagnosticTailLimit     = 4096
-	terminalEscapeByte              = 0x1b
-	terminalNullByte                = 0x00
-	terminalBellByte                = 0x07
-	terminalTabWidth                = 8
-	terminalDoubleCellWidth         = 2
-	terminalPrivateAutowrap         = 7
-	terminalPrivateCursorBlink      = 12
-	terminalPrivateAlternate        = 47
-	terminalPrivateAlternateSave    = 1047
-	terminalPrivateAlternateCursor  = 1049
-	terminalPrivateCursorVisibility = 25
-	terminalPrivateMouseX10         = 1000
-	terminalPrivateMouseButton      = 1002
-	terminalPrivateMouseAny         = 1003
-	terminalPrivateFocus            = 1004
-	terminalPrivateMouseUTF8        = 1005
-	terminalPrivateMouseSGR         = 1006
-	terminalPrivateMouseURXVT       = 1015
-	terminalPrivateMeta8Bit         = 1034
-	terminalPrivateBracketedPaste   = 2004
-	terminalStatusReport            = 5
-	terminalCursorReport            = 6
-	terminalGeometryReport          = 18
-	terminalEraseAll                = 2
-	terminalEraseScrollback         = 3
+	terminalRows                = 48
+	terminalColumns             = 160
+	terminalPendingLimit        = 4096
+	terminalCellTextLimit       = 256
+	terminalQueryResponseLimit  = 64
+	terminalDiagnosticTailLimit = 4096
+	terminalEscapeByte          = 0x1b
+	terminalNullByte            = 0x00
+	terminalBellByte            = 0x07
+	terminalTabWidth            = 8
+	terminalDoubleCellWidth     = 2
+	privateModeAutowrap         = 7
+	privateModeCursorBlink      = 12
+	privateModeAlternate        = 47
+	privateModeAlternateClear   = 1047
+	privateModeAlternateCursor  = 1049
+	privateModeCursorVisibility = 25
+	privateModeMouseX10         = 1000
+	privateModeMouseButton      = 1002
+	privateModeMouseAny         = 1003
+	privateModeFocus            = 1004
+	privateModeMouseUTF8        = 1005
+	privateModeMouseSGR         = 1006
+	privateModeMouseURXVT       = 1015
+	privateModeMeta8Bit         = 1034
+	privateModeBracketedPaste   = 2004
+	terminalStatusReport        = 5
+	terminalCursorReport        = 6
+	terminalGeometryReport      = 18
+	terminalEraseAll            = 2
+	terminalEraseScrollback     = 3
+)
+
+const (
+	terminalCSIFinalStart     = 0x40
+	terminalDeleteByte        = 0x7f
+	terminalFileSeparator     = 0x1c
+	terminalGroupSeparator    = 0x1d
+	terminalRecordSeparator   = 0x1e
+	terminalUnitSeparator     = 0x1f
+	terminalSGRConceal        = 8
+	terminalSGRForeground     = 38
+	terminalSGRBackground     = 48
+	terminalSGRUnderlineColor = 58
+	terminalSGRIndexedColor   = 5
+	terminalSGRTrueColor      = 2
 )
 
 type terminalParserState uint8
@@ -59,26 +70,24 @@ const (
 	terminalStringControl
 )
 
-type terminalGrid struct {
-	cells        [terminalRows][terminalColumns]string
-	continuation [terminalRows][terminalColumns]bool
-	row          int
-	column       int
-	savedRow     int
-	savedColumn  int
+// terminalGeometry is the shared cell-writing geometry. A detached editor
+// frame can use it without acquiring a stream, parser or reply transaction.
+type terminalGeometry struct {
+	nextGlyph    uint64
+	available    bool
+	autowrap     bool
+	pendingWrap  bool
+	scrollTop    int
+	scrollBottom int
 }
 
 type terminalOutput struct {
+	terminalGeometry
+
+	boundary        terminalBoundary
 	mu              sync.Mutex
 	changed         chan struct{}
 	generation      uint64
-	available       bool
-	decckmKnown     bool
-	decckm          bool
-	autowrap        bool
-	pendingWrap     bool
-	scrollTop       int
-	scrollBottom    int
 	primary         terminalGrid
 	alternate       terminalGrid
 	alternateActive bool
@@ -90,174 +99,240 @@ type terminalOutput struct {
 	stringEscaped   bool
 	tail            []byte
 	tailTruncated   bool
-	reply           func([]byte) error
+	repliesPending  bool
 	replyFailure    error
 }
 
-func (output *terminalOutput) Write(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, nil
+// consumeReadLocked publishes the parser result before the native reply
+// transaction. The session owns proof admission and the actual reply writes.
+func (o *terminalOutput) consumeReadLocked(data []byte) ([][]byte, error) {
+	o.appendTail(data)
+	replies := o.consumeStream(data)
+	if o.replyFailure != nil {
+		replies = nil
 	}
-	output.mu.Lock()
-	output.appendTail(data)
-	replies := output.consume(data)
-	output.generation++
-	output.mu.Unlock()
-	select {
-	case output.changed <- struct{}{}:
-	default:
+	o.generation++
+	if len(replies) != 0 {
+		o.repliesPending = true
 	}
-	for _, reply := range replies {
-		if output.reply == nil {
-			continue
-		}
-		if len(reply) > terminalQueryResponseLimit {
-			output.recordReplyFailure(failureError{
-				subject: "terminal query response exceeds limit",
-			})
-			return len(data), output.failure()
-		}
-		if err := output.reply(reply); err != nil {
-			output.recordReplyFailure(err)
-			return len(data), err
-		}
-	}
-	return len(data), nil
+	return replies, o.replyFailure
 }
 
-func (output *terminalOutput) consume(data []byte) [][]byte {
+func (o *terminalOutput) notify() {
+	select {
+	case o.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (o *terminalOutput) finishReplies() {
+	o.mu.Lock()
+	o.repliesPending = false
+	// Completion is a new readiness event even when it produced no screen
+	// bytes: a quiet interval must begin after the last required reply.
+	o.generation++
+	o.mu.Unlock()
+	o.notify()
+}
+
+func (o *terminalOutput) consume(data []byte) [][]byte {
 	var replies [][]byte
 	for index := 0; index < len(data); {
-		byteValue := data[index]
-		switch output.state {
-		case terminalGround:
-			if byteValue == terminalEscapeByte {
-				output.flushPrintableBoundary()
-				output.state = terminalEscape
+		value := data[index]
+		if o.state == terminalCSI || o.state == terminalEscapeIntermediate || o.state == terminalEscape {
+			if value == 0x18 || value == 0x1a || value == terminalEscapeByte {
+				o.markUnavailable()
+				o.pending = o.pending[:0]
+				o.controlDiscard = false
+				o.state = terminalGround
+				if value == terminalEscapeByte {
+					o.state = terminalEscape
+				}
 				index++
 				continue
 			}
-			if byteValue < 0x20 || byteValue == 0x7f {
-				output.flushPrintableBoundary()
-				output.control(byteValue)
+		}
+		switch o.state {
+		case terminalGround:
+			if value == terminalEscapeByte {
+				o.flushPrintableBoundary()
+				o.state = terminalEscape
+				index++
+				continue
+			}
+			if value < 0x20 || value == 0x7f {
+				o.flushPrintableBoundary()
+				o.control(value)
 				index++
 				continue
 			}
 			start := index
-			for index < len(data) && data[index] != terminalEscapeByte && data[index] >= 0x20 && data[index] != 0x7f {
+			for index < len(data) && data[index] >= 0x20 && data[index] != 0x7f {
 				index++
 			}
-			output.consumePrintable(data[start:index])
+			o.consumePrintable(data[start:index])
 		case terminalEscape:
-			switch byteValue {
+			switch value {
 			case '[':
-				output.state = terminalCSI
-				output.pending = output.pending[:0]
+				o.state = terminalCSI
+				o.pending = o.pending[:0]
 			case ']':
-				output.state = terminalOSC
-				output.pending = output.pending[:0]
-				output.stringEscaped = false
-			case 'P', '^', '_':
-				output.state = terminalStringControl
-				output.pending = output.pending[:0]
-				output.stringEscaped = false
-			case '(', ')', '*', '+', '-', '.', '/':
-				output.state = terminalEscapeIntermediate
+				o.state = terminalOSC
+				o.pending = o.pending[:0]
+				o.stringEscaped = false
+			case 'P', '^', '_', 'X':
+				o.markUnavailable()
+				o.state = terminalStringControl
+				o.pending = o.pending[:0]
+				o.stringEscaped = false
+			case '(', ')', '*', '+':
+				o.pending = append(o.pending[:0], value)
+				o.state = terminalEscapeIntermediate
 			case '7':
-				output.active().savedRow, output.active().savedColumn = output.active().row, output.active().column
-				output.state = terminalGround
+				grid := o.active()
+				defaultGeometry := o.fullScreenGeometry()
+				grid.saved = o.snapshotCursor(grid, defaultGeometry)
+				if !grid.saved.defaultGeometry {
+					o.markUnavailable()
+				}
+				o.state = terminalGround
 			case '8':
-				output.pendingWrap = false
-				output.active().row, output.active().column = output.active().savedRow, output.active().savedColumn
-				output.clampCursor()
-				output.state = terminalGround
+				grid := o.active()
+				if !grid.saved.defaultGeometry {
+					o.markUnavailable()
+				}
+				o.pendingWrap = grid.saved.pendingWrap
+				grid.row, grid.column = grid.saved.row, grid.saved.column
+				o.clampCursor()
+				o.state = terminalGround
 			case 'D':
-				output.pendingWrap = false
-				output.lineFeed()
-				output.state = terminalGround
+				grid := o.active()
+				o.pendingWrap = false
+				o.lineFeed(grid)
+				o.state = terminalGround
 			case 'E':
-				output.pendingWrap = false
-				output.lineFeed()
-				output.active().column = 0
-				output.state = terminalGround
+				grid := o.active()
+				o.pendingWrap = false
+				o.lineFeed(grid)
+				grid.column = 0
+				o.state = terminalGround
 			case 'M':
-				output.pendingWrap = false
-				output.reverseIndex()
-				output.state = terminalGround
+				o.pendingWrap = false
+				o.reverseIndex()
+				o.state = terminalGround
 			case 'c':
-				output.reset()
-				output.state = terminalGround
+				o.reset()
+				o.state = terminalGround
 			case '=', '>':
-				output.state = terminalGround
+				o.state = terminalGround
 			default:
-				output.markUnavailable()
-				output.state = terminalGround
+				o.markUnavailable()
+				if value >= 0x20 && value <= 0x2f {
+					o.pending = o.pending[:0]
+					o.controlDiscard = true
+					o.state = terminalEscapeIntermediate
+				} else {
+					o.state = terminalGround
+				}
 			}
 			index++
 		case terminalEscapeIntermediate:
-			output.state = terminalGround
+			switch {
+			case value >= 0x20 && value <= 0x2f:
+				o.markUnavailable()
+				o.controlDiscard = true
+			case value >= 0x30 && value <= 0x7e:
+				switch {
+				case o.controlDiscard:
+					// Presentation was already invalidated when discarding began.
+				case len(o.pending) != 1:
+					o.markUnavailable()
+				case value != 'B':
+					o.markUnavailable()
+				}
+				o.pending = o.pending[:0]
+				o.controlDiscard = false
+				o.state = terminalGround
+			default:
+				o.markUnavailable()
+				o.controlDiscard = true
+			}
 			index++
 		case terminalCSI:
-			if byteValue >= 0x40 && byteValue <= 0x7e {
-				if !output.controlDiscard {
-					replies = append(replies, output.csi(string(output.pending), byteValue)...)
-				} else if byteValue == 'h' || byteValue == 'l' {
-					output.decckmKnown = false
+			if value < 0x20 || value > 0x7e {
+				o.markUnavailable()
+				o.controlDiscard = true
+				index++
+				continue
+			}
+			if value >= terminalCSIFinalStart {
+				if !o.controlDiscard {
+					raw := string(o.pending)
+					reply := o.csi(raw, value)
+					if len(reply) != 0 {
+						replies = append(replies, reply)
+					}
 				}
-				output.pending = output.pending[:0]
-				output.controlDiscard = false
-				output.state = terminalGround
+				o.pending = o.pending[:0]
+				o.controlDiscard = false
+				o.state = terminalGround
 				index++
 				continue
 			}
-			if output.controlDiscard {
+			if o.controlDiscard {
 				index++
 				continue
 			}
-			if len(output.pending) >= terminalPendingLimit {
-				output.markUnavailable()
-				output.pending = output.pending[:0]
-				output.controlDiscard = true
+			if len(o.pending) >= terminalPendingLimit {
+				o.markUnavailable()
+				o.pending = o.pending[:0]
+				o.controlDiscard = true
 				index++
 				continue
 			}
-			output.pending = append(output.pending, byteValue)
+			o.pending = append(o.pending, value)
 			index++
 		case terminalOSC, terminalStringControl:
-			if byteValue == 0x07 && output.state == terminalOSC {
-				output.state = terminalGround
-				output.pending = output.pending[:0]
-				output.controlDiscard = false
-				output.stringEscaped = false
+			if value == 0x07 && o.state == terminalOSC {
+				o.finishOSC()
+				o.state = terminalGround
+				o.pending = o.pending[:0]
+				o.controlDiscard = false
+				o.stringEscaped = false
 				index++
 				continue
 			}
-			if output.stringEscaped {
-				if byteValue == '\\' {
-					output.state = terminalGround
-					output.pending = output.pending[:0]
-					output.controlDiscard = false
-					output.stringEscaped = false
+			if o.stringEscaped {
+				if value == '\\' {
+					if o.state == terminalOSC {
+						o.finishOSC()
+					}
+					o.state = terminalGround
+					o.pending = o.pending[:0]
+					o.controlDiscard = false
+					o.stringEscaped = false
 					index++
 					continue
 				}
-				output.stringEscaped = false
+				o.stringEscaped = false
+				o.markUnavailable()
+				o.controlDiscard = true
 			}
-			if byteValue == terminalEscapeByte {
-				output.stringEscaped = true
+			if value == terminalEscapeByte {
+				o.stringEscaped = true
 				index++
 				continue
 			}
-			if output.controlDiscard {
+			if o.controlDiscard {
 				index++
 				continue
 			}
-			if len(output.pending) >= terminalPendingLimit {
-				output.markUnavailable()
-				output.pending = output.pending[:0]
-				output.controlDiscard = true
+			if len(o.pending) >= terminalPendingLimit {
+				o.markUnavailable()
+				o.pending = o.pending[:0]
+				o.controlDiscard = true
 			} else {
-				output.pending = append(output.pending, byteValue)
+				o.pending = append(o.pending, value)
 			}
 			index++
 		default:
@@ -267,69 +342,84 @@ func (output *terminalOutput) consume(data []byte) [][]byte {
 	return replies
 }
 
-func (output *terminalOutput) control(value byte) {
+func (o *terminalOutput) control(value byte) {
+	grid := o.active()
 	switch value {
 	case '\r':
-		output.pendingWrap = false
-		output.active().column = 0
+		o.pendingWrap = false
+		grid.column = 0
 	case '\n', '\v', '\f':
-		output.pendingWrap = false
-		output.lineFeed()
+		o.pendingWrap = false
+		o.lineFeed(grid)
 	case '\b':
-		output.pendingWrap = false
-		if output.active().column > 0 {
-			output.active().column--
+		o.pendingWrap = false
+		if grid.column > 0 {
+			grid.column--
 		}
 	case '\t':
-		output.pendingWrap = false
-		next := min(((output.active().column/terminalTabWidth)+1)*terminalTabWidth, terminalColumns-1)
-		output.active().column = next
-	case terminalNullByte, terminalBellByte: // NUL/BEL do not change presentation.
-	default: // Other C0 controls have no screen model effect here.
+		if o.pendingWrap {
+			// Xterm's default (non-curses) tab preserves the deferred wrap and
+			// column; the next printable realizes the wrap.
+			break
+		}
+		next := min(((grid.column/terminalTabWidth)+1)*terminalTabWidth, terminalColumns-1)
+		grid.column = next
+	case terminalNullByte, terminalBellByte, terminalDeleteByte, terminalFileSeparator, terminalGroupSeparator, terminalRecordSeparator, terminalUnitSeparator: // No retained cell or geometry effect.
+	default:
+		o.markUnavailable()
 	}
 }
 
-func (output *terminalOutput) consumePrintable(data []byte) {
+func (o *terminalOutput) consumePrintable(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	combined := make([]byte, 0, len(output.pendingUTF8)+len(data))
-	combined = append(combined, output.pendingUTF8...)
-	combined = append(combined, data...)
-	output.pendingUTF8 = output.pendingUTF8[:0]
+	combined := data
+	if len(o.pendingUTF8) != 0 {
+		combined = make([]byte, 0, len(o.pendingUTF8)+len(data))
+		combined = append(combined, o.pendingUTF8...)
+		combined = append(combined, data...)
+		o.pendingUTF8 = o.pendingUTF8[:0]
+	}
 
 	var decoded strings.Builder
+	decoded.Grow(len(combined))
 	for len(combined) != 0 {
 		if !utf8.FullRune(combined) {
-			if len(combined) > utf8.UTFMax-1 {
-				output.markUnavailable()
-				combined = combined[1:]
-				continue
-			}
-			output.pendingUTF8 = append(output.pendingUTF8[:0], combined...)
+			o.pendingUTF8 = append(o.pendingUTF8[:0], combined...)
 			break
 		}
 		r, size := utf8.DecodeRune(combined)
 		if r == utf8.RuneError && size == 1 {
-			output.markUnavailable()
+			o.markUnavailable()
 			combined = combined[1:]
 			continue
 		}
-		decoded.Write(combined[:size])
+		if r >= 0x80 && r <= 0x9f {
+			o.markUnavailable()
+		} else {
+			decoded.Write(combined[:size])
+		}
 		combined = combined[size:]
 	}
 	if decoded.Len() == 0 {
 		return
 	}
 
-	text := output.pendingGrapheme + decoded.String()
-	output.pendingGrapheme = ""
+	decodedText := decoded.String()
+	text := o.pendingGrapheme + decodedText
+	o.pendingGrapheme = ""
 	iterator := graphemes.FromString(text)
-	last := ""
+	grid := o.active()
+	var last string
 	for iterator.Next() {
 		cluster := iterator.Value()
 		if last != "" {
-			output.emitGrapheme(last)
+			width, ok := o.admitGrapheme(last)
+			if ok {
+				owned := strings.Clone(last)
+				o.writeCluster(grid, owned, width)
+			}
 		}
 		last = cluster
 	}
@@ -337,374 +427,239 @@ func (output *terminalOutput) consumePrintable(data []byte) {
 		return
 	}
 	if len(last) > terminalCellTextLimit {
-		output.markUnavailable()
+		o.markUnavailable()
 		return
 	}
-	output.pendingGrapheme = last
+	o.pendingGrapheme = strings.Clone(last)
 }
 
-func (output *terminalOutput) flushPrintableBoundary() {
-	if len(output.pendingUTF8) != 0 {
-		output.markUnavailable()
-		output.pendingUTF8 = output.pendingUTF8[:0]
+func (o *terminalOutput) flushPrintableBoundary() {
+	if len(o.pendingUTF8) != 0 {
+		o.markUnavailable()
+		o.pendingUTF8 = o.pendingUTF8[:0]
 	}
-	if output.pendingGrapheme == "" {
+	if o.pendingGrapheme == "" {
 		return
 	}
-	cluster := output.pendingGrapheme
-	output.pendingGrapheme = ""
-	output.emitGrapheme(cluster)
+	cluster := o.pendingGrapheme
+	o.pendingGrapheme = ""
+	width, ok := o.admitGrapheme(cluster)
+	if ok {
+		grid := o.active()
+		o.writeCluster(grid, cluster, width)
+	}
 }
 
-func (output *terminalOutput) emitGrapheme(cluster string) {
-	if !output.available {
-		return
+// admitGrapheme establishes the width or invalidates the current geometry.
+func (g *terminalGeometry) admitGrapheme(cluster string) (int, bool) {
+	if !g.available {
+		return 0, false
 	}
-	if len(cluster) > terminalCellTextLimit {
-		output.markUnavailable()
-		return
+	width, ok := graphemeWidth(cluster)
+	if !ok {
+		g.markUnavailable()
 	}
-	for _, r := range cluster {
-		if runewidth.IsAmbiguousWidth(r) {
-			output.markUnavailable()
-			return
-		}
-	}
-	condition := runewidth.Condition{EastAsianWidth: false}
-	width := condition.StringWidth(cluster)
-	if width < 0 || width > terminalDoubleCellWidth {
-		output.markUnavailable()
-		return
-	}
-	if width == 0 {
-		output.appendZeroWidth(cluster)
-		return
-	}
-	output.writeCluster(cluster, width)
+	return width, ok
 }
 
-func (output *terminalOutput) appendZeroWidth(cluster string) {
-	grid := output.active()
-	column := grid.column - 1
-	if output.pendingWrap {
-		column = grid.column
+// A single grapheme is not necessarily a single terminal glyph. Without a
+// selected terminal shaping contract, only single-code-point widths in the
+// unambiguous positive cell domain establish presentation.
+func graphemeWidth(cluster string) (int, bool) {
+	r, size := utf8.DecodeRuneInString(cluster)
+	if size == 0 || size != len(cluster) {
+		return 0, false
 	}
-	if column < 0 || column >= terminalColumns {
-		output.markUnavailable()
-		return
-	}
-	for column > 0 && grid.continuation[grid.row][column] {
-		column--
-	}
-	if grid.cells[grid.row][column] == "" || len(grid.cells[grid.row][column])+len(cluster) > terminalCellTextLimit {
-		output.markUnavailable()
-		return
-	}
-	grid.cells[grid.row][column] += cluster
+	return glyphWidth(r)
 }
 
-func (output *terminalOutput) writeCluster(cluster string, width int) {
-	grid := output.active()
-	if output.pendingWrap {
-		if output.autowrap {
-			output.pendingWrap = false
-			output.lineFeed()
-			grid = output.active()
+func glyphWidth(r rune) (int, bool) {
+	if runewidth.IsAmbiguousWidth(r) {
+		return 0, false
+	}
+	var condition runewidth.Condition
+	width := condition.RuneWidth(r)
+	return width, width > 0 && width <= terminalDoubleCellWidth
+}
+
+// writeCluster retains owned glyph text. Borrowed text is detached after admission.
+func (g *terminalGeometry) writeCluster(grid *terminalGrid, cluster string, width int) {
+	if g.pendingWrap {
+		g.pendingWrap = false
+		if g.autowrap {
+			g.lineFeed(grid)
 			grid.column = 0
-		} else {
-			output.pendingWrap = false
 		}
 	}
 	if width == terminalDoubleCellWidth && grid.column == terminalColumns-1 {
-		if !output.autowrap {
-			output.markUnavailable()
+		if !g.autowrap {
+			g.markUnavailable()
 			return
 		}
-		output.lineFeed()
-		grid = output.active()
+
+		g.lineFeed(grid)
 		grid.column = 0
 	}
-	grid.cells[grid.row][grid.column] = cluster
-	grid.continuation[grid.row][grid.column] = false
-	if width == terminalDoubleCellWidth {
-		grid.cells[grid.row][grid.column+1] = ""
-		grid.continuation[grid.row][grid.column+1] = true
+	cell := terminalCell{
+		text: cluster,
 	}
+	if width == terminalDoubleCellWidth {
+		g.nextGlyph++
+		glyph := g.nextGlyph
+		cell.glyph = glyph
+		grid.cells[grid.row][grid.column+1] = terminalCell{
+			continuation: true,
+			glyph:        glyph,
+		}
+	}
+	grid.cells[grid.row][grid.column] = cell
+	grid.repairRow(grid.row)
 	if grid.column+width >= terminalColumns {
 		grid.column = terminalColumns - 1
-		output.pendingWrap = output.autowrap
+		g.pendingWrap = g.autowrap
 		return
 	}
 	grid.column += width
 }
 
-func (output *terminalOutput) csi(raw string, final byte) [][]byte {
-	if final == 'u' && isKeyboardProtocolCSI(raw) {
-		return nil
+func (o *terminalOutput) finishOSC() {
+	if o.controlDiscard {
+		return
 	}
-	if final == 'q' && strings.HasSuffix(raw, " ") {
-		if _, ok := parseCSIParameters(strings.TrimSuffix(raw, " ")); ok {
-			return nil
-		}
+	text := string(o.pending)
+	if text == o.boundary.marker {
+		return
 	}
-
-	private := byte(0)
-	if raw != "" && (raw[0] == '?' || raw[0] == '>' || raw[0] == '!') {
-		private = raw[0]
-		raw = raw[1:]
-	}
-	params, ok := parseCSIParameters(raw)
+	code, payload, ok := strings.Cut(text, ";")
 	if !ok {
-		output.markUnavailable()
-		if final == 'h' || final == 'l' {
-			output.decckmKnown = false
+		switch code {
+		case "104", "110", "111", "112":
+			return
 		}
-		return nil
+		o.markUnavailable()
+		return
 	}
-	value := func(index, fallback int) int {
-		if index >= len(params) || params[index] == 0 {
-			return fallback
-		}
-		return params[index]
-	}
-	grid := output.active()
-	switch final {
-	case 'A':
-		output.pendingWrap = false
-		grid.row = max(0, grid.row-value(0, 1))
-	case 'B', 'e':
-		output.pendingWrap = false
-		grid.row = min(terminalRows-1, grid.row+value(0, 1))
-	case 'C', 'a':
-		output.pendingWrap = false
-		grid.column = min(terminalColumns-1, grid.column+value(0, 1))
-	case 'D':
-		output.pendingWrap = false
-		grid.column = max(0, grid.column-value(0, 1))
-	case 'E':
-		output.pendingWrap = false
-		grid.row = min(terminalRows-1, grid.row+value(0, 1))
-		grid.column = 0
-	case 'F':
-		output.pendingWrap = false
-		grid.row = max(0, grid.row-value(0, 1))
-		grid.column = 0
-	case 'G', '`':
-		output.pendingWrap = false
-		grid.column = min(terminalColumns-1, max(0, value(0, 1)-1))
-	case 'd':
-		output.pendingWrap = false
-		grid.row = min(terminalRows-1, max(0, value(0, 1)-1))
-	case 'H', 'f':
-		output.pendingWrap = false
-		grid.row = min(terminalRows-1, max(0, value(0, 1)-1))
-		grid.column = min(terminalColumns-1, max(0, value(1, 1)-1))
-	case 'J':
-		output.pendingWrap = false
-		output.eraseDisplay(value(0, 0))
-	case 'K':
-		output.pendingWrap = false
-		output.eraseLine(value(0, 0))
-	case 'm', 'q': // SGR and cursor styling do not alter retained text/cursor truth.
-	case 'r':
-		if private != 0 {
-			output.markUnavailable()
-			break
-		}
-		top := value(0, 1) - 1
-		bottom := value(1, terminalRows) - 1
-		if top < 0 || bottom < 0 || top >= bottom || bottom >= terminalRows {
-			output.markUnavailable()
-			break
-		}
-		output.scrollTop = top
-		output.scrollBottom = bottom
-		output.pendingWrap = false
-		grid.row = 0
-		grid.column = 0
-	case 's':
-		grid.savedRow, grid.savedColumn = grid.row, grid.column
-	case 'u':
-		output.pendingWrap = false
-		grid.row, grid.column = grid.savedRow, grid.savedColumn
-		output.clampCursor()
-	case '@':
-		output.pendingWrap = false
-		output.insertCharacters(value(0, 1))
-	case 'P':
-		output.pendingWrap = false
-		output.deleteCharacters(value(0, 1))
-	case 'X':
-		output.pendingWrap = false
-		output.eraseCharacters(value(0, 1))
-	case 'L':
-		output.pendingWrap = false
-		output.insertLines(value(0, 1))
-	case 'M':
-		output.pendingWrap = false
-		output.deleteLines(value(0, 1))
-	case 'S':
-		output.pendingWrap = false
-		output.scrollUp(value(0, 1))
-	case 'T':
-		output.pendingWrap = false
-		output.scrollDown(value(0, 1))
-	case 'h', 'l':
-		if private != '?' {
-			output.markUnavailable()
-			break
-		}
-		set := final == 'h'
-		for _, mode := range params {
-			switch mode {
-			case 1:
-				output.decckm = set
-				output.decckmKnown = true
-			case terminalPrivateAutowrap:
-				output.autowrap = set
-				if !set {
-					output.pendingWrap = false
-				}
-			case terminalPrivateAlternate, terminalPrivateAlternateSave, terminalPrivateAlternateCursor:
-				output.setAlternate(mode, set)
-			case terminalPrivateCursorBlink, terminalPrivateCursorVisibility, terminalPrivateBracketedPaste, terminalPrivateMouseX10, terminalPrivateMouseButton, terminalPrivateMouseAny, terminalPrivateFocus, terminalPrivateMouseUTF8, terminalPrivateMouseSGR, terminalPrivateMouseURXVT, terminalPrivateMeta8Bit:
-				// Cursor, paste, focus, mouse, and keyboard-input modes do not change retained screen text.
-			default:
-				output.markUnavailable()
+	switch code {
+	case "0", "1", "2", "7", "8", "133", "633":
+	case "4", "10", "11", "12", "104", "110", "111", "112":
+		for field := range strings.SplitSeq(payload, ";") {
+			if field == "?" {
+				o.replyFailedLocked(errUnsupportedColorQuery)
+				return
 			}
 		}
-	case 'n':
-		if private != 0 {
-			output.recordReplyFailureLocked(failureError{
-				subject: "unsupported private terminal status query",
-			})
-			break
-		}
-		switch value(0, 0) {
-		case terminalStatusReport:
-			return [][]byte{[]byte("\x1b[0n")}
-		case terminalCursorReport:
-			if !output.available {
-				output.recordReplyFailureLocked(failureError{
-					subject: "terminal cursor position is unavailable",
-				})
-				break
-			}
-			return [][]byte{[]byte(fmt.Sprintf("\x1b[%d;%dR", grid.row+1, grid.column+1))}
-		default:
-			output.recordReplyFailureLocked(failureError{
-				subject: "unsupported terminal status query",
-			})
-		}
-	case 't':
-		if private != 0 || value(0, 0) != terminalGeometryReport {
-			output.recordReplyFailureLocked(failureError{
-				subject: "unsupported terminal geometry query",
-			})
-			break
-		}
-		return [][]byte{[]byte(fmt.Sprintf("\x1b[8;%d;%dt", terminalRows, terminalColumns))}
-	case 'c':
-		output.recordReplyFailureLocked(failureError{
-			subject: "unsupported terminal device-attributes query",
-		})
 	default:
-		output.markUnavailable()
+		o.markUnavailable()
 	}
-	return nil
 }
 
-func isKeyboardProtocolCSI(raw string) bool {
-	if raw == "" || !strings.ContainsRune("?=><", rune(raw[0])) {
-		return false
-	}
-	_, ok := parseCSIParameters(raw[1:])
-	return ok
+func (o *terminalOutput) fullScreenGeometry() bool {
+	return o.autowrap && o.scrollTop == 0 && o.scrollBottom == terminalRows-1
 }
 
-func parseCSIParameters(raw string) ([]int, bool) {
-	if raw == "" {
-		return nil, true
+func (o *terminalOutput) active() *terminalGrid {
+	if o.alternateActive {
+		return &o.alternate
 	}
-	if strings.ContainsAny(raw, ":<=>") {
-		return nil, false
+	return &o.primary
+}
+
+// Margin-relative cursor motion stops at the relevant margin only when
+// moving toward it. VPR is separately screen-relative.
+func (o *terminalOutput) moveRowUp(row, count int) int {
+	var limit int
+	if row >= o.scrollTop {
+		limit = o.scrollTop
 	}
-	parts := strings.Split(raw, ";")
-	values := make([]int, len(parts))
-	for index, part := range parts {
-		if part == "" {
-			continue
-		}
-		for _, r := range part {
-			if !unicode.IsDigit(r) {
-				return nil, false
+	offset := subtractWithin(row-limit, count)
+	return limit + offset
+}
+
+func (o *terminalOutput) moveRowDown(row, count int) int {
+	limit := terminalRows - 1
+	if row <= o.scrollBottom {
+		limit = o.scrollBottom
+	}
+	return addWithin(row, count, limit)
+}
+
+func (o *terminalOutput) snapshotCursor(grid *terminalGrid, defaultGeometry bool) savedCursor {
+	cursor := savedCursor{
+		row:             grid.row,
+		column:          grid.column,
+		pendingWrap:     o.pendingWrap,
+		defaultGeometry: defaultGeometry,
+	}
+	return cursor
+}
+
+// Geometry changes invalidate both retained cursor proofs, regardless of
+// which screen is currently active.
+func (o *terminalOutput) invalidateSavedGeometry() {
+	o.primary.saved.defaultGeometry = false
+	o.alternate.saved.defaultGeometry = false
+}
+
+func (o *terminalOutput) setAlternate(mode int, active bool) {
+	cursorMode := mode == privateModeAlternateCursor
+	if !cursorMode && active == o.alternateActive {
+		return
+	}
+	defaultGeometry := o.fullScreenGeometry() && !o.pendingWrap
+	if !defaultGeometry {
+		o.markUnavailable()
+	}
+	grid := o.active()
+	row, column := grid.row, grid.column
+	switch mode {
+	case privateModeAlternateCursor:
+		// Mode 1049 combines the buffer operation with DECSC/DECRC. The saved
+		// cursor remains an independent effect even if an intervening 47 or
+		// 1047 mode already returned to the primary buffer.
+		if active {
+			o.primary.saved = o.snapshotCursor(grid, defaultGeometry)
+			// 1049 clears the alternate buffer, even on repeated entry.
+			o.alternate = terminalGrid{}
+		} else {
+			if !o.primary.saved.defaultGeometry {
+				o.markUnavailable()
 			}
+			row, column = o.primary.saved.row, o.primary.saved.column
+			o.pendingWrap = o.primary.saved.pendingWrap
 		}
-		value, err := strconv.Atoi(part)
-		if err != nil || value < 0 {
-			return nil, false
+	case privateModeAlternateClear:
+		if !active && o.alternateActive {
+			// 1047 clears the alternate buffer only when leaving it.
+			o.alternate = terminalGrid{}
 		}
-		values[index] = value
 	}
-	return values, true
+	o.alternateActive = active
+	if !cursorMode || active {
+		o.pendingWrap = false
+	}
+	grid = o.active()
+	grid.row, grid.column = row, column
+	o.scrollTop = 0
+	o.scrollBottom = terminalRows - 1
 }
 
-func (output *terminalOutput) active() *terminalGrid {
-	if output.alternateActive {
-		return &output.alternate
-	}
-	return &output.primary
+func (o *terminalOutput) reset() {
+	o.primary = terminalGrid{}
+	o.alternate = terminalGrid{}
+	o.alternateActive = false
+	o.autowrap = true
+	o.pendingWrap = false
+	o.scrollTop = 0
+	o.scrollBottom = terminalRows - 1
+	o.pending = o.pending[:0]
+	o.pendingUTF8 = o.pendingUTF8[:0]
+	o.pendingGrapheme = ""
+	o.controlDiscard = false
 }
 
-func (output *terminalOutput) setAlternate(mode int, active bool) {
-	if active == output.alternateActive {
-		return
-	}
-	if active {
-		if mode == terminalPrivateAlternateCursor {
-			output.primary.savedRow = output.primary.row
-			output.primary.savedColumn = output.primary.column
-		}
-		if mode == terminalPrivateAlternateSave || mode == terminalPrivateAlternateCursor {
-			output.alternate = terminalGrid{}
-		}
-		output.pendingWrap = false
-		output.scrollTop = 0
-		output.scrollBottom = terminalRows - 1
-		output.alternateActive = true
-		return
-	}
-	output.alternateActive = false
-	output.pendingWrap = false
-	output.scrollTop = 0
-	output.scrollBottom = terminalRows - 1
-	if mode == terminalPrivateAlternateCursor {
-		output.primary.row = output.primary.savedRow
-		output.primary.column = output.primary.savedColumn
-		output.clampCursor()
-	}
-}
-
-func (output *terminalOutput) reset() {
-	output.primary = terminalGrid{}
-	output.alternate = terminalGrid{}
-	output.alternateActive = false
-	output.decckmKnown = true
-	output.decckm = false
-	output.autowrap = true
-	output.pendingWrap = false
-	output.scrollTop = 0
-	output.scrollBottom = terminalRows - 1
-	output.pending = output.pending[:0]
-	output.pendingUTF8 = output.pendingUTF8[:0]
-	output.pendingGrapheme = ""
-	output.controlDiscard = false
-}
-
-func (output *terminalOutput) lineFeed() {
-	grid := output.active()
-	if grid.row == output.scrollBottom {
-		output.scrollUp(1)
+func (g *terminalGeometry) lineFeed(grid *terminalGrid) {
+	if grid.row == g.scrollBottom {
+		g.scrollUp(grid, 1)
 		return
 	}
 	if grid.row < terminalRows-1 {
@@ -712,10 +667,10 @@ func (output *terminalOutput) lineFeed() {
 	}
 }
 
-func (output *terminalOutput) reverseIndex() {
-	grid := output.active()
-	if grid.row == output.scrollTop {
-		output.scrollDown(1)
+func (o *terminalOutput) reverseIndex() {
+	grid := o.active()
+	if grid.row == o.scrollTop {
+		o.scrollDown(grid, 1)
 		return
 	}
 	if grid.row > 0 {
@@ -723,265 +678,163 @@ func (output *terminalOutput) reverseIndex() {
 	}
 }
 
-func (output *terminalOutput) scrollUp(count int) {
-	grid := output.active()
-	height := output.scrollBottom - output.scrollTop + 1
-	count = min(max(count, 0), height)
-	if count == 0 {
-		return
-	}
-	for row := output.scrollTop; row <= output.scrollBottom-count; row++ {
-		grid.cells[row] = grid.cells[row+count]
-		grid.continuation[row] = grid.continuation[row+count]
-	}
-	for row := output.scrollBottom - count + 1; row <= output.scrollBottom; row++ {
-		grid.cells[row] = [terminalColumns]string{}
-		grid.continuation[row] = [terminalColumns]bool{}
-	}
+func (g *terminalGeometry) scrollUp(grid *terminalGrid, count int) {
+	grid.shiftUp(g.scrollTop, g.scrollBottom, count)
 }
 
-func (output *terminalOutput) scrollDown(count int) {
-	grid := output.active()
-	height := output.scrollBottom - output.scrollTop + 1
-	count = min(max(count, 0), height)
-	if count == 0 {
-		return
-	}
-	for row := output.scrollBottom; row >= output.scrollTop+count; row-- {
-		grid.cells[row] = grid.cells[row-count]
-		grid.continuation[row] = grid.continuation[row-count]
-	}
-	for row := output.scrollTop; row < output.scrollTop+count; row++ {
-		grid.cells[row] = [terminalColumns]string{}
-		grid.continuation[row] = [terminalColumns]bool{}
-	}
+func (g *terminalGeometry) scrollDown(grid *terminalGrid, count int) {
+	grid.shiftDown(g.scrollTop, g.scrollBottom, count)
 }
 
-func (output *terminalOutput) eraseDisplay(mode int) {
-	grid := output.active()
+func (o *terminalOutput) eraseDisplay(mode int) {
+	grid := o.active()
 	switch mode {
 	case 0:
-		output.eraseLine(0)
-		for row := grid.row + 1; row < terminalRows; row++ {
-			grid.cells[row] = [terminalColumns]string{}
-			grid.continuation[row] = [terminalColumns]bool{}
-		}
+		grid.eraseLine(0)
+		clear(grid.cells[grid.row+1:])
 	case 1:
-		output.eraseLine(1)
-		for row := range grid.row {
-			grid.cells[row] = [terminalColumns]string{}
-			grid.continuation[row] = [terminalColumns]bool{}
-		}
-	case terminalEraseAll, terminalEraseScrollback:
-		grid.cells = [terminalRows][terminalColumns]string{}
-		grid.continuation = [terminalRows][terminalColumns]bool{}
-	default:
-		output.markUnavailable()
-	}
-}
-
-func (output *terminalOutput) eraseLine(mode int) {
-	grid := output.active()
-	start, end := grid.column, terminalColumns
-	switch mode {
-	case 0:
-	case 1:
-		start, end = 0, min(grid.column+1, terminalColumns)
+		grid.eraseLine(1)
+		clear(grid.cells[:grid.row])
 	case terminalEraseAll:
-		start, end = 0, terminalColumns
+		clear(grid.cells[:])
+	case terminalEraseScrollback:
+		// No scrollback is retained, so erasing it leaves the visible grid
+		// untouched. Clearing the grid here would fabricate an empty screen.
 	default:
-		output.markUnavailable()
+		o.markUnavailable()
+	}
+}
+
+// addWithin advances value by delta and clamps to limit without letting a
+// maximum-integer CSI parameter overflow the addition.
+func addWithin(value, delta, limit int) int {
+	if delta >= limit-value {
+		return limit
+	}
+	return value + delta
+}
+
+// subtractWithin retreats value by delta and clamps to zero without letting a
+// maximum-integer CSI parameter overflow the subtraction.
+func subtractWithin(value, delta int) int {
+	if delta >= value {
+		return 0
+	}
+	return value - delta
+}
+
+// zeroBasedWithin converts a one-based CSI position to a zero-based index and
+// clamps it to limit.
+func zeroBasedWithin(value, limit int) int {
+	if value <= 1 {
+		return 0
+	}
+	return min(value-1, limit)
+}
+
+func (o *terminalOutput) insertLines(count int) {
+	grid := o.active()
+	if grid.row < o.scrollTop || grid.row > o.scrollBottom {
 		return
 	}
-	for column := start; column < end; column++ {
-		grid.cells[grid.row][column] = ""
-		grid.continuation[grid.row][column] = false
-	}
+	grid.column = 0
+	o.pendingWrap = false
+	grid.shiftDown(grid.row, o.scrollBottom, count)
 }
 
-func (output *terminalOutput) insertCharacters(count int) {
-	grid := output.active()
-	count = min(max(count, 0), terminalColumns-grid.column)
-	if count == 0 {
+func (o *terminalOutput) deleteLines(count int) {
+	grid := o.active()
+	if grid.row < o.scrollTop || grid.row > o.scrollBottom {
 		return
 	}
-	row := grid.row
-	copy(grid.cells[row][grid.column+count:], grid.cells[row][grid.column:terminalColumns-count])
-	copy(grid.continuation[row][grid.column+count:], grid.continuation[row][grid.column:terminalColumns-count])
-	for column := grid.column; column < grid.column+count; column++ {
-		grid.cells[row][column] = ""
-		grid.continuation[row][column] = false
-	}
+	grid.column = 0
+	o.pendingWrap = false
+	grid.shiftUp(grid.row, o.scrollBottom, count)
 }
 
-func (output *terminalOutput) deleteCharacters(count int) {
-	grid := output.active()
-	count = min(max(count, 0), terminalColumns-grid.column)
-	if count == 0 {
-		return
-	}
-	row := grid.row
-	copy(grid.cells[row][grid.column:], grid.cells[row][grid.column+count:])
-	copy(grid.continuation[row][grid.column:], grid.continuation[row][grid.column+count:])
-	for column := terminalColumns - count; column < terminalColumns; column++ {
-		grid.cells[row][column] = ""
-		grid.continuation[row][column] = false
-	}
-}
-
-func (output *terminalOutput) eraseCharacters(count int) {
-	grid := output.active()
-	end := min(terminalColumns, grid.column+max(count, 0))
-	for column := grid.column; column < end; column++ {
-		grid.cells[grid.row][column] = ""
-		grid.continuation[grid.row][column] = false
-	}
-}
-
-func (output *terminalOutput) insertLines(count int) {
-	grid := output.active()
-	if grid.row < output.scrollTop || grid.row > output.scrollBottom {
-		return
-	}
-	count = min(max(count, 0), output.scrollBottom-grid.row+1)
-	for row := output.scrollBottom; row >= grid.row+count; row-- {
-		grid.cells[row] = grid.cells[row-count]
-		grid.continuation[row] = grid.continuation[row-count]
-	}
-	for row := grid.row; row < grid.row+count; row++ {
-		grid.cells[row] = [terminalColumns]string{}
-		grid.continuation[row] = [terminalColumns]bool{}
-	}
-}
-
-func (output *terminalOutput) deleteLines(count int) {
-	grid := output.active()
-	if grid.row < output.scrollTop || grid.row > output.scrollBottom {
-		return
-	}
-	count = min(max(count, 0), output.scrollBottom-grid.row+1)
-	for row := grid.row; row <= output.scrollBottom-count; row++ {
-		grid.cells[row] = grid.cells[row+count]
-		grid.continuation[row] = grid.continuation[row+count]
-	}
-	for row := output.scrollBottom - count + 1; row <= output.scrollBottom; row++ {
-		grid.cells[row] = [terminalColumns]string{}
-		grid.continuation[row] = [terminalColumns]bool{}
-	}
-}
-
-func (output *terminalOutput) clampCursor() {
-	grid := output.active()
+func (o *terminalOutput) clampCursor() {
+	grid := o.active()
 	grid.row = min(max(grid.row, 0), terminalRows-1)
 	grid.column = min(max(grid.column, 0), terminalColumns-1)
 }
 
-func (output *terminalOutput) snapshot(expectedGeneration uint64) ([]string, bool) {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	if output.generation != expectedGeneration {
-		return nil, false
+// lines requires output.mu. The caller establishes the observation point.
+func (o *terminalOutput) lines() []string {
+	if o.replyFailure != nil {
+		return nil
 	}
-	output.flushPrintableBoundary()
-	if output.replyFailure != nil {
-		return nil, true
+	if !o.available {
+		return nil
 	}
-	if !output.available || output.state != terminalGround {
-		return nil, true
-	}
-	grid := output.active()
-	lines := make([]string, terminalRows)
-	for row := range terminalRows {
-		var builder strings.Builder
-		for column := range terminalColumns {
-			if grid.continuation[row][column] {
-				continue
-			}
-			cell := grid.cells[row][column]
-			if cell == "" {
-				builder.WriteByte(' ')
-			} else {
-				builder.WriteString(cell)
-			}
-		}
-		lines[row] = strings.TrimRight(builder.String(), " ")
-	}
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	return lines, true
+	grid := o.active()
+	return grid.lines()
 }
 
-func (output *terminalOutput) mode() (bool, bool) {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	return output.decckm, output.decckmKnown && output.state == terminalGround
+func (o *terminalOutput) currentGeneration() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.generation
 }
 
-func (output *terminalOutput) currentGeneration() uint64 {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	return output.generation
+func (o *terminalOutput) quietState() (uint64, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.generation, !o.repliesPending
 }
 
-func (output *terminalOutput) failure() error {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	return output.replyFailure
+func (o *terminalOutput) failure() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.replyFailure
 }
 
-func (output *terminalOutput) diagnosticTail() []byte {
-	output.mu.Lock()
-	defer output.mu.Unlock()
-	if !output.tailTruncated {
-		return bytes.Clone(output.tail)
+func (o *terminalOutput) diagnosticTail() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.diagnosticTailLocked()
+}
+
+func (o *terminalOutput) diagnosticTailLocked() string {
+	if !o.tailTruncated {
+		return string(o.tail)
 	}
-	const marker = "…[truncated]\n"
-	limit := terminalDiagnosticTailLimit - len(marker)
-	if limit < 0 {
-		return []byte(marker)
-	}
-	start := max(0, len(output.tail)-limit)
-	result := make([]byte, 0, len(marker)+len(output.tail)-start)
-	result = append(result, marker...)
-	result = append(result, output.tail[start:]...)
+	const marker = truncationMarker + "\n"
+	const limit = terminalDiagnosticTailLimit - len(marker)
+	start := max(0, len(o.tail)-limit)
+	result := marker + string(o.tail[start:])
 	return result
 }
 
-func (output *terminalOutput) appendTail(data []byte) {
+func (o *terminalOutput) appendTail(data []byte) {
 	if len(data) >= terminalDiagnosticTailLimit {
-		output.tailTruncated = output.tailTruncated || len(output.tail) != 0 || len(data) > terminalDiagnosticTailLimit
-		output.tail = append(output.tail[:0], data[len(data)-terminalDiagnosticTailLimit:]...)
+		o.tailTruncated = o.tailTruncated || len(o.tail) != 0 || len(data) > terminalDiagnosticTailLimit
+		o.tail = append(o.tail[:0], data[len(data)-terminalDiagnosticTailLimit:]...)
 		return
 	}
-	if len(output.tail)+len(data) > terminalDiagnosticTailLimit {
-		output.tailTruncated = true
-		drop := len(output.tail) + len(data) - terminalDiagnosticTailLimit
-		copy(output.tail, output.tail[drop:])
-		output.tail = output.tail[:len(output.tail)-drop]
+	if len(o.tail)+len(data) > terminalDiagnosticTailLimit {
+		o.tailTruncated = true
+		drop := len(o.tail) + len(data) - terminalDiagnosticTailLimit
+		copy(o.tail, o.tail[drop:])
+		o.tail = o.tail[:len(o.tail)-drop]
 	}
-	output.tail = append(output.tail, data...)
+	o.tail = append(o.tail, data...)
 }
 
-func (output *terminalOutput) markUnavailable() {
-	output.available = false
+func (g *terminalGeometry) markUnavailable() {
+	g.available = false
 }
 
-func (output *terminalOutput) recordReplyFailure(err error) {
-	if err == nil {
-		return
-	}
-	output.mu.Lock()
-	output.recordReplyFailureLocked(err)
-	output.mu.Unlock()
-	select {
-	case output.changed <- struct{}{}:
-	default:
+func (o *terminalOutput) replyFailed(err error) {
+	o.mu.Lock()
+	o.replyFailedLocked(err)
+	o.mu.Unlock()
+	o.notify()
+}
+
+func (o *terminalOutput) replyFailedLocked(err error) {
+	if o.replyFailure == nil {
+		o.replyFailure = err
 	}
 }
 
-func (output *terminalOutput) recordReplyFailureLocked(err error) {
-	if err != nil && output.replyFailure == nil {
-		output.replyFailure = err
-	}
-}
+var errUnsupportedColorQuery = errors.New("shelltest: unsupported terminal color query")
