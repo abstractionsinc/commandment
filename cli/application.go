@@ -42,11 +42,24 @@ func (a Application) availableSignalSources(includeProcess bool) []compiledSigna
 	return availableSignalSources(sources, includeProcess)
 }
 
+// ProcessRequest supplies host-scoped runtime inputs for Application.RunProcess without replacing
+// process argv, environment, working directory, response-file access, streams, or signal handling.
+type ProcessRequest struct {
+	Defaults []DefaultProvider
+	Notify   NoticeHandler
+}
+
 // RunFromProcess runs the application using the current process integration and the same
 // invocation lifecycle as Run.
 func (a Application) RunFromProcess(ctx context.Context) error {
+	return a.RunProcess(ctx, ProcessRequest{})
+}
+
+// RunProcess runs the application using the current process integration together with the
+// host-scoped defaults and notice handler in request.
+func (a Application) RunProcess(ctx context.Context, request ProcessRequest) error {
 	ctx = requireContext(ctx)
-	return runApplicationFromProcess(ctx, a)
+	return runApplicationFromProcess(ctx, a, request)
 }
 
 // Run executes one invocation using the explicit host state in request.

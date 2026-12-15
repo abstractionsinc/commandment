@@ -218,4 +218,18 @@ Use `clitest` when the question belongs to Commandment's semantic model. Use ord
 
 A narrower semantic test should not be mislabeled as proof of a wider host boundary.
 
+## Pass host defaults and collect warnings
+
+Use `app.RunFromProcess(ctx)` for ordinary process integration. When the host already has default providers and a notice handler, pass them for one operation.
+
+```go
+request := cli.ProcessRequest{
+	Defaults: providers,
+	Notify:   notify,
+}
+return app.RunProcess(ctx, request)
+```
+
+Shell completion receives the defaults without delivering notices. During Run, an accepted provider warning goes to the handler or, if absent, to the supplied standard error stream. A failing handler does not cause a duplicate write. Keep warning delivery separate from command output, including on Help and rejected input.
+
 Continue with [Signals](10-signals.md) for declared process and application-defined signal behavior.

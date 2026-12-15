@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 )
 
@@ -52,24 +53,27 @@ func (e processHostError) Unwrap() error { return e.cause }
 // the same private Run engine used by Application.Run.
 // Process capture is adapter work only; it does not pre-analyze or pre-expand
 // command input.
-func runApplicationFromProcess(ctx context.Context, app Application) error {
+func runApplicationFromProcess(ctx context.Context, app Application, options ProcessRequest) error {
 	model := app.mustStaticProgram()
 	application := model.Application()
 	activationName := shellCompletionActivationName(application.name)
 	if activationValue, present := os.LookupEnv(activationName); present {
 		args := append([]string(nil), os.Args[1:]...)
-		return serveCompletion(ctx, app, activationName, activationValue, args, os.Stdin, os.Stdout)
+		return serveCompletion(ctx, app, activationName, activationValue, args, os.Stdin, os.Stdout, options)
 	}
 	environment, workingDirectory, responseFiles, err := captureProcessHost()
 	if err != nil {
 		return err
 	}
 	availableSignals := app.availableSignalSources(true)
+	defaults := slices.Clone(options.Defaults)
 	request := RunRequest{
 		Args:             os.Args[1:],
 		Env:              environment,
 		WorkingDirectory: workingDirectory,
 		ResponseFiles:    responseFiles,
+		Defaults:         defaults,
+		Notify:           options.Notify,
 		Stdin:            os.Stdin,
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,

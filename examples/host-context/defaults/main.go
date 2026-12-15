@@ -46,11 +46,10 @@ func main() {
 		_ = cli.WriteError(os.Stderr, err)
 		os.Exit(1)
 	}
-	request := cli.RunRequest{
-		Args:     os.Args[1:],
+	request := cli.ProcessRequest{
 		Defaults: []cli.DefaultProvider{defaults},
 	}
-	if err := app.Run(context.Background(), request); err != nil {
+	if err := app.RunProcess(context.Background(), request); err != nil {
 		_ = cli.WriteError(os.Stderr, err)
 		os.Exit(cli.ExitCode(err))
 	}

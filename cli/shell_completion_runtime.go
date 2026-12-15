@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -25,7 +26,7 @@ func stripCompletionActivation(environment Env, name string) Env {
 
 // The process adapter supplies the bounded native acquisition capability
 // directly. The public response-file host contract remains unchanged.
-func serveCompletion(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer) error {
+func serveCompletion(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer, options ProcessRequest) error {
 	if activationValue != shellCompletionActivationValue {
 		report := payload{
 			Diagnostics: []diagnostic{{
@@ -80,6 +81,7 @@ func serveCompletion(ctx context.Context, app Application, activationName, activ
 	semanticRequest.Env = stripCompletionActivation(environment, activationName)
 	semanticRequest.WorkingDirectory = workingDirectory
 	semanticRequest.ResponseFiles = responseFiles
+	semanticRequest.Defaults = slices.Clone(options.Defaults)
 	limit := responseFileAcquisitionLimit(semanticRequest.Limits.ResponseFiles)
 	load := func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
 		return processResponseFileLoadBounded(ctx, request, limit)

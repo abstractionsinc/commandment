@@ -43,6 +43,8 @@ func run(ctx context.Context, args []string) error {
 		return runSignalPlanner(ctx, rest)
 	case "response-file-rejected":
 		return runResponseFileRejected(ctx)
+	case "defaults":
+		return runDefaults(ctx)
 	case "alienctl-signal":
 		return runAlienctlSignal(ctx)
 	default:
@@ -385,6 +387,62 @@ func runResponseFileRejected(ctx context.Context) error {
 	}
 	if enabledErr != nil {
 		result.EnabledErrorText = enabledErr.Error()
+	}
+	return encodeFact(result)
+}
+
+func runDefaults(ctx context.Context) error {
+	type config struct {
+		Output string
+	}
+	type fact struct {
+		Outputs []string `json:"outputs"`
+	}
+	var output cli.Destination[config, string]
+	var got []string
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			output = root.Values.String(&root.Config.Output)
+			root.Flags.ValueFor(output).Long("output")
+		},
+		Run: func(_ context.Context, cfg *config) error {
+			got = append(got, cfg.Output)
+			return nil
+		},
+	}
+	app, err := cli.Compile(definition)
+	if err != nil {
+		return fmt.Errorf("compile defaults app: %w", err)
+	}
+	provide := func(_ context.Context, supply *cli.DefaultSupply[config]) error {
+		supply.Set(output, "wide")
+		return nil
+	}
+	defaults := []cli.DefaultProvider{cli.DefaultsFor(provide)}
+	control := cli.RunRequest{
+		Defaults: defaults,
+	}
+	if err := app.Run(ctx, control); err != nil {
+		return fmt.Errorf("control Run: %w", err)
+	}
+	request := cli.ProcessRequest{
+		Defaults: defaults,
+	}
+	os.Args = []string{"tool"}
+	if err := app.RunProcess(ctx, request); err != nil {
+		return fmt.Errorf("RunProcess default: %w", err)
+	}
+	os.Args = []string{"tool", "--output=yaml"}
+	if err := app.RunProcess(ctx, request); err != nil {
+		return fmt.Errorf("RunProcess explicit: %w", err)
+	}
+	os.Args = []string{"tool"}
+	if err := app.RunFromProcess(ctx); err != nil {
+		return fmt.Errorf("RunFromProcess expired: %w", err)
+	}
+	result := fact{
+		Outputs: got,
 	}
 	return encodeFact(result)
 }
