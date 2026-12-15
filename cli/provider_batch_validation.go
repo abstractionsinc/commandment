@@ -1527,7 +1527,10 @@ func (v *batchValidation) contributions() (int, bool) {
 				return contributionIndex, false
 			}
 			if len(contribution.shortcut.Args) == 0 && len(contribution.shortcut.AppendArgs) == 0 && len(contribution.defaults) == 0 {
-				return contributionIndex, false
+				target, ok := contribution.target.(pathTarget)
+				if !ok || len(target.path) < 2 {
+					return contributionIndex, false
+				}
 			}
 			if contribution.replacement.valid() {
 				replacementIndex := contribution.replacement.index()

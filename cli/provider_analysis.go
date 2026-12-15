@@ -2159,7 +2159,10 @@ func (c shortcutContribution) definition(preview publicationPreview, coordinates
 		sensitive:  sensitive,
 	}
 	if !definition.HasContribution() {
-		panic("cli: validated provider shortcut has no contribution")
+		target, ok := c.target.(pathTarget)
+		if !ok || len(target.path) < 2 {
+			panic("cli: validated provider shortcut has no contribution")
+		}
 	}
 	return definition, true
 }

@@ -11,6 +11,8 @@ before publication. The maintainer selects the version according to
 
 - Added local long spelling shadowing, immediate argument delegation, first-argument wrapper Help and longest executable subcommand selection.
 
+- Added nested shortcuts without injected input.
+
 ## [v1.0.0-rc.2] - 2026-10-25
 
 - Expanded the README into an example-driven overview of the CLI programming model.
