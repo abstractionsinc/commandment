@@ -624,12 +624,27 @@ type batchCallbacks struct {
 	commandProviders map[batchProviderRef]commandProviderFunc
 }
 
+type batchWarningDraft struct {
+	position    declarationPosition
+	entry       string
+	code        string
+	message     string
+	conditional bool
+}
+
 type batchDefaultFlagDraft struct {
 	position declarationPosition
 	target   CommandPath
 	spelling string
 	values   []string
 	source   []SourceOption
+}
+
+type batchWarning struct {
+	entry       string
+	code        string
+	message     string
+	conditional bool
 }
 
 type batchDefaultFlag struct {
@@ -649,6 +664,7 @@ type providerBatchDraft struct {
 
 	declarations  declarationDraft
 	contributions []batchContributionDraft
+	warnings      []batchWarningDraft
 	defaultFlags  []batchDefaultFlagDraft
 
 	localization *localizationSnapshot
@@ -661,6 +677,7 @@ type providerBatch struct {
 
 	declarations  batchDeclarations
 	contributions []batchContribution
+	warnings      []batchWarning
 	defaultFlags  []batchDefaultFlag
 	callbacks     batchCallbacks
 	bindings      []batchDestinationBinding
@@ -1152,6 +1169,23 @@ func snapshotProviderShortcut(shortcut CommandShortcut) CommandShortcut {
 	shortcut.Args = slices.Clone(shortcut.Args)
 	shortcut.AppendArgs = slices.Clone(shortcut.AppendArgs)
 	return shortcut
+}
+
+func providerBatchWarning[C any](batch *CommandBatch[C], entry, code, message string, conditional bool) {
+	if batch == nil || batch.session == nil {
+		panicBuilderMisuse()
+	}
+	batch.session.useProvider(func(declarations *declarationDraft, transaction *providerBatchDraft, _ commandRef) {
+		position := declarations.nextPosition()
+		warning := batchWarningDraft{
+			position:    position,
+			entry:       entry,
+			code:        code,
+			message:     message,
+			conditional: conditional,
+		}
+		transaction.warnings = append(transaction.warnings, warning)
+	})
 }
 
 func providerBatchDefaultFlag[C any](batch *CommandBatch[C], target CommandPath, spelling string, values []string, source []SourceOption) {

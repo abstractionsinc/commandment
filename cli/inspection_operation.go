@@ -109,6 +109,9 @@ func inspectApplication(ctx context.Context, app Application, request Inspection
 
 	publications := operation.invocation.ProviderPublications()
 	applyProviderMaterialization(result, effectiveModel, providerNamespaces, publications)
+	// Early exits retain provider feedback even when policy cannot run.
+	beforeWarnings := len(result.Notices)
+	result.Notices = append(result.Notices, projectProviderWarningNoticeInspections(operation.invocation, grammar, policyAnalysis{})...)
 	if materializationFailure != nil || grammar.failed() {
 		dependencyValues := operation.invocation.analysis.dependencySnapshot()
 		projectValueAnalysis(result, effectiveModel, dependencyValues)
@@ -172,11 +175,14 @@ func inspectApplication(ctx context.Context, app Application, request Inspection
 	}
 
 	policyAnalysis := analyzePolicy(ctx, operation.invocation, grammar.Selection, grammar.SelectedProfiles, valueAnalysis)
+	result.Notices = result.Notices[:beforeWarnings]
 	policyStart := len(result.Diagnostics)
 	policyDiagnostics, policyCause := applyPolicyAnalysis(result, operation.invocation, Locale(locale), valueAnalysis, policyAnalysis)
 	result.Diagnostics = append(result.Diagnostics, policyDiagnostics...)
 	lifecycleNotices := projectLifecycleNoticeInspections(operation.invocation, Locale(locale), grammar, valueAnalysis, policyAnalysis)
 	result.Notices = append(result.Notices, lifecycleNotices...)
+	providerWarnings := projectProviderWarningNoticeInspections(operation.invocation, grammar, policyAnalysis)
+	result.Notices = append(result.Notices, providerWarnings...)
 	result.Truncated = result.Truncated || policyAnalysis.Truncated
 	if policyAnalysis.Unsupported {
 		return operation.finish(false), nil

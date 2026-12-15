@@ -10,9 +10,7 @@ before publication. The maintainer selects the version according to
 [CONTRIBUTING.md](CONTRIBUTING.md#release-significance).
 
 - Added local long spelling shadowing, immediate argument delegation, first-argument wrapper Help and longest executable subcommand selection.
-- Added candidate-driven discovery, batch-scoped entry placement and nested shortcuts without injected input.
-
-- Added targeted flag defaults with provider and source provenance.
+- Added candidate-driven discovery, batch-scoped entry placement, nested shortcuts without injected input, targeted flag defaults and provider warnings.
 
 ## [v1.0.0-rc.2] - 2026-10-25
 

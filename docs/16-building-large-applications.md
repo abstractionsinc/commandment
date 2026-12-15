@@ -282,4 +282,18 @@ Starting from a tool or test, a reader should be able to compile the same defini
 
 If all three paths stay clear as the application grows, the architecture is doing its job.
 
+## Separate ordinary providers from discovery
+
+Use `CommandsFrom` to publish known commands and preferences together. For example, the following statements inside a provider add a shorthand and an entry-specific warning.
+
+```go
+target := cli.CommandPath{"create", "role"}
+batch.Shortcut(target, cli.CommandShortcut{Name: "mkrole"})
+batch.WarningFor("mkrole", "preferences.deprecated", "use create role")
+```
+
+A nested path needs no artificial flag or argument. Use an alias for a simple immediate-child synonym. Call `batch.Warning` for a warning that applies across the batch. Returning an error discards the batch.
+
+Use `DiscoverFrom` for lookups driven by an unresolved name, such as a type from a registry. Keep lookup and executable selection in application code. If every entry from a particular provider must precede explicit flags, call `batch.EntriesBeforeFlags()` in that provider. Built-ins and entries from other providers retain their normal placement.
+
 For an existing mature CLI, continue with [Adopting Commandment](17-adopting-commandment.md).

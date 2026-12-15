@@ -12,7 +12,7 @@ import (
 type CommandProvider[C any] func(context.Context, *CommandBatch[C]) error
 
 // CommandBatch is the callback-scoped declaration surface for one CommandProvider evaluation.
-// Config and Dependencies describe that evaluation. Entries, placement, defaults and
+// Config and Dependencies describe that evaluation. Entries, placement, defaults, warnings and
 // localization commit together. Callback failure or invalid output discards the batch.
 // The zero value and retained, concurrent, or post-callback use are invalid. CommandBatch
 // values are noncomparable.
@@ -54,6 +54,18 @@ func (b *CommandBatch[C]) EntriesBeforeFlags() {
 	b.session.useProvider(func(_ *declarationDraft, batch *providerBatchDraft, _ commandRef) {
 		batch.entriesFirst = true
 	})
+}
+
+// Warning stages an unconditional warning Notice with application code and safe message text
+// delivered only if this provider batch is accepted.
+func (b *CommandBatch[C]) Warning(code, message string) {
+	providerBatchWarning(b, "", code, message, false)
+}
+
+// WarningFor stages a conditional warning Notice delivered only if this provider batch is accepted
+// and the exact lexical entry in this batch owner's namespace is selected.
+func (b *CommandBatch[C]) WarningFor(entry, code, message string) {
+	providerBatchWarning(b, entry, code, message, true)
 }
 
 // DefaultFlag stages a flag default for the canonical command target, resolved at invocation

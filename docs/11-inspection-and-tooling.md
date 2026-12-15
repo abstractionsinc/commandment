@@ -155,4 +155,6 @@ If a tool requires private implementation data merely to answer a normal consume
 
 Use `Discovery` on the provider declaration to identify candidate-driven lookup. Look for `ShadowInherited` on the spelling and `Delegated`, `PreferSubcommands`, `WrapperHelp` and `WrapperSpellings` on the argument term. Inspect a concrete request to see a batch’s `EntriesBeforeFlags` setting.
 
+For a provider warning, look up `notice.Provider` in `result.CommandProviders`. The zero-based `WarningIndex` distinguishes repeated codes from the same batch. A batch default candidate carries its producing provider and available `SourceKey` and `SourceLocation` annotations. Keep those identifiers within the inspection that produced them.
+
 Continue with [Testing with clitest](12-testing-with-clitest.md) when the same observations need to become durable semantic assertions.

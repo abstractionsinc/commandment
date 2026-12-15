@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // runOutputError retains the selected frontend subject and writer failure.
@@ -347,16 +348,19 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 		return run.exportCompletion(grammar, shellCompletion)
 	}
 	if grammar.failed() {
+		warningFailures := run.deliverProviderWarnings(ctx, grammar, policyAnalysis{})
 		failure := grammarResultFailure(op, grammar)
-		return op.budgetFailure(failure)
+		return op.budgetFailure(joinOrdered(append([]error{failure}, warningFailures...)...))
 	}
 	if grammar.Selection.ActionSelected() {
+		warningFailures := run.deliverProviderWarnings(ctx, grammar, policyAnalysis{})
 		failure := run.action(ctx, grammar)
-		return op.budgetFailure(failure)
+		return op.budgetFailure(joinOrdered(append([]error{failure}, warningFailures...)...))
 	}
 	demandedDomains, domainOutcomes, err := op.prepareValues(ctx, grammar)
 	if err != nil {
-		return err
+		warnings := run.deliverProviderWarnings(ctx, grammar, policyAnalysis{})
+		return op.budgetFailure(joinOrdered(err, joinOrdered(warnings...)))
 	}
 	failures := domainFailures(domainOutcomes)
 	domainFailure := failures.failure()
@@ -377,9 +381,10 @@ func runApplication(ctx context.Context, app Application, signalSources []compil
 	values := op.analysis.resolveValues(ctx, op, grammar)
 	diagnostics, valueTruncated := valueDiagnostics(op, op.analysis, effectiveModel, values, nil)
 	if len(diagnostics) != 0 {
+		warningFailures := run.deliverProviderWarnings(ctx, grammar, policyAnalysis{})
 		report := op.analysis.diagnosticPayload(op, grammar.Truncated || valueTruncated)
 		failure := valueDiagnosticFailure(report, effectiveModel, values, diagnostics)
-		return op.budgetFailure(failure)
+		return op.budgetFailure(joinOrdered(append([]error{failure}, warningFailures...)...))
 	}
 	if values.Unsupported {
 		panic("cli: finalized Run value analysis is unsupported")
@@ -425,9 +430,10 @@ func (r *runState) execute(ctx context.Context, grammar grammarResult, values va
 
 	policy := analyzePolicy(analysisCtx, r.invocation, grammar.Selection, grammar.SelectedProfiles, values)
 	if policy.Blocked {
+		warningFailures := r.deliverProviderWarnings(analysisCtx, grammar, policy)
 		diagnostics, cause := policyFailureDetails(effectiveModel, policy)
 		failure := policyDiagnosticFailure(r.invocation, diagnostics, policy.Truncated, cause)
-		return finalizeRunFailures(ctx, signalState, r.invocation, failure, nil)
+		return finalizeRunFailures(ctx, signalState, r.invocation, failure, warningFailures)
 	}
 	if analysisCtx.Err() != nil {
 		cause := context.Cause(analysisCtx)
@@ -465,11 +471,12 @@ func (r *runState) execute(ctx context.Context, grammar grammarResult, values va
 	}
 	handler, ok := selected.execution.Handler()
 	if !ok {
+		warningFailures := r.deliverProviderWarnings(analysisCtx, grammar, policy)
 		failure := notRunnableCommandDiagnosticFailure(r.invocation, grammar.Selection.Selected)
 		if selected.requireSubcommand {
 			failure = subcommandRequiredDiagnosticFailure(r.invocation, grammar.Selection.Selected)
 		}
-		return finalizeRunFailures(ctx, signalState, r.invocation, failure, nil)
+		return finalizeRunFailures(ctx, signalState, r.invocation, failure, warningFailures)
 	}
 	handlerConfiguration, ok := r.configurations.configuration(grammar.Selection.Selected)
 	if !ok {
@@ -531,7 +538,21 @@ func (r *runState) execute(ctx context.Context, grammar grammarResult, values va
 	if signalState != nil {
 		noticeCtx = primaryCtx
 	}
-	noticeFailures := deliverNotices(noticeCtx, r.invocation, r.notify, attempts)
+	var noticeFailures []error
+	if r.notify != nil && !r.providerWarningsDelivered {
+		providerAttempts := r.invocation.providerWarningAttempts(grammar, policy)
+		offset := len(policy.Notices) + len(lifecycleAttempts)
+		for index := range providerAttempts {
+			providerAttempts[index].Index += offset
+		}
+		attempts = append(attempts, providerAttempts...)
+		r.providerWarningsDelivered = true
+		noticeFailures = deliverNotices(noticeCtx, r.invocation, r.notify, attempts)
+	} else {
+		noticeFailures = deliverNotices(noticeCtx, r.invocation, r.notify, attempts)
+		warningFailures := r.deliverProviderWarnings(noticeCtx, grammar, policy)
+		noticeFailures = append(noticeFailures, warningFailures...)
+	}
 
 	executionCtx := ctx
 	var beginCleanup func()
@@ -942,8 +963,38 @@ type runState struct {
 	stdout io.Writer
 	stderr io.Writer
 
-	abort  func(int) error
-	notify NoticeHandler
+	abort                     func(int) error
+	notify                    NoticeHandler
+	providerWarningsDelivered bool
+}
+
+func (r *runState) deliverProviderWarnings(ctx context.Context, grammar grammarResult, policy policyAnalysis) []error {
+	if r == nil || r.providerWarningsDelivered {
+		return nil
+	}
+	r.providerWarningsDelivered = true
+	attempts := r.invocation.providerWarningAttempts(grammar, policy)
+	if len(attempts) == 0 {
+		return nil
+	}
+	if r.notify != nil {
+		return deliverNotices(ctx, r.invocation, r.notify, attempts)
+	}
+	if r.stderr == nil {
+		return nil
+	}
+	var failures []error
+	for _, attempt := range attempts {
+		text := attempt.Notice.Message
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		if _, err := io.WriteString(r.stderr, text); err != nil {
+			failure := wrapNoticeDeliveryFailure(r.invocation, attempt, err)
+			failures = append(failures, failure)
+		}
+	}
+	return failures
 }
 
 func beginRun(app Application, signalSources []compiledSignalSource, request RunRequest) (*runState, error) {

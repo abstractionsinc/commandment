@@ -1600,6 +1600,14 @@ func (v *batchValidation) contributions() (int, bool) {
 			current = next
 		}
 	}
+	for _, warning := range v.draft.warnings {
+		if warning.code == "" || warning.message == "" {
+			return -1, false
+		}
+		if warning.conditional && warning.entry == "" {
+			return -1, false
+		}
+	}
 	for _, flagDefault := range v.draft.defaultFlags {
 		if len(flagDefault.target) == 0 || slices.Contains(flagDefault.target, "") {
 			return -1, false

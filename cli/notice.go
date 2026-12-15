@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"slices"
 )
 
 type noticeCapability[C any] struct {
@@ -114,6 +115,121 @@ func projectLifecycleNoticeInspections(operation *invocation, locale Locale, gra
 
 func (op *invocation) lifecycleAttempts(locale Locale, grammar grammarResult, values valueAnalysis, policy policyAnalysis) []noticeDeliveryAttempt {
 	inspections := projectLifecycleNoticeInspections(op, locale, grammar, values, policy)
+	result := make([]noticeDeliveryAttempt, 0, len(inspections))
+	for index, item := range inspections {
+		if item.Suppression == NoticeSuppressionSuppressed {
+			continue
+		}
+		attempt := noticeDeliveryAttempt{
+			Index:  index,
+			Phase:  NoticePhaseAnalysis,
+			Notice: item.Notice,
+		}
+		result = append(result, attempt)
+	}
+	return result
+}
+
+func projectProviderWarningNoticeInspections(operation *invocation, grammar grammarResult, policy policyAnalysis) []NoticeInspection {
+	if operation == nil || operation.analysis == nil {
+		return nil
+	}
+	model := operation.analysis.model
+	outcomes := operation.analysis.providers.outcomes()
+	if len(outcomes) == 0 {
+		return nil
+	}
+	owners := make([]CommandID, 0, len(outcomes))
+	for owner := range outcomes {
+		owners = append(owners, owner)
+	}
+	slices.Sort(owners)
+
+	effectiveGrammar, hasGrammar := operationGrammarScope(operation, operation.analysis, grammar.SelectedProfiles)
+	selectedEntries := make(map[CommandID]string, len(grammar.Selection.Steps))
+	if hasGrammar {
+		for _, step := range grammar.Selection.Steps {
+			if len(step.Commands) == 0 || !step.Entry.present() {
+				continue
+			}
+			owner := step.Commands[0]
+			for _, entry := range effectiveGrammar.CommandEntries(owner) {
+				if entry.id == step.Entry {
+					selectedEntries[owner] = entry.name
+					break
+				}
+			}
+		}
+	}
+
+	var result []NoticeInspection
+	for _, owner := range owners {
+		namespace := outcomes[owner]
+		ownerPath := model.pathNames(owner)
+		var ownerDialect dialect
+		var hasDialect bool
+		if hasGrammar {
+			ownerDialect, hasDialect = effectiveGrammar.Dialect(owner)
+		}
+		selectedEntry, hasSelectedEntry := selectedEntries[owner]
+		for _, outcome := range namespace.results {
+			if outcome.status != providerOutcomeReady {
+				continue
+			}
+			for index, warning := range outcome.batch.warnings {
+				if warning.conditional {
+					if !hasSelectedEntry {
+						continue
+					}
+					if !providerWarningEntryMatches(selectedEntry, warning.entry, ownerDialect, hasDialect) {
+						continue
+					}
+				}
+				notice := Notice{
+					Provider:     outcome.provider,
+					WarningIndex: index,
+					Code:         NoticeProviderWarning,
+					AdvisoryCode: AdvisoryCode(warning.code),
+					Severity:     NoticeSeverityWarning,
+					Message:      warning.message,
+					Command:      owner,
+					CommandPath:  slices.Clone(ownerPath),
+					Declaration: DeclarationIdentity{
+						Kind:    DeclarationKindCommand,
+						Command: owner,
+					},
+				}
+				item := NoticeInspection{
+					Notice: notice,
+				}
+				for _, suppression := range lifecycleNoticeSuppressions(model, policy, notice) {
+					item.Suppression = NoticeSuppressionSuppressed
+					item.SuppressedBy = append(item.SuppressedBy, suppression)
+				}
+				if len(item.SuppressedBy) == 0 && policy.SuppressionComplete {
+					item.Suppression = NoticeSuppressionNotSuppressed
+				}
+				result = append(result, item)
+			}
+		}
+	}
+	return result
+}
+
+func providerWarningEntryMatches(selectedEntry, warningEntry string, ownerDialect dialect, hasDialect bool) bool {
+	if !hasDialect {
+		return selectedEntry == warningEntry
+	}
+	left, leftOK := normalizeName(ownerDialect.commandNormalization, selectedEntry)
+	right, rightOK := normalizeName(ownerDialect.commandNormalization, warningEntry)
+	if !leftOK || !rightOK {
+		return selectedEntry == warningEntry
+	}
+	return left == right
+}
+
+func (op *invocation) providerWarningAttempts(grammar grammarResult, policy policyAnalysis) []noticeDeliveryAttempt {
+	inspections := projectProviderWarningNoticeInspections(op, grammar, policy)
 	result := make([]noticeDeliveryAttempt, 0, len(inspections))
 	for index, item := range inspections {
 		if item.Suppression == NoticeSuppressionSuppressed {
@@ -430,6 +546,8 @@ const (
 	NoticeDeprecatedValue NoticeCode = "deprecated-value"
 	// NoticeSignalHint carries nonfatal signal-related guidance from the Commandment runtime.
 	NoticeSignalHint NoticeCode = "signal-hint"
+	// NoticeProviderWarning reports a nonfatal warning staged by an accepted dynamic command provider.
+	NoticeProviderWarning NoticeCode = "provider-warning"
 )
 
 // NoticeSeverity is presentation severity for a Notice; it does not change semantic
@@ -471,6 +589,10 @@ type AdvisorySubject struct {
 // present for applicable artifacts. AdvisorySubjects preserve declared Advisory subject
 // order. Sensitive marks presentation that must be redacted by library-generated output.
 type Notice struct {
+	// Provider and WarningIndex identify an accepted provider warning by its zero-based batch position.
+	Provider     CommandProviderID
+	WarningIndex int
+
 	Code         NoticeCode
 	AdvisoryCode AdvisoryCode
 	Severity     NoticeSeverity

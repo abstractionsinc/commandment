@@ -618,6 +618,15 @@ func (d *providerBatchDraft) freeze() (providerBatch, error) {
 	declarations, bindings, domainSources := d.freezeDeclarations(input)
 	callbacks := d.freezeCallbacks(input, domainSources)
 	contributions := d.freezeContributions()
+	warnings := make([]batchWarning, len(d.warnings))
+	for index, warning := range d.warnings {
+		warnings[index] = batchWarning{
+			entry:       warning.entry,
+			code:        warning.code,
+			message:     warning.message,
+			conditional: warning.conditional,
+		}
+	}
 	defaultFlags := make([]batchDefaultFlag, len(d.defaultFlags))
 	for index, flagDefault := range d.defaultFlags {
 		defaultFlags[index] = batchDefaultFlag{
@@ -637,6 +646,7 @@ func (d *providerBatchDraft) freeze() (providerBatch, error) {
 		scope:         d.scope,
 		declarations:  declarations,
 		contributions: contributions,
+		warnings:      warnings,
 		defaultFlags:  defaultFlags,
 		callbacks:     callbacks,
 		bindings:      bindings,
