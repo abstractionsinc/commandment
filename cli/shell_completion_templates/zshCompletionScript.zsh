@@ -137,22 +137,23 @@ __completion_@@ID@@_complete() {
     local -a fields
     local -a item_value item_present item_replacement_present item_replacement item_replacement_count item_display item_description item_group item_spacing
     local -A group_label
-    local item_index replacement_index slot
+    local item_index replacement_index slot group_id group_text
 
-    local request_path response_path
-    request_path=${TMPDIR:-/tmp}/completion-request-$$-$RANDOM
-    response_path=${TMPDIR:-/tmp}/completion-response-$$-$RANDOM
-    print -rn -- "$request" >| "$request_path" || return 1
-    env "$__completion_@@ID@@_activation=@@ACTIVATION_VALUE@@" "$__completion_@@ID@@_app" \
-        < "$request_path" >| "$response_path" 2>/dev/null || {
-        rm -f -- "$request_path" "$response_path"
-        return 1
-    }
-    rm -f -- "$request_path"
-    while IFS= read -r line; do
-        local split
-        split=${line//$'\t'/$'\034'}
-        IFS=$'\034' read -rA fields <<< "$split"
+    # Stream the exact request to the application without adapter-owned
+    # files or an inner pipeline in command substitution on old ZLE.
+    local response tab
+    tab=$'\t'
+    response=$(env "$__completion_@@ID@@_activation=@@ACTIVATION_VALUE@@" "$__completion_@@ID@@_app" \
+        < <(print -rn -- "$request") 2>/dev/null) || return 1
+    for line in "${(@f)response}"; do
+        # Records fields can be empty. The 4.0.1 native split modifier
+        # drops interior empty fields; split on literal TAB instead.
+        fields=()
+        while [[ $line == *${tab}* ]]; do
+            fields=("${fields[@]}" "${line%%${tab}*}")
+            line=${line#*${tab}}
+        done
+        fields=("${fields[@]}" "$line")
         tag=${fields[1]-}
         case $tag in
             result)
@@ -206,7 +207,6 @@ __completion_@@ID@@_complete() {
                 fi
                 ;;
             group)
-                local group_id group_text
                 __completion_@@ID@@_record_decode "${fields[3]-}" || return 1
                 group_id=$REPLY
                 __completion_@@ID@@_record_decode "${fields[4]-}" || return 1
@@ -220,8 +220,7 @@ __completion_@@ID@@_complete() {
                 saw_end=true
                 ;;
         esac
-    done < "$response_path"
-    rm -f -- "$response_path"
+    done
 
     # A semantic completion failure may carry a valid partial result.
     [[ $saw_end == true ]] || return 1
@@ -234,8 +233,8 @@ __completion_@@ID@@_complete() {
     local unchanged_suffix
     unchanged_suffix=''
     ((replace_end < ${#current})) && unchanged_suffix=${current[replace_end + 1,-1]}
-    local value display description group spacing suffix group_name explanation
-    local -a displays
+    local value display description group spacing group_name explanation
+    local -a displays spacing_args
     local index count
     local added
     added=0
@@ -260,13 +259,16 @@ __completion_@@ID@@_complete() {
         explanation=${explanation//\%/%%}
         spacing=${item_spacing[index]-default}
         [[ $spacing == default ]] && spacing=$result_spacing
-        suffix=$unchanged_suffix
-        [[ $spacing != no-space ]] && suffix="$suffix "
+        spacing_args=()
+        case $spacing in
+            no-space) spacing_args=(-S '') ;;
+            append-space) spacing_args=(-S ' ') ;;
+        esac
 
         if [[ -n $explanation ]]; then
-            compadd -U -2 -V "$group_name" -X "$explanation" -d displays -i "$unchanged_prefix" -I "$suffix" -- "$value" && added=$((added + 1))
+            compadd -U -2 -V "$group_name" -X "$explanation" -d displays -i "$unchanged_prefix" -I "$unchanged_suffix" "${spacing_args[@]}" -- "$value" && added=$((added + 1))
         else
-            compadd -U -2 -V "$group_name" -d displays -i "$unchanged_prefix" -I "$suffix" -- "$value" && added=$((added + 1))
+            compadd -U -2 -V "$group_name" -d displays -i "$unchanged_prefix" -I "$unchanged_suffix" "${spacing_args[@]}" -- "$value" && added=$((added + 1))
         fi
     done
     ((added > 0))

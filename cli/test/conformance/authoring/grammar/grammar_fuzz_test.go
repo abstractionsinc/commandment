@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,8 +12,6 @@ import (
 )
 
 // Source lineage: authoring_acceptance_test.go
-
-var _ = errors.Is
 
 func FuzzPositionalFormSelectionClassificationIsOrderIndependent(f *testing.F) {
 	f.Add(uint8(0), uint8(1))
@@ -167,7 +166,7 @@ func grammarFuzzNewFormSelectionFixture(t *testing.T, a, b grammarFuzzPositional
 	failure := errors.New("form-b operational failure")
 	var valueA cli.Destination[config, string]
 	var valueB cli.Destination[config, string]
-	app, err := cli.Compile(cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			valueA = root.Values.Value(&root.Config.A, grammarFuzzFormSelectionCodec("A", a, failure, callsA))
@@ -186,7 +185,8 @@ func grammarFuzzNewFormSelectionFixture(t *testing.T, a, b grammarFuzzPositional
 				declareB()
 			}
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,11 @@ func inspectSnapshot(t *testing.T, app cli.Application, args ...string) (cli.Ins
 	request := cli.InspectionRequest{
 		Args: args,
 	}
-	return clitest.Inspect(t.Context(), app, request).Inspection()
+	inspection, err := clitest.Inspect(t.Context(), app, request).Inspection()
+	if err != nil {
+		return inspection, fmt.Errorf("inspect grammar snapshot: %w", err)
+	}
+	return inspection, nil
 }
 
 func argumentTermByName(t *testing.T, inspection cli.Inspection, name string) cli.ArgumentTermInspection {
@@ -621,49 +625,58 @@ func FuzzGeneralGrammarLexicalProperties(f *testing.F) {
 			Args: []string{strings.ToUpper(base)},
 		}).Require(t, exact.Selected(), clitest.TokenAt(0).Role(cli.TokenRoleCommand))
 		prefix := base[:len(base)-1]
-		ambiguous := clitest.Inspect(t.Context(), nameApp, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{prefix},
-		})
+		}
+		ambiguous := clitest.Inspect(t.Context(), nameApp, request)
 		ambiguous.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticAmbiguousCommand).Present()))
 		ai, _ := ambiguous.Inspection()
 		if len(ai.Tokens) != 1 || ai.Tokens[0].Role != cli.TokenRoleUnknown {
 			t.Fatalf("ambiguous name token=%#v", ai.Tokens)
 		}
 
-		separate := clitest.Inspect(t.Context(), flagApp, cli.InspectionRequest{
+		inspectionRequest := cli.InspectionRequest{
 			Args: []string{"--mode", payload},
-		})
+		}
+		separate := clitest.Inspect(t.Context(), flagApp, inspectionRequest)
 		separate.Require(t, clitest.TokenAt(0).Role(cli.TokenRoleFlag), clitest.TokenAt(1).Role(cli.TokenRoleFlagValue))
-		assigned := clitest.Inspect(t.Context(), flagApp, cli.InspectionRequest{
+		assignedInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--mode=" + payload},
-		})
+		}
+		assigned := clitest.Inspect(t.Context(), flagApp, assignedInspectionRequest)
 		assigned.Require(t, clitest.TokenAt(0).Role(cli.TokenRoleFlag))
-		missing := clitest.Inspect(t.Context(), flagApp, cli.InspectionRequest{
+		missingInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--mode", "--verbose"},
-		})
+		}
+		missing := clitest.Inspect(t.Context(), flagApp, missingInspectionRequest)
 		missing.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticMissingValue).Present()), clitest.TokenAt(1).Role(cli.TokenRoleFlag))
-		owned := clitest.Inspect(t.Context(), remainderApp, cli.InspectionRequest{
+		ownedInspectionRequest := cli.InspectionRequest{
 			Args: []string{payload, "child", "--help"},
-		})
+		}
+		owned := clitest.Inspect(t.Context(), remainderApp, ownedInspectionRequest)
 		owned.Require(t, clitest.SelectionPathExactly(clitest.RootCommand()), clitest.TokenAt(0).Role(cli.TokenRoleRemainder), clitest.TokenAt(1).Role(cli.TokenRoleRemainder), clitest.TokenAt(2).Role(cli.TokenRoleRemainder))
-		afterEnd := clitest.Inspect(t.Context(), positionalApp, cli.InspectionRequest{
+		afterEndInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--", payload},
-		})
+		}
+		afterEnd := clitest.Inspect(t.Context(), positionalApp, afterEndInspectionRequest)
 		afterEnd.Require(t, clitest.TokenAt(0).Role(cli.TokenRoleEndOfOptions), clitest.TokenAt(1).Role(cli.TokenRolePositional))
 		if payload != "child" {
-			handoff := clitest.Inspect(t.Context(), positionalApp, cli.InspectionRequest{
+			request := cli.InspectionRequest{
 				Args: []string{payload, "child"},
-			})
+			}
+			handoff := clitest.Inspect(t.Context(), positionalApp, request)
 			handoff.Require(t, clitest.SelectionPathExactly(clitest.RootCommand()), clitest.TokenAt(0).Role(cli.TokenRolePositional), clitest.TokenAt(1).Role(cli.TokenRolePositional))
 		}
 
-		premature := clitest.Inspect(t.Context(), terminatorApp, cli.InspectionRequest{
+		prematureInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--item", payload, ";", "--verbose"},
-		})
+		}
+		premature := clitest.Inspect(t.Context(), terminatorApp, prematureInspectionRequest)
 		premature.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticMissingValue).Present()), clitest.TokenAt(3).Role(cli.TokenRoleFlag))
-		closed := clitest.Inspect(t.Context(), terminatorApp, cli.InspectionRequest{
+		closedInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--item", payload, payload, ";"},
-		})
+		}
+		closed := clitest.Inspect(t.Context(), terminatorApp, closedInspectionRequest)
 		if _, err := closed.Inspection(); err != nil {
 			t.Fatalf("closed variable occurrence rejected: %v", err)
 		}
@@ -672,9 +685,10 @@ func FuzzGeneralGrammarLexicalProperties(f *testing.F) {
 		if clusterValue == "" {
 			clusterValue = "x"
 		}
-		cluster := clitest.Inspect(t.Context(), clusterApp, cli.InspectionRequest{
+		clusterInspectionRequest := cli.InspectionRequest{
 			Args: []string{"-aI" + clusterValue},
-		})
+		}
+		cluster := clitest.Inspect(t.Context(), clusterApp, clusterInspectionRequest)
 		ci, cerr := cluster.Inspection()
 		if cerr != nil {
 			t.Fatalf("cluster error: %v", cerr)
@@ -688,38 +702,220 @@ func FuzzGeneralGrammarLexicalProperties(f *testing.F) {
 			t.Fatalf("negative number rejected: %v", err)
 		}
 		bad := "-" + fuzzNameSuffix(payload) + "x"
-		badResult := clitest.Inspect(t.Context(), numberApp, cli.InspectionRequest{
+		badResultInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--number", bad},
-		})
+		}
+		badResult := clitest.Inspect(t.Context(), numberApp, badResultInspectionRequest)
 		badResult.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticMissingValue).Present()))
 
-		action := clitest.Inspect(t.Context(), actionApp, cli.InspectionRequest{
+		actionInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--help"},
-		})
+		}
+		action := clitest.Inspect(t.Context(), actionApp, actionInspectionRequest)
 		action.Require(t, clitest.InvocationAction(cli.InvocationActionHelp).Selected(), clitest.TokenAt(0).Role(cli.TokenRoleAction))
-		actionAfterEnd := clitest.Inspect(t.Context(), actionApp, cli.InspectionRequest{
+		actionAfterEndInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--", "--help"},
-		})
+		}
+		actionAfterEnd := clitest.Inspect(t.Context(), actionApp, actionAfterEndInspectionRequest)
 		actionAfterEnd.Require(t, clitest.TokenAt(1).Role(cli.TokenRolePositional))
 
-		rec := clitest.Inspect(t.Context(), recoveryApp, cli.InspectionRequest{
+		recInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--unknown=" + payload, "--verbose"},
-		})
+		}
+		rec := clitest.Inspect(t.Context(), recoveryApp, recInspectionRequest)
 		rec.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present()), clitest.TokenAt(1).Role(cli.TokenRoleFlag))
-		bare := clitest.Inspect(t.Context(), recoveryApp, cli.InspectionRequest{
+		bareInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--unknown", payload, "--verbose"},
-		})
+		}
+		bare := clitest.Inspect(t.Context(), recoveryApp, bareInspectionRequest)
 		bare.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present()))
 		bi, _ := bare.Inspection()
 		if len(bi.Tokens) != 3 || bi.Tokens[2].Role != cli.TokenRoleUnknown {
 			t.Fatalf("bare recovery tokens=%#v", bi.Tokens)
 		}
-		limited := clitest.Inspect(t.Context(), recoveryApp, cli.InspectionRequest{
+		limitedInspectionRequest := cli.InspectionRequest{
 			Args: []string{"--unknown=" + payload, "--another=" + payload},
 			Limits: cli.AnalysisLimits{
 				Diagnostics: 1,
 			},
-		})
+		}
+		limited := clitest.Inspect(t.Context(), recoveryApp, limitedInspectionRequest)
 		limited.Require(t, clitest.FailsWith(clitest.DiagnosticAt(0).Code(cli.DiagnosticUnknownFlag), clitest.DiagnosticsTruncated()))
+	})
+}
+
+func FuzzCommandNameNormalizationAndUniquePrefix(f *testing.F) {
+	f.Add("value")
+	f.Add("")
+	f.Add("MiXeD")
+	f.Add("a,b,,c")
+	f.Fuzz(func(t *testing.T, raw string) {
+		payload := grammarDataFuzzToken(raw)
+		base := "serve" + fuzzNameSuffix(payload)
+		definition := cli.Definition[struct{}]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			ShellCompletion: cli.ShellCompletion{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[struct{}]) {
+				root.Dialect.CommandMatching(cli.NameMatchingUniquePrefix)
+				root.Dialect.CommandNormalization(cli.NameNormalizationASCIICaseFold)
+				root.Subcommands.Command(cli.Command[struct{}]{
+					Name: base,
+				})
+				root.Subcommands.Command(cli.Command[struct{}]{
+					Name: base + "r",
+				})
+			},
+		}
+		app := clitest.Compile(t, definition)
+		exact := clitest.Command(base)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{strings.ToUpper(base)},
+		}).Require(t, exact.Selected(), clitest.TokenAt(0).Role(cli.TokenRoleCommand))
+
+		prefix := base[:len(base)-1]
+		request := cli.InspectionRequest{
+			Args: []string{prefix},
+		}
+		ambiguous := clitest.Inspect(t.Context(), app, request)
+		ambiguous.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticAmbiguousCommand).Present()))
+		inspection, _ := ambiguous.Inspection()
+		if len(inspection.Tokens) != 1 || inspection.Tokens[0].Role != cli.TokenRoleUnknown {
+			t.Fatalf("ambiguous name token=%#v", inspection.Tokens)
+		}
+	})
+}
+
+func FuzzFlagValueFormsAndMissingValueOwnership(f *testing.F) {
+	type config struct {
+		Mode    string
+		Verbose bool
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.FlagOrder(cli.FlagOrderInterspersed)
+			root.Flags.String(&root.Config.Mode).Long("mode").ValueForms(cli.FlagValueFormSeparate, cli.FlagValueFormAssigned)
+			root.Flags.Bool(&root.Config.Verbose).Long("verbose")
+		},
+	}
+	app := clitest.Compile(f, definition)
+	f.Add("value")
+	f.Add("")
+	f.Add("MiXeD")
+	f.Add("a,b,,c")
+	f.Fuzz(func(t *testing.T, raw string) {
+		payload := grammarDataFuzzToken(raw)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--mode", payload},
+		}).Require(t, clitest.TokenAt(0).Role(cli.TokenRoleFlag), clitest.TokenAt(1).Role(cli.TokenRoleFlagValue))
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--mode=" + payload},
+		}).Require(t, clitest.TokenAt(0).Role(cli.TokenRoleFlag))
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--mode", "--verbose"},
+		}).Require(t,
+			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticMissingValue).Present()),
+			clitest.TokenAt(1).Role(cli.TokenRoleFlag),
+		)
+	})
+}
+
+func FuzzShortFlagClusterJoinedValueOwnership(f *testing.F) {
+	type config struct {
+		A       bool
+		Include string
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.ShortFlagClustering(cli.ShortFlagClusteringEnabled)
+			root.Flags.Bool(&root.Config.A).Short('a')
+			root.Flags.String(&root.Config.Include).Short('I').ValueForms(cli.FlagValueFormJoined)
+		},
+	}
+	app := clitest.Compile(f, definition)
+	f.Add("value")
+	f.Add("")
+	f.Add("MiXeD")
+	f.Add("a,b,,c")
+	f.Fuzz(func(t *testing.T, raw string) {
+		payload := grammarDataFuzzToken(raw)
+		if payload == "" {
+			payload = "x"
+		}
+		inspection, err := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"-aI" + payload},
+		}).Inspection()
+		if err != nil {
+			t.Fatalf("cluster error: %v", err)
+		}
+		if len(inspection.Tokens) != 2 || inspection.Tokens[0].Text != "-a" || inspection.Tokens[1].Text != "-I" {
+			t.Fatalf("cluster tokens=%#v", inspection.Tokens)
+		}
+	})
+}
+
+func FuzzUnknownFlagRecoveryAndDiagnosticLimit(f *testing.F) {
+	type config struct{ Verbose bool }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.FlagOrder(cli.FlagOrderInterspersed)
+			root.Flags.Bool(&root.Config.Verbose).Long("verbose")
+		},
+	}
+	app := clitest.Compile(f, definition)
+	f.Add("value")
+	f.Add("")
+	f.Add("MiXeD")
+	f.Add("a,b,,c")
+	f.Fuzz(func(t *testing.T, raw string) {
+		payload := grammarDataFuzzToken(raw)
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--unknown=" + payload, "--verbose"},
+		}).Require(t,
+			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present()),
+			clitest.TokenAt(1).Role(cli.TokenRoleFlag),
+		)
+		request := cli.InspectionRequest{
+			Args: []string{"--unknown", payload, "--verbose"},
+		}
+		bare := clitest.Inspect(t.Context(), app, request)
+		bare.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticUnknownFlag).Present()))
+		inspection, _ := bare.Inspection()
+		if len(inspection.Tokens) != 3 || inspection.Tokens[2].Role != cli.TokenRoleUnknown {
+			t.Fatalf("bare recovery tokens=%#v", inspection.Tokens)
+		}
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			Args: []string{"--unknown=" + payload, "--another=" + payload},
+			Limits: cli.AnalysisLimits{
+				Diagnostics: 1,
+			},
+		}).Require(t,
+			clitest.FailsWith(clitest.DiagnosticAt(0).Code(cli.DiagnosticUnknownFlag), clitest.DiagnosticsTruncated()),
+		)
 	})
 }

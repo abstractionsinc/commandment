@@ -3,9 +3,68 @@ package cli
 import (
 	"cmp"
 	"errors"
-	"fmt"
 	"slices"
+	"strconv"
 )
+
+type graphReferenceIssue uint8
+
+const (
+	graphRepairIndexInvalid graphReferenceIssue = iota + 1
+	graphInputSourceUnresolved
+	graphOriginParentUnresolved
+	graphDiagnosticSourceUnresolved
+	graphDiagnosticOriginUnresolved
+	graphDiagnosticRepairUnresolved
+	graphOriginCycle
+	graphInputOriginUnresolved
+	graphRepairSourceDuplicate
+	graphRepairSourceUnverified
+	graphCopySourceUnverified
+	graphSpanSourceUnresolved
+	graphRepairSourceUnresolved
+)
+
+// graphReferenceError owns one failed identity relation in a diagnostic report.
+// The number belongs to the rejecting input report namespace, not the accepted output.
+type graphReferenceError struct {
+	issue  graphReferenceIssue
+	number int64
+}
+
+func (e graphReferenceError) Error() string {
+	number := strconv.FormatInt(e.number, 10)
+	switch e.issue {
+	case graphRepairIndexInvalid:
+		return "invocation: diagnostic repair index " + number + " out of range"
+	case graphInputSourceUnresolved:
+		return "invocation: unresolved input source " + number
+	case graphOriginParentUnresolved:
+		return "invocation: unresolved origin parent " + number
+	case graphDiagnosticSourceUnresolved:
+		return "invocation: unresolved diagnostic source " + number
+	case graphDiagnosticOriginUnresolved:
+		return "invocation: unresolved diagnostic origin " + number
+	case graphDiagnosticRepairUnresolved:
+		return "invocation: unresolved diagnostic repair " + number
+	case graphOriginCycle:
+		return "invocation: origin ancestry cycle at " + number
+	case graphInputOriginUnresolved:
+		return "invocation: unresolved input origin " + number
+	case graphRepairSourceDuplicate:
+		return "invocation: duplicate repair source " + number
+	case graphRepairSourceUnverified:
+		return "invocation: repair source " + number + " lacks verified revision"
+	case graphCopySourceUnverified:
+		return "invocation: copy source " + number + " lacks verified revision"
+	case graphSpanSourceUnresolved:
+		return "invocation: unresolved span source " + number
+	case graphRepairSourceUnresolved:
+		return "invocation: unresolved repair source " + number
+	default:
+		panic("cli: invalid report graph reference error")
+	}
+}
 
 var (
 	errDiagnosticGraphZeroOriginReference      = errors.New("invocation: zero origin reference")
@@ -21,86 +80,67 @@ var (
 	errDiagnosticGraphInvalidSourceSpan        = errors.New("invocation: invalid source span")
 )
 
-type diagnosticGraphReferenceKind uint8
-
-const (
-	diagnosticGraphRepairIndexOutOfRange diagnosticGraphReferenceKind = iota
-	diagnosticGraphUnresolvedInputSource
-	diagnosticGraphUnresolvedOriginParent
-	diagnosticGraphUnresolvedDiagnosticSource
-	diagnosticGraphUnresolvedDiagnosticOrigin
-	diagnosticGraphUnresolvedDiagnosticRepair
-	diagnosticGraphOriginAncestryCycle
-	diagnosticGraphUnresolvedInputOrigin
-	diagnosticGraphDuplicateRepairSource
-	diagnosticGraphRepairSourceMissingRevision
-	diagnosticGraphCopySourceMissingRevision
-	diagnosticGraphUnresolvedSpanSource
-	diagnosticGraphUnresolvedRepairSource
-)
-
-type diagnosticGraphReferenceError struct {
-	kind   diagnosticGraphReferenceKind
-	source sourceID
-	origin originID
-	index  int
-}
-
-func (err diagnosticGraphReferenceError) Error() string {
-	switch err.kind {
-	case diagnosticGraphRepairIndexOutOfRange:
-		return fmt.Sprintf("invocation: diagnostic repair index %d out of range", err.index)
-	case diagnosticGraphUnresolvedInputSource:
-		return fmt.Sprintf("invocation: unresolved input source %d", err.source)
-	case diagnosticGraphUnresolvedOriginParent:
-		return fmt.Sprintf("invocation: unresolved origin parent %d", err.origin)
-	case diagnosticGraphUnresolvedDiagnosticSource:
-		return fmt.Sprintf("invocation: unresolved diagnostic source %d", err.source)
-	case diagnosticGraphUnresolvedDiagnosticOrigin:
-		return fmt.Sprintf("invocation: unresolved diagnostic origin %d", err.origin)
-	case diagnosticGraphUnresolvedDiagnosticRepair:
-		return fmt.Sprintf("invocation: unresolved diagnostic repair %d", err.index)
-	case diagnosticGraphOriginAncestryCycle:
-		return fmt.Sprintf("invocation: origin ancestry cycle at %d", err.origin)
-	case diagnosticGraphUnresolvedInputOrigin:
-		return fmt.Sprintf("invocation: unresolved input origin %d", err.origin)
-	case diagnosticGraphDuplicateRepairSource:
-		return fmt.Sprintf("invocation: duplicate repair source %d", err.source)
-	case diagnosticGraphRepairSourceMissingRevision:
-		return fmt.Sprintf("invocation: repair source %d lacks verified revision", err.source)
-	case diagnosticGraphCopySourceMissingRevision:
-		return fmt.Sprintf("invocation: copy source %d lacks verified revision", err.source)
-	case diagnosticGraphUnresolvedSpanSource:
-		return fmt.Sprintf("invocation: unresolved span source %d", err.source)
-	case diagnosticGraphUnresolvedRepairSource:
-		return fmt.Sprintf("invocation: unresolved repair source %d", err.source)
-	default:
-		return "invocation: invalid diagnostic graph reference"
-	}
-}
-
 type reportBuilder struct {
 	report               report
 	nextSource           sourceID
 	nextOrigin           originID
 	presentationConflict bool
+	accepted             *branch
+	acceptedSources      map[InputSourceID]InputSource
+	acceptedOrigins      map[InputOriginID]InputOrigin
+	sourceIDs            map[provenanceKey]sourceID
+	originIDs            map[provenanceKey]originID
 }
 
-func (builder *reportBuilder) addPayload(payload payload) error {
-	if payload.Presentation != nil && !builder.presentationConflict {
-		if builder.report.presentation == nil {
-			builder.report.presentation = payload.Presentation
-		} else if builder.report.presentation != payload.Presentation {
-			builder.report.presentation = nil
-			builder.presentationConflict = true
+func newReportBuilder() reportBuilder {
+	builder := reportBuilder{
+		report: report{
+			Sources: make(map[sourceID]source),
+			Origins: make(map[originID]origin),
+		},
+		nextSource: 1,
+		nextOrigin: 1,
+	}
+	return builder
+}
+
+func (b *reportBuilder) build(payloads []payload) (report, error) {
+	for _, payload := range payloads {
+		if err := b.addPayload(payload); err != nil {
+			return report{}, err
 		}
 	}
-	sourceMap := map[sourceID]sourceID{}
-	originMap := map[originID]originID{}
+	return b.report, nil
+}
 
-	neededSources := map[sourceID]struct{}{}
-	neededOrigins := map[originID]struct{}{}
-	neededRepairs := map[int]struct{}{}
+// Reserve the accepted artifact namespace without copying its graph. Exact
+// accepted record identity is checked only for references actually needed by
+// a payload. The branch and artifact maps are borrowed until build returns.
+func (b *reportBuilder) retainInput(state *branch, sources map[InputSourceID]InputSource, origins map[InputOriginID]InputOrigin) {
+	b.accepted, b.acceptedSources, b.acceptedOrigins = state, sources, origins
+	for id := range sources {
+		b.nextSource = max(b.nextSource, sourceID(id.value)+1)
+	}
+	for id := range origins {
+		b.nextOrigin = max(b.nextOrigin, originID(id.value)+1)
+	}
+}
+
+func (b *reportBuilder) addPayload(payload payload) error {
+	if payload.Presentation != nil && !b.presentationConflict {
+		if b.report.presentation == nil {
+			b.report.presentation = payload.Presentation
+		} else if b.report.presentation != payload.Presentation {
+			b.report.presentation = nil
+			b.presentationConflict = true
+		}
+	}
+	sourceMap := make(map[sourceID]sourceID)
+	originMap := make(map[originID]originID)
+
+	neededSources := make(map[sourceID]struct{})
+	neededOrigins := make(map[originID]struct{})
+	neededRepairs := make(map[int]struct{})
 
 	for _, diagnostic := range payload.Diagnostics {
 		if err := validateDiagnosticMetadata(diagnostic); err != nil {
@@ -112,14 +152,19 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 		if diagnostic.Span != nil {
 			neededSources[diagnostic.Span.Source] = struct{}{}
 		}
+		if diagnostic.Rejection != nil {
+			for _, span := range diagnostic.Rejection.Spans {
+				neededSources[span.Source] = struct{}{}
+			}
+		}
 		for _, origin := range diagnostic.Origins {
 			neededOrigins[origin] = struct{}{}
 		}
 		for _, index := range diagnostic.RepairIndexes {
 			if index < 0 || index >= len(payload.Repairs) {
-				failure := diagnosticGraphReferenceError{
-					kind:  diagnosticGraphRepairIndexOutOfRange,
-					index: index,
+				failure := graphReferenceError{
+					issue:  graphRepairIndexInvalid,
+					number: int64(index),
 				}
 				return failure
 			}
@@ -139,31 +184,79 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 	for _, old := range sourceIDs {
 		source, ok := payload.Sources[old]
 		if !ok || source.ID != old || source.Kind == InputKindUnknown {
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphUnresolvedInputSource,
-				source: old,
+			failure := graphReferenceError{
+				issue:  graphInputSourceUnresolved,
+				number: int64(old),
 			}
 			return failure
 		}
-		newID := builder.nextSource
-		builder.nextSource++
+		key := provenanceKey{
+			scope: source.scope,
+			id:    uint32(old),
+		}
+		if source.scope != nil {
+			id := inputSourceID(old)
+			record, accepted := b.accepted.sourceRecord(id)
+			_, present := b.acceptedSources[id]
+			if present && accepted && record.scope == source.scope {
+				sourceMap[old] = old
+				continue
+			}
+			if existing, ok := b.sourceIDs[key]; ok {
+				sourceMap[old] = existing
+				continue
+			}
+		}
+		newID := b.nextSource
+		b.nextSource++
+		if source.scope != nil {
+			if b.sourceIDs == nil {
+				b.sourceIDs = make(map[provenanceKey]sourceID)
+			}
+			b.sourceIDs[key] = newID
+		}
 		sourceMap[old] = newID
 		source.ID = newID
 		source.Entries = append([]string(nil), source.Entries...)
 		if source.FlatText != nil {
-			text := *source.FlatText
-			source.FlatText = &text
+			source.FlatText = new(*source.FlatText)
 		}
-		builder.report.Sources[newID] = source
+		b.report.Sources[newID] = source
 	}
 
 	originIDs := sortedOriginIDs(neededOrigins)
+	newOrigins := originIDs[:0]
 	for _, old := range originIDs {
-		newID := builder.nextOrigin
-		builder.nextOrigin++
+		origin := payload.Origins[old]
+		key := provenanceKey{
+			scope: origin.scope,
+			id:    uint32(old),
+		}
+		if origin.scope != nil {
+			id := inputOriginID(old)
+			record, accepted := b.accepted.originRecord(id)
+			_, present := b.acceptedOrigins[id]
+			if present && accepted && record.scope == origin.scope {
+				originMap[old] = old
+				continue
+			}
+			if existing, ok := b.originIDs[key]; ok {
+				originMap[old] = existing
+				continue
+			}
+		}
+		newID := b.nextOrigin
+		b.nextOrigin++
+		if origin.scope != nil {
+			if b.originIDs == nil {
+				b.originIDs = make(map[provenanceKey]originID)
+			}
+			b.originIDs[key] = newID
+		}
 		originMap[old] = newID
+		newOrigins = append(newOrigins, old)
 	}
-	for _, old := range originIDs {
+	for _, old := range newOrigins {
 		origin := payload.Origins[old]
 		origin.ID = originMap[old]
 		var err error
@@ -175,19 +268,19 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 		for i, parent := range origin.Parents {
 			mapped, ok := originMap[parent]
 			if !ok {
-				failure := diagnosticGraphReferenceError{
-					kind:   diagnosticGraphUnresolvedOriginParent,
-					origin: parent,
+				failure := graphReferenceError{
+					issue:  graphOriginParentUnresolved,
+					number: int64(parent),
 				}
 				return failure
 			}
 			parents[i] = mapped
 		}
 		origin.Parents = parents
-		builder.report.Origins[origin.ID] = origin
+		b.report.Origins[origin.ID] = origin
 	}
 
-	repairMap := map[int]int{}
+	repairMap := make(map[int]int)
 	repairIndexes := make([]int, 0, len(neededRepairs))
 	for index := range neededRepairs {
 		repairIndexes = append(repairIndexes, index)
@@ -198,9 +291,9 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 		if err != nil {
 			return err
 		}
-		newIndex := len(builder.report.Repairs)
+		newIndex := len(b.report.Repairs)
 		repairMap[oldIndex] = newIndex
-		builder.report.Repairs = append(builder.report.Repairs, repair)
+		b.report.Repairs = append(b.report.Repairs, repair)
 	}
 
 	for _, diagnostic := range payload.Diagnostics {
@@ -208,9 +301,9 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 		if diagnosticCopy.Source != 0 {
 			mapped, ok := sourceMap[diagnosticCopy.Source]
 			if !ok {
-				failure := diagnosticGraphReferenceError{
-					kind:   diagnosticGraphUnresolvedDiagnosticSource,
-					source: diagnosticCopy.Source,
+				failure := graphReferenceError{
+					issue:  graphDiagnosticSourceUnresolved,
+					number: int64(diagnosticCopy.Source),
 				}
 				return failure
 			}
@@ -223,12 +316,21 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 			}
 			diagnosticCopy.Span = &span
 		}
+		if diagnosticCopy.Rejection != nil {
+			for i, span := range diagnosticCopy.Rejection.Spans {
+				mapped, err := rebaseSpan(span, sourceMap)
+				if err != nil {
+					return err
+				}
+				diagnosticCopy.Rejection.Spans[i] = mapped
+			}
+		}
 		for i, origin := range diagnosticCopy.Origins {
 			mapped, ok := originMap[origin]
 			if !ok {
-				failure := diagnosticGraphReferenceError{
-					kind:   diagnosticGraphUnresolvedDiagnosticOrigin,
-					origin: origin,
+				failure := graphReferenceError{
+					issue:  graphDiagnosticOriginUnresolved,
+					number: int64(origin),
 				}
 				return failure
 			}
@@ -237,9 +339,9 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 		for i, index := range diagnosticCopy.RepairIndexes {
 			mapped, ok := repairMap[index]
 			if !ok {
-				failure := diagnosticGraphReferenceError{
-					kind:  diagnosticGraphUnresolvedDiagnosticRepair,
-					index: index,
+				failure := graphReferenceError{
+					issue:  graphDiagnosticRepairUnresolved,
+					number: int64(index),
 				}
 				return failure
 			}
@@ -250,9 +352,9 @@ func (builder *reportBuilder) addPayload(payload payload) error {
 			diagnosticCopy.Suggestions = nil
 			diagnosticCopy.InputRedacted = true
 		}
-		builder.report.Diagnostics = append(builder.report.Diagnostics, diagnosticCopy)
+		b.report.Diagnostics = append(b.report.Diagnostics, diagnosticCopy)
 	}
-	builder.report.Truncated = builder.report.Truncated || payload.Truncated
+	b.report.Truncated = b.report.Truncated || payload.Truncated
 	return nil
 }
 
@@ -262,7 +364,7 @@ const (
 )
 
 func collectOriginClosure(payload payload, neededOrigins map[originID]struct{}, neededSources map[sourceID]struct{}) error {
-	state := map[originID]uint8{}
+	state := make(map[originID]uint8)
 	var visit func(originID) error
 	visit = func(id originID) error {
 		if id == 0 {
@@ -270,9 +372,9 @@ func collectOriginClosure(payload payload, neededOrigins map[originID]struct{}, 
 		}
 		switch state[id] {
 		case originVisitActive:
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphOriginAncestryCycle,
-				origin: id,
+			failure := graphReferenceError{
+				issue:  graphOriginCycle,
+				number: int64(id),
 			}
 			return failure
 		case originVisitComplete:
@@ -280,9 +382,9 @@ func collectOriginClosure(payload payload, neededOrigins map[originID]struct{}, 
 		}
 		origin, ok := payload.Origins[id]
 		if !ok || origin.ID != id {
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphUnresolvedInputOrigin,
-				origin: id,
+			failure := graphReferenceError{
+				issue:  graphInputOriginUnresolved,
+				number: int64(id),
 			}
 			return failure
 		}
@@ -310,24 +412,24 @@ func collectOriginClosure(payload payload, neededOrigins map[originID]struct{}, 
 }
 
 func collectRepairClosure(payload payload, repair repair, neededSources map[sourceID]struct{}) error {
-	seen := map[sourceID]struct{}{}
+	seen := make(map[sourceID]struct{})
 	for _, sourceRepair := range repair.Sources {
 		if sourceRepair.Source == 0 {
 			return errDiagnosticGraphZeroRepairSource
 		}
 		if _, duplicate := seen[sourceRepair.Source]; duplicate {
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphDuplicateRepairSource,
-				source: sourceRepair.Source,
+			failure := graphReferenceError{
+				issue:  graphRepairSourceDuplicate,
+				number: int64(sourceRepair.Source),
 			}
 			return failure
 		}
 		seen[sourceRepair.Source] = struct{}{}
 		source, ok := payload.Sources[sourceRepair.Source]
 		if !ok || source.ID != sourceRepair.Source || source.Revision == "" {
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphRepairSourceMissingRevision,
-				source: sourceRepair.Source,
+			failure := graphReferenceError{
+				issue:  graphRepairSourceUnverified,
+				number: int64(sourceRepair.Source),
 			}
 			return failure
 		}
@@ -365,9 +467,9 @@ func collectReplacementSources(payload payload, replacement replacement, neededS
 			}
 			source := payload.Sources[part.Copy.Source]
 			if source.Revision == "" {
-				failure := diagnosticGraphReferenceError{
-					kind:   diagnosticGraphCopySourceMissingRevision,
-					source: part.Copy.Source,
+				failure := graphReferenceError{
+					issue:  graphCopySourceUnverified,
+					number: int64(part.Copy.Source),
 				}
 				return failure
 			}
@@ -382,9 +484,12 @@ func validateRepairSource(repair repairSource, repairTarget source) error {
 		return errDiagnosticGraphFlatTextEntryEdit
 	}
 	text := append([]textEdit(nil), repair.TextEdits...)
-	slices.SortStableFunc(text, func(left, right textEdit) int {
-		return cmp.Or(cmp.Compare(left.Span.Entry, right.Span.Entry), cmp.Compare(left.Span.Start.Offset, right.Span.Start.Offset))
-	})
+	compareText := func(left, right textEdit) int {
+		entryOrder := cmp.Compare(left.Span.Entry, right.Span.Entry)
+		offsetOrder := cmp.Compare(left.Span.Start.Offset, right.Span.Start.Offset)
+		return cmp.Or(entryOrder, offsetOrder)
+	}
+	slices.SortStableFunc(text, compareText)
 	for i, edit := range text {
 		if edit.Span.Source != repair.Source {
 			return errDiagnosticGraphForeignRepairSource
@@ -397,9 +502,12 @@ func validateRepairSource(repair repairSource, repairTarget source) error {
 		}
 	}
 	entries := append([]entryEdit(nil), repair.EntryEdits...)
-	slices.SortStableFunc(entries, func(left, right entryEdit) int {
-		return cmp.Or(cmp.Compare(left.Start, right.Start), cmp.Compare(left.End, right.End))
-	})
+	compareEntries := func(left, right entryEdit) int {
+		startOrder := cmp.Compare(left.Start, right.Start)
+		endOrder := cmp.Compare(left.End, right.End)
+		return cmp.Or(startOrder, endOrder)
+	}
+	slices.SortStableFunc(entries, compareEntries)
 	for i, edit := range entries {
 		if edit.Start < 0 || edit.End < edit.Start || edit.End > len(repairTarget.Entries) {
 			return errDiagnosticGraphInvalidEntryEditRange
@@ -421,9 +529,9 @@ func validateRepairSource(repair repairSource, repairTarget source) error {
 func validateSpan(span span, sources map[sourceID]source) error {
 	source, ok := sources[span.Source]
 	if !ok || source.ID != span.Source {
-		failure := diagnosticGraphReferenceError{
-			kind:   diagnosticGraphUnresolvedSpanSource,
-			source: span.Source,
+		failure := graphReferenceError{
+			issue:  graphSpanSourceUnresolved,
+			number: int64(span.Source),
 		}
 		return failure
 	}
@@ -431,13 +539,21 @@ func validateSpan(span span, sources map[sourceID]source) error {
 		return errDiagnosticGraphInvalidSourceSpan
 	}
 	if span.Entry == -1 {
-		if source.FlatText == nil || span.End.Offset > len(*source.FlatText) {
+		if source.FlatText == nil {
+			return errDiagnosticGraphInvalidSourceSpan
+		}
+		if span.End.Offset > len(*source.FlatText) {
 			return errDiagnosticGraphInvalidSourceSpan
 		}
 		return nil
 	}
-	if span.Entry < 0 || span.Entry >= len(source.Entries) || source.FlatText != nil ||
-		span.End.Offset > len(source.Entries[span.Entry]) {
+	if span.Entry < 0 || span.Entry >= len(source.Entries) {
+		return errDiagnosticGraphInvalidSourceSpan
+	}
+	if source.FlatText != nil {
+		return errDiagnosticGraphInvalidSourceSpan
+	}
+	if span.End.Offset > len(source.Entries[span.Entry]) {
 		return errDiagnosticGraphInvalidSourceSpan
 	}
 	return nil
@@ -452,9 +568,9 @@ func rebaseRepair(value repair, sourceMap map[sourceID]sourceID) (repair, error)
 	for _, sourceRepair := range value.Sources {
 		mapped, ok := sourceMap[sourceRepair.Source]
 		if !ok {
-			failure := diagnosticGraphReferenceError{
-				kind:   diagnosticGraphUnresolvedRepairSource,
-				source: sourceRepair.Source,
+			failure := graphReferenceError{
+				issue:  graphRepairSourceUnresolved,
+				number: int64(sourceRepair.Source),
 			}
 			return repair{}, failure
 		}
@@ -487,9 +603,13 @@ func rebaseRepair(value repair, sourceMap map[sourceID]sourceID) (repair, error)
 				order: i,
 			}
 		}
-		slices.SortStableFunc(ordered, func(left, right orderedEntryEdit) int {
-			return cmp.Or(cmp.Compare(left.edit.Start, right.edit.Start), cmp.Compare(left.edit.End, right.edit.End), cmp.Compare(left.order, right.order))
-		})
+		compareOrdered := func(left, right orderedEntryEdit) int {
+			startOrder := cmp.Compare(left.edit.Start, right.edit.Start)
+			endOrder := cmp.Compare(left.edit.End, right.edit.End)
+			editOrder := cmp.Compare(left.order, right.order)
+			return cmp.Or(startOrder, endOrder, editOrder)
+		}
+		slices.SortStableFunc(ordered, compareOrdered)
 		for _, orderedEdit := range ordered {
 			edit := orderedEdit.edit
 			entries := make([]replacement, len(edit.Entries))
@@ -504,12 +624,12 @@ func rebaseRepair(value repair, sourceMap map[sourceID]sourceID) (repair, error)
 				out.EntryEdits[n-1].End == edit.End {
 				out.EntryEdits[n-1].Entries = append(out.EntryEdits[n-1].Entries, entries...)
 			} else {
-				entryEditValue := entryEdit{
+				rebasedEdit := entryEdit{
 					Start:   edit.Start,
 					End:     edit.End,
 					Entries: entries,
 				}
-				out.EntryEdits = append(out.EntryEdits, entryEditValue)
+				out.EntryEdits = append(out.EntryEdits, rebasedEdit)
 			}
 		}
 		repairCopy.Sources = append(repairCopy.Sources, out)
@@ -522,8 +642,7 @@ func rebaseReplacement(value replacement, sourceMap map[sourceID]sourceID) (repl
 	for i, part := range value {
 		result[i] = part
 		if part.Literal != nil {
-			literal := *part.Literal
-			result[i].Literal = &literal
+			result[i].Literal = new(*part.Literal)
 		}
 		if part.Copy != nil {
 			span, err := rebaseSpan(*part.Copy, sourceMap)
@@ -539,9 +658,9 @@ func rebaseReplacement(value replacement, sourceMap map[sourceID]sourceID) (repl
 func rebaseSpan(value span, sourceMap map[sourceID]sourceID) (span, error) {
 	mapped, ok := sourceMap[value.Source]
 	if !ok {
-		failure := diagnosticGraphReferenceError{
-			kind:   diagnosticGraphUnresolvedSpanSource,
-			source: value.Source,
+		failure := graphReferenceError{
+			issue:  graphSpanSourceUnresolved,
+			number: int64(value.Source),
 		}
 		return span{}, failure
 	}
@@ -567,36 +686,6 @@ func sortedOriginIDs(set map[originID]struct{}) []originID {
 	return ids
 }
 
-func clonePayload(value payload) payload {
-	result := payload{
-		Truncated:    value.Truncated,
-		Presentation: value.Presentation,
-	}
-	result.Diagnostics = make([]diagnostic, len(value.Diagnostics))
-	for i, diagnostic := range value.Diagnostics {
-		result.Diagnostics[i] = cloneDiagnostic(diagnostic)
-	}
-	result.Sources = make(map[sourceID]source, len(value.Sources))
-	for id, source := range value.Sources {
-		source.Entries = append([]string(nil), source.Entries...)
-		if source.FlatText != nil {
-			text := *source.FlatText
-			source.FlatText = &text
-		}
-		result.Sources[id] = source
-	}
-	result.Origins = make(map[originID]origin, len(value.Origins))
-	for id, origin := range value.Origins {
-		origin.Parents = append([]originID(nil), origin.Parents...)
-		result.Origins[id] = origin
-	}
-	result.Repairs = make([]repair, len(value.Repairs))
-	for i, repair := range value.Repairs {
-		result.Repairs[i] = cloneRepair(repair)
-	}
-	return result
-}
-
 func cloneDiagnostic(diagnostic diagnostic) diagnostic {
 	diagnosticCopy := diagnostic
 	diagnosticCopy.CommandPath = append([]string(nil), diagnostic.CommandPath...)
@@ -612,8 +701,7 @@ func cloneDiagnostic(diagnostic diagnostic) diagnostic {
 		for i, operand := range diagnostic.Rule.Operands {
 			rule.Operands[i] = operand
 			if operand.Literal != nil {
-				literal := *operand.Literal
-				rule.Operands[i].Literal = &literal
+				rule.Operands[i].Literal = new(*operand.Literal)
 			}
 		}
 		diagnosticCopy.Rule = &rule
@@ -625,29 +713,24 @@ func cloneDiagnostic(diagnostic diagnostic) diagnostic {
 		diagnosticCopy.Rejection = &rejection
 	}
 	if diagnostic.ProviderOutput != nil {
-		providerOutput := *diagnostic.ProviderOutput
-		diagnosticCopy.ProviderOutput = &providerOutput
+		diagnosticCopy.ProviderOutput = new(*diagnostic.ProviderOutput)
 	}
 	if diagnostic.Replacement != nil {
-		replacement := *diagnostic.Replacement
-		diagnosticCopy.Replacement = &replacement
+		diagnosticCopy.Replacement = new(*diagnostic.Replacement)
 	}
 	if diagnostic.Span != nil {
-		span := *diagnostic.Span
-		diagnosticCopy.Span = &span
+		diagnosticCopy.Span = new(*diagnostic.Span)
 	}
 	if diagnostic.SignalAction != nil {
 		action := *diagnostic.SignalAction
 		action.CommandPath = append([]string(nil), diagnostic.SignalAction.CommandPath...)
 		if diagnostic.SignalAction.Event.Sender != nil {
-			sender := *diagnostic.SignalAction.Event.Sender
-			action.Event.Sender = &sender
+			action.Event.Sender = new(*diagnostic.SignalAction.Event.Sender)
 		}
 		diagnosticCopy.SignalAction = &action
 	}
 	if diagnostic.SignalOverflow != nil {
-		overflow := *diagnostic.SignalOverflow
-		diagnosticCopy.SignalOverflow = &overflow
+		diagnosticCopy.SignalOverflow = new(*diagnostic.SignalOverflow)
 	}
 	if diagnostic.NoticeDelivery != nil {
 		notice := *diagnostic.NoticeDelivery
@@ -655,55 +738,4 @@ func cloneDiagnostic(diagnostic diagnostic) diagnostic {
 		diagnosticCopy.NoticeDelivery = &notice
 	}
 	return diagnosticCopy
-}
-
-func cloneRepair(value repair) repair {
-	repairCopy := repair{
-		Title:            value.Title,
-		PreservesMeaning: value.PreservesMeaning,
-		Sensitive:        value.Sensitive,
-		Sources:          make([]repairSource, len(value.Sources)),
-	}
-	for i, source := range value.Sources {
-		out := repairSource{
-			Source: source.Source,
-		}
-		out.TextEdits = make([]textEdit, len(source.TextEdits))
-		for j, edit := range source.TextEdits {
-			out.TextEdits[j] = textEdit{
-				Span:        edit.Span,
-				Replacement: analysisCloneReplacement(edit.Replacement),
-			}
-		}
-		out.EntryEdits = make([]entryEdit, len(source.EntryEdits))
-		for j, edit := range source.EntryEdits {
-			entries := make([]replacement, len(edit.Entries))
-			for k, replacement := range edit.Entries {
-				entries[k] = analysisCloneReplacement(replacement)
-			}
-			out.EntryEdits[j] = entryEdit{
-				Start:   edit.Start,
-				End:     edit.End,
-				Entries: entries,
-			}
-		}
-		repairCopy.Sources[i] = out
-	}
-	return repairCopy
-}
-
-func analysisCloneReplacement(value replacement) replacement {
-	result := make(replacement, len(value))
-	for i, part := range value {
-		result[i] = part
-		if part.Literal != nil {
-			literal := *part.Literal
-			result[i].Literal = &literal
-		}
-		if part.Copy != nil {
-			span := *part.Copy
-			result[i].Copy = &span
-		}
-	}
-	return result
 }

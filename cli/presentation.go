@@ -38,8 +38,13 @@ func snapshotPresentation(description Description, examples []Example, hidden bo
 	return snapshot
 }
 
-func (presentation presentation) Examples() []Example {
-	return append([]Example(nil), presentation.examples...)
+func (p presentation) snapshot() presentation {
+	p.examples = append([]Example(nil), p.examples...)
+	return p
+}
+
+func (p presentation) Examples() []Example {
+	return append([]Example(nil), p.examples...)
 }
 
 const (
@@ -97,10 +102,8 @@ func (diagnosticGroupBlock) isBlockPayload() {}
 func (hintBlock) isBlockPayload()            {}
 func (literalLineBlock) isBlockPayload()     {}
 
-type block struct{ payload blockPayload }
-
 type document struct {
-	Blocks []block
+	Blocks []blockPayload
 }
 
 // TextFormat is the effective, writer-independent layout and styling input
@@ -119,7 +122,8 @@ func textFormatForWriter(writer io.Writer) TextFormat {
 	if !ok {
 		return format
 	}
-	fd := int(fdw.Fd())
+	descriptor := fdw.Fd()
+	fd := int(descriptor)
 	if !term.IsTerminal(fd) {
 		return format
 	}

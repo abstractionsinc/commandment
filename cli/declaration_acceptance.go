@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"maps"
 )
 
 type declarationAcceptanceSlot struct {
@@ -26,213 +25,212 @@ type declarationAcceptanceSlot struct {
 	helpGroupSet   bool
 }
 
-type staticAcceptanceState struct {
-	staticIndexes   declarationPlanIndex
-	slots           []declarationAcceptanceSlot
-	root            acceptanceCommandRef
-	rootDialect     dialectInput
-	domains         map[*valueDomainState]valueDomainRef
-	destinationRefs map[int]destinationRef
-	destinations    map[destinationRef]acceptanceDestinationRef
+type staticAcceptance struct {
+	plan         declarationPlan
+	candidate    *declarationCandidate
+	metadata     applicationMetadata
+	slots        []declarationAcceptanceSlot
+	root         acceptanceCommandRef
+	rootDialect  dialectInput
+	domains      map[*valueDomainState]valueDomainRef
+	destinations map[destinationRef]acceptanceDestinationRef
 }
 
-func prepareStaticAcceptanceState(input declarationPlan, root acceptanceCommandRef) *staticAcceptanceState {
-	refs := make(map[int]destinationRef, len(input.destinationRefs))
-	maps.Copy(refs, input.destinationRefs)
-	state := &staticAcceptanceState{
-		staticIndexes:   input.indexes,
-		slots:           make([]declarationAcceptanceSlot, len(input.records)),
-		root:            root,
-		domains:         make(map[*valueDomainState]valueDomainRef),
-		destinationRefs: refs,
-		destinations:    make(map[destinationRef]acceptanceDestinationRef, len(refs)),
-	}
-	return state
-}
-
-func (state *staticAcceptanceState) slot(index int) (*declarationAcceptanceSlot, bool) {
-	if state == nil || index < 0 || index >= len(state.slots) {
+func (s *staticAcceptance) slot(index int) (*declarationAcceptanceSlot, bool) {
+	if s == nil {
 		return nil, false
 	}
-	return &state.slots[index], true
+	if index < 0 || index >= len(s.slots) {
+		return nil, false
+	}
+	return &s.slots[index], true
 }
 
-func (state *staticAcceptanceState) mustSlot(index int) *declarationAcceptanceSlot {
-	slot, ok := state.slot(index)
+func (s *staticAcceptance) mustSlot(index int) *declarationAcceptanceSlot {
+	slot, ok := s.slot(index)
 	if !ok {
 		panic("cli: static acceptance slot is unavailable")
 	}
 	return slot
 }
 
-func (state *staticAcceptanceState) mustCommand(index int) acceptanceCommandRef {
-	command, ok := state.command(index)
+func (s *staticAcceptance) mustCommand(index int) acceptanceCommandRef {
+	command, ok := s.command(index)
 	if !ok {
 		panic("cli: static acceptance command is unavailable")
 	}
 	return command
 }
 
-func (state *staticAcceptanceState) mustDestination(index int) acceptanceDestinationRef {
-	destination, ok := state.destination(index)
+func (s *staticAcceptance) mustDestination(index int) acceptanceDestinationRef {
+	destination, ok := s.destination(index)
 	if !ok {
 		panic("cli: static acceptance destination is unavailable")
 	}
 	return destination
 }
 
-func (state *staticAcceptanceState) mustProfile(index int) grammarProfileRef {
-	profile, ok := state.profile(index)
+func (s *staticAcceptance) mustProfile(index int) grammarProfileRef {
+	profile, ok := s.profile(index)
 	if !ok {
 		panic("cli: static acceptance grammar profile is unavailable")
 	}
 	return profile
 }
 
-func (state *staticAcceptanceState) mustDialectForIndexes(commandIndex, profileIndex int) dialectInput {
-	dialect, ok := state.dialectForIndexes(commandIndex, profileIndex)
+func (s *staticAcceptance) mustDialect(commandIndex, profileIndex int) dialectInput {
+	dialect, ok := s.dialect(commandIndex, profileIndex)
 	if !ok {
 		panic("cli: static acceptance dialect is unavailable")
 	}
 	return dialect
 }
 
-func (state *staticAcceptanceState) mustAcceptanceDestinationRef(draft *declarationCandidate, identity destinationIdentity) acceptanceDestinationRef {
-	destination, ok := state.acceptanceDestinationRef(draft, identity)
+func (s *staticAcceptance) mustDestinationRef(identity destinationIdentity) acceptanceDestinationRef {
+	destination, ok := s.destinationRef(identity)
 	if !ok {
 		panic("cli: static acceptance destination identity is unavailable")
 	}
 	return destination
 }
 
-func (state *staticAcceptanceState) mustValueID(identity destinationIdentity) ValueID {
-	id, ok := state.ValueID(identity)
+func (s *staticAcceptance) mustValueID(identity destinationIdentity) ValueID {
+	id, ok := s.ValueID(identity)
 	if !ok {
 		panic("cli: static acceptance destination identity is unavailable")
 	}
 	return id
 }
 
-func (state *staticAcceptanceState) authoredCommandIndex(ref commandRef) (int, bool) {
-	if state == nil || !ref.valid() {
+func (s *staticAcceptance) authoredCommandIndex(ref commandRef) (int, bool) {
+	if s == nil || !ref.valid() {
 		return 0, false
 	}
-	index, ok := state.staticIndexes.commands[ref]
+	index, ok := s.plan.indexes.commands[ref]
 	return index, ok
 }
 
-func (state *staticAcceptanceState) command(index int) (acceptanceCommandRef, bool) {
-	if state == nil {
+func (s *staticAcceptance) command(index int) (acceptanceCommandRef, bool) {
+	if s == nil {
 		return acceptanceCommandRef{}, false
 	}
 	if index == -1 {
-		return state.root, state.root.ID().present()
+		return s.root, s.root.id.present()
 	}
-	slot, ok := state.slot(index)
+	slot, ok := s.slot(index)
 	if !ok {
 		return acceptanceCommandRef{}, false
 	}
-	return slot.command, slot.command.ID().present()
+	return slot.command, slot.command.id.present()
 }
 
-func (state *staticAcceptanceState) destination(index int) (acceptanceDestinationRef, bool) {
-	slot, ok := state.slot(index)
+func (s *staticAcceptance) destination(index int) (acceptanceDestinationRef, bool) {
+	slot, ok := s.slot(index)
 	if !ok {
 		return acceptanceDestinationRef{}, false
 	}
-	return slot.destination, slot.destination.ID().present()
+	return slot.destination, slot.destination.id.present()
 }
 
-func (state *staticAcceptanceState) ValueID(identity destinationIdentity) (ValueID, bool) {
-	if state == nil {
+func (s *staticAcceptance) ValueID(identity destinationIdentity) (ValueID, bool) {
+	if s == nil {
 		return ValueID(0), false
 	}
 	switch identity := identity.(type) {
 	case stagedDestinationIdentity:
-		ref, ok := state.destinations[identity.ref]
-		if !ok || !ref.ID().present() {
+		ref, ok := s.destinations[identity.ref]
+		if !ok {
 			return ValueID(0), false
 		}
-		return ref.ID(), true
-	case acceptedDestinationIdentity:
+		refID := ref.id
+		if !refID.present() {
+			return ValueID(0), false
+		}
+		return refID, true
+	case destinationBinding:
 		return identity.id, identity.id.present() && identity.scope.valid()
 	default:
 		return ValueID(0), false
 	}
 }
 
-func (state *staticAcceptanceState) acceptanceDestinationRef(draft *declarationCandidate, identity destinationIdentity) (acceptanceDestinationRef, bool) {
-	if state == nil || draft == nil {
+func (s *staticAcceptance) destinationRef(identity destinationIdentity) (acceptanceDestinationRef, bool) {
+	if s == nil || s.candidate == nil {
 		return acceptanceDestinationRef{}, false
 	}
 	switch identity := identity.(type) {
 	case stagedDestinationIdentity:
-		ref, ok := state.destinations[identity.ref]
-		return ref, ok && ref.ID().present()
-	case acceptedDestinationIdentity:
+		ref, ok := s.destinations[identity.ref]
+		if !ok {
+			return ref, false
+		}
+		return ref, ref.id.present()
+	case destinationBinding:
 		if !identity.id.present() || !identity.scope.valid() {
 			return acceptanceDestinationRef{}, false
 		}
-		ref := draft.DestinationByID(identity.id)
-		return ref, ref.ID().present()
+		ref := s.candidate.DestinationByID(identity.id)
+		return ref, ref.id.present()
 	default:
 		return acceptanceDestinationRef{}, false
 	}
 }
 
-func (state *staticAcceptanceState) profile(index int) (grammarProfileRef, bool) {
-	slot, ok := state.slot(index)
+func (s *staticAcceptance) profile(index int) (grammarProfileRef, bool) {
+	slot, ok := s.slot(index)
 	if !ok {
 		return grammarProfileRef{}, false
 	}
-	return slot.profile, slot.profile.ID().present()
+	return slot.profile, slot.profile.id.present()
 }
 
-func (state *staticAcceptanceState) dialectForIndexes(commandIndex, profileIndex int) (dialectInput, bool) {
-	if state == nil {
+func (s *staticAcceptance) dialect(commandIndex, profileIndex int) (dialectInput, bool) {
+	if s == nil {
 		return dialectInput{}, false
 	}
 	if profileIndex >= 0 {
-		slot, ok := state.slot(profileIndex)
+		slot, ok := s.slot(profileIndex)
 		if !ok {
 			return dialectInput{}, false
 		}
 		return slot.dialect, validDialectInput(slot.dialect)
 	}
 	if commandIndex == -1 {
-		return state.rootDialect, validDialectInput(state.rootDialect)
+		return s.rootDialect, validDialectInput(s.rootDialect)
 	}
-	slot, ok := state.slot(commandIndex)
+	slot, ok := s.slot(commandIndex)
 	if !ok {
 		return dialectInput{}, false
 	}
 	return slot.dialect, validDialectInput(slot.dialect)
 }
 
-func (state *staticAcceptanceState) profileForIndex(profileIndex int) (grammarProfileRef, bool) {
+func (s *staticAcceptance) profileForIndex(profileIndex int) (grammarProfileRef, bool) {
 	if profileIndex < 0 {
 		return grammarProfileRef{}, false
 	}
-	return state.profile(profileIndex)
+	return s.profile(profileIndex)
 }
 
-func stageStaticDeclarations(input declarationPlan, source *declarationDraft, metadata applicationMetadata, rootInitial dialectInput, draft *declarationCandidate, state *staticAcceptanceState, rootExecution commandExecution) error {
-	if draft == nil || state == nil || !state.root.ID().present() || len(state.slots) != len(input.records) {
+func (s *staticAcceptance) stage(rootInitial dialectInput, rootExecution commandExecution) error {
+	if s == nil || s.candidate == nil {
 		panic("cli: invalid static acceptance state")
 	}
-	if err := stageStaticCommandIdentity(input, source, draft, state); err != nil {
+	if !s.root.id.present() || len(s.slots) != len(s.plan.records) {
+		panic("cli: invalid static acceptance state")
+	}
+	if err := s.stageCommands(); err != nil {
 		return err
 	}
-	rootDialect, err := stageStaticGrammarProfiles(input, source, rootInitial, draft, state)
-	if err != nil {
+	if err := s.stageProfiles(rootInitial); err != nil {
 		return err
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
-		position := input.positionFor(index)
-		owner := state.mustCommand(record.commandIndex)
-		dialect := state.mustDialectForIndexes(record.commandIndex, record.profileIndex)
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		position := s.plan.positionFor(index)
+		owner := s.mustCommand(record.commandIndex)
+		dialect := s.mustDialect(record.commandIndex, record.profileIndex)
 		switch record.kind {
 		case declarationRecordCommand:
 			// Allocated in the command-tree pass above.
@@ -242,42 +240,42 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 			// Entry identity is allocated in the command-entry pass; fixed input,
 			// defaults, and replacement are attached after destinations exist.
 		case declarationRecordDestination:
-			destinationValue, valid := staticDestinationAcceptanceInput(source.destinations.entries[record.familyIndex].value)
+			destinationValue, valid := s.plan.destinationInput(index)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			destination, err := establishStaticDestination(input, metadata, draft, state, index, destinationValue)
+			destination, err := s.stageDestination(index, destinationValue)
 			if err != nil {
 				return err
 			}
-			if err := prepareIntrinsicDestinationProducer(draft, state, destinationValue, destination, position); err != nil {
+			if err := s.candidate.intrinsicProducer(s, destinationValue, destination, position); err != nil {
 				return err
 			}
 		case declarationRecordFlag:
-			flagValue, valid := input.flagInput(source, record)
+			flagValue, valid := s.plan.flag(record)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			destination := state.mustDestination(flagValue.destinationIndex)
-			if input.records[flagValue.destinationIndex].commandIndex != record.commandIndex {
+			destination := s.mustDestination(flagValue.destinationIndex)
+			if s.plan.records[flagValue.destinationIndex].commandIndex != record.commandIndex {
 				panic("cli: validated static flag destination belongs to another command")
 			}
-			flag := draft.Flag(owner, destination, position)
-			state.slots[index].flag = flag
-			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-				draft.FlagProfile(flag, profile, position)
+			flag := s.candidate.Flag(owner, destination, position)
+			s.slots[index].flag = flag
+			if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+				s.candidate.FlagProfile(flag, profile, position)
 			}
-			draft.FlagLifecycle(flag, flagValue.release, position)
+			s.candidate.FlagLifecycle(flag, flagValue.release, position)
 			flagPresentation, valueName, required, localeSelector := flagPresentation(flagValue)
-			draft.FlagPresentation(flag, flagPresentation, valueName, required, localeSelector, position)
-			if flagValue.completionSet {
-				completion, callback, valid := prepareAuthoringCompletion(flagValue.completion, state)
+			s.candidate.FlagPresentation(flag, flagPresentation, valueName, required, localeSelector, position)
+			if flagValue.completion.declared {
+				completion, callback, valid := flagValue.completion.prepare(s)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				draft.FlagCompletion(flag, completion, callback, position)
+				s.candidate.FlagCompletion(flag, completion, callback, position)
 			}
-			destinationValue, valid := staticDestinationAcceptanceInput(source.destinations.entries[input.records[flagValue.destinationIndex].familyIndex].value)
+			destinationValue, valid := s.plan.destinationInput(flagValue.destinationIndex)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
@@ -285,25 +283,25 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			draft.FlagGrammar(flag, grammar)
+			s.candidate.FlagGrammar(flag, grammar)
 		case declarationRecordFlagSpelling:
-			spellingValue := source.flagSpellings.entries[record.familyIndex].value
-			flagIndex, indexed := input.indexes.flags[spellingValue.flag]
+			spellingValue := s.plan.draft.flagSpellings.entries[record.familyIndex].value
+			flagIndex, indexed := s.plan.indexes.flags[spellingValue.flag]
 			if !indexed {
 				panic("cli: validated static flag spelling has no flag record")
 			}
-			flag := state.mustSlot(flagIndex).flag
-			if !flag.ID().present() || input.records[flagIndex].commandIndex != record.commandIndex {
+			flag := s.mustSlot(flagIndex).flag
+			if !flag.id.present() || s.plan.records[flagIndex].commandIndex != record.commandIndex {
 				panic("cli: validated static flag spelling has unavailable flag identity")
 			}
-			spelling := draft.FlagSpelling(flag, position)
-			state.slots[index].spelling = spelling
-			flagValue, valid := input.flagInput(source, input.records[flagIndex])
+			spelling := s.candidate.FlagSpelling(flag, position)
+			s.slots[index].spelling = spelling
+			flagValue, valid := s.plan.flag(s.plan.records[flagIndex])
 			if !valid {
 				return errStaticDeclarationRejected
 			}
 			producer := flagValue.producer
-			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(spellingValue.kind, producer, state.slots[index].spellingConfig)
+			mode, forms, sensitive, valid := prepareFlagSpellingGrammar(spellingValue.kind, producer, s.slots[index].spellingConfig)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
@@ -311,93 +309,101 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			draft.FlagSpellingGrammarWithKind(spelling, kind, spellingValue.text, mode, forms, sensitive)
-			definitionRef := state.mustDestination(flagValue.destinationIndex)
-			definition, definitionOK := draft.existingDestinationDefinitionForRef(definitionRef)
-			if !definitionOK || !definition.Valid() {
+			spellingGrammar := flagSpellingGrammar{
+				kind:      kind,
+				text:      spellingValue.text,
+				mode:      mode,
+				forms:     forms,
+				sensitive: sensitive,
+			}
+			s.candidate.FlagSpellingGrammar(spelling, spellingGrammar)
+			definitionRef := s.mustDestination(flagValue.destinationIndex)
+			definition, definitionOK := s.candidate.definition(definitionRef)
+			if !definitionOK {
 				panic("cli: accepted static destination definition is unavailable")
 			}
-			if state.slots[index].spellingConfig.fixed {
-				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.fixedValue) {
+			if s.slots[index].spellingConfig.fixed {
+				if !validDeclaredContribution(definition, s.slots[index].spellingConfig.fixedValue) {
 					return errStaticDeclarationRejected
 				}
-				draft.FlagSpellingFixedValue(spelling, state.slots[index].spellingConfig.fixedValue, state.slots[index].spellingConfig.fixedSensitive)
+				s.candidate.FlagSpellingFixedValue(spelling, s.slots[index].spellingConfig.fixedValue, s.slots[index].spellingConfig.fixedSensitive)
 			} else if producer == flagProducerBool {
-				draft.FlagSpellingFixedValue(spelling, true, false)
+				s.candidate.FlagSpellingFixedValue(spelling, true, false)
 			}
-			if state.slots[index].spellingConfig.implicit {
-				if !validEffectiveDomainContribution(definition, state.slots[index].spellingConfig.implicitVal) {
+			if s.slots[index].spellingConfig.implicit {
+				if !validDeclaredContribution(definition, s.slots[index].spellingConfig.implicitVal) {
 					return errStaticDeclarationRejected
 				}
-				draft.FlagSpellingImplicitValue(spelling, state.slots[index].spellingConfig.implicitVal, state.slots[index].spellingConfig.implicitSensitive)
+				s.candidate.FlagSpellingImplicitValue(spelling, s.slots[index].spellingConfig.implicitVal, s.slots[index].spellingConfig.implicitSensitive)
 			}
-			if state.slots[index].spellingConfig.hidden {
-				draft.FlagSpellingHidden(spelling, position)
+			if s.slots[index].spellingConfig.hidden {
+				s.candidate.FlagSpellingHidden(spelling, position)
 			}
-			if state.slots[index].spellingConfig.hasRelease {
-				draft.FlagSpellingLifecycle(spelling, state.slots[index].spellingConfig.lifecycle, position)
+			if s.slots[index].spellingConfig.hasRelease {
+				s.candidate.FlagSpellingLifecycle(spelling, s.slots[index].spellingConfig.lifecycle, position)
 			}
 		case declarationRecordFlagSpellingDirective:
-			directive := source.flagSpellingDirectives.entries[record.familyIndex].value
-			spellingIndex, indexed := input.indexes.flagSpellings[directive.spelling]
+			directive := s.plan.draft.flagSpellingDirectives.entries[record.familyIndex].value
+			spellingIndex, indexed := s.plan.indexes.flagSpellings[directive.spelling]
 			if !indexed {
 				panic("cli: validated flag-spelling directive has no spelling record")
 			}
-			spellingSlot := state.mustSlot(spellingIndex)
-			if !spellingSlot.spelling.ID().present() || input.records[spellingIndex].commandIndex != record.commandIndex {
+			spellingSlot := s.mustSlot(spellingIndex)
+			if !spellingSlot.spelling.id.present() || s.plan.records[spellingIndex].commandIndex != record.commandIndex {
 				panic("cli: validated flag-spelling directive has unavailable spelling identity")
 			}
 		case declarationRecordArgumentForm:
-			if !source.argumentForms.entries[record.familyIndex].value.valid {
+			if !s.plan.draft.argumentForms.entries[record.familyIndex].value.valid {
 				return errStaticDeclarationRejected
 			}
-			form := draft.ArgumentForm(owner, position)
-			state.slots[index].argumentForm = form
-			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-				draft.ArgumentFormProfile(form, profile, position)
+			form := s.candidate.ArgumentForm(owner, position)
+			s.slots[index].argumentForm = form
+			if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+				s.candidate.ArgumentFormProfile(form, profile, position)
 			}
-			draft.ArgumentFormGrammar(form)
+			s.candidate.ArgumentFormGrammar(form)
 		case declarationRecordArgumentTerm:
-			termValue, valid := input.argumentTermInput(source, record)
+			termValue, valid := s.plan.term(record)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			form := state.mustSlot(termValue.formIndex).argumentForm
-			if !form.ID().present() || input.records[termValue.formIndex].commandIndex != record.commandIndex {
+			form := s.mustSlot(termValue.formIndex).argumentForm
+			if !form.id.present() || s.plan.records[termValue.formIndex].commandIndex != record.commandIndex {
 				panic("cli: validated static argument term has unavailable form identity")
 			}
 			var term argumentTermRef
 			if termValue.kind == argumentTermLiteral {
-				term = draft.ArgumentTerm(form, position)
+				term = s.candidate.ArgumentTerm(form, position)
 			} else {
-				destination := state.mustDestination(termValue.destinationIndex)
-				if input.records[termValue.destinationIndex].commandIndex != record.commandIndex {
+				destination := s.mustDestination(termValue.destinationIndex)
+				if s.plan.records[termValue.destinationIndex].commandIndex != record.commandIndex {
 					panic("cli: validated static argument destination belongs to another command")
 				}
-				term = draft.ArgumentValueTerm(form, destination, position)
+				term = s.candidate.ArgumentValueTerm(form, destination, position)
 			}
-			state.slots[index].argumentTerm = term
+			s.slots[index].argumentTerm = term
 			lifecycle, present := termValue.release, termValue.releaseSet
 			if present {
-				draft.ArgumentTermLifecycle(term, lifecycle, position)
+				s.candidate.ArgumentTermLifecycle(term, lifecycle, position)
 			}
-			draft.ArgumentTermPresentation(term, argumentPresentation(termValue), termValue.name, termValue.sourceSensitive, position)
-			if termValue.completionSet {
-				completion, callback, valid := prepareAuthoringCompletion(termValue.completion, state)
+			presentation := argumentPresentation(termValue)
+			s.candidate.ArgumentTermPresentation(term, presentation, termValue.name, termValue.sourceSensitive, position)
+			if termValue.completion.declared {
+				completion, callback, valid := termValue.completion.prepare(s)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				draft.ArgumentTermCompletion(term, completion, callback, position)
+				s.candidate.ArgumentTermCompletion(term, completion, callback, position)
 			}
 			destinationValue := destinationAcceptanceInput{}
 			if termValue.destinationIndex >= 0 {
 				var valid bool
-				destinationValue, valid = staticDestinationAcceptanceInput(source.destinations.entries[input.records[termValue.destinationIndex].familyIndex].value)
+				destinationValue, valid = s.plan.destinationInput(termValue.destinationIndex)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
 			}
-			if !prepareArgumentTermGrammar(draft, term, termValue, destinationValue) {
+			if !prepareArgumentTermGrammar(s.candidate, term, termValue, destinationValue) {
 				return errStaticDeclarationRejected
 			}
 		case declarationRecordArgumentFormSelection:
@@ -407,85 +413,87 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 		case declarationRecordLifecycleDirective:
 			// Applied after all exact declaration identities exist.
 		case declarationRecordValueDirective:
-			directive := source.valueDirectives.entries[record.familyIndex].value
-			destination := state.mustAcceptanceDestinationRef(draft, directive.destination)
-			destinationDefinition, defined := draft.existingDestinationDefinitionForRef(destination)
-			if !defined || !destinationDefinition.Valid() {
+			directive := s.plan.draft.valueDirectives.entries[record.familyIndex].value
+			destination := s.mustDestinationRef(directive.destination)
+			definition, defined := s.candidate.definition(destination)
+			if !defined {
 				panic("cli: accepted static destination definition is unavailable")
 			}
 			switch directive.kind {
 			case valueDirectiveEnvironment, valueDirectiveEnvironmentPrefix:
-				environmentInput, valid := staticEnvironmentInputAcceptanceInput(directive)
+				environmentInput, valid := directive.environmentInput()
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				syntax, valid := prepareEnvironmentInputSyntax(environmentInput, destinationDefinition)
+				syntax, valid := prepareEnvironmentInputSyntax(environmentInput, definition)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				environment := draft.EnvironmentInputWithSyntax(owner, destination, position, syntax)
-				state.slots[index].environment = environment
-				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-					draft.EnvironmentInputProfile(environment, profile, position)
+				environment := s.candidate.EnvironmentInput(owner, destination, position, syntax)
+				s.slots[index].environment = environment
+				if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+					s.candidate.EnvironmentInputProfile(environment, profile, position)
 				}
 			case valueDirectiveResolution:
-				policy, valid := prepareResolutionPolicy(directive.policies, destinationDefinition)
+				policy, valid := prepareResolutionPolicy(directive.policies, definition)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				draft.DestinationResolution(destination, policy, position)
+				s.candidate.DestinationResolution(destination, policy, position)
 			case valueDirectiveDefault:
-				definition, ok := draft.existingDestinationDefinitionForRef(destination)
+				definition, ok := s.candidate.definition(destination)
 				if !ok {
 					panic("cli: accepted static destination definition is unavailable")
 				}
-				if !validEffectiveDomainContribution(definition, directive.value) {
+				if !validDeclaredContribution(definition, directive.value) {
 					return errStaticDeclarationRejected
 				}
-				source := snapshotProducerSource(nil, directive.sensitive)
-				producer := acceptStaticValueProducer(declaredProducerKindDefault, directive.value, source)
-				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-					producer.profile = profile.ID()
+				source := semanticProducerSource{
+					sensitive: directive.sensitive,
 				}
-				draft.DestinationProducer(destination, producer, nil, position)
+				producer := acceptStaticValueProducer(declaredProducerKindDefault, directive.value, source)
+				if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+					producer.profile = profile.id
+				}
+				s.candidate.DestinationProducer(destination, producer, nil, position)
 			case valueDirectiveComputedDefault, valueDirectiveOptionalComputedDefault:
 				kind := declaredProducerKindComputedDefault
 				if directive.kind == valueDirectiveOptionalComputedDefault {
 					kind = declaredProducerKindOptionalComputedDefault
 				}
-				producer, callback, valid := prepareExecutableValueProducer(kind, directive.computation, state)
+				producer, callback, valid := prepareExecutableValueProducer(kind, directive.computation, s)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				producer.source = producerSourceWithSensitive(producer.source, directive.sensitive)
-				if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-					producer.profile = profile.ID()
+				producer.source.sensitive = producer.source.sensitive || directive.sensitive
+				if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+					producer.profile = profile.id
 				}
-				draft.DestinationProducer(destination, producer, callback, position)
+				s.candidate.DestinationProducer(destination, producer, callback, position)
 			default:
 				return errStaticDeclarationRejected
 			}
 		case declarationRecordRule:
-			rule := draft.Rule(owner, position)
-			state.slots[index].rule = rule
-			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-				draft.RuleProfile(rule, profile, position)
+			rule := s.candidate.Rule(owner, position)
+			s.slots[index].rule = rule
+			if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+				s.candidate.RuleProfile(rule, profile, position)
 			}
 		case declarationRecordRuleDirective:
 			// Applied after all destination and Rule identities exist.
 		case declarationRecordAdvisory:
-			advisory := draft.Advisory(owner, position)
-			state.slots[index].advisory = advisory
-			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-				draft.AdvisoryProfile(advisory, profile, position)
+			advisory := s.candidate.Advisory(owner, position)
+			s.slots[index].advisory = advisory
+			if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+				s.candidate.AdvisoryProfile(advisory, profile, position)
 			}
 		case declarationRecordAdvisoryDirective, declarationRecordNoticeSuppression:
 			// Applied after all destination identities exist.
 		case declarationRecordProvider:
-			provider := draft.Provider(owner, position)
-			state.slots[index].provider = provider
-			if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-				draft.ProviderProfile(provider, profile, position)
+			provider := s.candidate.Provider(owner, position)
+			s.slots[index].provider = provider
+			if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+				s.candidate.ProviderProfile(provider, profile, position)
 			}
 		case declarationRecordSignalClear, declarationRecordSignalPolicy:
 			// Applied after destination, condition, and profile identities exist.
@@ -502,98 +510,98 @@ func stageStaticDeclarations(input declarationPlan, source *declarationDraft, me
 		}
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordGrammarProfileCase {
 			continue
 		}
-		profileCase := source.grammarProfileCases.entries[record.familyIndex].value
-		switchIndex, indexed := input.indexes.grammarProfileSwitches[profileCase.switchRef]
+		profileCase := s.plan.draft.grammarProfileCases.entries[record.familyIndex].value
+		switchIndex, indexed := s.plan.indexes.grammarProfileSwitches[profileCase.switchRef]
 		if !indexed {
 			panic("cli: validated grammar profile case has no switch record")
 		}
-		switchRecord := input.records[switchIndex]
-		switchDraft := source.grammarProfileSwitches.entries[switchRecord.familyIndex].value
-		selector := state.mustAcceptanceDestinationRef(draft, switchDraft.selector)
-		profile := state.mustProfile(index)
-		dialect := state.mustSlot(index).dialect
-		if !validDialectInput(dialect) {
-			panic("cli: accepted grammar profile has invalid dialect")
-		}
+		switchRecord := s.plan.records[switchIndex]
+		switchDraft := s.plan.draft.grammarProfileSwitches.entries[switchRecord.familyIndex].value
+		selector := s.mustDestinationRef(switchDraft.selector)
+		profile := s.mustProfile(index)
+		dialect := s.mustSlot(index).dialect
 		if profileCase.defaultCase {
-			draft.GrammarProfileDefaultCase(profile, selector, profileCase.value, switchDraft.equal, dialect, input.positionFor(index))
+			position := s.plan.positionFor(index)
+			s.candidate.GrammarProfileDefaultCase(profile, selector, profileCase.value, switchDraft.equal, dialect, position)
 		} else {
-			draft.GrammarProfileCase(profile, selector, profileCase.value, switchDraft.equal, dialect, input.positionFor(index))
+			position := s.plan.positionFor(index)
+			s.candidate.GrammarProfileCase(profile, selector, profileCase.value, switchDraft.equal, dialect, position)
 		}
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordArgumentFormSelection {
 			continue
 		}
-		selection := source.argumentFormSelections.entries[record.familyIndex].value
+		selection := s.plan.draft.argumentFormSelections.entries[record.familyIndex].value
 		if !selection.valid || selection.destination == nil {
 			panic("cli: validated argument-form selection is invalid")
 		}
-		formIndex, indexed := input.indexes.argumentForms[selection.form]
+		formIndex, indexed := s.plan.indexes.argumentForms[selection.form]
 		if !indexed {
 			panic("cli: validated argument-form selection has no form record")
 		}
-		form := state.mustSlot(formIndex).argumentForm
-		if !form.ID().present() {
+		form := s.mustSlot(formIndex).argumentForm
+		if !form.id.present() {
 			panic("cli: accepted argument form identity is unavailable")
 		}
-		destination := state.mustAcceptanceDestinationRef(draft, selection.destination)
-		definition, ok := draft.existingDestinationDefinitionForRef(destination)
+		destination := s.mustDestinationRef(selection.destination)
+		definition, ok := s.candidate.definition(destination)
 		if !ok {
 			panic("cli: accepted static destination definition is unavailable")
 		}
-		if !validEffectiveDomainContribution(definition, selection.value) {
+		if !validDeclaredContribution(definition, selection.value) {
 			return errStaticDeclarationRejected
 		}
-		draft.ArgumentFormSelection(form, destination, selection.value, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.ArgumentFormSelection(form, destination, selection.value, position)
 	}
 
-	stageStaticExecution(input, source, draft, state, rootExecution)
+	s.stageExecution(rootExecution)
 
-	if err := stageStaticConditions(input, source, draft, state); err != nil {
+	if err := s.stageConditions(); err != nil {
 		return err
 	}
 
-	if err := stageStaticShortcuts(draft, input, source, state); err != nil {
+	if err := s.stageShortcuts(); err != nil {
 		return err
 	}
-	if err := stageStaticProviderDefinitions(draft, input, source, state); err != nil {
-		return err
-	}
-
-	if err := stageStaticPolicies(draft, input, source, state); err != nil {
-		return err
-	}
-	if err := stageStaticSignals(draft, input, source, state); err != nil {
+	if err := s.stageProviders(); err != nil {
 		return err
 	}
 
-	if err := stageStaticHelpGroups(draft, input, source, state); err != nil {
+	if err := s.stagePolicies(); err != nil {
+		return err
+	}
+	if err := s.stageSignals(); err != nil {
 		return err
 	}
 
-	if err := stageStaticLifecycles(input, source, draft, state); err != nil {
+	if err := s.stageHelpGroups(); err != nil {
 		return err
 	}
 
-	if err := stageStaticReplacements(draft, input, source, state); err != nil {
+	if err := s.stageLifecycles(); err != nil {
 		return err
 	}
 
-	actions := source.actions
+	if err := s.stageReplacements(); err != nil {
+		return err
+	}
+
+	actions := s.plan.draft.actions
 	actionDefinition, ok := actions.semanticDefinition()
 	if !ok {
 		return errStaticDeclarationRejected
 	}
-	draft.IntrinsicActions(actionDefinition)
-	if err := prepareIntrinsicActions(draft, state.root, rootDialect, actions); err != nil {
+	s.candidate.IntrinsicActions(actionDefinition)
+	if err := prepareIntrinsicActions(s.candidate, s.root, s.rootDialect, actions); err != nil {
 		return err
 	}
 
@@ -640,28 +648,29 @@ func rootCommandDialectInitial() dialectInput {
 // staticCommitPreparation is the complete prepared static commit state. Every fallible
 // acceptance and proof step finishes before its destination identities publish.
 type staticCommitPreparation struct {
-	program                staticProgram
+	program                program
 	callbacks              declarationCallbacks
 	shellCompletion        shellCompletionCatalog
 	destinationAcceptances []destinationAcceptance
 }
 
-func (acceptance *staticCommitPreparation) publishDestinations() {
-	if acceptance == nil {
+func (a *staticCommitPreparation) publishDestinations() {
+	if a == nil {
 		panic("cli: nil static commit preparation")
 	}
-	for _, destination := range acceptance.destinationAcceptances {
+	for _, destination := range a.destinationAcceptances {
 		destination.publish()
 	}
 }
 
-func prepareStaticCommit(input declarationPlan, source *declarationDraft, metadata applicationMetadata) (staticCommitPreparation, error) {
+func prepareStaticCommit(input declarationPlan, metadata applicationMetadata) (staticCommitPreparation, error) {
+	source := input.draft
 	rootDraft, ok := source.commands.resolve(source, source.root)
 	if !ok {
 		return staticCommitPreparation{}, errInvalidAuthoringTransaction
 	}
 	configuration := acceptCommandConfiguration(rootDraft.makeConfig)
-	if !configuration.Valid() {
+	if configuration == nil || configuration.new == nil {
 		panic("cli: accepted root command has invalid configuration")
 	}
 	execution := acceptCommandExecution(rootDraft.middleware, rootDraft.handler)
@@ -672,15 +681,25 @@ func prepareStaticCommit(input declarationPlan, source *declarationDraft, metada
 	candidate, identities := prepareStaticCandidate()
 	candidate.Application(metadata)
 	root := candidate.RootCommand(0, configuration, rootDraft.requireSubcommand)
-	candidate.CommandPresentation(root, snapshotPresentation(metadata.description, metadata.Examples(), false), 0)
-	state := prepareStaticAcceptanceState(input, root)
-	if err := collectStaticSpellingConfigs(input, source, state); err != nil {
+	examples := metadata.examples
+	presentation := snapshotPresentation(metadata.description, examples, false)
+	candidate.CommandPresentation(root, presentation, 0)
+	state := &staticAcceptance{
+		plan:         input,
+		candidate:    candidate,
+		metadata:     metadata,
+		slots:        make([]declarationAcceptanceSlot, len(input.records)),
+		root:         root,
+		domains:      make(map[*valueDomainState]valueDomainRef),
+		destinations: make(map[destinationRef]acceptanceDestinationRef, len(input.destinationRefs)),
+	}
+	if err := state.collectSpellings(); err != nil {
 		return staticCommitPreparation{}, err
 	}
-	if err := stageStaticDeclarations(input, source, metadata, rootInitial, candidate, state, execution); err != nil {
+	if err := state.stage(rootInitial, execution); err != nil {
 		return staticCommitPreparation{}, err
 	}
-	compiledShell, ok := acceptedShellCompletion(input, source, state)
+	compiledShell, ok := state.shellCompletion()
 	if !ok {
 		panic("cli: staged shell-completion identities cannot be accepted")
 	}
@@ -688,11 +707,12 @@ func prepareStaticCommit(input declarationPlan, source *declarationDraft, metada
 		panic("cli: static callback custody is inconsistent")
 	}
 	callbacks := *candidate.callbacks
-	model, err := acceptStaticDeclarations(candidate, identities, acceptAcceptanceDecision(acceptanceBoundaryStatic, nil))
+	decision := acceptAcceptanceDecision(acceptanceBoundaryStatic, nil)
+	model, err := acceptStaticDeclarations(candidate, identities, decision)
 	if err != nil {
 		return staticCommitPreparation{}, err
 	}
-	acceptances := prepareStaticDestinationAcceptances(source, state, model)
+	acceptances := state.destinationAcceptances(model)
 	result := staticCommitPreparation{
 		program:                model,
 		callbacks:              callbacks,
@@ -702,22 +722,28 @@ func prepareStaticCommit(input declarationPlan, source *declarationDraft, metada
 	return result, nil
 }
 
-func prepareStaticDestinationAcceptances(source *declarationDraft, state *staticAcceptanceState, model staticProgram) []destinationAcceptance {
-	if source == nil || state == nil || !model.Valid() {
+func (s *staticAcceptance) destinationAcceptances(model program) []destinationAcceptance {
+	if s == nil {
 		panic("cli: invalid static destination publication state")
 	}
-	pending := make([]destinationAcceptance, 0, len(state.destinationRefs))
-	scope := source.scope
-	for orderIndex, ref := range state.destinationRefs {
-		slot := state.mustSlot(orderIndex)
-		if !slot.destination.ID().present() {
+	if s.plan.draft == nil {
+		panic("cli: invalid static destination publication state")
+	}
+	if !model.Valid() {
+		panic("cli: invalid static destination publication state")
+	}
+	pending := make([]destinationAcceptance, 0, len(s.plan.destinationRefs))
+	scope := s.plan.draft.scope
+	for orderIndex, ref := range s.plan.destinationRefs {
+		slot := s.mustSlot(orderIndex)
+		if !slot.destination.id.present() {
 			panic("cli: accepted static destination identity is unavailable")
 		}
-		record, ok := source.destinations.resolve(source, ref)
+		record, ok := s.plan.draft.destinations.resolve(s.plan.draft, ref)
 		if !ok {
 			panic("cli: accepted static destination draft cannot resolve")
 		}
-		id := slot.destination.ID()
+		id := slot.destination.id
 		accepted, ok := model.Destination(id)
 		if !ok || accepted.meta.id != id {
 			panic("cli: accepted static destination cannot resolve")
@@ -737,10 +763,12 @@ func prepareStaticDestinationAcceptances(source *declarationDraft, state *static
 		}
 		record.handle.snapshot = definition.Snapshot
 		identity := acceptedDestinationIdentity{
+			birth: accepted.birth,
 			scope: scope,
 			id:    id,
 		}
-		pending = append(pending, prepareDestinationAcceptance(record.handle, identity))
+		acceptance := prepareDestinationAcceptance(record.handle, identity)
+		pending = append(pending, acceptance)
 	}
 	return pending
 }
@@ -774,59 +802,15 @@ func acceptAcceptanceDecision(boundary acceptanceBoundary, groups ...[]rejection
 	for _, group := range groups {
 		rejections = append(rejections, group...)
 	}
+	normalizedRejections := normalizeRejections(rejections)
 	decision := acceptanceDecision{
 		boundary:   boundary,
-		rejections: normalizeRejections(rejections),
+		rejections: normalizedRejections,
 	}
 	return decision
 }
 
-func (decision acceptanceDecision) Boundary() acceptanceBoundary { return decision.boundary }
-
-func (decision acceptanceDecision) Accepted() bool {
-	return (decision.boundary == acceptanceBoundaryStatic || decision.boundary == acceptanceBoundaryProviderBatch) &&
-		len(decision.rejections) == 0
-}
-
-func (decision acceptanceDecision) Rejections() []rejection {
-	return append([]rejection(nil), decision.rejections...)
-}
-
-// publicationAcceptance owns one operation-local declaration publication lifecycle. Its
-// concrete type is private; invocation owns the surrounding transaction.
-type publicationAcceptance struct {
-	draft *publicationDraft
-}
-
-func preparePublicationAcceptance(input declarationRecordInput, grammar grammarModel, metadata applicationMetadata, ids operationIDs) *publicationAcceptance {
-	acceptance := &publicationAcceptance{
-		draft: preparePublicationDraft(input, grammar, metadata, ids),
-	}
-	return acceptance
-}
-
-func (acceptance *publicationAcceptance) Draft() *declarationCandidate {
-	if acceptance == nil || acceptance.draft == nil {
-		return nil
-	}
-	return &acceptance.draft.declarationCandidate
-}
-
-func (acceptance *publicationAcceptance) Preview(decision acceptanceDecision) (publicationPreview, error) {
-	if acceptance == nil || acceptance.draft == nil {
-		return publicationPreview{}, errDraftClosed
-	}
-	return acceptance.draft.preview(decision)
-}
-
-func (acceptance *publicationAcceptance) Accept(decision acceptanceDecision) (publicationDelta, error) {
-	if acceptance == nil || acceptance.draft == nil {
-		return publicationDelta{}, errDraftClosed
-	}
-	publication, err := acceptance.draft.acceptPublication(decision)
-	if err != nil {
-		return publicationDelta{}, err
-	}
-	acceptance.draft = nil
-	return publication, nil
+func (d acceptanceDecision) Accepted() bool {
+	recognizedBoundary := d.boundary == acceptanceBoundaryStatic || d.boundary == acceptanceBoundaryProviderBatch
+	return recognizedBoundary && len(d.rejections) == 0
 }

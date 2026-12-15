@@ -98,12 +98,13 @@ func emptyStaticAnalysis() staticAnalysis {
 	return result
 }
 
-// analyzeRecordReachability reuses the accepted proof vocabulary over
-// an immutable accepted model. It executes no application callback. The same
+// analyzeRecordReachability reuses the accepted proof vocabulary over an
+// immutable accepted model. It executes no application callback. The same
 // function therefore applies to the static application model and to an
 // operation-local model after an accepted provider batch has committed.
-func analyzeRecordReachability(records staticRecords) staticAnalysis {
+func analyzeRecordReachability(records staticRecords, grammar grammarView) staticAnalysis {
 	universe := proofUniverseFromSlices(records.domainEntries, records.valueDomains)
+	facts := phaseProofFactsFromRecords(records, grammar)
 	profiles := records.grammarProfiles
 	conditionPolicies := records.conditionPolicies
 	forms := records.argumentForms
@@ -114,20 +115,36 @@ func analyzeRecordReachability(records staticRecords) staticAnalysis {
 	suppressions := records.noticeSuppressions
 	result := emptyStaticAnalysis()
 
-	profilesByCommand := make(map[CommandID][]grammarProfileRecord)
-	for _, profile := range profiles {
-		profilesByCommand[profile.command] = append(profilesByCommand[profile.command], profile)
-	}
+	profilesByCommand := facts.profilesByCommand
+	profileTheorems := make(map[GrammarProfileID]proofCondition)
 	for _, profile := range profiles {
 		condition, ok := grammarProfileCondition(profile, profilesByCommand[profile.command])
 		result.profiles[profile.meta.id] = classifyOwnReachability(condition, ok, universe)
+		if ok {
+			profileTheorems[profile.meta.id] = condition
+		}
 	}
 
-	profileGate := func(id GrammarProfileID) Reachability {
-		if !id.present() {
-			return ReachabilityReachable
+	// classify combines the effect's own theorem with its enclosing profile
+	// theorem before deciding. A three-valued summary alone would erase the
+	// correlation between an effect and its enclosing profile.
+	classify := func(own proofCondition, ok bool, profile GrammarProfileID) Reachability {
+		local := classifyOwnReachability(own, ok, universe)
+		if local == ReachabilityUnreachable || !profile.present() {
+			return local
 		}
-		return result.GrammarProfile(id)
+		gate, known := profileTheorems[profile]
+		if !known {
+			return ReachabilityUnknown
+		}
+		if result.GrammarProfile(profile) == ReachabilityUnreachable {
+			return ReachabilityInherited
+		}
+		if !ok {
+			return ReachabilityUnknown
+		}
+		combined := all(gate, own)
+		return classifyOwnReachability(combined, true, universe)
 	}
 
 	availabilityByForm := make(map[ArgumentFormID]conditionPolicyRecord)
@@ -138,7 +155,7 @@ func analyzeRecordReachability(records staticRecords) staticAnalysis {
 			effect:   policy.effect,
 			position: policy.position,
 		}
-		result.conditions[key] = classifyReachability(own, ok, universe, profileGate(policy.profile))
+		result.conditions[key] = classify(own, ok, policy.profile)
 		if policy.effect == ConditionEffectAvailability && policy.target.Kind() == conditionTargetArgumentForm {
 			availabilityByForm[policy.target.ArgumentForm()] = policy
 		}
@@ -147,37 +164,62 @@ func analyzeRecordReachability(records staticRecords) staticAnalysis {
 	for _, form := range forms {
 		if policy, ok := availabilityByForm[form.meta.id]; ok {
 			condition, lowered := semanticLowerCondition(policy.condition)
-			result.forms[form.meta.id] = classifyReachability(condition, lowered, universe, profileGate(form.meta.profile))
+			result.forms[form.meta.id] = classify(condition, lowered, form.meta.profile)
 			continue
 		}
-		result.forms[form.meta.id] = inheritReachability(ReachabilityReachable, profileGate(form.meta.profile))
+		result.forms[form.meta.id] = classify(trueProofCondition, true, form.meta.profile)
 	}
 
 	for _, record := range defaults {
-		condition := always()
+		condition := trueProofCondition
 		ok := true
 		if declared, conditional := record.Condition(); conditional {
 			condition, ok = semanticLowerCondition(declared)
 		}
-		result.defaults[record.meta.id] = classifyReachability(condition, ok, universe, profileGate(record.meta.profile))
+		own := classifyOwnReachability(condition, ok, universe)
+		switch own {
+		case ReachabilityUnreachable:
+			result.defaults[record.meta.id] = own
+			continue
+		case ReachabilityReachable, ReachabilityUnknown:
+		default:
+			result.defaults[record.meta.id] = ReachabilityUnknown
+			continue
+		}
+		if record.meta.profile.present() && result.GrammarProfile(record.meta.profile) == ReachabilityUnreachable {
+			result.defaults[record.meta.id] = ReachabilityInherited
+			continue
+		}
+		gate := facts.defaultContext(record.parent)
+		if classifyOwnReachability(gate, true, universe) == ReachabilityUnreachable {
+			result.defaults[record.meta.id] = ReachabilityInherited
+			continue
+		}
+		combined := all(gate, condition)
+		if record.meta.profile.present() {
+			if profileGate, present := profileTheorems[record.meta.profile]; present {
+				combined = all(profileGate, combined)
+			}
+		}
+		result.defaults[record.meta.id] = classifyOwnReachability(combined, ok, universe)
 	}
 
 	for _, record := range rules {
-		condition := always()
+		condition := trueProofCondition
 		ok := true
 		if activation, present := record.definition.Activation(); present {
 			condition, ok = proofPolicyCondition(activation)
 		}
-		result.rules[record.meta.id] = classifyReachability(condition, ok, universe, profileGate(record.meta.profile))
+		result.rules[record.meta.id] = classify(condition, ok, record.meta.profile)
 	}
 
 	for _, record := range advisories {
-		condition := always()
+		condition := trueProofCondition
 		ok := true
 		if activation, present := record.definition.Activation(); present {
 			condition, ok = semanticLowerCondition(activation)
 		}
-		result.advisories[record.meta.id] = classifyReachability(condition, ok, universe, profileGate(record.meta.profile))
+		result.advisories[record.meta.id] = classify(condition, ok, record.meta.profile)
 	}
 
 	for _, record := range signals {
@@ -186,12 +228,12 @@ func analyzeRecordReachability(records staticRecords) staticAnalysis {
 			result.signals[record.meta.id] = ReachabilityUnknown
 			continue
 		}
-		condition := always()
+		condition := trueProofCondition
 		ok := true
 		if activation, present := definition.Activation(); present {
 			condition, ok = semanticLowerCondition(activation)
 		}
-		result.signals[record.meta.id] = classifyReachability(condition, ok, universe, profileGate(record.meta.profile))
+		result.signals[record.meta.id] = classify(condition, ok, record.meta.profile)
 	}
 
 	for _, record := range suppressions {
@@ -200,7 +242,7 @@ func analyzeRecordReachability(records staticRecords) staticAnalysis {
 			command:  record.command,
 			position: record.position,
 		}
-		result.suppressions[key] = classifyReachability(condition, ok, universe, profileGate(record.profile))
+		result.suppressions[key] = classify(condition, ok, record.profile)
 	}
 
 	return result
@@ -220,110 +262,40 @@ func classifyOwnReachability(condition proofCondition, lowered bool, universe un
 	}
 }
 
-func classifyReachability(condition proofCondition, lowered bool, universe universe, enclosing Reachability) Reachability {
-	return inheritReachability(classifyOwnReachability(condition, lowered, universe), enclosing)
-}
-
-func inheritReachability(own, enclosing Reachability) Reachability {
-	// An independently impossible effect remains independently unreachable even
-	// when its enclosing profile is also impossible.
-	if own == ReachabilityUnreachable {
-		return own
-	}
-	switch enclosing {
-	case ReachabilityUnreachable, ReachabilityInherited:
-		return ReachabilityInherited
-	case ReachabilityUnknown:
-		return ReachabilityUnknown
-	case ReachabilityReachable:
-		return own
-	default:
-		return ReachabilityUnknown
-	}
-}
-
-func proofPolicyCondition(condition policyCondition) (proofCondition, bool) {
-	if !condition.Valid() {
+func proofPolicyCondition(c policyCondition) (proofCondition, bool) {
+	if !c.Valid() {
 		return proofCondition{}, false
 	}
-	scalarOperands := func() ([]scalar, bool) {
-		operands := condition.Operands()
-		result := make([]scalar, len(operands))
-		for index, operand := range operands {
-			scalar, ok := lowerScalar(operand)
-			if !ok {
-				return nil, false
-			}
-			result[index] = scalar
-		}
-		return result, true
-	}
-	switch condition.Kind() {
-	case policyConditionResolved:
-		return resolved(condition.Destination()), true
-	case policyConditionEqual, policyConditionNotEqual,
-		policyConditionIn, policyConditionNotIn,
-		policyConditionGreaterThan, policyConditionAtLeast,
-		policyConditionLessThan, policyConditionAtMost:
-		operands, ok := scalarOperands()
-		if !ok {
-			return proofCondition{}, false
-		}
-		switch condition.Kind() {
-		case policyConditionEqual:
-			return equal(condition.Destination(), operands[0]), true
-		case policyConditionNotEqual:
-			return notEqual(condition.Destination(), operands[0]), true
-		case policyConditionIn:
-			return in(condition.Destination(), operands...), true
-		case policyConditionNotIn:
-			return notIn(condition.Destination(), operands...), true
-		case policyConditionGreaterThan:
-			return greaterThan(condition.Destination(), operands[0]), true
-		case policyConditionAtLeast:
-			return atLeast(condition.Destination(), operands[0]), true
-		case policyConditionLessThan:
-			return lessThan(condition.Destination(), operands[0]), true
-		case policyConditionAtMost:
-			return atMost(condition.Destination(), operands[0]), true
-		case policyConditionUnknown,
-			policyConditionResolved,
-			policyConditionMatches,
-			policyConditionCommandSelected,
-			policyConditionContributedBy,
-			policyConditionAll,
-			policyConditionAny,
-			policyConditionNot:
-		}
-	case policyConditionMatches:
-		return matches(condition.Destination(), condition.Pattern())
-	case policyConditionCommandSelected:
-		// Final command selection is invocation state, not static theorem input.
-		return proofCondition{}, false
-	case policyConditionContributedBy:
-		// Source provenance is invocation state, not static theorem input.
-		return proofCondition{}, false
-	case policyConditionAll, policyConditionAny:
-		children := condition.Children()
-		lowered := make([]proofCondition, len(children))
-		for index, child := range children {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		return semanticLowerCondition(variant.structural)
+	case policySelectedCondition, policyProvenanceCondition:
+		// Final command selection and source provenance are invocation state,
+		// not static theorem input. They remain explicit unknown leaves.
+		return unknownProofCondition, true
+	case policyGroupCondition:
+		var children []proofCondition
+		for _, child := range variant.children {
 			value, ok := proofPolicyCondition(child)
 			if !ok {
 				return proofCondition{}, false
 			}
-			lowered[index] = value
+			children = append(children, value)
 		}
-		if condition.Kind() == policyConditionAll {
-			return all(lowered[0], lowered[1:]...), true
+		if len(children) == 0 {
+			return proofCondition{}, false
 		}
-		return anyCondition(lowered[0], lowered[1:]...), true
-	case policyConditionNot:
-		child, ok := proofPolicyCondition(condition.Children()[0])
+		if variant.kind == policyConditionAll {
+			return all(children[0], children[1:]...), true
+		}
+		return anyCondition(children[0], children[1:]...), true
+	case policyNegatedCondition:
+		value, ok := proofPolicyCondition(variant.child)
 		if !ok {
 			return proofCondition{}, false
 		}
-		return not(child), true
-	case policyConditionUnknown:
+		return not(value), true
+	default:
+		return proofCondition{}, false
 	}
-	return proofCondition{}, false
 }

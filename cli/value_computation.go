@@ -66,15 +66,15 @@ type optionalValueComputation[C, T any] struct {
 }
 
 // From replaces the dependencies declared for this required value computation.
-func (computation valueComputation[C, T]) From(dependencies ...Dependency) valueComputation[C, T] {
-	computation.dependencies = append([]Dependency(nil), dependencies...)
-	return computation
+func (c valueComputation[C, T]) From(dependencies ...Dependency) valueComputation[C, T] {
+	c.dependencies = append([]Dependency(nil), dependencies...)
+	return c
 }
 
 // From replaces the dependencies declared for this optional value computation.
-func (computation optionalValueComputation[C, T]) From(dependencies ...Dependency) optionalValueComputation[C, T] {
-	computation.dependencies = append([]Dependency(nil), dependencies...)
-	return computation
+func (c optionalValueComputation[C, T]) From(dependencies ...Dependency) optionalValueComputation[C, T] {
+	c.dependencies = append([]Dependency(nil), dependencies...)
+	return c
 }
 
 // ComputedBy starts a required value computation with the supplied source annotations.
@@ -96,7 +96,7 @@ func (valueConstructors) OptionallyComputedBy[C, T any](compute OptionalValueCom
 	return computation
 }
 
-func (values *Values[C]) ComputedDefault[T any](destination destinationLike[C, T], computation valueComputation[C, T]) {
+func (v *Values[C]) ComputedDefault[T any](destination destinationLike[C, T], computation valueComputation[C, T]) {
 	state := destinationHandleOf(destination)
 	erased, ok := eraseValueComputation(computation)
 	directive := valueDirectiveDraft{
@@ -104,10 +104,10 @@ func (values *Values[C]) ComputedDefault[T any](destination destinationLike[C, T
 		computation: erased,
 		valid:       state != nil && computation.compute != nil && ok,
 	}
-	stageValueDirective(values.session, values.profile, directive, state)
+	stageValueDirective(v.session, v.profile, directive, state)
 }
 
-func (values *Values[C]) OptionalComputedDefault[T any](destination destinationLike[C, T], computation optionalValueComputation[C, T]) {
+func (v *Values[C]) OptionalComputedDefault[T any](destination destinationLike[C, T], computation optionalValueComputation[C, T]) {
 	state := destinationHandleOf(destination)
 	erased, ok := eraseOptionalValueComputation(computation)
 	directive := valueDirectiveDraft{
@@ -115,41 +115,43 @@ func (values *Values[C]) OptionalComputedDefault[T any](destination destinationL
 		computation: erased,
 		valid:       state != nil && computation.compute != nil && ok,
 	}
-	stageValueDirective(values.session, values.profile, directive, state)
+	stageValueDirective(v.session, v.profile, directive, state)
 }
 
-func (values *Values[C]) Derive[T any](storage *T, computation valueComputation[C, T]) Destination[C, T] {
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
+func (v *Values[C]) Derive[T any](storage *T, computation valueComputation[C, T]) Destination[C, T] {
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
 	erased, ok := eraseValueComputation(computation)
+	definition := assignmentDefinition[T](destinationDeclarationDerived)
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationDerived,
 		storage:            storage,
 		computation:        erased,
 		binding:            binding,
-		definition:         typedAssignmentDestinationDefinition[T](destinationDeclarationDerived),
+		definition:         definition,
 		definitionComplete: ok,
 		valid:              storage != nil && bindingOK && computation.compute != nil && ok,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
 	return destination
 }
 
-func (values *Values[C]) OptionalDerive[T any](storage *T, computation optionalValueComputation[C, T]) Destination[C, T] {
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
+func (v *Values[C]) OptionalDerive[T any](storage *T, computation optionalValueComputation[C, T]) Destination[C, T] {
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
 	erased, ok := eraseOptionalValueComputation(computation)
+	definition := assignmentDefinition[T](destinationDeclarationOptionalDerived)
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationOptionalDerived,
 		storage:            storage,
 		computation:        erased,
 		binding:            binding,
-		definition:         typedAssignmentDestinationDefinition[T](destinationDeclarationOptionalDerived),
+		definition:         definition,
 		definitionComplete: ok,
 		valid:              storage != nil && bindingOK && computation.compute != nil && ok,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
@@ -165,39 +167,46 @@ type authoringValueComputation struct {
 	evaluate     authoringValueEvaluator
 }
 
-func freezeAuthoringValueComputation(draft *declarationDraft, computation authoringValueComputation) (authoringValueComputation, bool) {
-	if len(computation.pending) == 0 {
-		return computation, true
+func (c authoringValueComputation) freeze(draft *declarationDraft) (authoringValueComputation, bool) {
+	if len(c.pending) == 0 {
+		return c, true
 	}
-	dependencies, ok := freezeAuthoringDestinationDependencies(draft, computation.pending)
+	dependencies, ok := draft.freezeDependencies(c.pending)
 	if !ok {
 		return authoringValueComputation{}, false
 	}
-	computation.pending = nil
-	computation.dependencies = dependencies
-	return computation, true
+	c.pending = nil
+	c.dependencies = dependencies
+	return c, true
 }
 
 func eraseValueComputation[C, T any](computation valueComputation[C, T]) (authoringValueComputation, bool) {
 	dependencies, ok := dependencyDescriptors(computation.dependencies)
 	source, sourceOK := producerSource(computation.options)
-	if !ok || !sourceOK || computation.compute == nil {
+	if !ok {
 		return authoringValueComputation{}, false
 	}
+	if !sourceOK {
+		return authoringValueComputation{}, false
+	}
+	if computation.compute == nil {
+		return authoringValueComputation{}, false
+	}
+	evaluate := func(ctx context.Context, raw any, dependencies Dependencies) (any, bool, error) {
+		config, ok := raw.(*C)
+		if !ok || config == nil {
+			panic("cli: invalid value computation configuration")
+		}
+		value, err := computation.compute(ctx, config, dependencies)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, true, nil
+	}
 	result := authoringValueComputation{
-		pending: dependencies,
-		source:  source,
-		evaluate: func(ctx context.Context, raw any, dependencies Dependencies) (any, bool, error) {
-			config, ok := raw.(*C)
-			if !ok || config == nil {
-				panic("cli: invalid value computation configuration")
-			}
-			value, err := computation.compute(ctx, config, dependencies)
-			if err != nil {
-				return nil, false, err
-			}
-			return value, true, nil
-		},
+		pending:  dependencies,
+		source:   source,
+		evaluate: evaluate,
 	}
 	return result, true
 }
@@ -205,30 +214,37 @@ func eraseValueComputation[C, T any](computation valueComputation[C, T]) (author
 func eraseOptionalValueComputation[C, T any](computation optionalValueComputation[C, T]) (authoringValueComputation, bool) {
 	dependencies, ok := dependencyDescriptors(computation.dependencies)
 	source, sourceOK := producerSource(computation.options)
-	if !ok || !sourceOK || computation.compute == nil {
+	if !ok {
 		return authoringValueComputation{}, false
 	}
+	if !sourceOK {
+		return authoringValueComputation{}, false
+	}
+	if computation.compute == nil {
+		return authoringValueComputation{}, false
+	}
+	evaluate := func(ctx context.Context, raw any, dependencies Dependencies) (any, bool, error) {
+		config, ok := raw.(*C)
+		if !ok || config == nil {
+			panic("cli: invalid value computation configuration")
+		}
+		contribution, err := computation.compute(ctx, config, dependencies)
+		if err != nil {
+			return nil, false, err
+		}
+		value, present, valid := contributionResult(contribution)
+		if !valid {
+			return nil, false, errInvalidValueContribution
+		}
+		if !present {
+			return nil, false, nil
+		}
+		return value, true, nil
+	}
 	result := authoringValueComputation{
-		pending: dependencies,
-		source:  source,
-		evaluate: func(ctx context.Context, raw any, dependencies Dependencies) (any, bool, error) {
-			config, ok := raw.(*C)
-			if !ok || config == nil {
-				panic("cli: invalid value computation configuration")
-			}
-			contribution, err := computation.compute(ctx, config, dependencies)
-			if err != nil {
-				return nil, false, err
-			}
-			value, present, valid := contributionResult(contribution)
-			if !valid {
-				return nil, false, errInvalidValueContribution
-			}
-			if !present {
-				return nil, false, nil
-			}
-			return value, true, nil
-		},
+		pending:  dependencies,
+		source:   source,
+		evaluate: evaluate,
 	}
 	return result, true
 }

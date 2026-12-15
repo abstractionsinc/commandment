@@ -3,139 +3,140 @@ package cli
 import (
 	"errors"
 	"io"
+	"slices"
 	"unicode/utf8"
 )
 
 const (
-	shellCompletionAdapterFieldTokenDescriptions = "descriptions"
-	shellCompletionAdapterFieldTokenDetails      = "details"
-	shellCompletionAdapterFieldTokenGroups       = "groups"
-	shellCompletionAdapterFieldTokenMessages     = "messages"
-	shellCompletionAdapterFieldTokenClient       = "client"
+	shellTokenDescriptions = "descriptions"
+	shellTokenDetails      = "details"
+	shellTokenGroups       = "groups"
+	shellTokenMessages     = "messages"
+	shellTokenClient       = "client"
 )
 
 var errInvalidShellCompletionAdapter = errors.New("cli: invalid shell completion adapter protocol")
 
-type shellCompletionAdapterError struct {
-	detail string
-	cause  error
+type shellProtocolOperation string
+
+const (
+	shellReadRequest    shellProtocolOperation = "read request"
+	shellEncodeJSON     shellProtocolOperation = "encode JSON response"
+	shellWriteJSON      shellProtocolOperation = "write JSON response"
+	shellWriteRecords   shellProtocolOperation = "write Records response"
+	shellEncodeResponse shellProtocolOperation = "encode response"
+)
+
+type shellProtocolError struct {
+	operation shellProtocolOperation
+	cause     error
 }
 
-func (err *shellCompletionAdapterError) Error() string {
+func (e *shellProtocolError) Error() string {
 	text := errInvalidShellCompletionAdapter.Error()
-	if err.detail != "" {
-		text += ": " + err.detail
+	if e.operation != "" {
+		text += ": " + string(e.operation)
 	}
-	if err.cause != nil {
-		text += ": " + err.cause.Error()
+	if e.cause != nil {
+		text += ": " + e.cause.Error()
 	}
 	return text
 }
 
-func (*shellCompletionAdapterError) Is(target error) bool {
+func (*shellProtocolError) Is(target error) bool {
 	return target == errInvalidShellCompletionAdapter
 }
 
-func (err *shellCompletionAdapterError) Unwrap() error { return err.cause }
+func (e *shellProtocolError) Unwrap() error { return e.cause }
 
-// shellCompletionAdapterReadError preserves the transport context and the
-// underlying I/O cause until the protocol owner classifies the failure.
-type shellCompletionAdapterReadError struct {
-	subject string
-	cause   error
-}
-
-func (err *shellCompletionAdapterReadError) Error() string {
-	return err.subject + ": " + err.cause.Error()
-}
-func (err *shellCompletionAdapterReadError) Unwrap() error { return err.cause }
-
-type shellCompletionAdapterCodec string
+type shellCodec string
 
 const (
-	shellCompletionAdapterCodecRecords shellCompletionAdapterCodec = "records"
-	shellCompletionAdapterCodecJSON    shellCompletionAdapterCodec = "json"
+	shellCodecRecords shellCodec = "records"
+	shellCodecJSON    shellCodec = "json"
 )
 
-type shellCompletionAdapterMatching uint8
+type shellMatching uint8
 
 const (
-	shellCompletionAdapterMatchingPrefix shellCompletionAdapterMatching = iota + 1
-	shellCompletionAdapterMatchingValuePrefix
-	shellCompletionAdapterMatchingClient
+	shellMatchingPrefix shellMatching = iota + 1
+	shellMatchingValuePrefix
+	shellMatchingClient
 )
 
 const (
-	shellCompletionAdapterTokenDelegation           = "delegation"
-	shellCompletionAdapterTokenPaths                = "paths"
-	shellCompletionAdapterTokenFiles                = "files"
-	shellCompletionAdapterTokenDirectories          = "directories"
-	shellCompletionAdapterTokenExecutables          = "executables"
-	shellCompletionAdapterTokenUsers                = "users"
-	shellCompletionAdapterTokenHosts                = "hosts"
-	shellCompletionAdapterTokenEnvironmentVariables = "environment-variables"
-	shellCompletionAdapterTokenExact                = "exact"
-	shellCompletionAdapterTokenPrefixExact          = "prefix-exact"
-	shellCompletionAdapterTokenUncertain            = "uncertain"
-	shellCompletionAdapterTokenLexical              = "lexical"
-	shellCompletionAdapterTokenExpanded             = "expanded"
-	shellCompletionAdapterTokenArgumentBytes        = "argument-bytes"
-	shellCompletionAdapterTokenObservedWordBytes    = "observed-word-bytes"
-	shellCompletionAdapterTokenPrefix               = "prefix"
-	shellCompletionAdapterTokenUnknown              = "unknown"
+	shellTokenDelegation           = "delegation"
+	shellTokenPaths                = "paths"
+	shellTokenFiles                = "files"
+	shellTokenDirectories          = "directories"
+	shellTokenExecutables          = "executables"
+	shellTokenUsers                = "users"
+	shellTokenHosts                = "hosts"
+	shellTokenEnvironmentVariables = "environment-variables"
+	shellTokenExact                = "exact"
+	shellTokenPrefixExact          = "prefix-exact"
+	shellTokenUncertain            = "uncertain"
+	shellTokenLexical              = "lexical"
+	shellTokenExpanded             = "expanded"
+	shellTokenArgumentBytes        = "argument-bytes"
+	shellTokenObservedWordBytes    = "observed-word-bytes"
+	shellTokenPrefix               = "prefix"
+	shellTokenUnknown              = "unknown"
 )
 
-type shellCompletionAdapterRequest struct {
-	responseCodec shellCompletionAdapterCodec
+type shellRequest struct {
+	responseCodec shellCodec
 	shellFamily   string
 	shellVersion  string
 	input         CompletionInputObservation
-	matching      shellCompletionAdapterMatching
+	matching      shellMatching
 	capabilities  CompletionClientCapabilities
 }
 
-func (request shellCompletionAdapterRequest) completionRequest() CompletionRequest {
+func (r shellRequest) completionRequest() CompletionRequest {
 	match := CompletionMatchOptions{
 		Mode: CompletionMatchModePrefix,
 		Case: CompletionCaseSmart,
 	}
-	switch request.matching {
-	case shellCompletionAdapterMatchingPrefix:
-	case shellCompletionAdapterMatchingValuePrefix:
+	switch r.matching {
+	case shellMatchingPrefix:
+	case shellMatchingValuePrefix:
 		match.Fields = []CompletionMatchField{CompletionMatchFieldValue}
-	case shellCompletionAdapterMatchingClient:
+	case shellMatchingClient:
 		match.Mode = CompletionMatchModeUnfiltered
 		match.Fields = []CompletionMatchField{CompletionMatchFieldValue}
 	}
-	observation := request.input
-	observation.Words = append([]CompletionObservedWord(nil), request.input.Words...)
+	observation := r.input
+	observation.Words = append([]CompletionObservedWord(nil), r.input.Words...)
+	shell := CompletionShell{
+		Family:  ShellFamily(r.shellFamily),
+		Version: r.shellVersion,
+	}
+	client := CompletionClient{
+		Name:         r.shellFamily,
+		Version:      r.shellVersion,
+		Shell:        shell,
+		Match:        match,
+		Ranking:      CompletionRankingModeRelevance,
+		Capabilities: r.capabilities,
+	}
+	trigger := CompletionTrigger{
+		Kind: CompletionTriggerInvoked,
+	}
 	result := CompletionRequest{
 		ObservedInput: &observation,
-		Trigger: CompletionTrigger{
-			Kind: CompletionTriggerInvoked,
-		},
-		Visibility: CompletionVisibilityPublic,
-		Client: CompletionClient{
-			Name:    request.shellFamily,
-			Version: request.shellVersion,
-			Shell: CompletionShell{
-				Family:  ShellFamily(request.shellFamily),
-				Version: request.shellVersion,
-			},
-			Match:        match,
-			Ranking:      CompletionRankingModeRelevance,
-			Capabilities: request.capabilities,
-		},
-		Limit: 0,
+		Trigger:       trigger,
+		Visibility:    CompletionVisibilityPublic,
+		Client:        client,
+		Limit:         0,
 	}
 
 	return result
 }
 
-type shellCompletionAdapterItem struct {
+type shellItem struct {
 	Value            string
 	Replacement      []string
-	ReplacementSet   bool
 	Spacing          CompletionSpacing
 	DisplayText      string
 	Description      string
@@ -146,34 +147,31 @@ type shellCompletionAdapterItem struct {
 	CommitCharacters []string
 }
 
-type shellCompletionAdapterResponse struct {
+type shellResponse struct {
 	Failed     bool
 	Replace    CompletionSpan
 	Spacing    CompletionSpacing
-	Items      []shellCompletionAdapterItem
+	Items      []shellItem
 	Groups     []CompletionGroup
 	Messages   []CompletionMessage
 	Native     []CompletionNativeKind
 	Delegation *CompletionDelegation
 }
 
-func projectShellCompletionAdapterResponse(completion Completion, failed bool, capabilities CompletionClientCapabilities) shellCompletionAdapterResponse {
-	response := shellCompletionAdapterResponse{
+func projectShellResponse(completion Completion, failed bool, capabilities CompletionClientCapabilities) shellResponse {
+	response := shellResponse{
 		Failed:  failed,
 		Replace: completion.Replace,
 		Spacing: completion.Spacing,
-		Items:   make([]shellCompletionAdapterItem, 0, len(completion.Items)),
+		Items:   make([]shellItem, 0, len(completion.Items)),
 	}
 	for _, item := range completion.Items {
-		projected := shellCompletionAdapterItem{
-			Value:          item.Value,
-			Spacing:        item.Spacing,
-			DisplayText:    item.DisplayText,
-			ReplacementSet: item.Replacement != nil,
+		projected := shellItem{
+			Value:       item.Value,
+			Spacing:     item.Spacing,
+			DisplayText: item.DisplayText,
 		}
-		if item.Replacement != nil {
-			projected.Replacement = append([]string(nil), item.Replacement...)
-		}
+		projected.Replacement = slices.Clone(item.Replacement)
 		if capabilities.Descriptions {
 			projected.Description = item.Description
 		}
@@ -216,66 +214,73 @@ func projectShellCompletionAdapterResponse(completion Completion, failed bool, c
 	return response
 }
 
-func decodeShellCompletionAdapterRequest(reader io.Reader, codec shellCompletionAdapterCodec) (shellCompletionAdapterRequest, error) {
+func (c shellCodec) decode(reader io.Reader) (shellRequest, error) {
 	if reader == nil {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+		return shellRequest{}, errInvalidShellCompletionAdapter
 	}
-	var request shellCompletionAdapterRequest
+	var request shellRequest
 	var err error
-	switch codec {
-	case shellCompletionAdapterCodecJSON:
-		request, err = decodeShellCompletionAdapterJSONRequest(reader)
-	case shellCompletionAdapterCodecRecords:
-		request, err = decodeShellCompletionAdapterRecordsRequest(reader)
+	switch c {
+	case shellCodecJSON:
+		request, err = decodeJSON(reader)
+	case shellCodecRecords:
+		request, err = decodeRecords(reader)
 	default:
 		err = errInvalidShellCompletionAdapter
 	}
 	if err != nil {
-		return shellCompletionAdapterRequest{}, err
+		return shellRequest{}, err
 	}
 	if request.responseCodec == "" {
-		request.responseCodec = codec
+		request.responseCodec = c
 	}
-	if request.responseCodec != shellCompletionAdapterCodecJSON &&
-		request.responseCodec != shellCompletionAdapterCodecRecords {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+	if request.responseCodec != shellCodecJSON &&
+		request.responseCodec != shellCodecRecords {
+		return shellRequest{}, errInvalidShellCompletionAdapter
 	}
-	if request.shellFamily == "" || !utf8.ValidString(request.shellFamily) || !utf8.ValidString(request.shellVersion) {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+	if request.shellFamily == "" {
+		return shellRequest{}, errInvalidShellCompletionAdapter
+	}
+	if !utf8.ValidString(request.shellFamily) {
+		return shellRequest{}, errInvalidShellCompletionAdapter
+	}
+	if !utf8.ValidString(request.shellVersion) {
+		return shellRequest{}, errInvalidShellCompletionAdapter
 	}
 	if request.matching == 0 {
-		request.matching = shellCompletionAdapterMatchingPrefix
+		request.matching = shellMatchingPrefix
 	}
-	if _, _, err := completionAnalysisInput(CompletionRequest{
+	observed := CompletionRequest{
 		ObservedInput: &request.input,
-	}); err != nil {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+	}
+	if _, _, err := completionAnalysisInput(observed); err != nil {
+		return shellRequest{}, errInvalidShellCompletionAdapter
 	}
 	return request, nil
 }
 
-func encodeShellCompletionAdapterResponse(writer io.Writer, codec shellCompletionAdapterCodec, response shellCompletionAdapterResponse) error {
+func (c shellCodec) encode(writer io.Writer, response shellResponse) error {
 	if writer == nil {
 		return errInvalidShellCompletionAdapter
 	}
-	switch codec {
-	case shellCompletionAdapterCodecJSON:
-		return encodeShellCompletionAdapterJSONResponse(writer, response)
-	case shellCompletionAdapterCodecRecords:
-		return encodeShellCompletionAdapterRecordsResponse(writer, response)
+	switch c {
+	case shellCodecJSON:
+		return encodeJSON(writer, response)
+	case shellCodecRecords:
+		return writeRecords(writer, response)
 	default:
 		return errInvalidShellCompletionAdapter
 	}
 }
 
-func applyShellCompletionAdapterCapabilities(capabilities *CompletionClientCapabilities, presentation, native []string) {
+func applyShellCapabilities(capabilities *CompletionClientCapabilities, presentation, native []string) {
 	for _, token := range presentation {
 		switch token {
-		case shellCompletionAdapterFieldTokenDescriptions:
+		case shellTokenDescriptions:
 			capabilities.Descriptions = true
-		case shellCompletionAdapterFieldTokenDetails:
+		case shellTokenDetails:
 			capabilities.Details = true
-		case shellCompletionAdapterFieldTokenGroups:
+		case shellTokenGroups:
 			capabilities.Groups = true
 		case "candidate-kinds":
 			capabilities.CandidateKinds = true
@@ -283,94 +288,94 @@ func applyShellCompletionAdapterCapabilities(capabilities *CompletionClientCapab
 			capabilities.MatchRanges = true
 		case "commit-characters":
 			capabilities.CommitCharacters = true
-		case shellCompletionAdapterFieldTokenMessages:
+		case shellTokenMessages:
 			capabilities.Messages = true
-		case shellCompletionAdapterTokenDelegation:
+		case shellTokenDelegation:
 			capabilities.Delegation = true
 		}
 	}
 	for _, token := range native {
 		switch token {
-		case shellCompletionAdapterTokenPaths:
+		case shellTokenPaths:
 			capabilities.Native.Paths = true
-		case shellCompletionAdapterTokenFiles:
+		case shellTokenFiles:
 			capabilities.Native.Files = true
-		case shellCompletionAdapterTokenDirectories:
+		case shellTokenDirectories:
 			capabilities.Native.Directories = true
-		case shellCompletionAdapterTokenExecutables:
+		case shellTokenExecutables:
 			capabilities.Native.Executables = true
-		case shellCompletionAdapterTokenUsers:
+		case shellTokenUsers:
 			capabilities.Native.Users = true
-		case shellCompletionAdapterTokenHosts:
+		case shellTokenHosts:
 			capabilities.Native.Hosts = true
-		case shellCompletionAdapterTokenEnvironmentVariables:
+		case shellTokenEnvironmentVariables:
 			capabilities.Native.EnvironmentVariables = true
 		}
 	}
 }
 
-func shellCompletionAdapterCodecFromToken(token string) (shellCompletionAdapterCodec, bool) {
+func parseShellCodec(token string) (shellCodec, bool) {
 	switch token {
-	case string(shellCompletionAdapterCodecRecords):
-		return shellCompletionAdapterCodecRecords, true
-	case string(shellCompletionAdapterCodecJSON):
-		return shellCompletionAdapterCodecJSON, true
+	case string(shellCodecRecords):
+		return shellCodecRecords, true
+	case string(shellCodecJSON):
+		return shellCodecJSON, true
 	default:
 		return "", false
 	}
 }
 
-func shellCompletionAdapterTopologyFromToken(token string) (CompletionArgvTopology, bool) {
+func parseTopology(token string) (CompletionArgvTopology, bool) {
 	switch token {
-	case shellCompletionAdapterTokenExact:
+	case shellTokenExact:
 		return CompletionArgvTopologyExact, true
-	case shellCompletionAdapterTokenPrefixExact:
+	case shellTokenPrefixExact:
 		return CompletionArgvTopologyPrefixExact, true
-	case shellCompletionAdapterTokenUncertain:
+	case shellTokenUncertain:
 		return CompletionArgvTopologyUncertain, true
 	default:
 		return CompletionArgvTopologyUnknown, false
 	}
 }
 
-func shellCompletionAdapterFidelityFromToken(token string) (CompletionInputFidelity, bool) {
+func parseFidelity(token string) (CompletionInputFidelity, bool) {
 	switch token {
-	case shellCompletionAdapterTokenExact:
+	case shellTokenExact:
 		return CompletionInputFidelityExact, true
-	case shellCompletionAdapterTokenLexical:
+	case shellTokenLexical:
 		return CompletionInputFidelityLexical, true
-	case shellCompletionAdapterTokenExpanded:
+	case shellTokenExpanded:
 		return CompletionInputFidelityExpanded, true
 	default:
 		return CompletionInputFidelityUnknown, false
 	}
 }
 
-func shellCompletionAdapterCursorSpaceFromToken(token string) (CompletionCursorSpace, bool) {
+func parseCursorSpace(token string) (CompletionCursorSpace, bool) {
 	switch token {
-	case shellCompletionAdapterTokenArgumentBytes:
+	case shellTokenArgumentBytes:
 		return CompletionCursorSpaceArgumentBytes, true
-	case shellCompletionAdapterTokenObservedWordBytes:
+	case shellTokenObservedWordBytes:
 		return CompletionCursorSpaceObservedWordBytes, true
 	default:
 		return CompletionCursorSpaceUnknown, false
 	}
 }
 
-func shellCompletionAdapterMatchingFromToken(token string) (shellCompletionAdapterMatching, bool) {
+func parseMatching(token string) (shellMatching, bool) {
 	switch token {
-	case shellCompletionAdapterTokenPrefix:
-		return shellCompletionAdapterMatchingPrefix, true
+	case shellTokenPrefix:
+		return shellMatchingPrefix, true
 	case "value-prefix":
-		return shellCompletionAdapterMatchingValuePrefix, true
-	case shellCompletionAdapterFieldTokenClient:
-		return shellCompletionAdapterMatchingClient, true
+		return shellMatchingValuePrefix, true
+	case shellTokenClient:
+		return shellMatchingClient, true
 	default:
 		return 0, false
 	}
 }
 
-func shellCompletionAdapterSpacingToken(value CompletionSpacing) (string, bool) {
+func spacingToken(value CompletionSpacing) (string, bool) {
 	switch value {
 	case CompletionSpacingDefault:
 		return "default", true
@@ -383,10 +388,10 @@ func shellCompletionAdapterSpacingToken(value CompletionSpacing) (string, bool) 
 	}
 }
 
-func shellCompletionAdapterCandidateKindToken(value CompletionCandidateKind) (string, bool) {
+func candidateKindToken(value CompletionCandidateKind) (string, bool) {
 	switch value {
 	case CompletionCandidateUnknown:
-		return shellCompletionAdapterTokenUnknown, true
+		return shellTokenUnknown, true
 	case CompletionCandidateValue,
 		CompletionCandidateCommand,
 		CompletionCandidateCommandAlias,
@@ -409,10 +414,10 @@ func shellCompletionAdapterCandidateKindToken(value CompletionCandidateKind) (st
 	}
 }
 
-func shellCompletionAdapterMessageKindToken(value CompletionMessageKind) (string, bool) {
+func messageKindToken(value CompletionMessageKind) (string, bool) {
 	switch value {
 	case CompletionMessageUnknown:
-		return shellCompletionAdapterTokenUnknown, true
+		return shellTokenUnknown, true
 	case CompletionMessageInformation:
 		return "information", true
 	case CompletionMessageWarning:
@@ -424,24 +429,24 @@ func shellCompletionAdapterMessageKindToken(value CompletionMessageKind) (string
 	}
 }
 
-func shellCompletionAdapterNativeKindToken(value CompletionNativeKind) (string, bool) {
+func nativeKindToken(value CompletionNativeKind) (string, bool) {
 	switch value {
 	case CompletionNativeUnknown:
-		return shellCompletionAdapterTokenUnknown, true
+		return shellTokenUnknown, true
 	case CompletionNativePaths:
-		return shellCompletionAdapterTokenPaths, true
+		return shellTokenPaths, true
 	case CompletionNativeFiles:
-		return shellCompletionAdapterTokenFiles, true
+		return shellTokenFiles, true
 	case CompletionNativeDirectories:
-		return shellCompletionAdapterTokenDirectories, true
+		return shellTokenDirectories, true
 	case CompletionNativeExecutables:
-		return shellCompletionAdapterTokenExecutables, true
+		return shellTokenExecutables, true
 	case CompletionNativeUsers:
-		return shellCompletionAdapterTokenUsers, true
+		return shellTokenUsers, true
 	case CompletionNativeHosts:
-		return shellCompletionAdapterTokenHosts, true
+		return shellTokenHosts, true
 	case CompletionNativeEnvironmentVariables:
-		return shellCompletionAdapterTokenEnvironmentVariables, true
+		return shellTokenEnvironmentVariables, true
 	default:
 		return "", false
 	}

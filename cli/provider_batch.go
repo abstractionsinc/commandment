@@ -10,24 +10,33 @@ import (
 
 var errInvalidProviderBatch = errors.New("cli: invalid provider batch")
 
-type providerBatchRejectionError struct {
+type providerCallbackError struct {
 	cause error
+}
+
+func (e providerCallbackError) Error() string { return e.cause.Error() }
+func (e providerCallbackError) Unwrap() error { return e.cause }
+
+type providerBatchRejectionError struct {
+	cause  error
+	output *diagnosticProviderOutput
 }
 
 func (providerBatchRejectionError) Error() string { return "cli: invalid provider batch" }
 
-func (err providerBatchRejectionError) Unwrap() error { return err.cause }
+func (e providerBatchRejectionError) Unwrap() error { return e.cause }
 
 func (providerBatchRejectionError) Is(target error) bool {
 	return target == errInvalidProviderBatch
 }
 
-func rejectProviderBatch(cause error) error {
+func rejectProviderBatch(cause error, output *diagnosticProviderOutput) error {
 	if cause == nil {
-		return errInvalidProviderBatch
+		cause = errInvalidProviderBatch
 	}
 	failure := providerBatchRejectionError{
-		cause: cause,
+		cause:  cause,
+		output: output,
 	}
 	return failure
 }
@@ -56,6 +65,7 @@ type batchContributionDraft interface {
 
 type commandContributionDraft struct {
 	position declarationPosition
+	last     declarationPosition
 	command  commandRef
 	source   []SourceOption
 }
@@ -104,13 +114,13 @@ func shortcutRefAt(index int) shortcutRef {
 	return shortcutRef(index + 1)
 }
 
-func (ref shortcutRef) valid() bool { return ref != 0 }
+func (r shortcutRef) valid() bool { return r != 0 }
 
-func (ref shortcutRef) index() int {
-	if !ref.valid() {
+func (r shortcutRef) index() int {
+	if !r.valid() {
 		panic("cli: invalid shortcut reference")
 	}
-	return int(ref - 1)
+	return int(r - 1)
 }
 
 type batchRef[T any] struct {
@@ -127,13 +137,13 @@ func batchRefAt[T any](index int) batchRef[T] {
 	return ref
 }
 
-func (ref batchRef[T]) valid() bool { return ref.index != 0 }
+func (r batchRef[T]) valid() bool { return r.index != 0 }
 
-func (ref batchRef[T]) sliceIndex() int {
-	if !ref.valid() {
+func (r batchRef[T]) sliceIndex() int {
+	if !r.valid() {
 		panic("cli: invalid provider batch reference")
 	}
-	return int(ref.index - 1)
+	return int(r.index - 1)
 }
 
 type batchCommand struct {
@@ -165,9 +175,8 @@ type batchCompletion struct {
 	kind         completionDeclarationKind
 	dependencies []batchDestinationDependency
 	source       semanticProducerSource
-	nativeKind   CompletionNativeKind
-	nativeMode   CompletionNativeMode
-	hasNative    bool
+	native       nativeCompletion
+	declared     bool
 }
 
 type batchDynamicValueDomain struct {
@@ -186,6 +195,7 @@ type batchDomainUse struct {
 }
 
 type batchDestination struct {
+	birth       destinationRef
 	sensitive   bool
 	computation batchValueComputation
 	binding     configurationBinding
@@ -197,8 +207,8 @@ type batchFlag struct {
 	destination batchDestinationRef
 	producer    flagProducerKind
 
-	completion          batchCompletion
-	completionSet       bool
+	completion batchCompletion
+
 	tokenLanguage       any
 	keyedEntriesParser  KeyedEntriesParser
 	tokenCount          CountRange
@@ -215,15 +225,12 @@ type batchFlag struct {
 	placement           FlagPlacement
 	placementSet        bool
 	required            bool
-	requiredSet         bool
 	valueName           string
 	valueNameSet        bool
 	description         string
 	descriptionSet      bool
 	hidden              bool
-	hiddenSet           bool
 	localeSelector      bool
-	localeSelectorSet   bool
 	release             ReleaseLifecycle
 	releaseSet          bool
 }
@@ -238,29 +245,24 @@ type batchArgumentTerm struct {
 	form        batchArgumentFormRef
 	destination batchDestinationRef
 
-	kind               argumentTermKind
-	name               string
-	count              CountRange
-	tokenLanguage      any
-	literal            string
-	completion         batchCompletion
-	completionSet      bool
-	optional           bool
-	optionalSet        bool
-	allocation         argumentAllocationPreference
-	allocationSet      bool
-	hyphenValues       HyphenValueMode
-	hyphenValuesSet    bool
-	description        string
-	descriptionSet     bool
-	hidden             bool
-	hiddenSet          bool
-	release            ReleaseLifecycle
-	releaseSet         bool
-	sourceSensitive    bool
-	sourceSensitiveSet bool
-	endOfOptions       bool
-	endOfOptionsSet    bool
+	kind          argumentTermKind
+	name          string
+	count         CountRange
+	tokenLanguage any
+	literal       string
+	completion    batchCompletion
+
+	optional        bool
+	allocation      argumentAllocationPreference
+	hyphenValues    HyphenValueMode
+	hyphenValuesSet bool
+	description     string
+	descriptionSet  bool
+	hidden          bool
+	release         ReleaseLifecycle
+	releaseSet      bool
+	sourceSensitive bool
+	endOfOptions    bool
 }
 
 type batchProvider struct {
@@ -412,17 +414,11 @@ type batchShortcutDirective struct {
 
 type batchSignalClear struct{}
 
-type batchSignalCounterLineage struct{}
+type batchSignalCounterLineage struct{ _ byte }
 
 type batchSignalEndpoint struct {
 	binding configurationBinding
 	adapt   signalEndpointAdapter
-}
-
-type batchSignalMatch struct {
-	signalMatchData
-
-	lineage *batchSignalCounterLineage
 }
 
 type batchSignalAction struct {
@@ -439,13 +435,10 @@ type batchSignalAction struct {
 	exitCode    int
 }
 
-type batchSignalActionPlan struct {
-	actions []batchSignalAction
-}
-
 type batchSignalPolicy struct {
-	match *batchSignalMatch
-	plan  *batchSignalActionPlan
+	match   signalMatchData
+	lineage *batchSignalCounterLineage
+	actions []batchSignalAction
 }
 
 type batchHelpGroup struct {
@@ -504,7 +497,7 @@ func (localDestinationTarget) batchDestinationTarget() {}
 
 func (localDestinationTarget) destinationIdentity() {}
 
-func (acceptedDestinationIdentity) batchDestinationTarget() {}
+func (destinationBinding) batchDestinationTarget() {}
 
 type batchContribution interface {
 	batchContribution()
@@ -621,7 +614,7 @@ type batchCompletionCallbacks struct {
 type batchCallbacks struct {
 	valueProducers   map[batchValueProducerKey]valueProducer
 	completions      batchCompletionCallbacks
-	valueDomains     []valueDomainProvider
+	valueDomains     []dynamicDomainEvaluator
 	commandProviders map[batchProviderRef]commandProviderFunc
 }
 
@@ -648,12 +641,190 @@ type providerBatch struct {
 	localization *localizationSnapshot
 }
 
+// outputLocator describes the exact authored contribution, not a provisional
+// semantic identity from a disposable publication candidate.
+func (b providerBatch) outputLocator(index int) *diagnosticProviderOutput {
+	var kind CommandEntryKind
+	var options []SourceOption
+	switch contribution := b.contributions[index].(type) {
+	case commandContribution:
+		kind, options = CommandEntryCanonical, contribution.source
+	case aliasContribution:
+		kind, options = CommandEntryAlias, contribution.source
+	case shortcutContribution:
+		kind, options = CommandEntryShortcut, contribution.source
+	default:
+		panic("cli: invalid provider contribution locator")
+	}
+	return providerOutputLocator(index, kind, options)
+}
+
+// declarationOutput follows the frozen declaration's owning command chain to
+// the top-level authored contribution. A batch-level failure has no subject.
+func (b providerBatch) declarationOutput(kind declarationRecordKind, familyIndex int) *diagnosticProviderOutput {
+	for index, record := range b.declarations.order {
+		if record.kind == kind && record.familyIndex == familyIndex {
+			return b.recordOutput(index)
+		}
+	}
+	return nil
+}
+
+func (b providerBatch) recordOutput(index int) *diagnosticProviderOutput {
+	if index < 0 {
+		return nil
+	}
+	for {
+		record := b.declarations.order[index]
+		if record.commandIndex >= 0 {
+			index = record.commandIndex
+			continue
+		}
+		if record.kind != declarationRecordCommand {
+			return nil
+		}
+		for outputIndex, raw := range b.contributions {
+			if command, ok := raw.(commandContribution); ok && command.command.sliceIndex() == record.familyIndex {
+				return b.outputLocator(outputIndex)
+			}
+		}
+		return nil
+	}
+}
+
+func providerOutputLocator(index int, kind CommandEntryKind, options []SourceOption) *diagnosticProviderOutput {
+	output := &diagnosticProviderOutput{
+		Index: index,
+		Kind:  kind,
+	}
+	source, ok := producerSource(options)
+	if !ok {
+		// Invalid metadata is not a trustworthy source. Preserve only the
+		// established contribution coordinate and an explicit protection mark.
+		output.Redacted = sourceOptionsSensitive(options)
+		return output
+	}
+	output.Redacted = source.sensitive
+	if !output.Redacted {
+		output.Key = singleProviderSourceAnnotation(source.annotations, sourceAnnotationKindKey)
+		output.Location = singleProviderSourceAnnotation(source.annotations, sourceAnnotationKindLocation)
+	}
+	return output
+}
+
+func singleProviderSourceAnnotation(annotations []sourceAnnotation, kind sourceAnnotationKind) string {
+	var value string
+	var found bool
+	for _, annotation := range annotations {
+		if annotation.kind != kind {
+			continue
+		}
+		if found && value != annotation.value {
+			return ""
+		}
+		value = annotation.value
+		found = true
+	}
+	return value
+}
+
+// Failed draft contributions retain their authored coordinate without retaining
+// invalid declaration handles. Only a successful draft may reach freezing.
+func (d *providerBatchDraft) outputLocator(index int) *diagnosticProviderOutput {
+	if index < 0 || index >= len(d.contributions) {
+		return nil
+	}
+	switch contribution := d.contributions[index].(type) {
+	case commandContributionDraft:
+		return providerOutputLocator(index, CommandEntryCanonical, contribution.source)
+	case aliasContributionDraft:
+		return providerOutputLocator(index, CommandEntryAlias, contribution.source)
+	case *shortcutContributionDraft:
+		if contribution != nil {
+			return providerOutputLocator(index, CommandEntryShortcut, contribution.source)
+		}
+	}
+	return nil
+}
+
+func (d *providerBatchDraft) contributionAt(position declarationPosition) int {
+	if position == 0 {
+		return -1
+	}
+	for index, raw := range d.contributions {
+		switch contribution := raw.(type) {
+		case commandContributionDraft:
+			if contribution.position <= position && position <= contribution.last {
+				return index
+			}
+		case aliasContributionDraft:
+			if contribution.position == position {
+				return index
+			}
+		case *shortcutContributionDraft:
+			if contribution != nil && contribution.position == position {
+				return index
+			}
+		}
+	}
+	return -1
+}
+
+// A validated declaration plan identifies ownership even for fluent directives
+// authored after another contribution. Positions alone suffice only before
+// the plan has established its reference contexts.
+func (d *providerBatchDraft) declarationOutput(input declarationPlan, position declarationPosition) *diagnosticProviderOutput {
+	if position == 0 {
+		return nil
+	}
+	for _, record := range input.records {
+		if record.position != position {
+			continue
+		}
+		for record.commandIndex >= 0 {
+			record = input.records[record.commandIndex]
+		}
+		if record.kind == declarationRecordCommand {
+			contributionIndex := d.contributionAt(record.position)
+			return d.outputLocator(contributionIndex)
+		}
+		return nil
+	}
+	return nil
+}
+
+func (d *providerBatchDraft) rejectedOutput() *diagnosticProviderOutput {
+	if len(d.declarations.rejections) == 0 {
+		return nil
+	}
+	index := d.contributionAt(d.declarations.rejections[0].position)
+	if index < 0 {
+		return nil
+	}
+	for _, rejection := range d.declarations.rejections[1:] {
+		if d.contributionAt(rejection.position) != index {
+			return nil
+		}
+	}
+	return d.outputLocator(index)
+}
+
 func captureProviderBatch[C any](ctx context.Context, call providerCall, provider CommandProvider[C]) (providerBatch, error) {
 	var result providerBatch
 	if provider == nil {
-		return result, rejectProviderBatch(errInvalidProviderBatch)
+		failure := rejectProviderBatch(errInvalidProviderBatch, nil)
+		return result, failure
 	}
-	if !call.provider.present() || !call.parent.present() || !call.scope.valid() || call.scope.operation == nil {
+	if !call.provider.present() {
+		panic("cli: invalid provider call identity")
+	}
+	if !call.parent.present() {
+		panic("cli: invalid provider call identity")
+	}
+	if !call.scope.valid() {
+		panic("cli: invalid provider call identity")
+	}
+	if call.scope.operation == nil {
 		panic("cli: invalid provider call identity")
 	}
 	configuration, ok := call.config.(*C)
@@ -667,6 +838,7 @@ func captureProviderBatch[C any](ctx context.Context, call providerCall, provide
 		scope:    call.scope,
 		release:  call.release,
 	}
+	draft.declarations.localBindings = call.localBindings
 	session := draft.prepareSession()
 	batch := CommandBatch[C]{
 		Config:       configuration,
@@ -681,7 +853,10 @@ func captureProviderBatch[C any](ctx context.Context, call providerCall, provide
 		return result, cause
 	}
 	if callbackErr != nil {
-		return result, callbackErr
+		failure := providerCallbackError{
+			cause: callbackErr,
+		}
+		return result, failure
 	}
 	return draft.freeze()
 }
@@ -699,22 +874,29 @@ func resolveProviderCommandTarget(session *declarationSession, target CommandTar
 	return resolved.providerCommandTargetFor(session)
 }
 
-func (path CommandPath) providerCommandTargetFor(_ *declarationSession) (providerCommandTarget, bool) {
-	if len(path) == 0 || slices.Contains(path, "") {
+func (p CommandPath) providerCommandTargetFor(_ *declarationSession) (providerCommandTarget, bool) {
+	if len(p) == 0 || slices.Contains(p, "") {
 		return nil, false
 	}
+	targetPath := slices.Clone(p)
 	target := pathTarget{
-		path: slices.Clone(path),
+		path: targetPath,
 	}
 	return target, true
 }
 
-func (declaration CommandDeclaration[C]) providerCommandTargetFor(session *declarationSession) (providerCommandTarget, bool) {
-	if session == nil || declaration.session != session || !declaration.command.valid() {
+func (d CommandDeclaration[C]) providerCommandTargetFor(session *declarationSession) (providerCommandTarget, bool) {
+	if session == nil {
+		return nil, false
+	}
+	if d.session != session {
+		return nil, false
+	}
+	if !d.command.valid() {
 		return nil, false
 	}
 	target := stagedCommandTarget{
-		command: declaration.command,
+		command: d.command,
 	}
 	return target, true
 }
@@ -727,14 +909,14 @@ func providerBatchCommand[C, T any](batch *CommandBatch[C], command Command[T], 
 	declarations, transaction, resume := batch.session.suspendProvider()
 	defer resume()
 
-	contribution := declarations.beginContribution()
+	contribution := declarations.beginContribution(nil)
 	declaration := CommandDeclaration[C]{
 		session: batch.session,
 	}
 	defer contribution.rollback()
 
-	parent := acceptedCommandParent{
-		command: transaction.parent,
+	parent := commandParent{
+		accepted: transaction.parent,
 	}
 	child := stageCommand(declarations, parent, command)
 	declaration.command = child
@@ -748,17 +930,18 @@ func providerBatchCommand[C, T any](batch *CommandBatch[C], command Command[T], 
 			abortBuilder(cause)
 		}
 	}
-	if contribution.rejected() {
-		declaration.command = commandRef{}
-		return declaration
-	}
-
-	contribution.commit()
 	staged := declarations.commands.mustResolve(declarations, child)
+	sourceCopy := slices.Clone(source)
 	contributionDraft := commandContributionDraft{
 		position: staged.position,
-		command:  child,
-		source:   slices.Clone(source),
+		last:     declarations.position,
+		source:   sourceCopy,
+	}
+	if contribution.rejected() {
+		declaration.command = commandRef{}
+	} else {
+		contribution.commit()
+		contributionDraft.command = child
 	}
 	transaction.contributions = append(transaction.contributions, contributionDraft)
 	return declaration
@@ -775,7 +958,7 @@ func providerBatchLocalization[C any](batch *CommandBatch[C], localization Local
 			return
 		}
 		snapshot, err := snapshotLocalization(localization)
-		if err != nil || !snapshot.Enabled() {
+		if err != nil || !snapshot.enabled {
 			declarations.reject(position, errInvalidProviderBatch)
 			return
 		}
@@ -790,17 +973,15 @@ func providerBatchAlias[C any](batch *CommandBatch[C], target CommandTarget, ali
 	batch.session.useProvider(func(declarations *declarationDraft, transaction *providerBatchDraft, _ commandRef) {
 		position := declarations.nextPosition()
 		resolved, ok := resolveProviderCommandTarget(batch.session, target)
-		if !ok {
-			declarations.reject(position, errInvalidProviderBatch)
-			return
-		}
+
+		sourceCopy := slices.Clone(source)
 		contribution := aliasContributionDraft{
 			position: position,
 			target:   resolved,
 			alias:    alias,
-			source:   slices.Clone(source),
+			source:   sourceCopy,
 		}
-		if alias.Name == "" {
+		if !ok || alias.Name == "" {
 			declarations.reject(position, errInvalidProviderBatch)
 		}
 		transaction.contributions = append(transaction.contributions, contribution)
@@ -817,20 +998,21 @@ func providerBatchShortcut[C any](batch *CommandBatch[C], target CommandTarget, 
 	batch.session.useProvider(func(declarations *declarationDraft, transaction *providerBatchDraft, _ commandRef) {
 		position := declarations.nextPosition()
 		resolved, ok := resolveProviderCommandTarget(batch.session, target)
-		if !ok {
-			declarations.reject(position, errInvalidProviderBatch)
-			return
-		}
+
+		shortcutSnapshot := snapshotProviderShortcut(shortcut)
+		sourceCopy := slices.Clone(source)
 		contribution := &shortcutContributionDraft{
 			position: position,
 			target:   resolved,
-			shortcut: snapshotProviderShortcut(shortcut),
-			source:   slices.Clone(source),
+			shortcut: shortcutSnapshot,
+			source:   sourceCopy,
 		}
-		if shortcut.Name == "" {
+		if !ok || shortcut.Name == "" {
 			declarations.reject(position, errInvalidProviderBatch)
 		}
-		binding.shortcut = shortcutRefAt(len(transaction.contributions))
+		if ok {
+			binding.shortcut = shortcutRefAt(len(transaction.contributions))
+		}
 		transaction.contributions = append(transaction.contributions, contribution)
 	})
 	return binding
@@ -853,7 +1035,7 @@ func providerShortcutTypedDefault[O, T any](binding CommandShortcutBinding, dest
 			return
 		}
 		handle := destination.destinationHandle()
-		identity, ok := captureAuthoringDestinationIdentity(declarations, handle)
+		identity, ok := declarations.captureDestination(handle)
 		if !ok {
 			declarations.reject(shortcut.position, errInvalidProviderBatch)
 			return
@@ -863,12 +1045,13 @@ func providerShortcutTypedDefault[O, T any](binding CommandShortcutBinding, dest
 			declarations.reject(shortcut.position, errInvalidProviderBatch)
 			return
 		}
-		destinationDefaultDraftValue := destinationDefaultDraft{
+		sourceSnapshot := slices.Clone(source)
+		defaultDraft := destinationDefaultDraft{
 			destination: identity,
 			value:       detached,
-			source:      slices.Clone(source),
+			source:      sourceSnapshot,
 		}
-		shortcut.defaults = append(shortcut.defaults, destinationDefaultDraftValue)
+		shortcut.defaults = append(shortcut.defaults, defaultDraft)
 	})
 	return binding
 }
@@ -889,12 +1072,14 @@ func providerShortcutFlagDefault(binding CommandShortcutBinding, spelling string
 			declarations.reject(shortcut.position, errInvalidProviderBatch)
 			return
 		}
-		flagDefaultValue := flagDefault{
+		valuesSnapshot := slices.Clone(values)
+		sourceSnapshot := slices.Clone(source)
+		defaultDraft := flagDefault{
 			spelling: spelling,
-			values:   slices.Clone(values),
-			source:   slices.Clone(source),
+			values:   valuesSnapshot,
+			source:   sourceSnapshot,
 		}
-		shortcut.defaults = append(shortcut.defaults, flagDefaultValue)
+		shortcut.defaults = append(shortcut.defaults, defaultDraft)
 	})
 	return binding
 }
@@ -942,8 +1127,8 @@ func snapshotProviderShortcut(shortcut CommandShortcut) CommandShortcut {
 	return shortcut
 }
 
-func (declarations *batchDeclarations) appendRecord(record declarationPlanRecord, destination batchDestinationRef) {
-	if declarations == nil || record.familyIndex < 0 {
+func (d *batchDeclarations) appendRecord(record declarationRecord, destination batchDestinationRef) {
+	if d == nil || record.familyIndex < 0 {
 		panic("cli: invalid provider batch declaration")
 	}
 	entry := batchDeclarationOrderEntry{
@@ -955,14 +1140,14 @@ func (declarations *batchDeclarations) appendRecord(record declarationPlanRecord
 		familyIndex:           record.familyIndex,
 		destination:           destination,
 	}
-	if entry.destination.valid() && entry.destination.sliceIndex() >= len(declarations.destinations) {
+	if entry.destination.valid() && entry.destination.sliceIndex() >= len(d.destinations) {
 		panic("cli: provider destination has invalid batch coordinate")
 	}
-	declarations.order = append(declarations.order, entry)
+	d.order = append(d.order, entry)
 }
 
-func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSources []*valueDomainState) batchCallbacks {
-	if draft == nil {
+func (d *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSources []*valueDomainState) batchCallbacks {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
 
@@ -980,7 +1165,7 @@ func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSo
 		switch record.kind {
 		case declarationRecordDestination:
 			destinationRef := batchRefAt[batchDestination](record.familyIndex)
-			destination := draft.declarations.destinations.entries[record.familyIndex].value
+			destination := d.declarations.destinations.entries[record.familyIndex].value
 			switch destination.kind {
 			case destinationDeclarationDerived, destinationDeclarationOptionalDerived, destinationDeclarationFactResolved:
 				ordinal := producerOrdinals[destinationRef]
@@ -993,20 +1178,20 @@ func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSo
 			}
 
 		case declarationRecordFlag:
-			flag := draft.declarations.flags.entries[record.familyIndex].value
-			if flag.completionSet && flag.completion.callback.present() {
+			flag := d.declarations.flags.entries[record.familyIndex].value
+			if flag.completion.declared && flag.completion.callback.present() {
 				callbacks.completions.flags[batchRefAt[batchFlag](record.familyIndex)] = acceptCompletionCallback(flag.completion.callback, flag.completion.kind)
 			}
 
 		case declarationRecordArgumentTerm:
-			argument := draft.declarations.argumentTerms.entries[record.familyIndex].value
-			if argument.completionSet && argument.completion.callback.present() {
+			argument := d.declarations.argumentTerms.entries[record.familyIndex].value
+			if argument.completion.declared && argument.completion.callback.present() {
 				callbacks.completions.arguments[batchRefAt[batchArgumentTerm](record.familyIndex)] = acceptCompletionCallback(argument.completion.callback, argument.completion.kind)
 			}
 
 		case declarationRecordValueDirective:
-			directive := draft.declarations.valueDirectives.entries[record.familyIndex].value
-			destination, ok := providerBatchDestinationRef(draft, directive.destination)
+			directive := d.declarations.valueDirectives.entries[record.familyIndex].value
+			destination, ok := providerBatchDestinationRef(d, directive.destination)
 			switch directive.kind {
 			case valueDirectiveDefault:
 				if !ok {
@@ -1027,7 +1212,7 @@ func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSo
 			}
 
 		case declarationRecordProvider:
-			provider := draft.declarations.providers.entries[record.familyIndex].value
+			provider := d.declarations.providers.entries[record.familyIndex].value
 			if provider.provide == nil {
 				panic("cli: provider declaration has no callback")
 			}
@@ -1037,7 +1222,7 @@ func (draft *providerBatchDraft) freezeCallbacks(input declarationPlan, domainSo
 		}
 	}
 
-	callbacks.valueDomains = make([]valueDomainProvider, len(domainSources))
+	callbacks.valueDomains = make([]dynamicDomainEvaluator, len(domainSources))
 	for index, state := range domainSources {
 		callbacks.valueDomains[index] = freezeBatchValueDomainProvider(state)
 	}
@@ -1075,7 +1260,7 @@ func freezeBatchValueProducer(evaluate authoringValueEvaluator) valueProducer {
 	}
 }
 
-func freezeBatchValueDomainProvider(state *valueDomainState) valueDomainProvider {
+func freezeBatchValueDomainProvider(state *valueDomainState) dynamicDomainEvaluator {
 	if state == nil {
 		panic("cli: provider value domain has no state")
 	}
@@ -1086,20 +1271,5 @@ func freezeBatchValueDomainProvider(state *valueDomainState) valueDomainProvider
 	if evaluate == nil {
 		panic("cli: provider dynamic value domain has no callback")
 	}
-	return func(ctx context.Context, configuration, rawDependencies, output any) error {
-		dependencies, ok := rawDependencies.(Dependencies)
-		if !ok {
-			panic("cli: invalid provider value-domain dependencies")
-		}
-		evaluation, ok := output.(*dynamicDomainEvaluation)
-		if !ok || evaluation == nil {
-			panic("cli: invalid provider value-domain output")
-		}
-		captured, err := evaluate(ctx, configuration, dependencies)
-		if err != nil {
-			return err
-		}
-		evaluation.state = captured
-		return nil
-	}
+	return evaluate
 }

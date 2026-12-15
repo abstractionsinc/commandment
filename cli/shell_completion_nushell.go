@@ -26,9 +26,10 @@ func nushellGenerationBandForTarget(target string) (nushellGenerationBand, error
 	}
 	major, minor, ok := parseShellCompletionVersion(target)
 	if !ok {
+		quotedTarget := strconv.Quote(target)
 		failure := &shellCompletionError{
 			kind:   errInvalidShellCompletionGeneration,
-			detail: "invalid Nushell completion generation target version " + strconv.Quote(target),
+			detail: "invalid Nushell completion generation target version " + quotedTarget,
 		}
 		return 0, failure
 	}
@@ -37,9 +38,10 @@ func nushellGenerationBandForTarget(target string) (nushellGenerationBand, error
 	}
 	switch {
 	case minor < nushellLegacyMinor072:
+		quotedTarget := strconv.Quote(target)
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
-			detail: "Nushell completion generation target version " + strconv.Quote(target),
+			detail: "Nushell completion generation target version " + quotedTarget,
 		}
 		return 0, failure
 	case minor == nushellLegacyMinor072:
@@ -62,13 +64,16 @@ func generateNushellCompletionScript(request shellCompletionScriptRequest) (stri
 
 	template := nushellCompletionScript
 	transportInvocation := "^$__completion_" + identifier + "_app"
-	modernTransportInvocation := "^" + nushellDoubleQuoted(request.ApplicationName)
+	application := nushellDoubleQuoted(request.ApplicationName)
+	modernTransportInvocation := "^" + application
+	activation := nushellDoubleQuoted(request.ActivationEnvironment)
+	value := nushellDoubleQuoted(request.ActivationValue)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, nushellDoubleQuoted(request.ApplicationName),
+		shellTemplateAppMarker, application,
 		"@@MODERN_TRANSPORT_INVOCATION@@", modernTransportInvocation,
-		shellTemplateActivationMarker, nushellDoubleQuoted(request.ActivationEnvironment),
-		shellTemplateActivationValueMarker, nushellDoubleQuoted(request.ActivationValue),
+		shellTemplateActivationMarker, activation,
+		shellTemplateActivationValueMarker, value,
 	}
 	switch band {
 	case nushellGenerationLegacyFloor072, nushellGenerationLegacyFloor:
@@ -77,7 +82,7 @@ func generateNushellCompletionScript(request shellCompletionScriptRequest) (stri
 			template = strings.Replace(template, nushellLegacyOwnerRegistration, nushell072OwnerRegistration, 1)
 			template = strings.Replace(template, "    let prefix = ($current | str substring@@UTF8_BYTES_FLAG@@ 0..<($replace_start))", "    let prefix = (if $replace_start == 0 { \"\" } else { $current | str substring 0..<($replace_start) })", 1)
 		}
-		legacyFilter := ""
+		var legacyFilter string
 		if band == nushellGenerationLegacyFloor072 {
 			legacyFilter = " and ($replace_start != 0 or $replace_end != $cursor_byte or ($value | str starts-with $current))"
 		}
@@ -85,9 +90,9 @@ func generateNushellCompletionScript(request shellCompletionScriptRequest) (stri
 	case nushellGenerationLegacyNull:
 		template = nushellLegacyCompletionScript
 		template = strings.Replace(template, nushellLegacyOwnerRegistration, nushell0102OwnerRegistration, 1)
-		replacements = append(replacements, "@@BAND@@", "0.102 through 0.107", "@@FAILURE_RESULT@@", "null", "@@LIST_TYPE@@", "list<string>", "@@UTF8_BYTES_FLAG@@", " --utf-8-bytes", "@@RECORD_ESCAPE_BODY@@", nushellLegacyRecordEscapeBody, "@@TRANSPORT_INVOCATION@@", "^$__completion_"+identifier+"_app", "@@MATCH_MODE@@", "prefix", "@@LEGACY_FILTER@@", "")
+		replacements = append(replacements, "@@BAND@@", "0.102 through 0.107", "@@FAILURE_RESULT@@", "null", "@@LIST_TYPE@@", "list<string>", "@@UTF8_BYTES_FLAG@@", " --utf-8-bytes", "@@RECORD_ESCAPE_BODY@@", nushellLegacyRecordEscapeBody, "@@TRANSPORT_INVOCATION@@", transportInvocation, "@@MATCH_MODE@@", "prefix", "@@LEGACY_FILTER@@", "")
 	case nushellGenerationModern:
-		return renderShellCompletionScript(template, replacements), nil
 	}
-	return renderShellCompletionScript(template, replacements), nil
+	script := renderShellCompletionScript(template, replacements)
+	return script, nil
 }

@@ -322,7 +322,9 @@ type Diagnostic struct {
 // DiagnosticReport is a detached, source-closed collection of Commandment diagnostics.
 // Diagnostics are in deterministic order; Sources, Origins, and Repairs contain the complete
 // report-local relationships they reference. The zero value is an empty report. Truncated is
-// true only when the analysis bound actually omitted eligible diagnostic or recoverable work.
+// true when eligible diagnostic or recoverable analysis work was omitted, or bounded error
+// discovery could not examine all remaining occurrences. It does not prove that an
+// unexamined occurrence contains a diagnostic.
 // Human publication is a separate writer-aware concern owned by WriteError. Error() / %v remain
 // concise ordinary Go identity; %+v on exact Commandment Diagnostic owners is a bounded
 // deterministic developer/debug projection. The caller retains destination and process-policy
@@ -340,8 +342,10 @@ type DiagnosticReport struct {
 
 // Diagnostics extracts structured Commandment diagnostic payload from err, including wrapped
 // or joined Commandment failures, and rebases their report-local provenance into one coherent
-// report. Nil or an ordinary error with no Commandment diagnostics returns the zero/empty
-// report.
+// report. Discovery examines at most 4,096 non-nil occurrences using a deterministic fair
+// branch schedule. Nil or a fully examined error without diagnostic payload or omitted
+// analysis work returns the zero report. Incomplete discovery sets Truncated even when
+// no diagnostic was discovered.
 func Diagnostics(err error) DiagnosticReport {
 	return diagnosticReportFromError(err)
 }

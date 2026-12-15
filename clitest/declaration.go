@@ -690,7 +690,7 @@ func resolveSchemaDeclarationValueLiteralLocator(state *declarationValueLiteralL
 			}
 			return resolution
 		}
-		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
+		return resolveSpellingScalarLiteral(label, resolved.value.Spelling.FixedValue)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -750,7 +750,7 @@ func resolveReferenceDeclarationValueLiteralLocator(state *declarationValueLiter
 			}
 			return resolution
 		}
-		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
+		return resolveSpellingScalarLiteral(label, resolved.value.Spelling.FixedValue)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -810,7 +810,7 @@ func resolveInspectionDeclarationValueLiteralLocator(state *declarationValueLite
 			}
 			return resolution
 		}
-		return resolveOptionalLiteral(label, resolved.value.Spelling.FixedValue, semanticSubjectFixedValue)
+		return resolveSpellingScalarLiteral(label, resolved.value.Spelling.FixedValue)
 	case declarationValueLiteralLocatorShortcutDefaultValue:
 		locator := CommandShortcutDefaultLocator{
 			entry: CommandEntryLocator{
@@ -1162,3 +1162,13 @@ func (expectation declarationValueLiteralExpectation) evaluateInspection(inspect
 }
 
 func (declarationIdentityField) evaluationField() {}
+
+func resolveSpellingScalarLiteral(label evaluationField, value *cli.ValueDefault) locatorResolution[cli.ValueLiteral] {
+	if value == nil {
+		return resolveOptionalLiteral(label, nil, semanticSubjectFixedValue)
+	}
+	if !value.HasRepresentation || value.Scalar == nil {
+		return locatorResolution[cli.ValueLiteral]{status: locatorResolutionNotProvable, subject: label, detail: evaluationText("fixed contribution has no scalar representation")}
+	}
+	return resolveOptionalLiteral(label, value.Scalar, semanticSubjectFixedValue)
+}

@@ -7,7 +7,7 @@ import (
 
 type helpProjection struct {
 	operation    *invocation
-	model        *effectiveModel
+	model        *model
 	grammarModel grammarView
 	grammar      grammarResult
 	states       map[conditionTarget]helpTargetState
@@ -29,14 +29,14 @@ type helpProviderOrigins struct {
 	commands map[CommandID]struct{}
 }
 
-func (operation *invocation) buildHelpPage(grammar grammarResult, analysis helpAnalysis, locale Locale) (HelpPage, error) {
-	if operation == nil || operation.analysis == nil {
+func (op *invocation) buildHelpPage(grammar grammarResult, analysis helpAnalysis, locale Locale) (HelpPage, error) {
+	if op == nil || op.analysis == nil {
 		panic("cli: Help projection requires an invocation analysis")
 	}
 	if analysis.request.selection.Selected != grammar.Selection.Selected {
 		panic("cli: Help projection request does not match authoritative grammar")
 	}
-	model := operation.analysis.effectiveModel
+	model := op.analysis.model
 	grammarModel, ok := model.EffectiveGrammar()
 	if !ok {
 		panic("cli: completed Help analysis has no effective grammar")
@@ -48,52 +48,56 @@ func (operation *invocation) buildHelpPage(grammar grammarResult, analysis helpA
 	}
 	// Completed analysis already settled every availability/visibility proposition.
 	// Locale selection changes presentation, not these accepted target states.
-	frontier := analysis.frontier
-	states := analysis.states
-	targetState, ok := states[commandConditionTarget(target)]
+	subject := commandConditionTarget(target)
+	targetState, ok := analysis.states[subject]
 	if !ok || !targetState.available {
 		panic("cli: authoritative Help target is unavailable after completed analysis")
 	}
 
 	app := model.Application()
 	scheme := app.release
-	release := ""
-	if scheme.valid() {
-		release = scheme.current()
+	release := scheme.current()
+	scope := model.pathNames(target)
+	var version string
+	actions, ok := model.IntrinsicActions()
+	if ok {
+		versionAction := actions.version
+		if versionAction.present {
+			version = versionAction.text
+		}
 	}
-	scope := commandPathNames(model, target)
-	version := ""
-	if actions, ok := model.IntrinsicActions(); ok && actions.Version().Present() {
-		version = actions.Version().Text()
-	}
+	name := helpCommandName(model, target)
+	runnable := targetRecord.execution.Runnable()
+	labels := defaultHelpLabels(app.frameworkLocalization, locale)
 	page := HelpPage{
 		Kind:               HelpPageCommand,
 		Selection:          analysis.request.selection,
 		ApplicationName:    app.name,
-		Name:               helpCommandName(model, target),
+		Name:               name,
 		Version:            version,
 		SelectedPath:       append([]string(nil), scope...),
 		RequestedPath:      append([]string(nil), analysis.request.requestedPath...),
 		EvaluatedRelease:   release,
-		Runnable:           targetRecord.execution.Runnable(),
+		Runnable:           runnable,
 		FlagSpellings:      make(map[FlagSpellingID]HelpFlagSpelling),
 		ValueDomainEntries: make(map[ValueDomainEntryID]HelpValueDomainEntry),
 		Locale:             locale,
-		Labels:             defaultHelpLabels(app.frameworkLocalization, locale),
+		Labels:             labels,
 	}
+	defaults := helpDefaultTargets(model, target, analysis.request.profiles, analysis.defaults)
 	projection := helpProjection{
-		operation:    operation,
+		operation:    op,
 		model:        model,
 		grammarModel: grammarModel,
 		grammar:      grammar,
-		states:       states,
+		states:       analysis.states,
 		locale:       locale,
 		scheme:       scheme,
 		release:      release,
 		target:       target,
 		scope:        scope,
-		frontier:     frontier,
-		defaults:     helpDefaultTargets(model, target, analysis.request.profiles, analysis.defaults),
+		frontier:     analysis.frontier,
+		defaults:     defaults,
 		helpGroups:   analysis.helpGroups,
 		page:         page,
 	}
@@ -116,37 +120,40 @@ func (operation *invocation) buildHelpPage(grammar grammarResult, analysis helpA
 	return projection.page, nil
 }
 
-func (projection *helpProjection) projectTargetPresentation(targetRecord commandRecord) error {
-	if projection.target == projection.grammarModel.Root() {
-		app := projection.model.Application()
-		projection.page.Kind = HelpPageApplication
-		projection.page.Name = app.name
-		projection.page.Description = localizedDescription(app.localization, projection.locale, app.description)
-		projection.page.Examples = localizedExamples(app.localization, projection.locale, app.Examples())
-		projection.page.LifecycleState = LifecycleStateCurrent
+func (p *helpProjection) projectTargetPresentation(targetRecord commandRecord) error {
+	if p.target == p.grammarModel.Root() {
+		app := p.model.Application()
+		p.page.Kind = HelpPageApplication
+		p.page.Name = app.name
+		p.page.Description = localizedDescription(app.localization, p.locale, app.description)
+		examples := app.examples
+		p.page.Examples = localizedExamples(app.localization, p.locale, examples)
+		p.page.LifecycleState = LifecycleStateCurrent
 		return nil
 	}
 
-	localization := projection.operation.LocalizationForCommand(projection.target)
-	projection.page.Description = localizedDescription(localization, projection.locale, targetRecord.presentation.description)
-	projection.page.Examples = localizedExamples(localization, projection.locale, targetRecord.presentation.Examples())
-	canonical, ok := helpCanonicalEntry(projection.model, projection.grammarModel, projection.target)
+	localization := p.operation.LocalizationForCommand(p.target)
+	p.page.Description = localizedDescription(localization, p.locale, targetRecord.presentation.description)
+	examples := targetRecord.presentation.examples
+	p.page.Examples = localizedExamples(localization, p.locale, examples)
+	canonical, ok := helpCanonicalEntry(p.model, p.grammarModel, p.target)
 	if !ok {
 		panic("cli: authoritative Help target has no canonical command entry")
 	}
-	entryRecord, ok := projection.model.CommandEntry(canonical.id)
+	entryRecord, ok := p.model.CommandEntry(canonical.id)
 	if !ok {
 		panic("cli: authoritative Help canonical command entry cannot resolve")
 	}
-	state, err := helpLifecycleState(projection.scheme, entryRecord.lifecycle, projection.release)
+	state, err := helpLifecycleState(p.scheme, entryRecord.lifecycle, p.release)
 	if err != nil {
 		return err
 	}
 	if !referenceAvailable(state) {
 		panic("cli: authoritative Help target is unavailable for the evaluated release")
 	}
-	projection.page.Release = localizedReleaseLifecycle(projection.operation.LocalizationForCommandEntry(canonical.id), projection.locale, entryRecord.lifecycle)
-	projection.page.LifecycleState = state
+	entryLocalization := p.operation.LocalizationForCommandEntry(canonical.id)
+	p.page.Release = localizedReleaseLifecycle(entryLocalization, p.locale, entryRecord.lifecycle)
+	p.page.LifecycleState = state
 	return nil
 }
 
@@ -167,9 +174,11 @@ func localizedReleaseLifecycle(localization localizationSnapshot, locale Locale,
 }
 
 func localizedDescription(localization localizationSnapshot, locale Locale, description Description) Description {
+	short := referenceText(localization, string(locale), description.Short)
+	long := referenceText(localization, string(locale), description.Long)
 	returnedDescription := Description{
-		Short: referenceText(localization, string(locale), description.Short),
-		Long:  referenceText(localization, string(locale), description.Long),
+		Short: short,
+		Long:  long,
 	}
 	return returnedDescription
 }
@@ -177,15 +186,16 @@ func localizedDescription(localization localizationSnapshot, locale Locale, desc
 func localizedExamples(localization localizationSnapshot, locale Locale, examples []Example) []Example {
 	result := make([]Example, len(examples))
 	for index, example := range examples {
+		localized := referenceText(localization, string(locale), example.Description)
 		result[index] = Example{
-			Description: referenceText(localization, string(locale), example.Description),
+			Description: localized,
 			CommandLine: example.CommandLine,
 		}
 	}
 	return result
 }
 
-func helpCanonicalEntry(model *effectiveModel, grammarModel grammarView, command CommandID) (commandEntryGrammar, bool) {
+func helpCanonicalEntry(model *model, grammarModel grammarView, command CommandID) (commandEntryGrammar, bool) {
 	record, ok := model.Command(command)
 	if !ok {
 		return commandEntryGrammar{}, false
@@ -202,10 +212,11 @@ func helpCanonicalEntry(model *effectiveModel, grammarModel grammarView, command
 	return commandEntryGrammar{}, false
 }
 
-func helpCommandName(model *effectiveModel, command CommandID) string {
+func helpCommandName(model *model, command CommandID) string {
 	grammarModel, ok := model.EffectiveGrammar()
 	if !ok || command == grammarModel.Root() {
-		return model.Application().name
+		application := model.Application()
+		return application.name
 	}
 	if entry, ok := helpCanonicalEntry(model, grammarModel, command); ok {
 		return entry.name
@@ -213,7 +224,7 @@ func helpCommandName(model *effectiveModel, command CommandID) string {
 	return ""
 }
 
-func helpCommandPathIDs(model *effectiveModel, command CommandID) []CommandID {
+func helpCommandPathIDs(model *model, command CommandID) []CommandID {
 	grammarModel, ok := model.EffectiveGrammar()
 	if !ok {
 		panic("cli: completed Help projection cannot resolve required declaration state")
@@ -239,7 +250,7 @@ func helpCommandPathIDs(model *effectiveModel, command CommandID) []CommandID {
 	return reversed
 }
 
-func helpRequestedPath(model *effectiveModel, grammar grammarResult) []string {
+func helpRequestedPath(model *model, grammar grammarResult) []string {
 	grammarModel, ok := model.EffectiveGrammar()
 	if !ok {
 		return nil
@@ -263,29 +274,29 @@ func helpRequestedPath(model *effectiveModel, grammar grammarResult) []string {
 	return result
 }
 
-func (projection *helpProjection) providerOrigins() helpProviderOrigins {
+func (p *helpProjection) providerOrigins() helpProviderOrigins {
 	origins := helpProviderOrigins{
 		entries:  make(map[CommandEntryID]struct{}),
 		batches:  make(map[CommandProviderID][]CommandEntryID),
 		commands: make(map[CommandID]struct{}),
 	}
-	for _, entry := range projection.grammarModel.CommandEntries(projection.target) {
-		provider, ok := projection.model.ProviderForCommandEntry(entry.id)
+	for _, entry := range p.grammarModel.CommandEntries(p.target) {
+		provider, ok := p.model.ProviderForCommandEntry(entry.id)
 		if !ok {
 			continue
 		}
 		origins.entries[entry.id] = struct{}{}
 		origins.batches[provider] = append(origins.batches[provider], entry.id)
 	}
-	for _, command := range projection.grammar.Selection.Path {
-		if command == projection.grammarModel.Root() {
+	for _, command := range p.grammar.Selection.Path {
+		if command == p.grammarModel.Root() {
 			continue
 		}
-		entry, ok := helpCanonicalEntry(projection.model, projection.grammarModel, command)
+		entry, ok := helpCanonicalEntry(p.model, p.grammarModel, command)
 		if !ok {
 			continue
 		}
-		if _, ok := projection.model.ProviderForCommandEntry(entry.id); ok {
+		if _, ok := p.model.ProviderForCommandEntry(entry.id); ok {
 			origins.commands[command] = struct{}{}
 		}
 	}
@@ -298,57 +309,66 @@ type helpCommandCandidate struct {
 	value    HelpCommand
 }
 
-func (projection *helpProjection) commandGroups() []HelpCommandGroup {
+func (p *helpProjection) commandGroups() []HelpCommandGroup {
 	candidates := make(map[CommandEntryID]helpCommandCandidate)
 	var candidateOrder []CommandEntryID
-	for _, entry := range projection.grammarModel.CommandEntries(projection.target) {
-		if !entry.enabled || !grammarProfileApplies(projection.grammar.SelectedProfiles, projection.target, entry.profile) {
+	for _, entry := range p.grammarModel.CommandEntries(p.target) {
+		if !entry.enabled || !grammarProfileApplies(p.grammar.SelectedProfiles, p.target, entry.profile) {
 			continue
 		}
-		state := projection.states[commandConditionTarget(entry.target)]
-		if !state.available || !state.visible {
+		state := p.states[commandConditionTarget(entry.target)]
+		if !state.available {
 			continue
 		}
-		record, ok := projection.model.CommandEntry(entry.id)
+		if !state.visible {
+			continue
+		}
+		record, ok := p.model.CommandEntry(entry.id)
 		if !ok {
 			panic("cli: completed Help projection cannot resolve required declaration state")
 		}
-		entryProjection, err := effectiveCommandEntryProjection(projection.model, projection.grammarModel, projection.scheme, projection.release, ReferenceVisibilityPublic, entry.id)
+		entryProjection, err := p.model.projectCommandEntry(p.grammarModel, p.scheme, p.release, ReferenceVisibilityPublic, record, entry)
 		if err != nil || !entryProjection.visible {
 			continue
 		}
 		life := entryProjection.lifecycle
 		presentation := record.presentation
 		description := presentation.description
-		localization := projection.operation.LocalizationForCommandEntry(entry.id)
+		localization := p.operation.LocalizationForCommandEntry(entry.id)
 		if description.Short == "" && description.Long == "" {
-			if command, ok := projection.model.Command(entry.target); ok {
+			if command, ok := p.model.Command(entry.target); ok {
 				description = command.presentation.description
-				localization = projection.operation.LocalizationForCommand(entry.target)
+				localization = p.operation.LocalizationForCommand(entry.target)
 			}
 		}
 		if entry.kind == CommandEntryCanonical {
-			if command, ok := projection.model.Command(entry.target); ok && command.presentation.hidden {
+			if command, ok := p.model.Command(entry.target); ok && command.presentation.hidden {
 				continue
 			}
 		}
-		path := helpCommandPathIDs(projection.model, entry.target)
-		_, isDefault := projection.defaults[entry.target]
+		path := helpCommandPathIDs(p.model, entry.target)
+		_, isDefault := p.defaults[entry.target]
 		origin := DeclarationOriginApplication
-		if _, provider := projection.providers.entries[entry.id]; provider {
+		if _, provider := p.providers.entries[entry.id]; provider {
 			origin = DeclarationOriginProvider
 		}
+		kind := helpCommandKind(entry.kind)
+		projectedDescription := localizedDescription(localization, p.locale, description)
+		runnable := p.commandRunnable(entry.target)
+		hasSubcommands := p.hasSubcommands(entry.target)
+		releaseLocalization := p.operation.LocalizationForCommandEntry(entry.id)
+		release := localizedReleaseLifecycle(releaseLocalization, p.locale, record.lifecycle)
 		candidate := HelpCommand{
-			Kind:           helpCommandKind(entry.kind),
+			Kind:           kind,
 			Origin:         origin,
 			CommandEntry:   entry.id,
 			TargetPath:     path,
 			Name:           entry.name,
-			Description:    localizedDescription(localization, projection.locale, description),
+			Description:    projectedDescription,
 			Default:        isDefault,
-			Runnable:       projection.commandRunnable(entry.target),
-			HasSubcommands: projection.hasSubcommands(entry.target),
-			Release:        localizedReleaseLifecycle(projection.operation.LocalizationForCommandEntry(entry.id), projection.locale, record.lifecycle),
+			Runnable:       runnable,
+			HasSubcommands: hasSubcommands,
+			Release:        release,
 			LifecycleState: life,
 		}
 		candidates[entry.id] = helpCommandCandidate{
@@ -360,53 +380,65 @@ func (projection *helpProjection) commandGroups() []HelpCommandGroup {
 	}
 
 	var actions []helpCommandCandidate
-	for _, action := range projection.grammarModel.ActionCommands(projection.target) {
+	for _, action := range p.grammarModel.ActionCommands(p.target) {
 		if !action.enabled {
 			continue
 		}
-		record, ok := projection.model.ActionEntry(action.id)
-		if !ok || record.presentation.hidden {
+		record, ok := p.model.ActionEntry(action.id)
+		if !ok {
 			continue
 		}
-		life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+		if record.presentation.hidden {
+			continue
+		}
+		life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 		if err != nil || !referenceAvailable(life) {
 			continue
 		}
-		localization := projection.actionLocalization(record)
-		helpCommandCandidateValue := helpCommandCandidate{
+		localization := p.actionLocalization(record)
+		actionDescription := localizedDescription(localization, p.locale, record.presentation.description)
+		actionRelease := localizedReleaseLifecycle(localization, p.locale, record.lifecycle)
+		candidate := helpCommandCandidate{
 			position: action.position,
 			value: HelpCommand{
 				Kind:           HelpCommandAction,
 				Origin:         record.origin,
 				ActionEntry:    action.id,
 				Name:           action.name,
-				Description:    localizedDescription(localization, projection.locale, record.presentation.description),
-				Release:        localizedReleaseLifecycle(localization, projection.locale, record.lifecycle),
+				Description:    actionDescription,
+				Release:        actionRelease,
 				LifecycleState: life,
 			},
 		}
-		actions = append(actions, helpCommandCandidateValue)
+		actions = append(actions, candidate)
 	}
 
 	assigned := make(map[CommandEntryID]struct{})
 	var groups []HelpCommandGroup
-	for _, group := range projection.helpGroups {
-		if group.command != projection.target || group.Family() != helpGroupFamilyCommand ||
-			!grammarProfileApplies(projection.grammar.SelectedProfiles, projection.target, group.profile) {
+	for _, group := range p.helpGroups {
+		if group.command != p.target {
 			continue
 		}
+		if group.Family() != helpGroupFamilyCommand {
+			continue
+		}
+		if !grammarProfileApplies(p.grammar.SelectedProfiles, p.target, group.profile) {
+			continue
+		}
+		commandLocalization := p.operation.LocalizationForCommand(p.target)
+		title := referenceText(commandLocalization, string(p.locale), group.title)
 		public := HelpCommandGroup{
 			Kind: HelpGroupDeclared,
 			Classification: HelpGroupClassification{
-				CommandPath: append([]string(nil), projection.scope...),
+				CommandPath: append([]string(nil), p.scope...),
 				Profile:     group.profile,
 				SourceTitle: group.title,
 			},
-			Title: referenceText(projection.operation.LocalizationForCommand(projection.target), string(projection.locale), group.title),
+			Title: title,
 			Order: group.order,
 		}
-		for _, item := range group.CommandEntries() {
-			switch item.Kind() {
+		for _, item := range group.commandEntries() {
+			switch item.kind {
 			case HelpCommandGroupEntryCommandEntry:
 				candidate, ok := candidates[item.CommandEntry()]
 				if !ok {
@@ -418,7 +450,7 @@ func (projection *helpProjection) commandGroups() []HelpCommandGroup {
 				public.Commands = append(public.Commands, candidate.value)
 				assigned[candidate.entry] = struct{}{}
 			case HelpCommandGroupEntryCommandProvider:
-				for _, entryID := range projection.providers.batches[item.Provider()] {
+				for _, entryID := range p.providers.batches[item.Provider()] {
 					candidate, ok := candidates[entryID]
 					if !ok {
 						continue
@@ -433,9 +465,10 @@ func (projection *helpProjection) commandGroups() []HelpCommandGroup {
 			}
 		}
 		if public.Order == HelpGroupOrderName {
-			slices.SortStableFunc(public.Commands, func(left, right HelpCommand) int {
+			compareCommands := func(left, right HelpCommand) int {
 				return cmp.Compare(left.Name, right.Name)
-			})
+			}
+			slices.SortStableFunc(public.Commands, compareCommands)
 		}
 		if len(public.Commands) != 0 {
 			groups = append(groups, public)
@@ -449,14 +482,15 @@ func (projection *helpProjection) commandGroups() []HelpCommandGroup {
 		}
 	}
 	remaining = append(remaining, actions...)
-	slices.SortStableFunc(remaining, func(left, right helpCommandCandidate) int { return cmp.Compare(left.position, right.position) })
+	compareRemaining := func(left, right helpCommandCandidate) int { return cmp.Compare(left.position, right.position) }
+	slices.SortStableFunc(remaining, compareRemaining)
 	if len(remaining) != 0 {
 		group := HelpCommandGroup{
 			Kind: HelpGroupDefault,
 			Classification: HelpGroupClassification{
-				CommandPath: append([]string(nil), projection.scope...),
+				CommandPath: append([]string(nil), p.scope...),
 			},
-			Title: projection.page.Labels.Commands,
+			Title: p.page.Labels.Commands,
 			Order: HelpGroupOrderDeclaration,
 		}
 		for _, candidate := range remaining {
@@ -480,95 +514,113 @@ func helpCommandKind(kind CommandEntryKind) HelpCommandKind {
 	}
 }
 
-func (projection *helpProjection) commandRunnable(command CommandID) bool {
-	record, ok := projection.model.Command(command)
+func (p *helpProjection) commandRunnable(command CommandID) bool {
+	record, ok := p.model.Command(command)
 	return ok && record.execution.Runnable()
 }
 
-func (projection *helpProjection) hasSubcommands(command CommandID) bool {
-	for _, entry := range projection.grammarModel.CommandEntries(command) {
-		if entry.enabled && grammarProfileApplies(projection.grammar.SelectedProfiles, command, entry.profile) {
+func (p *helpProjection) hasSubcommands(command CommandID) bool {
+	for _, entry := range p.grammarModel.CommandEntries(command) {
+		if entry.enabled && grammarProfileApplies(p.grammar.SelectedProfiles, command, entry.profile) {
 			return true
 		}
 	}
-	providers := providerRecordsForOwner(projection.model, command)
-	return len(effectiveProviderRecords(providers, command, projection.grammar.SelectedProfiles)) != 0
+	providers := providerRecordsForOwner(p.model, command)
+	providerRecords := effectiveProviderRecords(providers, command, p.grammar.SelectedProfiles)
+	return len(providerRecords) != 0
 }
 
-func (projection *helpProjection) actionLocalization(record actionEntryRecord) localizationSnapshot {
+func (p *helpProjection) actionLocalization(record actionEntryRecord) localizationSnapshot {
 	if record.origin == DeclarationOriginFrontend {
 		return localizationSnapshot{}
 	}
-	return projection.operation.LocalizationForCommand(record.parent)
+	return p.operation.LocalizationForCommand(record.parent)
 }
 
-func (projection *helpProjection) argumentForms() ([]HelpArgumentForm, error) {
-	result := make([]HelpArgumentForm, 0, len(projection.frontier.forms))
-	for _, form := range projection.frontier.forms {
-		state := projection.states[argumentFormConditionTarget(form.id)]
-		if !state.available || !state.visible {
+func (p *helpProjection) argumentForms() ([]HelpArgumentForm, error) {
+	result := make([]HelpArgumentForm, 0, len(p.frontier.forms))
+	for _, form := range p.frontier.forms {
+		state := p.states[argumentFormConditionTarget(form.id)]
+		if !state.available {
 			continue
 		}
-		record, ok := projection.model.ArgumentForm(form.id)
+		if !state.visible {
+			continue
+		}
+		record, ok := p.model.ArgumentForm(form.id)
 		if !ok {
 			panic("cli: completed Help projection cannot resolve required declaration state")
 		}
-		life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+		life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 		if err != nil || !referenceAvailable(life) {
 			continue
 		}
 		public := HelpArgumentForm{
 			ID: form.id,
 		}
-		for _, term := range form.Terms() {
+		for _, term := range form.terms {
 			if !term.Enabled() {
 				continue
 			}
-			termState := projection.states[argumentTermConditionTarget(term.id)]
-			if !termState.available || !termState.visible {
+			termState := p.states[argumentTermConditionTarget(term.id)]
+			if !termState.available {
 				continue
 			}
-			termRecord, ok := projection.model.ArgumentTerm(term.id)
-			if !ok || termRecord.presentation.hidden {
+			if !termState.visible {
 				continue
 			}
-			termLife, err := helpLifecycleState(projection.scheme, termRecord.lifecycle, projection.release)
+			termRecord, ok := p.model.ArgumentTerm(term.id)
+			if !ok {
+				continue
+			}
+			if termRecord.presentation.hidden {
+				continue
+			}
+			termLife, err := helpLifecycleState(p.scheme, termRecord.lifecycle, p.release)
 			if err != nil || !referenceAvailable(termLife) {
 				continue
 			}
-			owner := record.command
-			localization := projection.operation.LocalizationForCommand(owner)
+			localization := p.operation.LocalizationForCommand(record.command)
 			kind := term.Kind()
-			typ, sequence := projection.argumentTermValueType(term)
+			typ, sequence := p.argumentTermValueType(term)
 			if sequence {
 				kind = ArgumentTermSequence
 			}
+			literal := term.Literal()
+			termDescription := referenceText(localization, string(p.locale), termRecord.presentation.description.Short)
+			termCount := countRange(term.count)
+			optional := term.count.minimum == 0
+			endOfOptions := term.EndOfOptions()
+			sensitive := p.termSensitive(term)
+			hyphenValues := term.HyphenValues()
+			release := localizedReleaseLifecycle(localization, p.locale, termRecord.lifecycle)
 			publicTerm := HelpArgumentTerm{
 				ID:              term.id,
 				Kind:            kind,
 				Name:            termRecord.name,
-				Literal:         term.Literal(),
-				Description:     referenceText(localization, string(projection.locale), termRecord.presentation.description.Short),
+				Literal:         literal,
+				Description:     termDescription,
 				Type:            typ,
-				Count:           countRange(term.count),
-				Optional:        term.count.Minimum() == 0,
-				Greedy:          term.allocation == semanticArgumentAllocationGreedy,
-				Minimal:         term.allocation == semanticArgumentAllocationMinimal,
-				EndOfOptions:    term.EndOfOptions(),
+				Count:           termCount,
+				Optional:        optional,
+				Greedy:          term.allocation == argumentAllocationGreedy,
+				Minimal:         term.allocation == argumentAllocationMinimal,
+				EndOfOptions:    endOfOptions,
 				Hidden:          false,
-				Sensitive:       projection.termSensitive(term),
+				Sensitive:       sensitive,
 				SourceSensitive: termRecord.sourceSensitive,
-				HyphenValues:    term.HyphenValues(),
-				Release:         localizedReleaseLifecycle(localization, projection.locale, termRecord.lifecycle),
+				HyphenValues:    hyphenValues,
+				Release:         release,
 				LifecycleState:  termLife,
 			}
 			if term.Kind() == ArgumentTermTokens {
+				fragments := term.TokenSyntax()
 				publicTerm.TokenLanguage = &TokenLanguageSyntax{
-					Fragments: term.TokenSyntax(),
+					Fragments: fragments,
 				}
 			}
 			if destination, present := term.Destination(); present {
-				uses, err := projection.valueDomainUses(destination)
+				uses, err := p.valueDomainUses(destination)
 				if err != nil {
 					return nil, err
 				}
@@ -581,16 +633,16 @@ func (projection *helpProjection) argumentForms() ([]HelpArgumentForm, error) {
 	return result, nil
 }
 
-func (projection *helpProjection) argumentTermValueType(term argumentTermGrammar) (ValueType, bool) {
+func (p *helpProjection) argumentTermValueType(term argumentTermGrammar) (ValueType, bool) {
 	destination, present := term.Destination()
 	if !present {
 		return ValueType{}, false
 	}
-	destinationRecord, ok := projection.model.Destination(destination)
+	record, ok := p.model.Destination(destination)
 	if !ok {
 		panic("cli: completed Help projection cannot resolve argument destination semantics")
 	}
-	definition, ok := destinationRecord.Definition()
+	definition, ok := record.Definition()
 	if !ok {
 		panic("cli: completed Help projection cannot resolve argument destination semantics")
 	}
@@ -603,12 +655,12 @@ func (projection *helpProjection) argumentTermValueType(term argumentTermGrammar
 	return valueTypeDef, sequence
 }
 
-func (projection *helpProjection) termSensitive(term argumentTermGrammar) bool {
+func (p *helpProjection) termSensitive(term argumentTermGrammar) bool {
 	destination, ok := term.Destination()
 	if !ok {
 		return false
 	}
-	record, ok := projection.model.Destination(destination)
+	record, ok := p.model.Destination(destination)
 	return ok && record.sensitive
 }
 
@@ -618,45 +670,58 @@ type helpFlagCandidate struct {
 	value    HelpFlag
 }
 
-func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
+func (p *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 	local := make(map[FlagID]helpFlagCandidate)
 	var localOrder []FlagID
 	var localActions []helpFlagCandidate
 	var inherited []helpFlagCandidate
-	pathRank := make(map[CommandID]int, len(projection.grammar.Selection.Path))
-	for index, command := range projection.grammar.Selection.Path {
+	pathRank := make(map[CommandID]int, len(p.grammar.Selection.Path))
+	for index, command := range p.grammar.Selection.Path {
 		pathRank[command] = index
 	}
-	for _, flag := range projection.frontier.flags {
+	for _, flag := range p.frontier.flags {
 		id := flag.id
-		state := projection.states[flagConditionTarget(id)]
-		if !state.available || !state.visible {
+		state := p.states[flagConditionTarget(id)]
+		if !state.available {
 			continue
 		}
-		record, ok := projection.model.Flag(id)
-		if !ok || record.presentation.hidden {
+		if !state.visible {
 			continue
 		}
-		life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+		record, ok := p.model.Flag(id)
+		if !ok {
+			continue
+		}
+		if record.presentation.hidden {
+			continue
+		}
+		life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 		if err != nil || !referenceAvailable(life) {
 			continue
 		}
-		spellings, err := projection.flagSpellings(flag)
+		spellings, err := p.flagSpellings(flag)
 		if err != nil {
 			return nil, err
 		}
 		if len(spellings) == 0 {
 			continue
 		}
-		domainUses, err := projection.valueDomainUses(record.destination)
+		domainUses, err := p.valueDomainUses(record.destination)
 		if err != nil {
 			return nil, err
 		}
-		ownerPath := commandPathNames(projection.model, flag.command)
+		ownerPath := p.model.pathNames(flag.command)
 		origin := DeclarationOriginApplication
-		if _, provider := projection.providers.commands[flag.command]; provider {
+		if _, provider := p.providers.commands[flag.command]; provider {
 			origin = DeclarationOriginProvider
 		}
+		commandLocalization := p.operation.LocalizationForCommand(flag.command)
+		description := referenceText(commandLocalization, string(p.locale), record.presentation.description.Short)
+		occurrences := countRange(flag.occurrences)
+		valuesPerOccurrence := countRange(flag.valuesPerOccurrence)
+		sensitive := p.flagSensitive(record)
+		releaseLocalization := p.operation.LocalizationForCommand(flag.command)
+		release := localizedReleaseLifecycle(releaseLocalization, p.locale, record.lifecycle)
 		candidate := helpFlagCandidate{
 			scope:    pathRank[flag.command],
 			position: flag.position,
@@ -665,40 +730,51 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 				Flag:                id,
 				FlagSpellings:       spellings,
 				ValueName:           record.valueName,
-				Description:         referenceText(projection.operation.LocalizationForCommand(flag.command), string(projection.locale), record.presentation.description.Short),
+				Description:         description,
 				OwnerPath:           ownerPath,
-				Occurrences:         countRange(flag.occurrences),
-				ValuesPerOccurrence: countRange(flag.valuesPerOccurrence),
+				Occurrences:         occurrences,
+				ValuesPerOccurrence: valuesPerOccurrence,
 				Placement:           flag.placement,
 				Required:            record.required,
-				Sensitive:           projection.flagSensitive(record),
+				Sensitive:           sensitive,
 				LocaleSelector:      record.localeSelector,
-				Release:             localizedReleaseLifecycle(projection.operation.LocalizationForCommand(flag.command), projection.locale, record.lifecycle),
+				Release:             release,
 				LifecycleState:      life,
 				ValueDomainUses:     domainUses,
 			},
 		}
-		if flag.command == projection.target {
+		if flag.command == p.target {
 			local[id] = candidate
 			localOrder = append(localOrder, id)
 		} else {
 			inherited = append(inherited, candidate)
 		}
 	}
-	for _, command := range projection.grammar.Selection.Path {
-		for _, action := range projection.grammarModel.ActionFlags(command) {
-			if !action.enabled || (command != projection.target && action.placement != FlagPlacementSubtree) {
+	for _, command := range p.grammar.Selection.Path {
+		for _, action := range p.grammarModel.ActionFlags(command) {
+			if !action.enabled {
 				continue
 			}
-			record, ok := projection.model.ActionEntry(action.id)
-			if !ok || record.presentation.hidden {
+			if command != p.target && action.placement != FlagPlacementSubtree {
 				continue
 			}
-			life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+			record, ok := p.model.ActionEntry(action.id)
+			if !ok {
+				continue
+			}
+			if record.presentation.hidden {
+				continue
+			}
+			life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 			if err != nil || !referenceAvailable(life) {
 				continue
 			}
-			localization := projection.actionLocalization(record)
+			localization := p.actionLocalization(record)
+			description := referenceText(localization, string(p.locale), record.presentation.description.Short)
+			ownerPath := p.model.pathNames(command)
+			occurrences := Count.Optional()
+			valuesPerOccurrence := Count.Exactly(0)
+			release := localizedReleaseLifecycle(localization, p.locale, record.lifecycle)
 			candidate := helpFlagCandidate{
 				scope:    pathRank[command],
 				position: action.position,
@@ -710,16 +786,16 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 						Text:      action.text,
 						ValueMode: FlagValueModeNone,
 					},
-					Description:         referenceText(localization, string(projection.locale), record.presentation.description.Short),
-					OwnerPath:           commandPathNames(projection.model, command),
-					Occurrences:         Count.Optional(),
-					ValuesPerOccurrence: Count.Exactly(0),
+					Description:         description,
+					OwnerPath:           ownerPath,
+					Occurrences:         occurrences,
+					ValuesPerOccurrence: valuesPerOccurrence,
 					Placement:           action.placement,
-					Release:             localizedReleaseLifecycle(localization, projection.locale, record.lifecycle),
+					Release:             release,
 					LifecycleState:      life,
 				},
 			}
-			if command == projection.target {
+			if command == p.target {
 				localActions = append(localActions, candidate)
 			} else {
 				inherited = append(inherited, candidate)
@@ -729,22 +805,29 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 
 	assigned := make(map[FlagID]struct{})
 	var result []HelpFlagGroup
-	for _, group := range projection.helpGroups {
-		if group.command != projection.target || group.Family() != helpGroupFamilyFlag ||
-			!grammarProfileApplies(projection.grammar.SelectedProfiles, projection.target, group.profile) {
+	for _, group := range p.helpGroups {
+		if group.command != p.target {
 			continue
 		}
+		if group.Family() != helpGroupFamilyFlag {
+			continue
+		}
+		if !grammarProfileApplies(p.grammar.SelectedProfiles, p.target, group.profile) {
+			continue
+		}
+		commandLocalization := p.operation.LocalizationForCommand(p.target)
+		title := referenceText(commandLocalization, string(p.locale), group.title)
 		public := HelpFlagGroup{
 			Kind: HelpGroupDeclared,
 			Classification: HelpGroupClassification{
-				CommandPath: append([]string(nil), projection.scope...),
+				CommandPath: append([]string(nil), p.scope...),
 				Profile:     group.profile,
 				SourceTitle: group.title,
 			},
-			Title: referenceText(projection.operation.LocalizationForCommand(projection.target), string(projection.locale), group.title),
+			Title: title,
 			Order: group.order,
 		}
-		for _, id := range group.Flags() {
+		for _, id := range group.flags() {
 			candidate, ok := local[id]
 			if !ok {
 				continue
@@ -758,11 +841,12 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 		if public.Order == HelpGroupOrderName {
 			sortNames := make(map[FlagID]string, len(public.Flags))
 			for _, flag := range public.Flags {
-				sortNames[flag.Flag] = helpFlagSortName(flag, projection.page.FlagSpellings)
+				sortNames[flag.Flag] = helpFlagSortName(flag, p.page.FlagSpellings)
 			}
-			slices.SortStableFunc(public.Flags, func(left, right HelpFlag) int {
+			compareFlags := func(left, right HelpFlag) int {
 				return cmp.Compare(sortNames[left.Flag], sortNames[right.Flag])
-			})
+			}
+			slices.SortStableFunc(public.Flags, compareFlags)
 		}
 		if len(public.Flags) != 0 {
 			result = append(result, public)
@@ -775,14 +859,15 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 		}
 	}
 	remaining = append(remaining, localActions...)
-	slices.SortStableFunc(remaining, func(left, right helpFlagCandidate) int { return cmp.Compare(left.position, right.position) })
+	compareRemaining := func(left, right helpFlagCandidate) int { return cmp.Compare(left.position, right.position) }
+	slices.SortStableFunc(remaining, compareRemaining)
 	if len(remaining) != 0 {
 		group := HelpFlagGroup{
 			Kind: HelpGroupDefault,
 			Classification: HelpGroupClassification{
-				CommandPath: append([]string(nil), projection.scope...),
+				CommandPath: append([]string(nil), p.scope...),
 			},
-			Title: projection.page.Labels.Flags,
+			Title: p.page.Labels.Flags,
 			Order: HelpGroupOrderDeclaration,
 		}
 		for _, candidate := range remaining {
@@ -790,16 +875,19 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 		}
 		result = append(result, group)
 	}
-	slices.SortStableFunc(inherited, func(left, right helpFlagCandidate) int {
-		return cmp.Or(cmp.Compare(left.scope, right.scope), cmp.Compare(left.position, right.position))
-	})
+	compareInherited := func(left, right helpFlagCandidate) int {
+		scopeOrder := cmp.Compare(left.scope, right.scope)
+		positionOrder := cmp.Compare(left.position, right.position)
+		return cmp.Or(scopeOrder, positionOrder)
+	}
+	slices.SortStableFunc(inherited, compareInherited)
 	if len(inherited) != 0 {
 		group := HelpFlagGroup{
 			Kind: HelpGroupInherited,
 			Classification: HelpGroupClassification{
-				CommandPath: append([]string(nil), projection.scope...),
+				CommandPath: append([]string(nil), p.scope...),
 			},
-			Title: projection.page.Labels.GlobalFlags,
+			Title: p.page.Labels.GlobalFlags,
 			Order: HelpGroupOrderDeclaration,
 		}
 		for _, candidate := range inherited {
@@ -810,18 +898,19 @@ func (projection *helpProjection) flagGroups() ([]HelpFlagGroup, error) {
 	return result, nil
 }
 
-func (projection *helpProjection) flagSensitive(flag flagRecord) bool {
-	record, ok := projection.model.Destination(flag.destination)
+func (p *helpProjection) flagSensitive(flag flagRecord) bool {
+	record, ok := p.model.Destination(flag.destination)
 	return ok && record.sensitive
 }
 
-func (projection *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellingID, error) {
-	grammarByID := make(map[FlagSpellingID]flagSpellingGrammar, len(flag.Spellings()))
-	for _, spelling := range flag.Spellings() {
+func (p *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellingID, error) {
+	grammarSpellings := flag.Spellings()
+	grammarByID := make(map[FlagSpellingID]flagSpellingGrammar, len(grammarSpellings))
+	for _, spelling := range grammarSpellings {
 		grammarByID[spelling.id] = spelling
 	}
 	replacements := make(map[FlagSpellingID]FlagSpellingID)
-	for _, replacement := range projection.model.ReplacementsForCommand(flag.command) {
+	for _, replacement := range p.model.ReplacementsForCommand(flag.command) {
 		if replacement.source.Kind() != declarationReplacementKindFlagSpelling ||
 			replacement.target.Kind() != declarationReplacementKindFlagSpelling {
 			continue
@@ -832,20 +921,23 @@ func (projection *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellin
 			replacements[source] = target
 		}
 	}
-	result := make([]FlagSpellingID, 0, len(flag.Spellings()))
-	for _, spelling := range flag.Spellings() {
-		record, ok := projection.model.FlagSpelling(spelling.id)
+	result := make([]FlagSpellingID, 0, len(grammarSpellings))
+	for _, spelling := range grammarSpellings {
+		record, ok := p.model.FlagSpelling(spelling.id)
 		if !ok {
 			panic("cli: completed Help projection cannot resolve required declaration state")
 		}
-		life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+		life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 		if err != nil {
 			return nil, err
 		}
-		if !referenceAvailable(life) || record.hidden {
+		if !referenceAvailable(life) {
 			continue
 		}
-		if err := projection.ensureFlagSpelling(flag, grammarByID, replacements, spelling.id); err != nil {
+		if record.hidden {
+			continue
+		}
+		if err := p.ensureFlagSpelling(flag, grammarByID, replacements, spelling.id); err != nil {
 			return nil, err
 		}
 		result = append(result, spelling.id)
@@ -853,12 +945,12 @@ func (projection *helpProjection) flagSpellings(flag flagGrammar) ([]FlagSpellin
 	return result, nil
 }
 
-func (projection *helpProjection) ensureFlagSpelling(flag flagGrammar, grammarByID map[FlagSpellingID]flagSpellingGrammar, replacements map[FlagSpellingID]FlagSpellingID, id FlagSpellingID) error {
+func (p *helpProjection) ensureFlagSpelling(flag flagGrammar, grammarByID map[FlagSpellingID]flagSpellingGrammar, replacements map[FlagSpellingID]FlagSpellingID, id FlagSpellingID) error {
 	publicID := id
-	if _, exists := projection.page.FlagSpellings[publicID]; exists {
+	if _, exists := p.page.FlagSpellings[publicID]; exists {
 		return nil
 	}
-	record, ok := projection.model.FlagSpelling(id)
+	record, ok := p.model.FlagSpelling(id)
 	if !ok || record.flag != flag.id {
 		panic("cli: completed Help projection cannot resolve required declaration state")
 	}
@@ -866,78 +958,70 @@ func (projection *helpProjection) ensureFlagSpelling(flag flagGrammar, grammarBy
 	if !ok || spelling.flag != flag.id {
 		panic("cli: completed Help projection cannot resolve required declaration state")
 	}
-	life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+	life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 	if err != nil {
 		return err
 	}
-	publicSpelling := FlagSpelling{
-		Kind:       spelling.kind,
-		Text:       spelling.text,
-		ValueMode:  spelling.mode,
-		ValueForms: flagValueForms(spelling.Forms()),
-		Sensitive:  spelling.sensitive,
+	destination, ok := p.model.Destination(flag.destination)
+	if !ok {
+		return errInvalidModelTopology
 	}
-	if value, present, sensitive := spelling.FixedValue(); present {
-		literal, err := projectEffectiveValueLiteral(projection.model, flag.destination, value, sensitive)
-		if err != nil {
-			return err
-		}
-		publicSpelling.FixedValue = &literal
-	}
-	if value, present, sensitive := spelling.ImplicitValue(); present {
-		literal, err := projectEffectiveValueLiteral(projection.model, flag.destination, value, sensitive)
-		if err != nil {
-			return err
-		}
-		publicSpelling.ImplicitValue = &literal
+	publicSpelling, err := projectFlagSpelling(spelling, destination)
+	if err != nil {
+		return err
 	}
 	replacement := replacements[id]
-	localization := projection.operation.LocalizationForCommand(flag.command)
-	projection.page.FlagSpellings[publicID] = HelpFlagSpelling{
+	localization := p.operation.LocalizationForCommand(flag.command)
+	release := localizedReleaseLifecycle(localization, p.locale, record.lifecycle)
+	p.page.FlagSpellings[publicID] = HelpFlagSpelling{
 		ID:             publicID,
 		Spelling:       publicSpelling,
-		Release:        localizedReleaseLifecycle(localization, projection.locale, record.lifecycle),
+		Release:        release,
 		LifecycleState: life,
 		Replacement:    replacement,
 	}
 	if replacement.present() {
-		if err := projection.ensureFlagSpelling(flag, grammarByID, replacements, replacement); err != nil {
+		if err := p.ensureFlagSpelling(flag, grammarByID, replacements, replacement); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (projection *helpProjection) valueDomainUses(destination ValueID) ([]HelpValueDomainUse, error) {
+func (p *helpProjection) valueDomainUses(destination ValueID) ([]HelpValueDomainUse, error) {
 	if !destination.present() {
 		return nil, nil
 	}
-	localization := projection.model.Application().localization
-	if record, ok := projection.model.Destination(destination); ok {
-		localization = projection.operation.LocalizationForCommand(record.command)
+	application := p.model.Application()
+	localization := application.localization
+	if record, ok := p.model.Destination(destination); ok {
+		localization = p.operation.LocalizationForCommand(record.command)
 	}
 	var result []HelpValueDomainUse
-	for _, domain := range projection.model.ValueDomains() {
-		for _, use := range domain.Uses() {
+	for _, domain := range p.model.ValueDomains() {
+		for _, use := range domain.uses {
 			if use.destination != destination {
 				continue
 			}
 			public := HelpValueDomainUse{
 				Kind: use.kind,
 			}
-			for _, entryID := range domain.Entries() {
-				record, ok := projection.model.DomainEntry(entryID)
+			for _, entryID := range domain.entries() {
+				record, ok := p.model.DomainEntry(entryID)
 				if !ok {
 					panic("cli: completed Help projection cannot resolve required declaration state")
 				}
-				life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+				life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 				if err != nil {
 					return nil, err
 				}
-				if !referenceAvailable(life) || record.hidden {
+				if !referenceAvailable(life) {
 					continue
 				}
-				if err := projection.ensureValueDomainEntry(entryID, localization); err != nil {
+				if record.hidden {
+					continue
+				}
+				if err := p.ensureValueDomainEntry(entryID, localization); err != nil {
 					return nil, err
 				}
 				public.Entries = append(public.Entries, entryID)
@@ -948,46 +1032,51 @@ func (projection *helpProjection) valueDomainUses(destination ValueID) ([]HelpVa
 	return result, nil
 }
 
-func (projection *helpProjection) ensureValueDomainEntry(id ValueDomainEntryID, localization localizationSnapshot) error {
+func (p *helpProjection) ensureValueDomainEntry(id ValueDomainEntryID, localization localizationSnapshot) error {
 	publicID := id
-	if _, exists := projection.page.ValueDomainEntries[publicID]; exists {
+	if _, exists := p.page.ValueDomainEntries[publicID]; exists {
 		return nil
 	}
-	record, ok := projection.model.DomainEntry(id)
+	record, ok := p.model.DomainEntry(id)
 	if !ok {
 		panic("cli: completed Help projection cannot resolve required declaration state")
 	}
-	life, err := helpLifecycleState(projection.scheme, record.lifecycle, projection.release)
+	life, err := helpLifecycleState(p.scheme, record.lifecycle, p.release)
 	if err != nil {
 		return err
 	}
 	canonical := record.Canonical()
-	canonicalRecord, ok := projection.model.DomainEntry(canonical)
+	canonicalRecord, ok := p.model.DomainEntry(canonical)
 	if !ok {
 		panic("cli: completed Help projection cannot resolve required declaration state")
 	}
 	replacement, hasReplacement := record.Replacement()
-	publicReplacement := ValueDomainEntryID(0)
+	var publicReplacement ValueDomainEntryID
 	if hasReplacement {
 		publicReplacement = replacement
 	}
-	projection.page.ValueDomainEntries[publicID] = HelpValueDomainEntry{
+	recordKind := record.Kind()
+	kind := valueDomainEntryKind(recordKind)
+	canonicalDescription := canonicalRecord.Description()
+	description := referenceText(localization, string(p.locale), canonicalDescription)
+	release := localizedReleaseLifecycle(localization, p.locale, record.lifecycle)
+	p.page.ValueDomainEntries[publicID] = HelpValueDomainEntry{
 		ID:             publicID,
-		Kind:           valueDomainEntryKind(record.Kind()),
+		Kind:           kind,
 		Name:           record.name,
 		Canonical:      canonical,
-		Description:    referenceText(localization, string(projection.locale), canonicalRecord.Description()),
-		Release:        localizedReleaseLifecycle(localization, projection.locale, record.lifecycle),
+		Description:    description,
+		Release:        release,
 		LifecycleState: life,
 		Replacement:    publicReplacement,
 	}
 	if canonical != id {
-		if err := projection.ensureValueDomainEntry(canonical, localization); err != nil {
+		if err := p.ensureValueDomainEntry(canonical, localization); err != nil {
 			return err
 		}
 	}
 	if hasReplacement {
-		if err := projection.ensureValueDomainEntry(replacement, localization); err != nil {
+		if err := p.ensureValueDomainEntry(replacement, localization); err != nil {
 			return err
 		}
 	}

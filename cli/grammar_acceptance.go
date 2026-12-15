@@ -14,7 +14,7 @@ type flagGrammarSemantics struct {
 	hyphenValues       HyphenValueMode
 	tokenLanguageName  string
 	tokenLanguage      tokenLanguage
-	keyedEntriesParser KeyedEntriesParser
+	keyedEntriesParser *keyedEntriesExecutable
 }
 
 func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAcceptanceInput, dialect dialectInput) (flagGrammarSemantics, bool) {
@@ -34,7 +34,7 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 		return flagGrammarSemantics{}, false
 	}
 	if value.valuesSet {
-		if value.producer != flagProducerSequence && value.producer != flagProducerKeyed && value.producer != flagProducerKeyedEntries {
+		if !value.producer.acceptsValueCount() {
 			return flagGrammarSemantics{}, false
 		}
 		values = value.valuesPerOccurrence
@@ -49,24 +49,25 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	}
 	hyphenValues := HyphenValueDisallow
 	if value.hyphenValuesSet {
-		mapped, ok := prepareHyphenValueMode(value.hyphenValues)
-		if !ok {
+		if !value.hyphenValues.valid() {
 			return flagGrammarSemantics{}, false
 		}
-		hyphenValues = mapped
-		if mapped == HyphenValueNegativeNumbers && !destinationUsesBuiltinSignedInteger(destination) {
+		hyphenValues = value.hyphenValues
+		if hyphenValues == HyphenValueNegativeNumbers && !destination.signedInteger() {
 			return flagGrammarSemantics{}, false
 		}
 	}
-	delimiter := ""
+	var delimiter string
 	if value.delimiterSet {
-		if value.delimiter == "" ||
-			value.producer != flagProducerSequence && value.producer != flagProducerKeyed {
+		if value.delimiter == "" {
+			return flagGrammarSemantics{}, false
+		}
+		if value.producer != flagProducerSequence && value.producer != flagProducerKeyed {
 			return flagGrammarSemantics{}, false
 		}
 		delimiter = value.delimiter
 	}
-	terminator := ""
+	var terminator string
 	if value.terminatorSet {
 		if value.terminator == "" || strings.ContainsRune(value.terminator, '\x00') {
 			return flagGrammarSemantics{}, false
@@ -77,7 +78,7 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	if !ok {
 		return flagGrammarSemantics{}, false
 	}
-	if value.required && semanticOccurrences.Minimum() == 0 {
+	if value.required && semanticOccurrences.minimum == 0 {
 		maximum, bounded := semanticOccurrences.Maximum()
 		if bounded {
 			if maximum == 0 {
@@ -95,14 +96,17 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	if value.producer == flagProducerTokens && values.minimum < 1 {
 		return flagGrammarSemantics{}, false
 	}
-	if (value.producer == flagProducerSequence || value.producer == flagProducerKeyed || value.producer == flagProducerKeyedEntries) && values.minimum < 1 {
+	if value.producer.acceptsValueCount() && values.minimum < 1 {
 		return flagGrammarSemantics{}, false
 	}
-	if delimiter != "" && semanticValues.Minimum() < 1 {
+	if delimiter != "" && semanticValues.minimum < 1 {
 		return flagGrammarSemantics{}, false
 	}
 	if value.producer == flagProducerKeyedEntries {
-		if value.keyedEntriesParser == nil || value.delimiterSet {
+		if value.keyedEntriesParser == nil {
+			return flagGrammarSemantics{}, false
+		}
+		if value.delimiterSet {
 			return flagGrammarSemantics{}, false
 		}
 	} else if value.keyedEntriesParser != nil {
@@ -112,10 +116,16 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 	var tokenLanguage tokenLanguage
 	if value.producer == flagProducerTokens {
 		tokenLanguage, _, ok = eraseTokenLanguageAny(value.tokenLanguage)
-		if !ok || !tokenLanguage.Valid() {
+		if !ok {
 			return flagGrammarSemantics{}, false
 		}
 		tokenLanguageName = tokenLanguage.Name()
+	}
+	var keyedParser *keyedEntriesExecutable
+	if value.keyedEntriesParser != nil {
+		keyedParser = &keyedEntriesExecutable{
+			parse: value.keyedEntriesParser,
+		}
 	}
 	grammar := flagGrammarSemantics{
 		placement:          placement,
@@ -126,26 +136,24 @@ func prepareFlagGrammar(value flagAcceptanceInput, destination destinationAccept
 		hyphenValues:       hyphenValues,
 		tokenLanguageName:  tokenLanguageName,
 		tokenLanguage:      tokenLanguage,
-		keyedEntriesParser: value.keyedEntriesParser,
+		keyedEntriesParser: keyedParser,
 	}
 	return grammar, true
 }
 
 func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRef, value argumentTermAcceptanceInput, destination destinationAcceptanceInput) bool {
 	count := value.count
-	allocation := semanticArgumentAllocationUnspecified
-	if value.optionalSet {
-		if value.kind != argumentTermValue || !value.optional {
+	allocation := argumentAllocationUnspecified
+	if value.optional {
+		if value.kind != argumentTermValue {
 			return false
 		}
 		count = Count.Optional()
 	}
-	if value.allocationSet {
+	if value.allocation != argumentAllocationUnspecified {
 		switch value.allocation {
-		case argumentAllocationGreedy:
-			allocation = semanticArgumentAllocationGreedy
-		case argumentAllocationMinimal:
-			allocation = semanticArgumentAllocationMinimal
+		case argumentAllocationGreedy, argumentAllocationMinimal:
+			allocation = value.allocation
 		default:
 			return false
 		}
@@ -154,18 +162,17 @@ func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRe
 			return false
 		}
 		maximum, bounded := semanticCount.Maximum()
-		if bounded && maximum == semanticCount.Minimum() {
+		if bounded && maximum == semanticCount.minimum {
 			return false
 		}
 	}
 	hyphenValues := HyphenValueDisallow
 	if value.hyphenValuesSet {
-		mapped, ok := prepareHyphenValueMode(value.hyphenValues)
-		if !ok {
+		if !value.hyphenValues.valid() {
 			return false
 		}
-		hyphenValues = mapped
-		if mapped == HyphenValueNegativeNumbers && !destinationUsesBuiltinSignedInteger(destination) {
+		hyphenValues = value.hyphenValues
+		if hyphenValues == HyphenValueNegativeNumbers && !destination.signedInteger() {
 			return false
 		}
 	}
@@ -197,7 +204,7 @@ func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRe
 			return false
 		}
 		language, syntax, ok := eraseTokenLanguageAny(value.tokenLanguage)
-		if !ok || !language.Valid() {
+		if !ok {
 			return false
 		}
 		input.Kind = ArgumentTermTokens
@@ -206,7 +213,16 @@ func prepareArgumentTermGrammar(draft *declarationCandidate, term argumentTermRe
 		input.TokenSyntax = syntax
 		input.TokenLanguage = language
 	case argumentTermLiteral:
-		if value.literal == "" || value.allocationSet || value.hyphenValuesSet || value.optionalSet {
+		if value.literal == "" {
+			return false
+		}
+		if value.allocation != argumentAllocationUnspecified {
+			return false
+		}
+		if value.hyphenValuesSet {
+			return false
+		}
+		if value.optional {
 			return false
 		}
 		input.Kind = ArgumentTermLiteral
@@ -246,7 +262,7 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 		if !ok {
 			return spellingAcceptanceConfig{}, false
 		}
-		config.fixedSensitive = source.Sensitive()
+		config.fixedSensitive = source.sensitive
 	case flagSpellingDirectiveImplicitValue:
 		config.implicit = true
 		config.implicitVal = directive.value
@@ -254,7 +270,7 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 		if !ok {
 			return spellingAcceptanceConfig{}, false
 		}
-		config.implicitSensitive = source.Sensitive()
+		config.implicitSensitive = source.sensitive
 	case flagSpellingDirectiveSensitive:
 		config.sensitive = true
 	case flagSpellingDirectiveHidden:
@@ -272,11 +288,21 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 }
 
 func prepareFlagSpellingGrammar(kind flagSpellingKind, producer flagProducerKind, config spellingAcceptanceConfig) (FlagValueMode, []flagValueForm, bool, bool) {
-	if producer == flagProducerCount && (config.formsSet || config.fixed || config.implicit) {
-		return FlagValueModeUnknown, nil, false, false
+	if producer == flagProducerCount {
+		if config.formsSet {
+			return FlagValueModeUnknown, nil, false, false
+		}
+		if config.fixed {
+			return FlagValueModeUnknown, nil, false, false
+		}
+		if config.implicit {
+			return FlagValueModeUnknown, nil, false, false
+		}
 	}
-	if producer == flagProducerBool && (config.formsSet || config.implicit) {
-		return FlagValueModeUnknown, nil, false, false
+	if producer == flagProducerBool {
+		if config.formsSet || config.implicit {
+			return FlagValueModeUnknown, nil, false, false
+		}
 	}
 	if config.fixed && config.formsSet {
 		return FlagValueModeUnknown, nil, false, false
@@ -291,7 +317,10 @@ func prepareFlagSpellingGrammar(kind flagSpellingKind, producer flagProducerKind
 	semanticForms := make([]flagValueForm, 0, len(forms))
 	for _, form := range forms {
 		mapped, ok := prepareFlagValueForm(form)
-		if !ok || (kind == flagSpellingLong && mapped == flagValueFormJoined) {
+		if !ok {
+			return FlagValueModeUnknown, nil, false, false
+		}
+		if kind == flagSpellingLong && mapped == flagValueFormJoined {
 			return FlagValueModeUnknown, nil, false, false
 		}
 		semanticForms = append(semanticForms, mapped)
@@ -335,7 +364,10 @@ func defaultFlagValueForms(kind flagSpellingKind, implicit bool) []FlagValueForm
 }
 
 func prepareCountRange(count CountRange) (semanticCountRange, bool) {
-	if !count.valid || count.minimum < 0 {
+	if !count.valid {
+		return semanticCountRange{}, false
+	}
+	if count.minimum < 0 {
 		return semanticCountRange{}, false
 	}
 	if count.unbounded {
@@ -384,19 +416,6 @@ func prepareFlagValueForm(value FlagValueForm) (flagValueForm, bool) {
 	}
 }
 
-func prepareHyphenValueMode(value HyphenValueMode) (HyphenValueMode, bool) {
-	switch value {
-	case HyphenValueDisallow:
-		return HyphenValueDisallow, true
-	case HyphenValueNegativeNumbers:
-		return HyphenValueNegativeNumbers, true
-	case HyphenValueAllow:
-		return HyphenValueAllow, true
-	default:
-		return HyphenValueUnknown, false
-	}
-}
-
 func applyDialectDirective(result dialectInput, directive dialectDirectiveDefinition, endOfOptionsConfigured bool) (dialectInput, bool, bool) {
 	switch directive.kind {
 	case dialectDirectiveFlagOrder:
@@ -442,7 +461,10 @@ func applyDialectDirective(result dialectInput, directive dialectDirectiveDefini
 		}
 		result.DashlessFlags = value
 	case dialectDirectiveEndOfOptions:
-		if endOfOptionsConfigured || !validEndOfOptionsTokens(directive.tokens) {
+		if endOfOptionsConfigured {
+			return dialectInput{}, endOfOptionsConfigured, false
+		}
+		if !validEndOfOptionsTokens(directive.tokens) {
 			return dialectInput{}, endOfOptionsConfigured, false
 		}
 		endOfOptionsConfigured = true
@@ -539,7 +561,7 @@ type grammarFlagDraft struct {
 	hyphenValues       HyphenValueMode
 	tokenLanguageName  string
 	tokenLanguage      tokenLanguage
-	keyedEntriesParser KeyedEntriesParser
+	keyedEntriesParser *keyedEntriesExecutable
 	position           declarationPosition
 }
 
@@ -559,10 +581,10 @@ type grammarDraft struct {
 	terms       map[ArgumentFormID][]argumentTermGrammar
 }
 
-func (draft *declarationCandidate) grammarState() *grammarDraft {
-	draft.mustOpen()
-	if draft.grammar == nil {
-		draft.grammar = &grammarDraft{
+func (c *declarationCandidate) grammarState() *grammarDraft {
+	c.mustOpen()
+	if c.grammar == nil {
+		c.grammar = &grammarDraft{
 			dialects:  make(map[CommandID]dialect),
 			flags:     make(map[FlagID]grammarFlagDraft),
 			spellings: make(map[FlagID][]flagSpellingGrammar),
@@ -570,150 +592,148 @@ func (draft *declarationCandidate) grammarState() *grammarDraft {
 			terms:     make(map[ArgumentFormID][]argumentTermGrammar),
 		}
 	}
-	return draft.grammar
+	return c.grammar
 }
 
 // Dialect records the already-effective dialect for one command. Public
 // declaration inheritance is resolved by cli acceptance before this call; the Draft
 // stores only the effective semantic value.
-func (draft *declarationCandidate) Dialect(command acceptanceCommandRef, input dialectInput) {
-	state := draft.grammarState()
-	if !command.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) Dialect(command acceptanceCommandRef, input dialectInput) {
+	state := c.grammarState()
+	if !command.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	if !validDialectInput(input) {
-		draft.rejectStructural(0)
-		return
-	}
-	state.dialects[command.ID()] = acceptDialect(input)
+	state.dialects[command.id] = acceptDialect(input)
 }
 
-func (draft *declarationCandidate) CommandEntryGrammar(entry commandEntryRef, kind CommandEntryKind, name string, enabled bool) {
-	state := draft.grammarState()
-	if !entry.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) CommandEntryGrammar(entry commandEntryRef, kind CommandEntryKind, name string, enabled bool) {
+	state := c.grammarState()
+	if !entry.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.commandEntryRecordForRef(entry)
+	_, record, ok := c.commandEntryRecord(entry)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input := commandEntryGrammarInput{
-		ID:       entry.ID(),
-		Parent:   record.parent,
-		Target:   record.target,
-		Kind:     kind,
-		Name:     name,
-		Position: record.meta.position,
-		Enabled:  enabled,
+	grammar := commandEntryGrammar{
+		id:       entry.id,
+		parent:   record.parent,
+		target:   record.target,
+		kind:     kind,
+		name:     name,
+		position: record.meta.position,
+		enabled:  enabled,
 	}
-	if !validCommandEntryGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	if !grammar.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.entries = append(state.entries, acceptCommandEntryGrammar(input))
+	state.entries = append(state.entries, grammar)
 }
 
-func (draft *declarationCandidate) ActionCommandGrammar(entry actionEntryRef, action intrinsicAction, name string, enabled bool) {
-	state := draft.grammarState()
-	if !entry.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) ActionCommandGrammar(entry actionEntryRef, action intrinsicAction, name string, enabled bool) {
+	state := c.grammarState()
+	if !entry.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.actionEntryRecordForRef(entry)
+	_, record, ok := c.actionEntryRecord(entry)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input := actionCommandGrammarInput{
-		ID:       entry.ID(),
-		Parent:   record.parent,
-		Action:   action,
-		Name:     name,
-		Position: record.meta.position,
-		Enabled:  enabled,
+	grammar := actionCommandGrammar{
+		id:       entry.id,
+		parent:   record.parent,
+		action:   action,
+		name:     name,
+		position: record.meta.position,
+		enabled:  enabled,
 	}
-	if !validActionCommandGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	if !grammar.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.actions = append(state.actions, acceptActionCommandGrammar(input))
+	state.actions = append(state.actions, grammar)
 }
 
-func (draft *declarationCandidate) ActionFlagGrammar(entry actionEntryRef, action intrinsicAction, kind FlagSpellingKind, text string, placement FlagPlacement, enabled bool) {
-	state := draft.grammarState()
-	if !entry.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) ActionFlagGrammar(entry actionEntryRef, action intrinsicAction, kind FlagSpellingKind, text string, placement FlagPlacement, enabled bool) {
+	state := c.grammarState()
+	if !entry.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.actionEntryRecordForRef(entry)
+	_, record, ok := c.actionEntryRecord(entry)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input := actionFlagGrammarInput{
-		ID:        entry.ID(),
-		Parent:    record.parent,
-		Action:    action,
-		Kind:      kind,
-		Text:      text,
-		Placement: placement,
-		Position:  record.meta.position,
-		Enabled:   enabled,
+	grammar := semanticActionFlagGrammar{
+		id:        entry.id,
+		parent:    record.parent,
+		action:    action,
+		kind:      kind,
+		text:      text,
+		placement: placement,
+		position:  record.meta.position,
+		enabled:   enabled,
 	}
-	if !validActionFlagGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	if !grammar.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.actionFlags = append(state.actionFlags, acceptActionFlagGrammar(input))
+	state.actionFlags = append(state.actionFlags, grammar)
 }
 
-func (draft *declarationCandidate) ActionFlagGrammarDefaulted(entry actionEntryRef, action intrinsicAction, kind FlagSpellingKind, text string, resolvedPlacement FlagPlacement, enabled bool) {
-	state := draft.grammarState()
-	if !entry.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) ActionFlagGrammarDefaulted(entry actionEntryRef, action intrinsicAction, kind FlagSpellingKind, text string, resolvedPlacement FlagPlacement, enabled bool) {
+	state := c.grammarState()
+	if !entry.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.actionEntryRecordForRef(entry)
+	_, record, ok := c.actionEntryRecord(entry)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input := actionFlagGrammarInput{
-		ID:        entry.ID(),
-		Parent:    record.parent,
-		Action:    action,
-		Kind:      kind,
-		Text:      text,
-		Placement: resolvedPlacement,
-		Position:  record.meta.position,
-		Enabled:   enabled,
+	grammar := semanticActionFlagGrammar{
+		id:               entry.id,
+		parent:           record.parent,
+		action:           action,
+		kind:             kind,
+		text:             text,
+		placement:        resolvedPlacement,
+		position:         record.meta.position,
+		enabled:          enabled,
+		defaultPlacement: true,
 	}
-	if !validActionFlagGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	if !grammar.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.actionFlags = append(state.actionFlags, acceptDefaultedActionFlagGrammar(input))
+	state.actionFlags = append(state.actionFlags, grammar)
 }
 
-func (draft *declarationCandidate) FlagGrammar(flag acceptanceFlagRef, grammar flagGrammarSemantics) {
-	state := draft.grammarState()
-	if !flag.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) FlagGrammar(flag acceptanceFlagRef, grammar flagGrammarSemantics) {
+	state := c.grammarState()
+	if !flag.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.flagRecordForRef(flag)
+	_, record, ok := c.flagRecord(flag)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	if _, exists := state.flags[flag.ID()]; exists {
-		draft.preflight = append(draft.preflight, semanticRejection(record.meta.position))
+	if _, exists := state.flags[flag.id]; exists {
+		rejected := semanticRejection(record.meta.position)
+		c.preflight = append(c.preflight, rejected)
 		return
 	}
-	state.flags[flag.ID()] = grammarFlagDraft{
+	state.flags[flag.id] = grammarFlagDraft{
 		placement:          grammar.placement,
 		occurrences:        grammar.occurrences,
 		values:             grammar.values,
@@ -727,78 +747,68 @@ func (draft *declarationCandidate) FlagGrammar(flag acceptanceFlagRef, grammar f
 	}
 }
 
-func (draft *declarationCandidate) FlagSpellingGrammar(spelling acceptanceFlagSpellingRef, text string, mode FlagValueMode, forms []flagValueForm, sensitive bool) {
-	draft.FlagSpellingGrammarWithKind(spelling, FlagSpellingLiteral, text, mode, forms, sensitive)
-}
-
-func (draft *declarationCandidate) FlagSpellingGrammarWithKind(spelling acceptanceFlagSpellingRef, kind FlagSpellingKind, text string, mode FlagValueMode, forms []flagValueForm, sensitive bool) {
-	state := draft.grammarState()
-	if !spelling.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) FlagSpellingGrammar(spelling acceptanceFlagSpellingRef, grammar flagSpellingGrammar) {
+	state := c.grammarState()
+	if !spelling.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.flagSpellingRecordForRef(spelling)
+	_, record, ok := c.flagSpellingRecord(spelling)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input := flagSpellingGrammarInput{
-		ID:        spelling.ID(),
-		Flag:      record.flag,
-		Kind:      kind,
-		Text:      text,
-		Mode:      mode,
-		Forms:     forms,
-		Sensitive: sensitive,
-		Position:  record.meta.position,
-	}
-	if !validFlagSpellingGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	grammar.id = spelling.id
+	grammar.flag = record.flag
+	grammar.position = record.meta.position
+	grammar.forms = append([]flagValueForm(nil), grammar.forms...)
+	if !grammar.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.spellings[record.flag] = append(state.spellings[record.flag], acceptFlagSpellingGrammarWithKind(input))
+	state.spellings[record.flag] = append(state.spellings[record.flag], grammar)
 }
 
-func (draft *declarationCandidate) FlagSpellingFixedValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool) {
-	draft.flagSpellingValue(spelling, value, sensitive, flagSpellingDirectiveFixedValue)
+func (c *declarationCandidate) FlagSpellingFixedValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool) {
+	c.flagSpellingValue(spelling, value, sensitive, flagSpellingDirectiveFixedValue)
 }
 
-func (draft *declarationCandidate) FlagSpellingImplicitValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool) {
-	draft.flagSpellingValue(spelling, value, sensitive, flagSpellingDirectiveImplicitValue)
+func (c *declarationCandidate) FlagSpellingImplicitValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool) {
+	c.flagSpellingValue(spelling, value, sensitive, flagSpellingDirectiveImplicitValue)
 }
 
-func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool, kind flagSpellingDirectiveKind) {
-	state := draft.grammarState()
-	if !spelling.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpellingRef, value any, sensitive bool, kind flagSpellingDirectiveKind) {
+	state := c.grammarState()
+	if !spelling.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.flagSpellingRecordForRef(spelling)
+	_, record, ok := c.flagSpellingRecord(spelling)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	flag, flagOK := draft.flagRecord(record.flag)
+	flag, flagOK := c.flagByID(record.flag)
 	if !flagOK {
-		draft.reject(record.meta.position)
+		c.reject(record.meta.position)
 		return
 	}
-	definition, definitionOK := draft.ExistingDestinationDefinition(flag.destination)
+	definition, definitionOK := c.ExistingDestinationDefinition(flag.destination)
 	if !definitionOK {
-		draft.reject(record.meta.position)
+		c.reject(record.meta.position)
 		return
 	}
 	snapshot := definition.snapshot
 	items := state.spellings[record.flag]
 	for index := range items {
-		if items[index].id != spelling.ID() {
+		if items[index].id != spelling.id {
 			continue
 		}
 		spellingGrammar := items[index]
 		switch kind {
 		case flagSpellingDirectiveFixedValue:
 			if spellingGrammar.value != nil || spellingGrammar.mode != FlagValueModeNone {
-				draft.rejectStructural(record.meta.position)
+				c.rejectStructural(record.meta.position)
 				return
 			}
 			if snapshot == nil {
@@ -811,7 +821,7 @@ func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpel
 			spellingGrammar = spellingGrammar.withFixedValue(frozen, sensitive, snapshot)
 		case flagSpellingDirectiveImplicitValue:
 			if spellingGrammar.value != nil || spellingGrammar.mode != FlagValueModeOptional {
-				draft.rejectStructural(record.meta.position)
+				c.rejectStructural(record.meta.position)
 				return
 			}
 			if snapshot == nil {
@@ -829,67 +839,89 @@ func (draft *declarationCandidate) flagSpellingValue(spelling acceptanceFlagSpel
 		state.spellings[record.flag] = items
 		return
 	}
-	draft.reject(record.meta.position)
+	c.reject(record.meta.position)
 }
 
-func (draft *declarationCandidate) ArgumentFormGrammar(form argumentFormRef) {
-	state := draft.grammarState()
-	if !form.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) ArgumentFormGrammar(form argumentFormRef) {
+	state := c.grammarState()
+	if !form.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.argumentFormRecordForRef(form)
+	_, record, ok := c.argumentFormRecord(form)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	if _, exists := state.forms[form.ID()]; exists {
-		draft.preflight = append(draft.preflight, semanticRejection(record.meta.position))
+	if _, exists := state.forms[form.id]; exists {
+		rejected := semanticRejection(record.meta.position)
+		c.preflight = append(c.preflight, rejected)
 		return
 	}
-	state.forms[form.ID()] = formDraft{
+	state.forms[form.id] = formDraft{
 		enabled:  true,
 		position: record.meta.position,
 	}
 }
 
-func (draft *declarationCandidate) ArgumentTermGrammar(term argumentTermRef, input argumentTermGrammarInput) {
-	state := draft.grammarState()
-	if !term.OwnedBy(draft.owner) {
-		draft.reject(0)
+func (c *declarationCandidate) ArgumentTermGrammar(term argumentTermRef, input argumentTermGrammarInput) {
+	state := c.grammarState()
+	if !term.OwnedBy(c.owner) {
+		c.reject(0)
 		return
 	}
-	_, record, ok := draft.argumentTermRecordForRef(term)
+	_, record, ok := c.argumentTermRecord(term)
 	if !ok {
-		draft.reject(0)
+		c.reject(0)
 		return
 	}
-	input.ID = term.ID()
+	input.ID = term.id
 	input.Position = record.meta.position
 	destination, hasDestination := record.Destination()
 	input.Destination = destination
 	input.HasDestination = hasDestination
 	if input.Kind == ArgumentTermLiteral && hasDestination {
-		draft.preflight = append(draft.preflight, semanticRejection(record.meta.position))
+		rejected := semanticRejection(record.meta.position)
+		c.preflight = append(c.preflight, rejected)
 		return
 	}
 	if input.Kind != ArgumentTermLiteral && !hasDestination {
-		draft.preflight = append(draft.preflight, semanticRejection(record.meta.position))
+		rejected := semanticRejection(record.meta.position)
+		c.preflight = append(c.preflight, rejected)
 		return
 	}
-	if !validArgumentTermGrammarInput(input) {
-		draft.rejectStructural(record.meta.position)
+	if !input.valid() {
+		c.rejectStructural(record.meta.position)
 		return
 	}
-	state.terms[record.form] = append(state.terms[record.form], acceptArgumentTermGrammar(input))
+	grammarTerm := acceptArgumentTermGrammar(input)
+	state.terms[record.form] = append(state.terms[record.form], grammarTerm)
 }
 
-func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejection) {
-	if draft.grammar == nil {
+func (c *declarationCandidate) buildGrammar() (grammarModel, bool, []rejection) {
+	return c.buildGrammarNamespace(CommandID(0))
+}
+
+func (c *declarationCandidate) buildGrammarNamespace(deferredNamespace CommandID) (grammarModel, bool, []rejection) {
+	model, available, rejections := c.buildGrammarStructure()
+	if !available {
+		return model, available, rejections
+	}
+	collisions := validateLifecycleLexicalCollisions(c.application.release, c.input, model, deferredNamespace)
+	rejections = append(rejections, collisions...)
+	decision := acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections)
+	return model, true, decision.rejections
+}
+
+// buildGrammarStructure constructs the candidate-local relationships before
+// lexical acceptance. Provider settlement needs these relationships to narrow
+// alias and shortcut lifetimes by their canonical targets.
+func (c *declarationCandidate) buildGrammarStructure() (grammarModel, bool, []rejection) {
+	if c.grammar == nil {
 		return grammarModel{}, false, nil
 	}
-	state := draft.grammar
-	root, ok := draft.rootCommand()
+	state := c.grammar
+	root, ok := c.rootCommand()
 	if !ok {
 		failure := rejection{
 			Kind: rejectionStructuralInvalidity,
@@ -899,14 +931,14 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 	input := grammarInput{
 		Root:            root,
 		Dialects:        state.dialects,
-		ProfileDialects: make(map[GrammarProfileID]dialect, len(draft.input.GrammarProfiles)),
-		ProfileCommands: make(map[GrammarProfileID]CommandID, len(draft.input.GrammarProfiles)),
-		ProfileOrder:    make([]GrammarProfileID, 0, len(draft.input.GrammarProfiles)),
+		ProfileDialects: make(map[GrammarProfileID]dialect, len(c.input.GrammarProfiles)),
+		ProfileCommands: make(map[GrammarProfileID]CommandID, len(c.input.GrammarProfiles)),
+		ProfileOrder:    make([]GrammarProfileID, 0, len(c.input.GrammarProfiles)),
 		ActionCommands:  state.actions,
 		ActionFlags:     state.actionFlags,
 	}
-	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(draft.input.CommandEntries))
-	for _, record := range draft.input.CommandEntries {
+	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(c.input.CommandEntries))
+	for _, record := range c.input.CommandEntries {
 		entryProfiles[record.meta.id] = record.meta.profile
 	}
 	for _, entry := range state.entries {
@@ -915,59 +947,69 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 		}
 		input.CommandEntries = append(input.CommandEntries, entry)
 	}
-	for _, profile := range draft.input.GrammarProfiles {
+	for _, profile := range c.input.GrammarProfiles {
 		dialect, ok := profile.Dialect()
 		if !ok {
-			return grammarModel{}, true, []rejection{semanticRejection(profile.meta.position)}
+			rejected := semanticRejection(profile.meta.position)
+			return grammarModel{}, true, []rejection{rejected}
 		}
 		input.ProfileDialects[profile.meta.id] = dialect
 		input.ProfileCommands[profile.meta.id] = profile.command
 		input.ProfileOrder = append(input.ProfileOrder, profile.meta.id)
 	}
-	for _, record := range draft.input.Flags {
+	for _, record := range c.input.Flags {
 		draft, ok := state.flags[record.meta.id]
 		if !ok {
-			return grammarModel{}, true, []rejection{semanticRejection(record.meta.position)}
+			rejected := semanticRejection(record.meta.position)
+			return grammarModel{}, true, []rejection{rejected}
 		}
-		spellings := state.spellings[record.meta.id]
-		flagInput := flagGrammarInput{
-			ID:                  record.meta.id,
-			Command:             record.command,
-			Destination:         record.destination,
-			Placement:           draft.placement,
-			Occurrences:         draft.occurrences,
-			ValuesPerOccurrence: draft.values,
-			Delimiter:           draft.delimiter,
-			Terminator:          draft.terminator,
-			HyphenValues:        draft.hyphenValues,
-			TokenLanguageName:   draft.tokenLanguageName,
-			TokenLanguage:       draft.tokenLanguage,
-			KeyedEntriesParser:  draft.keyedEntriesParser,
-			Spellings:           spellings,
-			Position:            draft.position,
+		spellings := append([]flagSpellingGrammar(nil), state.spellings[record.meta.id]...)
+		hyphenValues := draft.hyphenValues.normalized()
+		flag := flagGrammar{
+			id:                  record.meta.id,
+			command:             record.command,
+			destination:         record.destination,
+			placement:           draft.placement,
+			occurrences:         draft.occurrences,
+			valuesPerOccurrence: draft.values,
+			delimiter:           draft.delimiter,
+			terminator:          draft.terminator,
+			hyphenValues:        hyphenValues,
+			tokenLanguageName:   draft.tokenLanguageName,
+			tokenLanguage:       draft.tokenLanguage,
+			keyedEntriesParser:  draft.keyedEntriesParser,
+			spellings:           spellings,
+			position:            draft.position,
 		}
-		if !validFlagGrammarInput(flagInput) {
-			return grammarModel{}, true, []rejection{semanticRejection(record.meta.position)}
+		if !flag.valid() {
+			rejected := semanticRejection(record.meta.position)
+			return grammarModel{}, true, []rejection{rejected}
 		}
-		flag := acceptFlagGrammar(flagInput)
 		if profile := record.meta.profile; profile.present() {
 			flag.profile = profile
 		}
 		input.Flags = append(input.Flags, flag)
 	}
-	for _, record := range draft.input.ArgumentForms {
+	for _, record := range c.input.ArgumentForms {
 		draft, ok := state.forms[record.meta.id]
 		if !ok {
-			return grammarModel{}, true, []rejection{semanticRejection(record.meta.position)}
+			rejected := semanticRejection(record.meta.position)
+			return grammarModel{}, true, []rejection{rejected}
 		}
-		input2 := argumentFormGrammarInput{
-			ID:       record.meta.id,
-			Command:  record.command,
-			Terms:    state.terms[record.meta.id],
-			Position: draft.position,
-			Enabled:  draft.enabled,
+		terms := append([]argumentTermGrammar(nil), state.terms[record.meta.id]...)
+		form := argumentFormGrammar{
+			id:       record.meta.id,
+			command:  record.command,
+			terms:    terms,
+			position: draft.position,
+			enabled:  draft.enabled,
 		}
-		form := acceptArgumentFormGrammar(input2)
+		if !form.id.present() {
+			panic("semantic: invalid argument form grammar")
+		}
+		if !form.command.present() {
+			panic("semantic: invalid argument form grammar")
+		}
 		if profile := record.meta.profile; profile.present() {
 			form.profile = profile
 		}
@@ -975,13 +1017,13 @@ func (draft *declarationCandidate) buildGrammar() (grammarModel, bool, []rejecti
 	}
 	model := acceptGrammarModel(input)
 	rejections := validateGrammarStructure(model)
-	rejections = append(rejections, validateLifecycleLexicalCollisions(draft.application.release, draft.input, model)...)
-	return model, true, acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections).Rejections()
+	decision := acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections)
+	return model, true, decision.rejections
 }
 
-func (draft *declarationCandidate) rootCommand() (CommandID, bool) {
+func (c *declarationCandidate) rootCommand() (CommandID, bool) {
 	var root CommandID
-	for _, record := range draft.input.Commands {
+	for _, record := range c.input.Commands {
 		if _, parent := record.Parent(); parent {
 			continue
 		}
@@ -993,8 +1035,8 @@ func (draft *declarationCandidate) rootCommand() (CommandID, bool) {
 	return root, root.present()
 }
 
-func (draft *declarationCandidate) flagRecord(id FlagID) (flagRecord, bool) {
-	for _, record := range draft.input.Flags {
+func (c *declarationCandidate) flagByID(id FlagID) (flagRecord, bool) {
+	for _, record := range c.input.Flags {
 		if record.meta.id == id {
 			return record, true
 		}
@@ -1003,11 +1045,14 @@ func (draft *declarationCandidate) flagRecord(id FlagID) (flagRecord, bool) {
 }
 
 func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *grammarDraft {
+	entries := append([]commandEntryGrammar(nil), model.commandEntries...)
+	actions := append([]actionCommandGrammar(nil), model.actionCommands...)
+	actionFlags := append([]semanticActionFlagGrammar(nil), model.actionFlags...)
 	state := &grammarDraft{
 		dialects:    make(map[CommandID]dialect),
-		entries:     model.AllCommandEntries(),
-		actions:     model.AllActionCommands(),
-		actionFlags: model.AllActionFlags(),
+		entries:     entries,
+		actions:     actions,
+		actionFlags: actionFlags,
 		flags:       make(map[FlagID]grammarFlagDraft),
 		spellings:   make(map[FlagID][]flagSpellingGrammar),
 		forms:       make(map[ArgumentFormID]formDraft),
@@ -1018,7 +1063,7 @@ func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *gra
 			state.dialects[record.meta.id] = dialect
 		}
 	}
-	for _, flag := range model.AllFlags() {
+	for _, flag := range model.flags {
 		tokenLanguage, _ := flag.TokenLanguage()
 		keyedEntriesParser, _ := flag.KeyedEntriesParser()
 		state.flags[flag.id] = grammarFlagDraft{
@@ -1043,7 +1088,7 @@ func grammarDraftFromModel(draft *declarationCandidate, model grammarModel) *gra
 		}
 		state.spellings[flag.id] = flag.Spellings()
 	}
-	for _, form := range model.AllArgumentForms() {
+	for _, form := range model.argumentForms {
 		state.forms[form.id] = formDraft{
 			enabled:  form.enabled,
 			position: form.position,
@@ -1057,24 +1102,27 @@ func grammarProfileCanSee(owner, target GrammarProfileID) bool {
 	return !target.present() || owner == target
 }
 
-func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandID]commandRecord, destinations map[ValueID]destinationRecord, flags map[FlagID]flagRecord, forms map[ArgumentFormID]argumentFormRecord) []rejection {
-	profiles := make(map[GrammarProfileID]grammarProfileRecord, len(draft.input.GrammarProfiles))
+func (c *declarationCandidate) validateGrammarProfiles(commands map[CommandID]commandRecord, destinations map[ValueID]destinationRecord, flags map[FlagID]flagRecord, forms map[ArgumentFormID]argumentFormRecord) []rejection {
+	profiles := make(map[GrammarProfileID]grammarProfileRecord, len(c.input.GrammarProfiles))
 	profilesByCommand := make(map[CommandID][]grammarProfileRecord)
 	var rejections []rejection
-	for _, record := range draft.input.GrammarProfiles {
+	for _, record := range c.input.GrammarProfiles {
 		if _, ok := commands[record.command]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		selector, selectorOK := record.Selector()
 		_, dialectOK := record.Dialect()
 		if !selectorOK || !dialectOK {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		selectorRecord, ok := destinations[selector]
 		if !ok || selectorRecord.command != record.command || selectorRecord.meta.profile.present() {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		profiles[record.meta.id] = record
@@ -1087,13 +1135,14 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 		}
 		record, ok := profiles[profile]
 		if !ok || record.command != command {
-			rejections = append(rejections, semanticRejection(position))
+			rejected := semanticRejection(position)
+			rejections = append(rejections, rejected)
 			return false
 		}
 		return true
 	}
 
-	activationProfiles := draft.commandActivationProfiles(commands)
+	activationProfiles := c.commandActivationProfiles(commands)
 	referenceVisible := func(ownerCommand CommandID, ownerProfile GrammarProfileID, target destinationRecord) bool {
 		if !target.meta.profile.present() || ownerProfile == target.meta.profile {
 			return true
@@ -1102,27 +1151,29 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 	}
 
 	// Every profile-bearing declaration belongs to one branch of its owning command.
-	for _, record := range draft.input.Destinations {
+	for _, record := range c.input.Destinations {
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
 	}
-	for _, record := range draft.input.Flags {
+	for _, record := range c.input.Flags {
 		if validProfileOwner(record.meta.profile, record.command, record.meta.position) {
 			if destination, ok := destinations[record.destination]; ok &&
 				!referenceVisible(record.command, record.meta.profile, destination) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
-	for _, record := range draft.input.ArgumentForms {
+	for _, record := range c.input.ArgumentForms {
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
-		for _, selection := range record.Selections() {
+		for _, selection := range record.selections {
 			destination, ok := destinations[selection.destination]
 			if !ok || !referenceVisible(record.command, record.meta.profile, destination) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
-	for _, term := range draft.input.ArgumentTerms {
+	for _, term := range c.input.ArgumentTerms {
 		form, ok := forms[term.form]
 		if !ok {
 			continue
@@ -1130,68 +1181,75 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 		if ValueID, present := term.Destination(); present {
 			destination, ok := destinations[ValueID]
 			if !ok || !referenceVisible(form.command, form.meta.profile, destination) {
-				rejections = append(rejections, semanticRejection(term.meta.position))
+				rejected := semanticRejection(term.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
-	for _, record := range draft.input.CommandEntries {
+	for _, record := range c.input.CommandEntries {
 		validProfileOwner(record.meta.profile, record.parent, record.meta.position)
 	}
-	for _, record := range draft.input.Defaults {
-		if validProfileOwner(record.meta.profile, record.parent, record.meta.position) && draft.grammar != nil {
-			if !draft.profileDefaultTargetVisible(record) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+	for _, record := range c.input.Defaults {
+		if validProfileOwner(record.meta.profile, record.parent, record.meta.position) && c.grammar != nil {
+			if !c.profileDefaultTargetVisible(record) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 		if condition, ok := record.Condition(); ok {
 			for _, dependency := range condition.Dependencies() {
 				destination, exists := destinations[dependency]
 				if !exists || !referenceVisible(record.parent, record.meta.profile, destination) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+					rejected := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejected)
 				}
 			}
 		}
 	}
-	for _, record := range draft.input.EnvironmentInputs {
+	for _, record := range c.input.EnvironmentInputs {
 		if validProfileOwner(record.meta.profile, record.command, record.meta.position) {
 			destination, ok := destinations[record.destination]
 			if !ok || !referenceVisible(record.command, record.meta.profile, destination) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
-	for _, record := range draft.input.Providers {
+	for _, record := range c.input.Providers {
 		validProfileOwner(record.meta.profile, record.parent, record.meta.position)
 	}
-	for _, record := range draft.input.Rules {
+	for _, record := range c.input.Rules {
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
 	}
-	for _, record := range draft.input.Advisories {
+	for _, record := range c.input.Advisories {
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
 	}
-	for _, record := range draft.input.SignalPolicies {
+	for _, record := range c.input.SignalPolicies {
 		validProfileOwner(record.meta.profile, record.command, record.meta.position)
 	}
-	for _, record := range draft.input.ConditionPolicies {
-		ownerCommand, targetProfile, ok := conditionTargetProfile(record.target, commands, flags, forms, draft.input.ArgumentTerms)
+	for _, record := range c.input.ConditionPolicies {
+		ownerCommand, targetProfile, ok := conditionTargetProfile(record.target, commands, flags, forms, c.input.ArgumentTerms)
 		if !ok || !validProfileOwner(record.profile, ownerCommand, record.position) ||
 			!grammarProfileCanSee(record.profile, targetProfile) {
-			rejections = append(rejections, semanticRejection(record.position))
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		if record.target.Kind() == conditionTargetCommand && record.profile.present() {
 			// The owning command's availability/visibility is established before profile selection.
-			rejections = append(rejections, semanticRejection(record.position))
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
 		}
 		for _, dependency := range record.condition.Dependencies() {
 			destination, exists := destinations[dependency]
 			if !exists || !referenceVisible(ownerCommand, record.profile, destination) {
-				rejections = append(rejections, semanticRejection(record.position))
+				rejected := semanticRejection(record.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
-	for _, destination := range draft.input.Destinations {
-		for _, producer := range destination.Producers() {
+	for _, destination := range c.input.Destinations {
+		for _, producer := range destination.producers {
 			ownerProfile := producer.profile
 			if !ownerProfile.present() {
 				ownerProfile = destination.meta.profile
@@ -1199,10 +1257,11 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 			if !validProfileOwner(ownerProfile, destination.command, destination.meta.position) {
 				continue
 			}
-			for _, dependency := range producer.Dependencies() {
-				target, ok := destinations[dependency.Destination()]
+			for _, dependency := range producer.requirements() {
+				target, ok := destinations[dependency.destination]
 				if !ok || !referenceVisible(destination.command, ownerProfile, target) {
-					rejections = append(rejections, semanticRejection(destination.meta.position))
+					rejected := semanticRejection(destination.meta.position)
+					rejections = append(rejections, rejected)
 				}
 			}
 		}
@@ -1210,55 +1269,63 @@ func (draft *declarationCandidate) validateGrammarProfiles(commands map[CommandI
 
 	for command, commandProfiles := range profilesByCommand {
 		var selector ValueID
-		defaultCount := 0
+		var defaultCount int
 		explicitProfiles := make([]grammarProfileRecord, 0, len(commandProfiles))
 		for _, profile := range commandProfiles {
 			candidate, _ := profile.Selector()
 			if !selector.present() {
 				selector = candidate
 			} else if selector != candidate {
-				rejections = append(rejections, semanticRejection(profile.meta.position))
+				rejected := semanticRejection(profile.meta.position)
+				rejections = append(rejections, rejected)
 			}
 			if profile.defaultCase {
 				defaultCount++
 				if defaultCount > 1 {
-					rejections = append(rejections, semanticRejection(profile.meta.position))
+					rejected := semanticRejection(profile.meta.position)
+					rejections = append(rejections, rejected)
 				}
 				continue
 			}
 			value, ok := profile.Value()
 			if !ok {
-				rejections = append(rejections, semanticRejection(profile.meta.position))
+				rejected := semanticRejection(profile.meta.position)
+				rejections = append(rejections, rejected)
 				continue
 			}
 			for _, prior := range explicitProfiles {
 				priorValue, priorOK := prior.Value()
 				if priorOK && profile.ValuesEqual(priorValue, value) {
-					rejections = append(rejections, semanticRejection(profile.meta.position))
+					rejected := semanticRejection(profile.meta.position)
+					rejections = append(rejections, rejected)
 					break
 				}
 			}
 			explicitProfiles = append(explicitProfiles, profile)
 		}
 		if selector.present() {
-			selectorRejections := draft.validateGrammarProfileSelector(command, selector, commandProfiles, defaultCount != 0, destinations)
+			selectorRejections := c.validateProfileSelector(command, selector, commandProfiles, defaultCount != 0, destinations)
 			rejections = append(rejections, selectorRejections...)
 		}
 	}
 	return rejections
 }
 
-func (draft *declarationCandidate) commandActivationProfiles(commands map[CommandID]commandRecord) map[CommandID][]GrammarProfileID {
-	result := make(map[CommandID][]GrammarProfileID, len(commands))
-	if draft.grammar == nil {
-		return result
+func (c *declarationCandidate) commandActivationProfiles(commands map[CommandID]commandRecord) map[CommandID][]GrammarProfileID {
+	if c.grammar == nil {
+		return nil
 	}
-	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(draft.input.CommandEntries))
-	for _, record := range draft.input.CommandEntries {
+	return commandActivationProfiles(commands, c.grammar.entries, c.input.CommandEntries)
+}
+
+func commandActivationProfiles(commands map[CommandID]commandRecord, entries []commandEntryGrammar, records []commandEntryRecord) map[CommandID][]GrammarProfileID {
+	result := make(map[CommandID][]GrammarProfileID, len(commands))
+	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(records))
+	for _, record := range records {
 		entryProfiles[record.meta.id] = record.meta.profile
 	}
 	direct := make(map[CommandID]GrammarProfileID)
-	for _, entry := range draft.grammar.entries {
+	for _, entry := range entries {
 		if entry.kind == CommandEntryCanonical {
 			direct[entry.target] = entryProfiles[entry.id]
 		}
@@ -1277,7 +1344,8 @@ func (draft *declarationCandidate) commandActivationProfiles(commands map[Comman
 		record, ok := commands[command]
 		if ok {
 			if parent, hasParent := record.Parent(); hasParent {
-				result[command] = append(result[command], resolve(parent)...)
+				resolvedParent := resolve(parent)
+				result[command] = append(result[command], resolvedParent...)
 			}
 		}
 		if profile := direct[command]; profile.present() {
@@ -1293,15 +1361,15 @@ func (draft *declarationCandidate) commandActivationProfiles(commands map[Comman
 	return result
 }
 
-func (draft *declarationCandidate) profileDefaultTargetVisible(record defaultRecord) bool {
-	if draft.grammar == nil {
+func (c *declarationCandidate) profileDefaultTargetVisible(record defaultRecord) bool {
+	if c.grammar == nil {
 		return false
 	}
-	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(draft.input.CommandEntries))
-	for _, entry := range draft.input.CommandEntries {
+	entryProfiles := make(map[CommandEntryID]GrammarProfileID, len(c.input.CommandEntries))
+	for _, entry := range c.input.CommandEntries {
 		entryProfiles[entry.meta.id] = entry.meta.profile
 	}
-	for _, entry := range draft.grammar.entries {
+	for _, entry := range c.grammar.entries {
 		if entry.kind != CommandEntryCanonical || entry.parent != record.parent ||
 			entry.target != record.target {
 			continue
@@ -1311,9 +1379,9 @@ func (draft *declarationCandidate) profileDefaultTargetVisible(record defaultRec
 	return false
 }
 
-func (draft *declarationCandidate) validateLocaleSelector(destinations map[ValueID]destinationRecord, flags map[FlagID]flagRecord, provider bool) []rejection {
+func (c *declarationCandidate) validateLocaleSelector(destinations map[ValueID]destinationRecord, flags map[FlagID]flagRecord, boundary acceptanceBoundary) []rejection {
 	var root CommandID
-	for _, command := range draft.input.Commands {
+	for _, command := range c.input.Commands {
 		if _, hasParent := command.Parent(); !hasParent {
 			root = command.meta.id
 			break
@@ -1321,7 +1389,7 @@ func (draft *declarationCandidate) validateLocaleSelector(destinations map[Value
 	}
 
 	selectorFlags := make([]flagRecord, 0, 1)
-	for _, flag := range draft.input.Flags {
+	for _, flag := range c.input.Flags {
 		if flag.localeSelector {
 			selectorFlags = append(selectorFlags, flag)
 		}
@@ -1333,163 +1401,212 @@ func (draft *declarationCandidate) validateLocaleSelector(destinations map[Value
 	var rejections []rejection
 	for index, flag := range selectorFlags {
 		if index > 0 {
-			rejections = append(rejections, semanticRejection(flag.meta.position))
+			rejected := semanticRejection(flag.meta.position)
+			rejections = append(rejections, rejected)
 		}
 		if !root.present() || flag.command != root {
-			rejections = append(rejections, semanticRejection(flag.meta.position))
+			rejected := semanticRejection(flag.meta.position)
+			rejections = append(rejections, rejected)
 		}
 		destination, ok := destinations[flag.destination]
 		if !ok {
 			continue
 		}
 		if destination.command != root {
-			rejections = append(rejections, semanticRejection(destination.meta.position))
+			rejected := semanticRejection(destination.meta.position)
+			rejections = append(rejections, rejected)
 		}
-		rejections = append(rejections, draft.validateEarlySelector(root, destination.meta.id, destinations)...)
+		selectorRejections := c.validateEarlySelector(root, destination)
+		rejections = append(rejections, selectorRejections...)
 
 		if destination.sensitive {
-			rejections = append(rejections, semanticRejection(destination.meta.position))
+			rejected := semanticRejection(destination.meta.position)
+			rejections = append(rejections, rejected)
 		}
-		for _, producer := range destination.Producers() {
-			if producer.source.Sensitive() {
-				rejections = append(rejections, semanticRejection(destination.meta.position))
+		for _, producer := range destination.producers {
+			if producer.source.sensitive {
+				rejected := semanticRejection(destination.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		for _, input := range draft.input.EnvironmentInputs {
+		for _, input := range c.input.EnvironmentInputs {
 			if input.destination == destination.meta.id && input.sensitive {
-				rejections = append(rejections, semanticRejection(input.meta.position))
+				rejected := semanticRejection(input.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		if draft.grammar != nil {
-			for _, spelling := range draft.grammar.spellings[flag.meta.id] {
+		if c.grammar != nil {
+			for _, spelling := range c.grammar.spellings[flag.meta.id] {
 				if spelling.sensitive {
-					rejections = append(rejections, semanticRejection(spelling.position))
+					rejected := semanticRejection(spelling.position)
+					rejections = append(rejections, rejected)
 				}
 			}
 		}
-		for _, policy := range draft.input.ConditionPolicies {
+		for _, policy := range c.input.ConditionPolicies {
 			target := policy.target
 			if target.Kind() == conditionTargetFlag && target.Flag() == flag.meta.id {
-				rejections = append(rejections, semanticRejection(policy.position))
+				rejected := semanticRejection(policy.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
 
-	if provider {
-		for index := draft.base.flags; index < len(draft.input.Flags); index++ {
-			flag := draft.input.Flags[index]
+	if boundary == acceptanceBoundaryProviderBatch {
+		for index := c.base.flags; index < len(c.input.Flags); index++ {
+			flag := c.input.Flags[index]
 			if flag.localeSelector {
-				rejections = append(rejections, semanticRejection(flag.meta.position))
+				rejected := semanticRejection(flag.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		for index := draft.base.replacements; index < len(draft.input.Replacements); index++ {
-			relation := draft.input.Replacements[index]
+		for index := c.base.replacements; index < len(c.input.Replacements); index++ {
+			relation := c.input.Replacements[index]
 			source := relation.source
 			if source.Kind() != declarationReplacementKindFlag {
 				continue
 			}
 			flag, ok := flags[source.Flag()]
 			if ok && flag.localeSelector {
-				rejections = append(rejections, semanticRejection(relation.position))
+				rejected := semanticRejection(relation.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
 	return rejections
 }
 
-func (draft *declarationCandidate) validateEarlySelectorFlag(command CommandID, flag flagRecord) []rejection {
-	if flag.meta.profile.present() || draft.grammar == nil {
-		return []rejection{semanticRejection(flag.meta.position)}
+func (g grammarFlagDraft) supportsEarlySelection() bool {
+	maximum, bounded := g.occurrences.Maximum()
+	if !bounded || maximum > 1 {
+		return false
 	}
-	dialect, dialectOK := draft.grammar.dialects[command]
-	flagGrammar, grammarOK := draft.grammar.flags[flag.meta.id]
-	if !dialectOK || !grammarOK || dialect.FlagMatching() != NameMatchingExact {
-		return []rejection{semanticRejection(flag.meta.position)}
+	if g.values.minimum != 1 {
+		return false
+	}
+	valueMaximum, bounded := g.values.Maximum()
+	if !bounded || valueMaximum != 1 {
+		return false
+	}
+	if g.delimiter != "" {
+		return false
+	}
+	return g.terminator == ""
+}
+
+func (c *declarationCandidate) validateEarlySelectorFlag(command CommandID, flag flagRecord) []rejection {
+	if flag.meta.profile.present() {
+		rejected := semanticRejection(flag.meta.position)
+		return []rejection{rejected}
+	}
+	if c.grammar == nil {
+		rejected := semanticRejection(flag.meta.position)
+		return []rejection{rejected}
+	}
+	dialect, ok := c.grammar.dialects[command]
+	if !ok {
+		rejected := semanticRejection(flag.meta.position)
+		return []rejection{rejected}
+	}
+	flagGrammar, ok := c.grammar.flags[flag.meta.id]
+	if !ok {
+		rejected := semanticRejection(flag.meta.position)
+		return []rejection{rejected}
+	}
+	if dialect.flagMatching != NameMatchingExact {
+		rejected := semanticRejection(flag.meta.position)
+		return []rejection{rejected}
 	}
 	var rejections []rejection
-	maximum, bounded := flagGrammar.occurrences.Maximum()
-	valueMaximum, valueBounded := flagGrammar.values.Maximum()
-	if !bounded || maximum > 1 || flagGrammar.values.Minimum() != 1 || !valueBounded || valueMaximum != 1 ||
-		flagGrammar.delimiter != "" || flagGrammar.terminator != "" {
-		rejections = append(rejections, semanticRejection(flag.meta.position))
+	if !flagGrammar.supportsEarlySelection() {
+		rejected := semanticRejection(flag.meta.position)
+		rejections = append(rejections, rejected)
 	}
-	for _, spelling := range draft.grammar.spellings[flag.meta.id] {
+	for _, spelling := range c.grammar.spellings[flag.meta.id] {
 		if spelling.mode != FlagValueModeRequired {
-			rejections = append(rejections, semanticRejection(spelling.position))
+			rejected := semanticRejection(spelling.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
-		for _, form := range spelling.Forms() {
+		for _, form := range spelling.forms {
 			if form != flagValueFormSeparate && form != flagValueFormAssigned {
-				rejections = append(rejections, semanticRejection(spelling.position))
+				rejected := semanticRejection(spelling.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		if spelling.kind == FlagSpellingShort &&
-			(dialect.ShortClustering() != ShortFlagClusteringDisabled || dialect.DashlessFlags() != DashlessFlagModeDisabled) {
-			rejections = append(rejections, semanticRejection(spelling.position))
+		if spelling.kind == FlagSpellingShort {
+			if dialect.shortClustering != ShortFlagClusteringDisabled || dialect.dashlessFlags != DashlessFlagModeDisabled {
+				rejected := semanticRejection(spelling.position)
+				rejections = append(rejections, rejected)
+			}
 		}
 	}
 	return rejections
 }
 
-func (draft *declarationCandidate) validateEarlySelector(command CommandID, selector ValueID, destinations map[ValueID]destinationRecord) []rejection {
-	selectorRecord, ok := destinations[selector]
-	if !ok {
-		failure := rejection{
-			Kind: rejectionStructuralInvalidity,
-		}
-		return []rejection{failure}
-	}
+func (c *declarationCandidate) validateEarlySelector(command CommandID, selectorRecord destinationRecord) []rejection {
+	selector := selectorRecord.meta.id
 	position := selectorRecord.meta.position
 	var rejections []rejection
 	if selectorRecord.meta.profile.present() {
-		rejections = append(rejections, semanticRejection(position))
+		rejected := semanticRejection(position)
+		rejections = append(rejections, rejected)
 	}
 
-	staticDefaults := 0
-	for _, producer := range selectorRecord.Producers() {
+	var staticDefaults int
+	for _, producer := range selectorRecord.producers {
 		if producer.profile.present() || producer.kind != declaredProducerKindDefault {
-			rejections = append(rejections, semanticRejection(position))
+			rejected := semanticRejection(position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		staticDefaults++
 	}
 	if staticDefaults > 1 {
-		rejections = append(rejections, semanticRejection(position))
+		rejected := semanticRejection(position)
+		rejections = append(rejections, rejected)
 	}
 
-	var selectorFlags []flagRecord
-	for _, flag := range draft.input.Flags {
+	var selectorFlag flagRecord
+	var flagCount int
+	for _, flag := range c.input.Flags {
 		if flag.destination == selector {
-			selectorFlags = append(selectorFlags, flag)
+			if flagCount == 0 {
+				selectorFlag = flag
+			}
+			flagCount++
 		}
 	}
-	switch len(selectorFlags) {
+	switch flagCount {
 	case 0:
 	case 1:
-		rejections = append(rejections, draft.validateEarlySelectorFlag(command, selectorFlags[0])...)
+		flagRejections := c.validateEarlySelectorFlag(command, selectorFlag)
+		rejections = append(rejections, flagRejections...)
 	default:
-		rejections = append(rejections, semanticRejection(position))
+		rejected := semanticRejection(position)
+		rejections = append(rejections, rejected)
 	}
 
-	for _, term := range draft.input.ArgumentTerms {
+	for _, term := range c.input.ArgumentTerms {
 		destination, present := term.Destination()
 		if present && destination == selector {
-			rejections = append(rejections, semanticRejection(term.meta.position))
+			rejected := semanticRejection(term.meta.position)
+			rejections = append(rejections, rejected)
 		}
 	}
-	for _, input := range draft.input.EnvironmentInputs {
+	for _, input := range c.input.EnvironmentInputs {
 		if input.destination != selector {
 			continue
 		}
-		if input.meta.profile.present() || input.contribution != environmentContributionScalar || input.prefix ||
-			input.delimiter != "" {
-			rejections = append(rejections, semanticRejection(input.meta.position))
+		if input.meta.profile.present() || input.contribution != environmentContributionScalar || input.prefix || input.delimiter != "" {
+			rejected := semanticRejection(input.meta.position)
+			rejections = append(rejections, rejected)
 		}
 	}
 	return rejections
 }
 
-func (draft *declarationCandidate) validateGrammarProfileSelector(command CommandID, selector ValueID, profiles []grammarProfileRecord, hasDefault bool, destinations map[ValueID]destinationRecord) []rejection {
+func (c *declarationCandidate) validateProfileSelector(command CommandID, selector ValueID, profiles []grammarProfileRecord, hasDefault bool, destinations map[ValueID]destinationRecord) []rejection {
 	selectorRecord, ok := destinations[selector]
 	if !ok {
 		failure := rejection{
@@ -1501,17 +1618,28 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 	var rejections []rejection
 	definition, ok := selectorRecord.Definition()
 	language, languageOK := definition.Language()
-	if !ok || definition.Kind() != destinationKindScalar || !languageOK || language.Kind() != valueLanguageKindDomain {
-		rejections = append(rejections, semanticRejection(position))
+	var valid bool
+	switch {
+	case !ok:
+	case definition.Kind() != destinationKindScalar:
+	case !languageOK:
+	case language.kind != valueLanguageKindDomain:
+	default:
+		valid = true
+	}
+	if !valid {
+		rejected := semanticRejection(position)
+		rejections = append(rejections, rejected)
 	}
 
 	var selectorDomain *valueDomainRecord
-	for index := range draft.input.ValueDomains {
-		domain := &draft.input.ValueDomains[index]
-		for _, use := range domain.Uses() {
+	for index := range c.input.ValueDomains {
+		domain := &c.input.ValueDomains[index]
+		for _, use := range domain.uses {
 			if use.destination == selector && use.kind == ValueDomainUseDestination {
 				if selectorDomain != nil {
-					rejections = append(rejections, semanticRejection(position))
+					rejected := semanticRejection(position)
+					rejections = append(rejections, rejected)
 				} else {
 					selectorDomain = domain
 				}
@@ -1519,32 +1647,33 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 		}
 	}
 	if selectorDomain == nil {
-		rejections = append(rejections, semanticRejection(position))
+		rejected := semanticRejection(position)
+		rejections = append(rejections, rejected)
 		return rejections
 	}
 
-	entryByID := make(map[ValueDomainEntryID]domainEntryRecord, len(draft.input.DomainEntries))
-	for _, entry := range draft.input.DomainEntries {
+	entryByID := make(map[ValueDomainEntryID]domainEntryRecord, len(c.input.DomainEntries))
+	for _, entry := range c.input.DomainEntries {
 		entryByID[entry.meta.id] = entry
 	}
 	explicitCases := make([]grammarProfileRecord, 0, len(profiles))
-	explicitValues := make([]any, 0, len(profiles))
 	for _, profile := range profiles {
 		if profile.defaultCase {
 			continue
 		}
-		value, ok := profile.Value()
-		if !ok {
+		if _, ok := profile.Value(); !ok {
 			continue
 		}
 		explicitCases = append(explicitCases, profile)
-		explicitValues = append(explicitValues, value)
 	}
-	canonicalValues := make([]any, 0)
-	effectiveValues := make([]any, 0)
-	for _, id := range selectorDomain.Entries() {
+	var canonicalValues []any
+	var effectiveValues []any
+	for _, id := range selectorDomain.entries() {
 		entry, ok := entryByID[id]
-		if !ok || entry.Kind() != domainEntryKindCanonical {
+		if !ok {
+			continue
+		}
+		if entry.Kind() != domainEntryKindCanonical {
 			continue
 		}
 		value, ok := entry.Value()
@@ -1552,44 +1681,48 @@ func (draft *declarationCandidate) validateGrammarProfileSelector(command Comman
 			continue
 		}
 		canonicalValues = append(canonicalValues, value)
-		state, err := evaluateLifecycle(draft.application.release, entry.lifecycle, "")
+		state, err := evaluateLifecycle(c.application.release, entry.lifecycle, "")
 		if err != nil {
-			rejections = append(rejections, semanticRejection(entry.meta.position))
+			rejected := semanticRejection(entry.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		if state == LifecycleStateCurrent || state == LifecycleStateDeprecated {
 			effectiveValues = append(effectiveValues, value)
 		}
 	}
-	for index, value := range explicitValues {
-		found := false
+	for _, explicit := range explicitCases {
+		var found bool
 		for _, canonical := range canonicalValues {
-			if explicitCases[index].ValuesEqual(canonical, value) {
+			if explicit.ValuesEqual(canonical, explicit.value) {
 				found = true
 				break
 			}
 		}
 		if !found {
-			rejections = append(rejections, semanticRejection(explicitCases[index].meta.position))
+			rejected := semanticRejection(explicit.meta.position)
+			rejections = append(rejections, rejected)
 		}
 	}
 	if !hasDefault {
 		for _, value := range effectiveValues {
-			covered := false
-			for index, explicit := range explicitValues {
-				if explicitCases[index].ValuesEqual(explicit, value) {
+			var covered bool
+			for _, explicit := range explicitCases {
+				if explicit.ValuesEqual(explicit.value, value) {
 					covered = true
 					break
 				}
 			}
 			if !covered {
-				rejections = append(rejections, semanticRejection(position))
+				rejected := semanticRejection(position)
+				rejections = append(rejections, rejected)
 				break
 			}
 		}
 	}
 
-	rejections = append(rejections, draft.validateEarlySelector(command, selector, destinations)...)
+	earlyRejections := c.validateEarlySelector(command, selectorRecord)
+	rejections = append(rejections, earlyRejections...)
 
 	return rejections
 }
@@ -1616,11 +1749,11 @@ func validateGrammarStructure(model grammarModel) []rejection {
 func validateCommandNamespaceStructure(model grammarModel) []rejection {
 	var rejections []rejection
 	commands := map[CommandID]struct{}{model.Root(): {}}
-	for _, entry := range model.AllCommandEntries() {
+	for _, entry := range model.commandEntries {
 		commands[entry.parent] = struct{}{}
 		commands[entry.target] = struct{}{}
 	}
-	for _, action := range model.AllActionCommands() {
+	for _, action := range model.actionCommands {
 		commands[action.parent] = struct{}{}
 	}
 	for command := range commands {
@@ -1632,14 +1765,14 @@ func validateCommandNamespaceStructure(model grammarModel) []rejection {
 				})
 				continue
 			}
-			mode := dialect.CommandNormalization()
+			mode := dialect.commandNormalization
 			if !mode.valid() {
 				rejections = append(rejections, rejection{
 					Kind: rejectionInvalidNormalization,
 				})
 				continue
 			}
-			for _, entry := range model.CommandEntries(command) {
+			for _, entry := range model.entriesByParent[command] {
 				if !grammarBranchContains(profile, entry.profile) {
 					continue
 				}
@@ -1651,7 +1784,7 @@ func validateCommandNamespaceStructure(model grammarModel) []rejection {
 					})
 				}
 			}
-			for _, action := range model.ActionCommands(command) {
+			for _, action := range model.actionsByParent[command] {
 				name, valid := normalizeName(mode, action.name)
 				if !valid || name == "" {
 					rejections = append(rejections, rejection{
@@ -1667,11 +1800,11 @@ func validateCommandNamespaceStructure(model grammarModel) []rejection {
 
 func validateFlagNamespaceStructure(model grammarModel) []rejection {
 	var rejections []rejection
-	commands := map[CommandID]struct{}{}
-	for _, flag := range model.AllFlags() {
+	commands := make(map[CommandID]struct{})
+	for _, flag := range model.flags {
 		commands[flag.command] = struct{}{}
 	}
-	for _, action := range model.AllActionFlags() {
+	for _, action := range model.actionFlags {
 		commands[action.parent] = struct{}{}
 	}
 	for command := range commands {
@@ -1683,37 +1816,40 @@ func validateFlagNamespaceStructure(model grammarModel) []rejection {
 				})
 				continue
 			}
-			mode := dialect.FlagNormalization()
+			mode := dialect.flagNormalization
 			if !mode.valid() {
 				rejections = append(rejections, rejection{
 					Kind: rejectionInvalidNormalization,
 				})
 				continue
 			}
-			for _, flag := range model.Flags(command) {
+			for _, flag := range model.flagsByCommand[command] {
 				if !grammarBranchContains(profile, flag.profile) {
 					continue
 				}
 				if terminator, present := flag.Terminator(); present {
-					if terminator == "" || strings.ContainsRune(terminator, '\x00') ||
-						slices.Contains(dialect.EndOfOptions(), terminator) {
+					invalidTerminator := terminator == "" || strings.ContainsRune(terminator, '\x00')
+					if !invalidTerminator {
+						invalidTerminator = dialect.isEndOfOptions(terminator)
+					}
+					if invalidTerminator {
 						rejections = append(rejections, rejection{
 							Kind:  rejectionStructuralInvalidity,
 							Order: uint64(flag.position),
 						})
 					}
-					for _, spelling := range flag.Spellings() {
+					for _, spelling := range flag.spellings {
 						if spelling.text == terminator {
-							rejectionValue := rejection{
+							rejected := rejection{
 								Kind:    rejectionStructuralInvalidity,
 								Order:   uint64(flag.position),
 								Related: uint64(spelling.position),
 							}
-							rejections = append(rejections, rejectionValue)
+							rejections = append(rejections, rejected)
 						}
 					}
 				}
-				for _, spelling := range flag.Spellings() {
+				for _, spelling := range flag.spellings {
 					name, valid := normalizeName(mode, spelling.text)
 					if !valid || name == "" {
 						rejections = append(rejections, rejection{
@@ -1723,7 +1859,7 @@ func validateFlagNamespaceStructure(model grammarModel) []rejection {
 					}
 				}
 			}
-			for _, action := range model.ActionFlags(command) {
+			for _, action := range model.actionFlagsByCommand[command] {
 				name, valid := normalizeName(mode, action.text)
 				if !valid || name == "" {
 					rejections = append(rejections, rejection{
@@ -1748,65 +1884,75 @@ func validateArgumentForms(model grammarModel) []rejection {
 		rejections = append(rejections, rejection)
 	}
 	commands := make(map[CommandID]struct{})
-	for _, form := range model.AllArgumentForms() {
+	for _, form := range model.argumentForms {
 		commands[form.command] = struct{}{}
 	}
 	for command := range commands {
 		for _, profile := range grammarBranches(model, command) {
 			dialect, dialectOK := grammarBranchDialect(model, command, profile)
 			if !dialectOK {
-				appendRejection(rejection{
+				structuralRejection := rejection{
 					Kind: rejectionStructuralInvalidity,
-				})
+				}
+				appendRejection(structuralRejection)
 			}
-			for _, form := range model.ArgumentForms(command) {
+			for _, form := range model.formsByCommand[command] {
 				if !grammarBranchContains(profile, form.profile) {
 					continue
 				}
 				seenTerms := make(map[ArgumentTermID]struct{})
 				terms := form.Terms()
-				endOfOptionsSeen := false
+				var endOfOptionsSeen bool
 				for index, term := range terms {
 					if _, exists := seenTerms[term.id]; exists {
-						appendRejection(rejection{
+						structuralRejection := rejection{
 							Kind:  rejectionStructuralInvalidity,
 							Order: uint64(term.position),
-						})
+						}
+						appendRejection(structuralRejection)
 					}
 					seenTerms[term.id] = struct{}{}
-					if term.allocation != semanticArgumentAllocationUnspecified {
+					if term.allocation != argumentAllocationUnspecified {
 						maximum, bounded := term.count.Maximum()
-						if bounded && maximum == term.count.Minimum() {
-							appendRejection(rejection{
+						if bounded && maximum == term.count.minimum {
+							structuralRejection := rejection{
 								Kind:  rejectionStructuralInvalidity,
 								Order: uint64(term.position),
-							})
+							}
+							appendRejection(structuralRejection)
 						}
 					}
 					if term.EndOfOptions() {
-						if endOfOptionsSeen || term.Kind() != ArgumentTermLiteral ||
-							(dialectOK && slices.Contains(dialect.EndOfOptions(), term.Literal())) {
-							appendRejection(rejection{
+						conflictingEndOfOptions := endOfOptionsSeen || term.Kind() != ArgumentTermLiteral
+						if !conflictingEndOfOptions && dialectOK {
+							literal := term.Literal()
+							conflictingEndOfOptions = dialect.isEndOfOptions(literal)
+						}
+						if conflictingEndOfOptions {
+							structuralRejection := rejection{
 								Kind:  rejectionStructuralInvalidity,
 								Order: uint64(term.position),
-							})
+							}
+							appendRejection(structuralRejection)
 						}
 						endOfOptionsSeen = true
 					}
 					switch term.Kind() {
 					case ArgumentTermRemainder, ArgumentTermPassThrough:
 						if index != len(terms)-1 {
-							appendRejection(rejection{
+							structuralRejection := rejection{
 								Kind:  rejectionStructuralInvalidity,
 								Order: uint64(term.position),
-							})
+							}
+							appendRejection(structuralRejection)
 						}
 					case ArgumentTermValue, ArgumentTermLiteral, ArgumentTermTokens:
 					default:
-						appendRejection(rejection{
+						structuralRejection := rejection{
 							Kind:  rejectionStructuralInvalidity,
 							Order: uint64(term.position),
-						})
+						}
+						appendRejection(structuralRejection)
 					}
 				}
 			}
@@ -1841,7 +1987,7 @@ func normalizeName(mode NameNormalization, value string) (string, bool) {
 	case NameNormalizationExact:
 		return value, true
 	case NameNormalizationASCIICaseFold:
-		firstUpper := 0
+		var firstUpper int
 		// Byte subtraction is uint8: only ASCII A-Z falls inside this range.
 		for firstUpper < len(value) && value[firstUpper]-'A' > 'Z'-'A' {
 			firstUpper++
@@ -1871,8 +2017,8 @@ type lifecycleInterval struct {
 	HasEnd   bool
 }
 
-func (interval lifecycleInterval) Valid() bool {
-	return !interval.HasStart || !interval.HasEnd || interval.Start < interval.End
+func (i lifecycleInterval) Valid() bool {
+	return !i.HasStart || !i.HasEnd || i.Start < i.End
 }
 
 func lifecycleIntervalsOverlap(left, right lifecycleInterval) bool {
@@ -1886,75 +2032,4 @@ func lifecycleIntervalsOverlap(left, right lifecycleInterval) bool {
 		return false
 	}
 	return true
-}
-
-// lexicalEntry describes one already-authoritative concrete namespace/profile
-// member for collision validation. Availability is intentionally absent: it is
-// not a namespace partition.
-type lexicalEntry struct {
-	Name      string
-	Mode      NameNormalization
-	Namespace uint64
-	Profile   uint64
-	Lifecycle lifecycleInterval
-	Order     uint64
-	Subject   uint64
-}
-
-// validateLexicalCollisions enforces normalization-before-collision and allows
-// coexistence only in distinct concrete profile partitions or disjoint active
-// lifecycle intervals.
-func validateLexicalCollisions(entries []lexicalEntry) []rejection {
-	type normalizedEntry struct {
-		lexicalEntry
-
-		normalized string
-	}
-	prepared := make([]normalizedEntry, 0, len(entries))
-	var rejections []rejection
-	for _, entry := range entries {
-		name, ok := normalizeName(entry.Mode, entry.Name)
-		if !ok {
-			issue := rejection{
-				Kind:    rejectionInvalidNormalization,
-				Order:   entry.Order,
-				Subject: entry.Subject,
-			}
-			rejections = append(rejections, issue)
-			continue
-		}
-		if !entry.Lifecycle.Valid() {
-			issue := rejection{
-				Kind:    rejectionInvalidLifecycleInterval,
-				Order:   entry.Order,
-				Subject: entry.Subject,
-			}
-			rejections = append(rejections, issue)
-			continue
-		}
-		prepared = append(prepared, normalizedEntry{
-			lexicalEntry: entry,
-			normalized:   name,
-		})
-	}
-	for i := range prepared {
-		for j := i + 1; j < len(prepared); j++ {
-			left, right := prepared[i], prepared[j]
-			if left.Namespace != right.Namespace || left.Profile != right.Profile ||
-				left.normalized != right.normalized {
-				continue
-			}
-			if !lifecycleIntervalsOverlap(left.Lifecycle, right.Lifecycle) {
-				continue
-			}
-			rejectionValue := rejection{
-				Kind:    rejectionNormalizedCollision,
-				Order:   right.Order,
-				Subject: right.Subject,
-				Related: left.Subject,
-			}
-			rejections = append(rejections, rejectionValue)
-		}
-	}
-	return normalizeRejections(rejections)
 }

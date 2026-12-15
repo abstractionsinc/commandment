@@ -1,19 +1,34 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
 )
 
+// grammarSettlement owns one bounded grammar analysis's condition, profile and
+// default settlement. A scanner embeds this owner for its scan lifetime;
+// completion uses its own prefix/fork result and cursor lifetime instead.
+// Token positions, dialects, frontiers and grammar views remain independent inputs.
+type grammarSettlement struct {
+	ctx       context.Context //nolint:containedctx // Bounded grammar settlement lifetime.
+	operation *invocation
+	analysis  *branch
+	grammar   *grammarResult
+	demands   grammarDemands
+	// establishedOnly prevents a detached recognition probe from demanding work.
+	establishedOnly bool
+}
+
 // effectiveScope exposes one operation's selected-profile and lifecycle grammar
 // through bounded namespace reads. It never reconstructs a complete GrammarModel;
 // the underlying application grammar facet is captured at one accepted-provider
 // generation so parser caches cannot cross publication frontiers.
-func effectiveGrammarScope(operation *invocation, analysis *analysisState, model grammarView, selected map[CommandID]GrammarProfileID) grammarView {
+func effectiveGrammarScope(operation *invocation, analysis *branch, model grammarView, selected map[CommandID]GrammarProfileID) grammarView {
 	var generation int
-	if analysis != nil && analysis.effectiveModel != nil {
-		if captured, ok := analysis.effectiveModel.GrammarGeneration(model); ok {
+	if analysis != nil && analysis.model != nil {
+		if captured, ok := analysis.model.GrammarGeneration(model); ok {
 			generation = captured
 		}
 	}
@@ -23,8 +38,9 @@ func effectiveGrammarScope(operation *invocation, analysis *analysisState, model
 // structuralAvailabilityAt settles one effective availability condition exactly
 // once for this grammar operation. Unsatisfied preserves declaration identity
 // while disabling participation; blocked/unsupported is an analysis failure.
-func structuralAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, target conditionTarget, tokenIndex grammarTokenIndex) (bool, bool) {
-	policy, ok := effectiveAvailabilityPolicyAt(analysis, target, grammar.SelectedProfiles)
+func (s *grammarSettlement) structuralAvailability(target conditionTarget, tokenIndex grammarTokenIndex) (bool, bool) {
+	ctx, operation, analysis, grammar, materialize := s.ctx, s.operation, s.analysis, s.grammar, s.demands.condition
+	policy, ok := analysis.model.availability(target, grammar.SelectedProfiles)
 	if !ok {
 		return true, true
 	}
@@ -43,11 +59,13 @@ func structuralAvailabilityAt(ctx context.Context, operation *invocation, analys
 	materialization := grammarConditionMaterialization{
 		Outcome: conditionOutcomeUnsupported,
 	}
-	if materialize != nil {
-		materialization = materialize(operation, ctx, analysis, grammarConditionDemand{
+	if materialize != nil && !s.establishedOnly {
+		snapshot := grammarDemandSnapshot(*grammar)
+		demand := grammarConditionDemand{
 			Policy:  policy,
-			Grammar: grammarDemandSnapshot(*grammar),
-		})
+			Grammar: snapshot,
+		}
+		materialization = materialize(analysis, ctx, operation, demand)
 	}
 	outcome := materialization.Outcome
 	observation := grammarConditionObservation{
@@ -56,76 +74,62 @@ func structuralAvailabilityAt(ctx context.Context, operation *invocation, analys
 		Outcome: outcome,
 	}
 	grammar.Conditions = append(grammar.Conditions, observation)
+	if outcome == conditionOutcomeSatisfied || outcome == conditionOutcomeUnsatisfied || materialization.SupplyBlocked {
+		grammar.retainPrerequisiteFailure(operation, materialization.Err)
+	}
 	switch outcome {
 	case conditionOutcomeSatisfied:
 		return true, true
 	case conditionOutcomeUnsatisfied:
 		return false, true
 	default:
-		grammarIssueValue := grammarIssue{
+		// Supply failure already has its callback-owned diagnostic. Preserve
+		// the blocked observation without inventing a second grammar failure.
+		if materialization.SupplyBlocked {
+			return false, false
+		}
+		command := analysis.model.conditionOwner(target)
+		issue := grammarIssue{
 			Kind:            grammarIssueConditionEvaluation,
 			TokenIndex:      tokenIndex,
-			Command:         analysisConditionTargetCommandAt(analysis, target),
+			Command:         command,
 			ConditionTarget: target,
 			Err:             materialization.Err,
 		}
-		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue)
+		grammar.appendIssue(operation, issue)
 		return false, false
 	}
 }
 
-func effectiveAvailabilityPolicyAt(analysis *analysisState, target conditionTarget, selected map[CommandID]GrammarProfileID) (conditionPolicyRecord, bool) {
-	owner, records := availabilityPolicyRecordsAt(analysis, target)
-	for _, record := range records {
+func (m *model) availability(target conditionTarget, selected map[CommandID]GrammarProfileID) (conditionPolicyRecord, bool) {
+	owner := m.conditionOwner(target)
+	if !owner.present() {
+		return conditionPolicyRecord{}, false
+	}
+	active := selected[owner]
+	matches := func(record conditionPolicyRecord) bool {
 		if record.target != target || record.effect != ConditionEffectAvailability {
-			continue
+			return false
 		}
-		if !record.profile.present() || selected[owner] == record.profile {
-			return record, true
+		return !record.profile.present() || active == record.profile
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, indexed := range m.base.conditionsByCommand[owner] {
+		if matches(indexed.record) {
+			return indexed.record, true
+		}
+	}
+	for _, indexed := range m.conditionsByCommand[owner] {
+		if matches(indexed.record) {
+			return indexed.record, true
 		}
 	}
 	return conditionPolicyRecord{}, false
 }
 
-func availabilityPolicyRecordsAt(analysis *analysisState, target conditionTarget) (CommandID, []conditionPolicyRecord) {
-	owner := analysisConditionTargetCommandAt(analysis, target)
-	if owner.present() {
-		// A valid owner makes the scoped read authoritative even when it is
-		// empty. Falling back on an empty scoped result would make unrelated
-		// sibling policies participate in ordinary operation analysis.
-		return owner, analysis.effectiveModel.ConditionPoliciesForCommand(owner)
-	}
-
-	// An accepted application always has the declaration record required to
-	// recover the owner. Missing ownership is invalid operation-effective semantics; never
-	// broaden the query to unrelated policies.
-	return CommandID(0), nil
-}
-
-func analysisConditionTargetCommandAt(analysis *analysisState, target conditionTarget) CommandID {
-	switch target.Kind() {
-	case conditionTargetCommand:
-		return target.Command()
-	case conditionTargetFlag:
-		if record, ok := analysis.effectiveModel.Flag(target.Flag()); ok {
-			return record.command
-		}
-	case conditionTargetArgumentForm:
-		if record, ok := analysis.effectiveModel.ArgumentForm(target.ArgumentForm()); ok {
-			return record.command
-		}
-	case conditionTargetArgumentTerm:
-		if term, ok := analysis.effectiveModel.ArgumentTerm(target.ArgumentTerm()); ok {
-			if form, exists := analysis.effectiveModel.ArgumentForm(term.form); exists {
-				return form.command
-			}
-		}
-	case conditionTargetUnknown:
-	}
-	return CommandID(0)
-}
-
-func applyCommandAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
+func (s *grammarSettlement) commandAvailability(model grammarView, command CommandID, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
+	operation, analysis, grammar := s.operation, s.analysis, s.grammar
 	// Settle only lexical competitors for this token. Each shortcut keeps its
 	// canonical target path ordered so availability stops at the same first
 	// unreachable command as ordinary canonical traversal.
@@ -142,34 +146,31 @@ func applyCommandAvailabilityAt(ctx context.Context, operation *invocation, anal
 	for _, id := range match.entries {
 		entry, ok := entries[id]
 		if !ok {
-			grammarIssueValue := grammarIssue{
-				Kind:       grammarIssueBlockedExplicitEntry,
-				TokenIndex: tokenIndex,
-				Command:    command,
-				Entries:    match.entries,
-			}
-			appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue)
-			return model, false
-		}
-		if entry.kind != CommandEntryShortcut {
-			paths = append(paths, []CommandID{entry.target})
-			continue
-		}
-		path, err := canonicalCommandPath(analysis.effectiveModel, model, command, entry.target)
-		if err != nil || len(path) == 0 {
 			issue := grammarIssue{
 				Kind:       grammarIssueBlockedExplicitEntry,
 				TokenIndex: tokenIndex,
 				Command:    command,
 				Entries:    match.entries,
 			}
-			appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
+			grammar.appendIssue(operation, issue)
 			return model, false
 		}
-		commands := make([]CommandID, len(path))
-		for index, step := range path {
-			commands[index] = step.Command
+		if entry.kind != CommandEntryShortcut {
+			paths = append(paths, []CommandID{entry.target})
+			continue
 		}
+		path, err := analysis.model.commandPath(model, command, entry.target)
+		if err != nil || len(path.steps) == 0 {
+			issue := grammarIssue{
+				Kind:       grammarIssueBlockedExplicitEntry,
+				TokenIndex: tokenIndex,
+				Command:    command,
+				Entries:    match.entries,
+			}
+			grammar.appendIssue(operation, issue)
+			return model, false
+		}
+		commands := path.commands()
 		paths = append(paths, commands)
 	}
 	if len(paths) == 0 {
@@ -180,7 +181,8 @@ func applyCommandAvailabilityAt(ctx context.Context, operation *invocation, anal
 	for _, path := range paths {
 		enabled := true
 		for _, target := range path {
-			targetEnabled, settled := structuralAvailabilityAt(ctx, operation, analysis, grammar, materialize, commandConditionTarget(target), tokenIndex)
+			availabilityTarget := commandConditionTarget(target)
+			targetEnabled, settled := s.structuralAvailability(availabilityTarget, tokenIndex)
 			if !settled {
 				return model, false
 			}
@@ -215,14 +217,13 @@ func addShortClusterCandidateFlags(candidateIDs map[FlagID]struct{}, cluster sho
 	}
 }
 
-func applyFlagAvailabilityWithFrontierAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, frontier selectedPathFlagFrontier, dialect dialect, token string, tokenIndex grammarTokenIndex) (grammarView, bool) {
+func (s *grammarSettlement) flagAvailability(model grammarView, frontier selectedPathFlagFrontier, dialect dialect, token string, tokenIndex grammarTokenIndex, initial bool) (grammarView, bool) {
 	if len(frontier.active) == 0 {
 		return model, true
 	}
 	candidateIDs := make(map[FlagID]struct{})
-	if dialect.ShortClustering() == ShortFlagClusteringEnabled {
-		addShortClusterCandidateFlags(candidateIDs, matchShortClusterFrontier(model, frontier, dialect, token))
-	}
+	cluster := matchShortClusterFrontier(model, frontier, dialect, token, initial)
+	addShortClusterCandidateFlags(candidateIDs, cluster)
 	match := matchFlagsFrontier(model, frontier, dialect, token)
 	if match.found {
 		for _, flag := range match.candidateFlags {
@@ -232,13 +233,38 @@ func applyFlagAvailabilityWithFrontierAt(ctx context.Context, operation *invocat
 	if len(candidateIDs) == 0 {
 		return model, true
 	}
-	states := make(map[FlagID]bool, len(candidateIDs))
+	// Demand competitors in selected-scope and declaration order. The map
+	// establishes membership only; neither map iteration nor numeric identity
+	// establishes which callback may run before a blocking failure.
+	candidates := make([]flagRecord, 0, len(candidateIDs))
 	for id := range candidateIDs {
-		enabled, settled := structuralAvailabilityAt(ctx, operation, analysis, grammar, materialize, flagConditionTarget(id), tokenIndex)
+		flag, ok := s.analysis.model.Flag(id)
+		if !ok {
+			panic("cli: lexical flag candidate has no declaration")
+		}
+		candidates = append(candidates, flag)
+	}
+	positions := make(map[CommandID]int, len(s.grammar.Selection.Path))
+	for i, command := range s.grammar.Selection.Path {
+		if _, present := positions[command]; !present {
+			positions[command] = i + 1
+		}
+	}
+	compareCandidates := func(left, right flagRecord) int {
+		if left.command != right.command {
+			return cmp.Compare(positions[left.command], positions[right.command])
+		}
+		return cmp.Compare(left.meta.position, right.meta.position)
+	}
+	slices.SortFunc(candidates, compareCandidates)
+	states := make(map[FlagID]bool, len(candidates))
+	for _, flag := range candidates {
+		availabilityTarget := flagConditionTarget(flag.meta.id)
+		enabled, settled := s.structuralAvailability(availabilityTarget, tokenIndex)
 		if !settled {
 			return model, false
 		}
-		states[id] = enabled
+		states[flag.meta.id] = enabled
 	}
 	availability := availabilityGrammar{
 		base:  model,
@@ -247,17 +273,18 @@ func applyFlagAvailabilityWithFrontierAt(ctx context.Context, operation *invocat
 	return availability, true
 }
 
-func (scanner *grammarScanner) applyRequiredFlagAvailability(model grammarView, tokenIndex grammarTokenIndex) (grammarView, bool) {
+func (s *grammarScanner) applyRequiredFlagAvailability(model grammarView, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	// Requiredness is itself a grammar consequence. An unused flag whose
 	// availability is conditional must settle before missing-occurrence
 	// diagnostics are emitted; an unavailable declaration is not a missing one.
 	targets := make(map[FlagID]bool)
-	for _, command := range scanner.result.Selection.Path {
+	for _, command := range s.requiredFlagPath() {
 		for _, flag := range model.Flags(command) {
-			if !flag.Enabled() || flag.occurrences.Minimum() == 0 {
+			if !flag.Enabled() || flag.occurrences.minimum == 0 {
 				continue
 			}
-			enabled, settled := structuralAvailabilityAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.condition, flagConditionTarget(flag.id), tokenIndex)
+			availabilityTarget := flagConditionTarget(flag.id)
+			enabled, settled := s.structuralAvailability(availabilityTarget, tokenIndex)
 			if !settled {
 				return model, false
 			}
@@ -274,17 +301,19 @@ func (scanner *grammarScanner) applyRequiredFlagAvailability(model grammarView, 
 	return available, true
 }
 
-func applyArgumentAvailabilityAt(ctx context.Context, operation *invocation, analysis *analysisState, grammar *grammarResult, materialize grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex grammarTokenIndex) (grammarView, bool) {
+func (s *grammarSettlement) argumentAvailability(model grammarView, command CommandID, tokenIndex grammarTokenIndex) (grammarView, bool) {
 	formStates := make(map[ArgumentFormID]bool)
 	termStates := make(map[ArgumentTermID]bool)
 	for _, form := range model.ArgumentForms(command) {
-		enabled, settled := structuralAvailabilityAt(ctx, operation, analysis, grammar, materialize, argumentFormConditionTarget(form.id), tokenIndex)
+		target := argumentFormConditionTarget(form.id)
+		enabled, settled := s.structuralAvailability(target, tokenIndex)
 		if !settled {
 			return model, false
 		}
 		formStates[form.id] = enabled
-		for _, term := range form.Terms() {
-			termEnabled, termSettled := structuralAvailabilityAt(ctx, operation, analysis, grammar, materialize, argumentTermConditionTarget(term.id), tokenIndex)
+		for _, term := range form.terms {
+			termTarget := argumentTermConditionTarget(term.id)
+			termEnabled, termSettled := s.structuralAvailability(termTarget, tokenIndex)
 			if !termSettled {
 				return model, false
 			}
@@ -302,31 +331,62 @@ func applyArgumentAvailabilityAt(ctx context.Context, operation *invocation, ana
 	return result, true
 }
 
-func flagAvailabilityDependsOnProfileAt(analysis *analysisState, flag FlagID) bool {
-	record, ok := analysis.effectiveModel.Flag(flag)
-	var policies []conditionPolicyRecord
-	if ok {
-		policies = analysis.effectiveModel.ConditionPoliciesForCommand(record.command)
-	} else {
-		policies = analysis.effectiveModel.ConditionPolicies()
+func flagAvailabilityProfiled(policy conditionPolicyRecord, flag FlagID) bool {
+	if policy.effect != ConditionEffectAvailability {
+		return false
 	}
-	for _, policy := range policies {
-		if policy.effect == ConditionEffectAvailability &&
-			policy.target.Kind() == conditionTargetFlag &&
-			policy.target.Flag() == flag &&
-			policy.profile.present() {
+	if policy.target.Kind() != conditionTargetFlag || policy.target.Flag() != flag {
+		return false
+	}
+	return policy.profile.present()
+}
+
+func (m *model) flagDependsOnProfile(flag FlagID) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	record, ok := m.flags[flag]
+	if !ok {
+		record, ok = m.base.flags[flag]
+	}
+	if ok {
+		for _, indexed := range m.base.conditionsByCommand[record.command] {
+			if flagAvailabilityProfiled(indexed.record, flag) {
+				return true
+			}
+		}
+		for _, indexed := range m.conditionsByCommand[record.command] {
+			if flagAvailabilityProfiled(indexed.record, flag) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, policy := range m.base.conditionPolicies {
+		if flagAvailabilityProfiled(policy, flag) {
 			return true
+		}
+	}
+	for _, entries := range m.conditionsByCommand {
+		for _, indexed := range entries {
+			if flagAvailabilityProfiled(indexed.record, flag) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func grammarProfilePendingAt(analysis *analysisState, command CommandID, selected map[CommandID]GrammarProfileID) bool {
-	return len(analysis.effectiveModel.GrammarProfilesForCommand(command)) != 0 && !selected[command].present()
+func (m *model) profilePending(command CommandID, selected map[CommandID]GrammarProfileID) bool {
+	if selected[command].present() {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.base.profilesByCommand[command]) != 0 || len(m.profilesByCommand[command]) != 0
 }
 
-func grammarProfileSelectorAt(analysis *analysisState, command CommandID) ValueID {
-	for _, profile := range analysis.effectiveModel.GrammarProfilesForCommand(command) {
+func firstProfileSelector(profiles []grammarProfileRecord) ValueID {
+	for _, profile := range profiles {
 		if selector, ok := profile.Selector(); ok {
 			return selector
 		}
@@ -334,7 +394,16 @@ func grammarProfileSelectorAt(analysis *analysisState, command CommandID) ValueI
 	return ValueID(0)
 }
 
-func profilePrefixShortClusterCanConsumeAt(analysis *analysisState, cluster shortClusterMatch) (bool, bool) {
+func (m *model) profileSelector(command CommandID) ValueID {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if selector := firstProfileSelector(m.base.profilesByCommand[command]); selector.present() {
+		return selector
+	}
+	return firstProfileSelector(m.profilesByCommand[command])
+}
+
+func (m *model) prefixCluster(cluster shortClusterMatch) (bool, bool) {
 	if !cluster.recognized {
 		return false, false
 	}
@@ -342,24 +411,25 @@ func profilePrefixShortClusterCanConsumeAt(analysis *analysisState, cluster shor
 		return true, true // Let the ordinary recognizer publish the exact rejection.
 	}
 	for _, member := range cluster.members {
-		if flagAvailabilityDependsOnProfileAt(analysis, member.flag.id) || !profilePrefixFlagFixed(member.flag, member.spelling, member.suffix != "") {
+		if m.flagDependsOnProfile(member.flag.id) || !profilePrefixFlagFixed(member.flag, member.spelling, member.suffix != "") {
 			return false, true
 		}
 	}
 	return true, true
 }
 
-func profilePrefixCanConsumeAt(analysis *analysisState, model grammarView, path []CommandID, dialect dialect, token string) bool {
-	if isEndOfOptions(dialect, token) {
+func (m *model) prefixConsumes(model grammarView, path []CommandID, dialect dialect, token string) bool {
+	if dialect.isEndOfOptions(token) {
 		return false
 	}
-	if dialect.ShortClustering() == ShortFlagClusteringEnabled {
-		if consumable, recognized := profilePrefixShortClusterCanConsumeAt(analysis, matchShortCluster(model, path, dialect, token)); recognized {
+	if dialect.shortClustering == ShortFlagClusteringEnabled {
+		cluster := matchShortCluster(model, path, dialect, token, false)
+		if consumable, recognized := m.prefixCluster(cluster); recognized {
 			return consumable
 		}
 	}
 	match := matchFlag(model, path, dialect, token)
-	if match.found && match.flag.id.present() && flagAvailabilityDependsOnProfileAt(analysis, match.flag.id) {
+	if match.found && match.flag.id.present() && m.flagDependsOnProfile(match.flag.id) {
 		return false
 	}
 	if !match.found || match.action.id.present() {
@@ -375,7 +445,10 @@ func profilePrefixFlagFixed(flag flagGrammar, spelling flagSpellingGrammar, atta
 	if spelling.mode == FlagValueModeNone {
 		return true
 	}
-	if spelling.mode != FlagValueModeRequired {
+	if spelling.mode == FlagValueModeOptional && !attached && clusterMemberContinues(spelling, "") {
+		return true
+	}
+	if spelling.mode != FlagValueModeRequired && (spelling.mode != FlagValueModeOptional || !attached) {
 		return false
 	}
 	if flag.tokenLanguageName != "" {
@@ -387,7 +460,7 @@ func profilePrefixFlagFixed(flag flagGrammar, spelling flagSpellingGrammar, atta
 	if _, ok := flag.Terminator(); ok {
 		return false
 	}
-	minimum := flag.valuesPerOccurrence.Minimum()
+	minimum := flag.valuesPerOccurrence.minimum
 	maximum, bounded := flag.valuesPerOccurrence.Maximum()
 	if !bounded || minimum != maximum {
 		return false
@@ -403,54 +476,58 @@ func profilePrefixFlagFixed(flag flagGrammar, spelling flagSpellingGrammar, atta
 // profile-dependent ownership: already-owned explicit flag input, environment,
 // and a static default. The resulting selector observation is stored as the
 // operation dependency seed so downstream value analysis does not re-resolve it.
-func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysisState *analysisState, grammar *grammarResult, model grammarView, args []string, command CommandID, tokenIndex grammarTokenIndex) bool {
-	profiles := analysisState.effectiveModel.GrammarProfilesForCommand(command)
+func (s *grammarSettlement) resolveProfile(model grammarView, command CommandID, tokenIndex grammarTokenIndex) bool {
+	ctx, operation, branch, grammar := s.ctx, s.operation, s.analysis, s.grammar
+	profiles := branch.model.GrammarProfilesForCommand(command)
 	if len(profiles) == 0 {
 		return true
 	}
-	selector := grammarProfileSelectorAt(analysisState, command)
-	record, ok := analysisState.effectiveModel.Destination(selector)
+	if s.establishedOnly {
+		return grammar.SelectedProfiles[command].present()
+	}
+	selector := firstProfileSelector(profiles)
+	record, ok := branch.model.Destination(selector)
 	if !ok {
-		grammarIssueValue := grammarIssue{
-			Kind:       grammarIssueProfileSelection,
-			TokenIndex: tokenIndex,
-			Command:    command,
-		}
-		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, grammarIssueValue)
-		return false
-	}
-	analysis := operationDependencySeed(analysisState)
-	if _, exists := analysis.Destinations[selector]; !exists {
-		selectedCommands := make(map[CommandID]struct{}, len(grammar.Selection.Path))
-		for _, selectedCommand := range grammar.Selection.Path {
-			selectedCommands[selectedCommand] = struct{}{}
-		}
-		include := map[ValueID]struct{}{selector: {}}
-		plans := make(map[ValueID][]valueCandidatePlan)
-		builder := valuePlanBuilder{
-			state:    analysisState,
-			profiles: grammar.SelectedProfiles,
-			selected: selectedCommands,
-			include:  include,
-			plans:    plans,
-			analysis: &analysis,
-		}
-		builder.appendGrammarValueCandidatePlansFromArgs(ctx, operation, model, args, *grammar)
-		builder.appendEnvironmentValueCandidatePlans(operation)
-		resolveDestination(ctx, operation, analysisState, prepareValueSettlementNode(record, grammar.SelectedProfiles), plans[selector], &analysis)
-		storeOperationDependencySeed(analysisState, analysis)
-	}
-	resolution, ok := analysis.Destinations[selector]
-	if !ok || resolution.State != destinationStateResolved {
 		issue := grammarIssue{
 			Kind:       grammarIssueProfileSelection,
 			TokenIndex: tokenIndex,
 			Command:    command,
 		}
-		appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
+		grammar.appendIssue(operation, issue)
 		return false
 	}
-	var fallback GrammarProfileID
+	analysis := branch.dependencySnapshot()
+	analysis.Unsupported = false
+	selectedCommands := make(map[CommandID]struct{}, len(grammar.Selection.Path))
+	for _, selectedCommand := range grammar.Selection.Path {
+		selectedCommands[selectedCommand] = struct{}{}
+	}
+	include := map[ValueID]struct{}{selector: {}}
+	builder := valuePlanBuilder{
+		state:    branch,
+		profiles: grammar.SelectedProfiles,
+		selected: selectedCommands,
+		include:  include,
+		plans:    make(map[ValueID][]valueCandidatePlan),
+		analysis: &analysis,
+	}
+	builder.addGrammar(ctx, model, *grammar)
+	builder.addEnvironment(operation)
+	node := prepareValueSettlementNode(record, grammar.SelectedProfiles, nil)
+	nodes := []valueSettlementNode{node}
+	settleValueDestinations(ctx, operation, branch, model, *grammar, nodes, builder.plans, &analysis)
+	branch.replaceDependencyValues(analysis)
+	resolution, ok := analysis.Destinations[selector]
+	if analysis.Unsupported || !ok || resolution.State != destinationStateResolved {
+		issue := grammarIssue{
+			Kind:       grammarIssueProfileSelection,
+			TokenIndex: tokenIndex,
+			Command:    command,
+		}
+		grammar.appendIssue(operation, issue)
+		return false
+	}
+	var selected, fallback GrammarProfileID
 	for _, profile := range profiles {
 		if profile.defaultCase {
 			fallback = profile.meta.id
@@ -458,18 +535,18 @@ func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysi
 		}
 		_, present := profile.Value()
 		if present && profile.MatchesValue(resolution.Value) {
-			if grammar.SelectedProfiles == nil {
-				grammar.SelectedProfiles = make(map[CommandID]GrammarProfileID)
-			}
-			grammar.SelectedProfiles[command] = profile.meta.id
-			return true
+			selected = profile.meta.id
+			break
 		}
 	}
-	if fallback.present() {
+	if !selected.present() {
+		selected = fallback
+	}
+	if selected.present() {
 		if grammar.SelectedProfiles == nil {
 			grammar.SelectedProfiles = make(map[CommandID]GrammarProfileID)
 		}
-		grammar.SelectedProfiles[command] = fallback
+		grammar.SelectedProfiles[command] = selected
 		return true
 	}
 	issue := grammarIssue{
@@ -477,12 +554,13 @@ func resolveGrammarProfileAt(ctx context.Context, operation *invocation, analysi
 		TokenIndex: tokenIndex,
 		Command:    command,
 	}
-	appendGrammarIssue(grammar, operation.input.limits.Diagnostics, issue)
+	grammar.appendIssue(operation, issue)
 	return false
 }
 
 func grammarDemandSnapshot(result grammarResult) grammarResult {
 	snapshot := result
+	snapshot.input = result.input.prefix(len(result.input.args))
 	snapshot.Selection.Path = append([]CommandID(nil), result.Selection.Path...)
 	snapshot.Selection.Steps = append([]selectionStep(nil), result.Selection.Steps...)
 	for index := range snapshot.Selection.Steps {
@@ -494,6 +572,8 @@ func grammarDemandSnapshot(result grammarResult) grammarResult {
 		snapshot.Occurrences[index].ValueIndices = append([]int(nil), result.Occurrences[index].ValueIndices...)
 	}
 	snapshot.Issues = append([]grammarIssue(nil), result.Issues...)
+	snapshot.prerequisiteFailures = slices.Clone(result.prerequisiteFailures)
+	snapshot.diagnosticAdmission.ranges = maps.Clone(result.diagnosticAdmission.ranges)
 	snapshot.Conditions = append([]grammarConditionObservation(nil), result.Conditions...)
 	for index := range snapshot.Issues {
 		snapshot.Issues[index].Entries = append([]CommandEntryID(nil), result.Issues[index].Entries...)
@@ -546,88 +626,99 @@ func cloneFlagOccurrence(occurrence *flagOccurrence) *flagOccurrence {
 	return &cloned
 }
 
-func activateAutomaticHelpAtBoundaryAt(operation *invocation, analysis *analysisState, result *grammarResult, current CommandID, emptyInput bool) {
-	if operation == nil || result == nil || result.Selection.ActionSelected() {
+func (s *grammarScanner) automaticHelp() {
+	if s.operation == nil || s.result.Selection.ActionSelected() {
 		return
 	}
-	actions, ok := analysis.effectiveModel.IntrinsicActions()
+	actions, ok := s.analysis.model.IntrinsicActions()
 	if !ok {
 		return
 	}
-	help := actions.Help()
-	if !help.Valid() || help.Disabled() {
+	help := actions.help
+	if !help.Valid() {
 		return
 	}
-	if emptyInput && help.WhenEmpty() {
-		result.Selection.ActionKind = intrinsicActionHelp
-		result.Selection.ActionTrigger = actionTriggerEmpty
+	if help.disabled {
 		return
 	}
-	command, ok := analysis.effectiveModel.Command(current)
-	if !ok || command.execution.Runnable() {
+	if len(s.args) == 0 && help.whenEmpty {
+		s.result.Selection.ActionKind = intrinsicActionHelp
+		s.result.Selection.ActionTrigger = actionTriggerEmpty
 		return
 	}
-	result.Selection.ActionKind = intrinsicActionHelp
-	result.Selection.ActionTrigger = actionTriggerStructural
+	command, ok := s.analysis.model.Command(s.current)
+	if !ok {
+		return
+	}
+	if command.execution.Runnable() {
+		return
+	}
+	s.result.Selection.ActionKind = intrinsicActionHelp
+	s.result.Selection.ActionTrigger = actionTriggerStructural
 }
 
-func (scanner *grammarScanner) materializeDefaultBoundaryNamespace(tokenIndex grammarTokenIndex) bool {
-	if scanner.demands.namespace == nil {
+func (s *grammarScanner) defaultNamespace(tokenIndex grammarTokenIndex) bool {
+	if s.demands.namespace == nil {
 		return true
 	}
-	if _, demanded := scanner.demandedNamespaces[scanner.current]; demanded {
+	if _, demanded := s.demandedNamespaces[s.current]; demanded {
 		return true
 	}
-	if scanner.demandedNamespaces == nil {
-		scanner.demandedNamespaces = make(map[CommandID]struct{})
+	if s.establishedOnly {
+		return !s.analysis.model.hasApplicableProvider(s.current, s.result.SelectedProfiles)
 	}
-	scanner.demandedNamespaces[scanner.current] = struct{}{}
-	state := scanner.demands.namespace(scanner.operation, scanner.ctx, scanner.analysis, grammarNamespaceDemand{
-		Command: scanner.current,
-		Grammar: grammarDemandSnapshot(scanner.result),
-	})
+	if s.demandedNamespaces == nil {
+		s.demandedNamespaces = make(map[CommandID]struct{})
+	}
+	s.demandedNamespaces[s.current] = struct{}{}
+	snapshot := grammarDemandSnapshot(s.result)
+	demand := grammarNamespaceDemand{
+		Command: s.current,
+		Grammar: snapshot,
+	}
+	state := s.demands.namespace(s.analysis, s.ctx, s.operation, demand)
 	if state.Changed {
-		refreshed, ok := scanner.analysis.effectiveModel.EffectiveGrammar()
+		refreshed, ok := s.analysis.model.EffectiveGrammar()
 		if !ok {
 			issue := grammarIssue{
 				Kind:       grammarIssueMissingDialect,
 				TokenIndex: tokenIndex,
-				Command:    scanner.current,
+				Command:    s.current,
 			}
-			scanner.appendIssue(issue)
+			s.appendIssue(issue)
 			return false
 		}
-		scanner.model = refreshed
+		s.model = refreshed
 	}
 	if state.Complete {
 		return true
 	}
-	scanner.result.IncompleteNamespaces = appendUniqueCommandID(scanner.result.IncompleteNamespaces, scanner.current)
+	s.result.IncompleteNamespaces = appendUniqueCommandID(s.result.IncompleteNamespaces, s.current)
 	return false
 }
 
-func (scanner *grammarScanner) settleDefaultChainAtBoundary(tokenIndex grammarTokenIndex) bool {
+func (s *grammarScanner) settleDefaults(tokenIndex grammarTokenIndex) bool {
 	for {
-		if grammarProfilePendingAt(scanner.analysis, scanner.current, scanner.result.SelectedProfiles) {
-			view := effectiveGrammarScope(scanner.operation, scanner.analysis, scanner.model, scanner.result.SelectedProfiles)
-			if !resolveGrammarProfileAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, view, scanner.args, scanner.current, tokenIndex) {
+		if s.analysis.model.profilePending(s.current, s.result.SelectedProfiles) {
+			view := effectiveGrammarScope(s.operation, s.analysis, s.model, s.result.SelectedProfiles)
+			if !s.resolveProfile(view, s.current, tokenIndex) {
 				return false
 			}
 		}
 
-		if !scanner.materializeDefaultBoundaryNamespace(tokenIndex) {
+		if !s.defaultNamespace(tokenIndex) {
 			return false
 		}
 
-		view := effectiveGrammarScope(scanner.operation, scanner.analysis, scanner.model, scanner.result.SelectedProfiles)
-		next, selected := selectDefaultCommandAt(scanner.ctx, scanner.operation, scanner.analysis, &scanner.result, scanner.demands.defaults, scanner.demands.condition, view, scanner.current, tokenIndex)
+		view := effectiveGrammarScope(s.operation, s.analysis, s.model, s.result.SelectedProfiles)
+		next, selected := s.selectDefaultCommand(view, s.current, tokenIndex)
 		if !selected {
 			return false
 		}
-		if next == scanner.current {
+		if next == s.current {
 			return true
 		}
-		scanner.current = next
+		s.current = next
 	}
 }
 
@@ -642,32 +733,34 @@ func cloneGrammarPrefix(prefix grammarPrefixResult) grammarPrefixResult {
 	return cloned
 }
 
-func markDefaultsNotEvaluatedAt(analysis *analysisState, result *grammarResult, command CommandID) {
-	if _, exists := result.DefaultSelections[command]; exists {
+func (s *grammarScanner) recordUnevaluatedDefaults() {
+	if _, exists := s.result.DefaultSelections[s.current]; exists {
 		return
 	}
 	selection := defaultSelection{
 		Status: defaultSelectionNotEvaluated,
 	}
-	for _, record := range analysis.effectiveModel.DefaultsForParent(command) {
-		if grammarProfileApplies(result.SelectedProfiles, command, record.meta.profile) {
+	for _, record := range s.analysis.model.DefaultsForParent(s.current) {
+		if grammarProfileApplies(s.result.SelectedProfiles, s.current, record.meta.profile) {
 			selection.Candidates = append(selection.Candidates, record.meta.id)
 		}
 	}
-	if result.DefaultSelections == nil {
-		result.DefaultSelections = make(map[CommandID]defaultSelection)
+	if s.result.DefaultSelections == nil {
+		s.result.DefaultSelections = make(map[CommandID]defaultSelection)
 	}
-	result.DefaultSelections[command] = selection
+	s.result.DefaultSelections[s.current] = selection
 }
 
-func evaluateCommandDefaultsAt(ctx context.Context, operation *invocation, analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, command CommandID) defaultSelection {
+func (s *grammarSettlement) evaluateCommandDefaults(command CommandID) defaultSelection {
+	ctx, operation, analysis, result, materialize := s.ctx, s.operation, s.analysis, s.grammar, s.demands.defaults
 	if existing, ok := result.DefaultSelections[command]; ok {
 		return existing
 	}
 	selection := defaultSelection{
 		Status: defaultSelectionNone,
 	}
-	for _, record := range analysis.effectiveModel.DefaultsForParent(command) {
+	var supplyBlocked int
+	for _, record := range analysis.model.DefaultsForParent(command) {
 		if !grammarProfileApplies(result.SelectedProfiles, command, record.meta.profile) {
 			continue
 		}
@@ -677,13 +770,18 @@ func evaluateCommandDefaultsAt(ctx context.Context, operation *invocation, analy
 			materialization := grammarConditionMaterialization{
 				Outcome: conditionOutcomeUnsupported,
 			}
-			if materialize != nil {
-				materialization = materialize(operation, ctx, analysis, grammarDefaultDemand{
+			if materialize != nil && !s.establishedOnly {
+				snapshot := grammarDemandSnapshot(*result)
+				demand := grammarDefaultDemand{
 					Default: record,
-					Grammar: grammarDemandSnapshot(*result),
-				})
+					Grammar: snapshot,
+				}
+				materialization = materialize(analysis, ctx, operation, demand)
 			}
 			outcome = materialization.Outcome
+			if materialization.SupplyBlocked {
+				supplyBlocked++
+			}
 			if materialization.Err != nil {
 				selection.Failures = append(selection.Failures, materialization.Err)
 			}
@@ -705,6 +803,7 @@ func evaluateCommandDefaultsAt(ctx context.Context, operation *invocation, analy
 		selection.Status = defaultSelectionAmbiguous
 	case len(selection.Blocked) != 0:
 		selection.Status = defaultSelectionBlocked
+		selection.SupplyBlocked = supplyBlocked == len(selection.Blocked)
 	case len(selection.Applicable) == 1:
 		selection.Status = defaultSelectionSelected
 		selection.Selected = selection.Applicable[0]
@@ -718,33 +817,45 @@ func evaluateCommandDefaultsAt(ctx context.Context, operation *invocation, analy
 	return selection
 }
 
-func selectDefaultCommandAt(ctx context.Context, operation *invocation, analysis *analysisState, result *grammarResult, materialize grammarDefaultDemandFunc, condition grammarConditionDemandFunc, model grammarView, command CommandID, tokenIndex grammarTokenIndex) (CommandID, bool) {
-	selection := evaluateCommandDefaultsAt(ctx, operation, analysis, result, materialize, command)
+func (s *grammarSettlement) selectDefaultCommand(model grammarView, command CommandID, tokenIndex grammarTokenIndex) (CommandID, bool) {
+	operation, analysis, result := s.operation, s.analysis, s.grammar
+	selection := s.evaluateCommandDefaults(command)
 	switch selection.Status {
 	case defaultSelectionNone:
+		failures := joinOrdered(selection.Failures...)
+		result.retainPrerequisiteFailure(operation, failures)
 		return command, true
 	case defaultSelectionAmbiguous:
-		grammarIssueValue := grammarIssue{
+		failures := joinOrdered(selection.Failures...)
+		issue := grammarIssue{
 			Kind:       grammarIssueAmbiguousDefault,
 			TokenIndex: tokenIndex,
 			Command:    command,
 			Defaults:   append([]CommandDefaultID(nil), selection.Applicable...),
-			Err:        joinOrdered(selection.Failures...),
+			Err:        failures,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, grammarIssueValue)
+		result.appendIssue(operation, issue)
 		return command, false
 	case defaultSelectionBlocked:
+		if selection.SupplyBlocked {
+			failures := joinOrdered(selection.Failures...)
+			result.retainPrerequisiteFailure(operation, failures)
+			return command, false
+		}
+		failures := joinOrdered(selection.Failures...)
 		issue := grammarIssue{
 			Kind:       grammarIssueBlockedDefault,
 			TokenIndex: tokenIndex,
 			Command:    command,
 			Defaults:   append([]CommandDefaultID(nil), selection.Blocked...),
-			Err:        joinOrdered(selection.Failures...),
+			Err:        failures,
 		}
-		appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
+		result.appendIssue(operation, issue)
 		return command, false
 	case defaultSelectionSelected:
-		record, ok := analysis.effectiveModel.Default(selection.Selected)
+		failures := joinOrdered(selection.Failures...)
+		result.retainPrerequisiteFailure(operation, failures)
+		record, ok := analysis.model.Default(selection.Selected)
 		if !ok {
 			issue := grammarIssue{
 				Kind:       grammarIssueBlockedDefault,
@@ -752,15 +863,16 @@ func selectDefaultCommandAt(ctx context.Context, operation *invocation, analysis
 				Command:    command,
 				Defaults:   []CommandDefaultID{selection.Selected},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
+			result.appendIssue(operation, issue)
 			return command, false
 		}
 		next := record.target
-		enabled, settled := structuralAvailabilityAt(ctx, operation, analysis, result, condition, commandConditionTarget(next), tokenIndex)
+		availabilityTarget := commandConditionTarget(next)
+		enabled, settled := s.structuralAvailability(availabilityTarget, tokenIndex)
 		if !settled {
 			return command, false
 		}
-		if !enabled || !defaultTargetLifecycleCurrentAt(analysis, model, command, next) {
+		if !enabled || !defaultTargetLifecycleCurrent(analysis, model, command, next) {
 			selection.Status = defaultSelectionBlocked
 			selection.Blocked = appendUniqueDefaultID(selection.Blocked, selection.Selected)
 			selection.Selected = CommandDefaultID(0)
@@ -771,7 +883,7 @@ func selectDefaultCommandAt(ctx context.Context, operation *invocation, analysis
 				Command:    command,
 				Defaults:   []CommandDefaultID{record.meta.id},
 			}
-			appendGrammarIssue(result, operation.input.limits.Diagnostics, issue)
+			result.appendIssue(operation, issue)
 			return command, false
 		}
 		previous := command
@@ -794,7 +906,7 @@ func appendUniqueDefaultID(values []CommandDefaultID, id CommandDefaultID) []Com
 	return append(values, id)
 }
 
-func defaultTargetLifecycleCurrentAt(analysis *analysisState, model grammarView, parent, target CommandID) bool {
+func defaultTargetLifecycleCurrent(analysis *branch, model grammarView, parent, target CommandID) bool {
 	var found bool
 	for _, entry := range model.CommandEntries(parent) {
 		if entry.kind != CommandEntryCanonical || entry.target != target {
@@ -813,39 +925,119 @@ func defaultTargetLifecycleCurrentAt(analysis *analysisState, model grammarView,
 }
 
 func finalizedGrammarResult(args []string, result grammarResult) grammarResult {
+	// A deferred form decision can establish an issue on earlier input than
+	// an issue found while scanning. Project the established issues in input
+	// order; stable order retains declaration order at the same boundary.
+	compareIssues := func(left, right grammarIssue) int {
+		leftIndex, leftPresent := left.TokenIndex.value()
+		rightIndex, rightPresent := right.TokenIndex.value()
+		if leftPresent != rightPresent {
+			if leftPresent {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(leftIndex, rightIndex)
+	}
+	slices.SortStableFunc(result.Issues, compareIssues)
 	finalizeTokenObservations(args, &result)
 	return result
 }
 
-func appendMissingFlagOccurrences(result *grammarResult, limit int, model grammarView, path []CommandID, occurrences map[FlagID]int) {
+func appendMissingFlagOccurrences(result *grammarResult, operation *invocation, model grammarView, path []CommandID, occurrences map[FlagID]int) {
 	for _, command := range path {
 		for _, flag := range model.Flags(command) {
-			if !flag.Enabled() || occurrences[flag.id] >= flag.occurrences.Minimum() {
+			if !flag.Enabled() {
 				continue
 			}
-			grammarIssueValue := grammarIssue{
+			if occurrences[flag.id] >= flag.occurrences.minimum {
+				continue
+			}
+			issue := grammarIssue{
 				Kind:             grammarIssueMissingFlagOccurrence,
 				Command:          command,
 				FlagDeclarations: []FlagID{flag.id},
 			}
-			if !appendGrammarIssue(result, limit, grammarIssueValue) {
+			if !result.appendIssue(operation, issue) {
 				return
 			}
 		}
 	}
 }
 
-func appendGrammarIssue(result *grammarResult, limit int, issue grammarIssue) bool {
-	if limit > 0 && len(result.Issues) >= limit {
-		result.Truncated = true
+func (r *grammarResult) appendIssue(operation *invocation, issue grammarIssue) bool {
+	// A deferred issue can precede an already-established issue in input order.
+	// Retain both facts; the final projection selects the ordered diagnostics.
+	r.Issues = append(r.Issues, issue)
+	var count int
+	if grammarIssueOwnsDiagnostic(issue) {
+		count = 1
+		if issue.Kind == grammarIssueRejectedArgumentForm {
+			if rejections, ok := normalizedInputRejections(issue.Err); ok {
+				count = len(rejections)
+			}
+		}
+	}
+	limit := operation.DiagnosticLimit()
+	omitted := r.admitDiagnostics(limit, count)
+	omitted = r.countPrerequisiteDiagnostics(operation, issue.Err) || omitted
+	r.Truncated = r.Truncated || omitted
+	return !omitted
+}
+
+// A decisive condition can retain a failed prerequisite without losing its
+// established grammar truth. Such failures prevent frontend success but do
+// not make subsequent dependency or lexical recognition unsupported.
+func (r *grammarResult) retainPrerequisiteFailure(operation *invocation, failure error) {
+	if failure == nil {
+		return
+	}
+	r.prerequisiteFailures = append(r.prerequisiteFailures, failure)
+	r.Truncated = r.countPrerequisiteDiagnostics(operation, failure) || r.Truncated
+}
+
+func (r *grammarResult) failed() bool {
+	return len(r.Issues) != 0 || len(r.prerequisiteFailures) != 0
+}
+
+func (r *grammarResult) admitDiagnostics(limit, count int) bool {
+	_, omitted := r.diagnosticAdmission.admit(limit, count)
+	return omitted
+}
+
+// Count exact operation-owned diagnostic observations. A repeated settlement
+// consumes no second recovery slot. Do not inspect application error methods.
+func (r *grammarResult) countPrerequisiteDiagnostics(operation *invocation, failure error) bool {
+	switch owned := failure.(type) { //nolint:errorlint // Exact private carriers only.
+	case *orderedError:
+		var omitted bool
+		for _, child := range owned.errors {
+			omitted = r.countPrerequisiteDiagnostics(operation, child) || omitted
+		}
+		return omitted
+	case *diagnosticFailureError:
+		if owned.payload.Presentation != operation.FrameworkPresentation() {
+			return false
+		}
+		limit := operation.DiagnosticLimit()
+		_, repeated, omitted := r.diagnosticAdmission.observe(limit, owned)
+		if repeated {
+			return false
+		}
+		return r.countPrerequisiteDiagnostics(operation, owned.cause) || owned.payload.Truncated || omitted
+	default:
 		return false
 	}
-	result.Issues = append(result.Issues, issue)
-	return true
+}
+
+// Form materialization failure is a grammar status, not a parser failure.
+// The domain or dependency owner publishes its own diagnostic and cause.
+func grammarIssueOwnsDiagnostic(issue grammarIssue) bool {
+	return issue.Kind != grammarIssueArgumentFormFailure || issue.Err != nil
 }
 
 func grammarDiagnosticLimitReached(result *grammarResult, limit int) bool {
-	return limit > 0 && len(result.Issues) >= limit
+	return limit > 0 && result.diagnosticAdmission.count >= limit
 }
 
 func claimToken(result *grammarResult, index int, ownership tokenOwnership) {
@@ -859,8 +1051,8 @@ func claimToken(result *grammarResult, index int, ownership tokenOwnership) {
 	result.Ownership[index] = ownership
 }
 
-func isEndOfOptions(dialect dialect, token string) bool {
-	return slices.Contains(dialect.EndOfOptions(), token)
+func (d dialect) isEndOfOptions(token string) bool {
+	return slices.Contains(d.endOfOptions, token)
 }
 
 func finalizeTokenObservations(args []string, result *grammarResult) {
@@ -894,7 +1086,7 @@ type lifecycleOwner struct {
 // lifecycleOwnedCommandGrammar applies the release-time temporal owner rule only
 // to one command lexical namespace after profile selection. Inactive winning
 // owners remain present so recognition can emit precise lifecycle diagnostics.
-func lifecycleOwnedCommandGrammar(analysis *analysisState, model grammarView, selected map[CommandID]GrammarProfileID, command CommandID) ([]commandEntryGrammar, []actionCommandGrammar) {
+func lifecycleOwnedCommandGrammar(analysis *branch, model grammarView, selected map[CommandID]GrammarProfileID, command CommandID) ([]commandEntryGrammar, []actionCommandGrammar) {
 	if analysis == nil || model == nil {
 		return nil, nil
 	}
@@ -902,15 +1094,16 @@ func lifecycleOwnedCommandGrammar(analysis *analysisState, model grammarView, se
 	if !ok {
 		return nil, nil
 	}
-	mode := dialect.CommandNormalization()
+	mode := dialect.commandNormalization
 	type member struct {
-		entry  *commandEntryGrammar
-		action *actionCommandGrammar
-		life   ReleaseLifecycle
+		entry   *commandEntryGrammar
+		action  *actionCommandGrammar
+		life    ReleaseLifecycle
+		missing bool
 	}
 	groups := make(map[string][]member)
 	entries := model.CommandEntries(command)
-	canonicalLifecycles := canonicalCommandEntryLifecycles(analysis, entries)
+	canonicalLifecycles := analysis.model.canonicalLifecycles(entries)
 	profileEntries := make([]commandEntryGrammar, 0, len(entries))
 	for i := range entries {
 		if entries[i].profile.present() && selected[command] != entries[i].profile {
@@ -924,9 +1117,11 @@ func lifecycleOwnedCommandGrammar(analysis *analysisState, model grammarView, se
 		if !valid {
 			continue
 		}
+		life, ok := analysis.model.entryLifecycle(model, profileEntries[i], canonicalLifecycles)
 		groups[name] = append(groups[name], member{
-			entry: &profileEntries[i],
-			life:  effectiveCommandEntryLifecycleWithCanonical(analysis, model, profileEntries[i], canonicalLifecycles),
+			entry:   &profileEntries[i],
+			life:    life,
+			missing: !ok,
 		})
 	}
 	for i := range actions {
@@ -934,25 +1129,32 @@ func lifecycleOwnedCommandGrammar(analysis *analysisState, model grammarView, se
 		if !valid {
 			continue
 		}
-		groups[name] = append(groups[name], member{
+		actionLife := actionLifecycle(analysis, actions[i].id)
+		groupMember := member{
 			action: &actions[i],
-			life:   actionLifecycle(analysis, actions[i].id),
-		})
+			life:   actionLife,
+		}
+		groups[name] = append(groups[name], groupMember)
 	}
 	entryKeep := make(map[CommandEntryID]struct{})
 	actionKeep := make(map[ActionEntryID]struct{})
 	for _, group := range groups {
 		owners := make([]lifecycleOwner, 0, len(group))
 		for i, item := range group {
-			state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, item.life, "")
-			lifecycleOwnerValue := lifecycleOwner{
+			state := LifecycleStateUnknown
+			if !item.missing {
+				release := analysis.model.Application().release
+				state, _ = evaluateLifecycle(release, item.life, "")
+			}
+			owner := lifecycleOwner{
 				index: i,
 				state: state,
 				life:  item.life,
 			}
-			owners = append(owners, lifecycleOwnerValue)
+			owners = append(owners, owner)
 		}
-		for _, index := range chooseLifecycleOwners(analysis.effectiveModel.Application().release, owners) {
+		release := analysis.model.Application().release
+		for _, index := range chooseLifecycleOwners(release, owners) {
 			item := group[index]
 			if item.entry != nil {
 				entryKeep[item.entry.id] = struct{}{}
@@ -978,7 +1180,7 @@ func lifecycleOwnedCommandGrammar(analysis *analysisState, model grammarView, se
 
 // lifecycleOwnedFlagGrammar applies the same lexical-owner rule to one
 // command's flag spelling/action namespace.
-func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selected map[CommandID]GrammarProfileID, command CommandID) ([]flagGrammar, []semanticActionFlagGrammar) {
+func lifecycleOwnedFlagGrammar(analysis *branch, model grammarView, selected map[CommandID]GrammarProfileID, command CommandID) ([]flagGrammar, []semanticActionFlagGrammar) {
 	if analysis == nil || model == nil {
 		return nil, nil
 	}
@@ -986,7 +1188,7 @@ func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selec
 	if !ok {
 		return nil, nil
 	}
-	mode := dialect.FlagNormalization()
+	mode := dialect.flagNormalization
 	type member struct {
 		spelling *flagSpellingGrammar
 		action   *semanticActionFlagGrammar
@@ -1002,15 +1204,16 @@ func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selec
 		profileFlags = append(profileFlags, flag)
 	}
 	for fi := range profileFlags {
-		spellings := profileFlags[fi].Spellings()
+		spellings := profileFlags[fi].spellings
 		for si := range spellings {
 			name, valid := normalizeName(mode, spellings[si].text)
 			if !valid {
 				continue
 			}
+			life := effectiveFlagSpellingLifecycle(analysis, profileFlags[fi].id, spellings[si].id)
 			groups[name] = append(groups[name], member{
 				spelling: &spellings[si],
-				life:     effectiveFlagSpellingLifecycle(analysis, profileFlags[fi].id, spellings[si].id),
+				life:     life,
 			})
 		}
 	}
@@ -1020,9 +1223,10 @@ func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selec
 		if !valid {
 			continue
 		}
+		life := actionLifecycle(analysis, actions[i].id)
 		groups[name] = append(groups[name], member{
 			action: &actions[i],
-			life:   actionLifecycle(analysis, actions[i].id),
+			life:   life,
 		})
 	}
 	spellingKeep := make(map[FlagSpellingID]struct{})
@@ -1030,15 +1234,17 @@ func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selec
 	for _, group := range groups {
 		owners := make([]lifecycleOwner, 0, len(group))
 		for i, item := range group {
-			state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, item.life, "")
-			lifecycleOwnerValue := lifecycleOwner{
+			application := analysis.model.Application()
+			state, _ := evaluateLifecycle(application.release, item.life, "")
+			owner := lifecycleOwner{
 				index: i,
 				state: state,
 				life:  item.life,
 			}
-			owners = append(owners, lifecycleOwnerValue)
+			owners = append(owners, owner)
 		}
-		for _, index := range chooseLifecycleOwners(analysis.effectiveModel.Application().release, owners) {
+		application := analysis.model.Application()
+		for _, index := range chooseLifecycleOwners(application.release, owners) {
 			item := group[index]
 			if item.spelling != nil {
 				spellingKeep[item.spelling.id] = struct{}{}
@@ -1050,13 +1256,13 @@ func lifecycleOwnedFlagGrammar(analysis *analysisState, model grammarView, selec
 	keptFlags := make([]flagGrammar, 0, len(profileFlags))
 	for _, flag := range profileFlags {
 		var spellings []flagSpellingGrammar
-		for _, spelling := range flag.Spellings() {
+		for _, spelling := range flag.spellings {
 			if _, ok := spellingKeep[spelling.id]; ok {
 				spellings = append(spellings, spelling)
 			}
 		}
 		if len(spellings) != 0 {
-			flag.spellings = append([]flagSpellingGrammar(nil), spellings...)
+			flag.spellings = spellings
 			keptFlags = append(keptFlags, flag)
 		}
 	}
@@ -1102,9 +1308,10 @@ func chooseLifecycleOwners(scheme ReleaseScheme, owners []lifecycleOwner) []int 
 		return ownerIndices(active)
 	}
 	if len(removed) != 0 {
-		slices.SortStableFunc(removed, func(left, right lifecycleOwner) int {
+		compareRemoved := func(left, right lifecycleOwner) int {
 			return -compareReleaseBoundary(scheme, left.life.RemovedIn, right.life.RemovedIn)
-		})
+		}
+		slices.SortStableFunc(removed, compareRemoved)
 		best := removed[0]
 		result := []int{best.index}
 		for _, candidate := range removed[1:] {
@@ -1114,9 +1321,10 @@ func chooseLifecycleOwners(scheme ReleaseScheme, owners []lifecycleOwner) []int 
 		}
 		return result
 	}
-	slices.SortStableFunc(future, func(left, right lifecycleOwner) int {
+	compareFuture := func(left, right lifecycleOwner) int {
 		return compareReleaseBoundary(scheme, left.life.IntroducedIn, right.life.IntroducedIn)
-	})
+	}
+	slices.SortStableFunc(future, compareFuture)
 	if len(future) == 0 {
 		return nil
 	}
@@ -1155,58 +1363,39 @@ func compareReleaseBoundary(scheme ReleaseScheme, left, right string) int {
 	return cmp
 }
 
-func effectiveCommandEntryLifecycle(analysis *analysisState, model grammarView, entry commandEntryGrammar) ReleaseLifecycle {
-	return effectiveCommandEntryLifecycleWithCanonical(analysis, model, entry, nil)
-}
-
-func effectiveCommandEntryLifecycleWithCanonical(analysis *analysisState, model grammarView, entry commandEntryGrammar, canonicalLifecycles map[CommandID]ReleaseLifecycle) ReleaseLifecycle {
-	record, ok := analysis.effectiveModel.CommandEntry(entry.id)
+func (m *model) entryLifecycle(view grammarView, entry commandEntryGrammar, canonicalLifecycles map[CommandID]ReleaseLifecycle) (ReleaseLifecycle, bool) {
+	record, ok := m.CommandEntry(entry.id)
 	if !ok {
-		lifecycle := ReleaseLifecycle{
-			IntroducedIn: "\x00",
-		}
-		return lifecycle
+		return ReleaseLifecycle{}, false
 	}
 	life := record.lifecycle
 	switch entry.kind {
 	case CommandEntryCanonical:
-		return life
+		return life, true
 	case CommandEntryAlias:
 		if canonical, ok := canonicalLifecycles[entry.target]; ok {
-			return intersectEffectiveReleaseLifecycles(analysis.effectiveModel.Application().release, life, canonical)
+			release := m.Application().release
+			return intersectEffectiveReleaseLifecycles(release, life, canonical), true
 		}
-		if canonical, ok := canonicalEntryLifecycle(analysis, model, entry.target); ok {
-			return intersectEffectiveReleaseLifecycles(analysis.effectiveModel.Application().release, life, canonical)
+		if canonical, ok := m.canonicalLifecycle(view, entry.target); ok {
+			release := m.Application().release
+			return intersectEffectiveReleaseLifecycles(release, life, canonical), true
 		}
-		lifecycle := ReleaseLifecycle{
-			IntroducedIn: "\x00",
-		}
-		return lifecycle
+		return ReleaseLifecycle{}, false
 	case CommandEntryShortcut:
-		path, err := canonicalCommandPath(analysis.effectiveModel, model, entry.parent, entry.target)
-		if err != nil || len(path) == 0 {
-			lifecycle := ReleaseLifecycle{
-				IntroducedIn: "\x00",
-			}
-			return lifecycle
+		path, err := m.commandPath(view, entry.parent, entry.target)
+		if err != nil || len(path.steps) == 0 {
+			return ReleaseLifecycle{}, false
 		}
-		canonical, err := intersectCanonicalCommandPathLifecycle(analysis.effectiveModel, analysis.effectiveModel.Application().release, path)
-		if err != nil {
-			lifecycle := ReleaseLifecycle{
-				IntroducedIn: "\x00",
-			}
-			return lifecycle
-		}
-		return intersectEffectiveReleaseLifecycles(analysis.effectiveModel.Application().release, life, canonical)
+		release := m.Application().release
+		canonical := path.lifecycle(release)
+		return intersectEffectiveReleaseLifecycles(release, life, canonical), true
 	default:
-		lifecycle := ReleaseLifecycle{
-			IntroducedIn: "\x00",
-		}
-		return lifecycle
+		return ReleaseLifecycle{}, false
 	}
 }
 
-func canonicalCommandEntryLifecycles(analysis *analysisState, entries []commandEntryGrammar) map[CommandID]ReleaseLifecycle {
+func (m *model) canonicalLifecycles(entries []commandEntryGrammar) map[CommandID]ReleaseLifecycle {
 	result := make(map[CommandID]ReleaseLifecycle)
 	for _, entry := range entries {
 		if entry.kind != CommandEntryCanonical {
@@ -1215,18 +1404,18 @@ func canonicalCommandEntryLifecycles(analysis *analysisState, entries []commandE
 		if _, exists := result[entry.target]; exists {
 			continue
 		}
-		if record, ok := analysis.effectiveModel.CommandEntry(entry.id); ok {
+		if record, ok := m.CommandEntry(entry.id); ok {
 			result[entry.target] = record.lifecycle
 		}
 	}
 	return result
 }
 
-func canonicalEntryLifecycle(analysis *analysisState, model grammarView, target CommandID) (ReleaseLifecycle, bool) {
-	if model == nil {
+func (m *model) canonicalLifecycle(view grammarView, target CommandID) (ReleaseLifecycle, bool) {
+	if view == nil {
 		return ReleaseLifecycle{}, false
 	}
-	command, ok := analysis.effectiveModel.Command(target)
+	command, ok := m.Command(target)
 	if !ok {
 		return ReleaseLifecycle{}, false
 	}
@@ -1234,9 +1423,9 @@ func canonicalEntryLifecycle(analysis *analysisState, model grammarView, target 
 	if !ok {
 		return ReleaseLifecycle{}, false
 	}
-	for _, entry := range model.CommandEntries(parent) {
+	for _, entry := range view.CommandEntries(parent) {
 		if entry.target == target && entry.kind == CommandEntryCanonical {
-			if record, exists := analysis.effectiveModel.CommandEntry(entry.id); exists {
+			if record, exists := m.CommandEntry(entry.id); exists {
 				return record.lifecycle, true
 			}
 		}
@@ -1244,67 +1433,79 @@ func canonicalEntryLifecycle(analysis *analysisState, model grammarView, target 
 	return ReleaseLifecycle{}, false
 }
 
-func actionLifecycle(analysis *analysisState, id ActionEntryID) ReleaseLifecycle {
-	if r, ok := analysis.effectiveModel.ActionEntry(id); ok {
+func actionLifecycle(analysis *branch, id ActionEntryID) ReleaseLifecycle {
+	if r, ok := analysis.model.ActionEntry(id); ok {
 		return r.lifecycle
 	}
 	return ReleaseLifecycle{}
 }
 
-func effectiveFlagSpellingLifecycle(analysis *analysisState, flag FlagID, spelling FlagSpellingID) ReleaseLifecycle {
-	fr, fok := analysis.effectiveModel.Flag(flag)
-	sr, sok := analysis.effectiveModel.FlagSpelling(spelling)
+func effectiveFlagSpellingLifecycle(analysis *branch, flag FlagID, spelling FlagSpellingID) ReleaseLifecycle {
+	fr, fok := analysis.model.Flag(flag)
+	sr, sok := analysis.model.FlagSpelling(spelling)
 	if !fok || !sok {
 		return ReleaseLifecycle{}
 	}
-	return intersectEffectiveReleaseLifecycles(analysis.effectiveModel.Application().release, fr.lifecycle, sr.lifecycle)
+	application := analysis.model.Application()
+	return intersectEffectiveReleaseLifecycles(application.release, fr.lifecycle, sr.lifecycle)
 }
 
-func commandEntryLifecycleState(analysis *analysisState, id CommandEntryID) LifecycleState {
-	grammar, ok := analysis.effectiveModel.EffectiveGrammar()
+func commandEntryLifecycleState(analysis *branch, id CommandEntryID) LifecycleState {
+	grammar, ok := analysis.model.EffectiveGrammar()
 	if !ok {
 		return LifecycleStateUnknown
 	}
-	record, ok := analysis.effectiveModel.CommandEntry(id)
+	record, ok := analysis.model.CommandEntry(id)
 	if !ok {
 		return LifecycleStateUnknown
 	}
 	for _, entry := range grammar.CommandEntries(record.parent) {
 		if entry.id == id {
-			state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, effectiveCommandEntryLifecycle(analysis, grammar, entry), "")
+			life, ok := analysis.model.entryLifecycle(grammar, entry, nil)
+			if !ok {
+				return LifecycleStateUnknown
+			}
+			release := analysis.model.Application().release
+			state, _ := evaluateLifecycle(release, life, "")
 			return state
 		}
 	}
 	return LifecycleStateUnknown
 }
 
-func actionEntryLifecycleState(analysis *analysisState, id ActionEntryID) LifecycleState {
-	state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, actionLifecycle(analysis, id), "")
+func actionEntryLifecycleState(analysis *branch, id ActionEntryID) LifecycleState {
+	application := analysis.model.Application()
+	life := actionLifecycle(analysis, id)
+	state, _ := evaluateLifecycle(application.release, life, "")
 	return state
 }
 
-func flagSpellingLifecycleState(analysis *analysisState, flag FlagID, spelling FlagSpellingID) LifecycleState {
-	state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, effectiveFlagSpellingLifecycle(analysis, flag, spelling), "")
+func flagSpellingLifecycleState(analysis *branch, flag FlagID, spelling FlagSpellingID) LifecycleState {
+	application := analysis.model.Application()
+	life := effectiveFlagSpellingLifecycle(analysis, flag, spelling)
+	state, _ := evaluateLifecycle(application.release, life, "")
 	return state
 }
 
-func argumentFormLifecycleState(analysis *analysisState, id ArgumentFormID) LifecycleState {
-	if r, ok := analysis.effectiveModel.ArgumentForm(id); ok {
-		state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, r.lifecycle, "")
+func argumentFormLifecycleState(analysis *branch, id ArgumentFormID) LifecycleState {
+	if r, ok := analysis.model.ArgumentForm(id); ok {
+		application := analysis.model.Application()
+		state, _ := evaluateLifecycle(application.release, r.lifecycle, "")
 		return state
 	}
 	return LifecycleStateUnknown
 }
 
-func argumentTermLifecycleState(analysis *analysisState, id ArgumentTermID) LifecycleState {
-	if r, ok := analysis.effectiveModel.ArgumentTerm(id); ok {
-		state, _ := evaluateLifecycle(analysis.effectiveModel.Application().release, r.lifecycle, "")
+func argumentTermLifecycleState(analysis *branch, id ArgumentTermID) LifecycleState {
+	if r, ok := analysis.model.ArgumentTerm(id); ok {
+		application := analysis.model.Application()
+		state, _ := evaluateLifecycle(application.release, r.lifecycle, "")
 		return state
 	}
 	return LifecycleStateUnknown
 }
 
-func commandMatchLifecycleIssue(analysis *analysisState, match childMatch) grammarIssueKind {
+func commandMatchLifecycleIssue(analysis *branch, match childMatch) grammarIssueKind {
 	state := LifecycleStateCurrent
 	switch {
 	case match.lifecycleKnown:
@@ -1326,7 +1527,7 @@ func commandMatchLifecycleIssue(analysis *analysisState, match childMatch) gramm
 	}
 }
 
-func flagMatchLifecycleIssue(analysis *analysisState, match flagMatch) grammarIssueKind {
+func flagMatchLifecycleIssue(analysis *branch, match flagMatch) grammarIssueKind {
 	if match.action.id.present() {
 		switch actionEntryLifecycleState(analysis, match.action.id) {
 		case LifecycleStateNotIntroduced:
@@ -1340,7 +1541,7 @@ func flagMatchLifecycleIssue(analysis *analysisState, match flagMatch) grammarIs
 	return flagSpellingLifecycleIssue(analysis, match.flag.id, match.spelling.id)
 }
 
-func flagSpellingLifecycleIssue(analysis *analysisState, flag FlagID, spelling FlagSpellingID) grammarIssueKind {
+func flagSpellingLifecycleIssue(analysis *branch, flag FlagID, spelling FlagSpellingID) grammarIssueKind {
 	switch flagSpellingLifecycleState(analysis, flag, spelling) {
 	case LifecycleStateNotIntroduced:
 		return grammarIssueNotIntroducedFlag
@@ -1351,12 +1552,14 @@ func flagSpellingLifecycleIssue(analysis *analysisState, flag FlagID, spelling F
 	}
 }
 
-func unavailableArgumentLifecycleIssue(analysis *analysisState, forms []argumentFormGrammar, ids []ArgumentFormID) grammarIssueKind {
+func unavailableArgumentLifecycleIssue(analysis *branch, forms []argumentFormGrammar, ids []ArgumentFormID) (grammarIssueKind, ArgumentTermID) {
 	selected := make(map[ArgumentFormID]struct{}, len(ids))
 	for _, id := range ids {
 		selected[id] = struct{}{}
 	}
 	kind := grammarIssueNone
+	var exactTerm ArgumentTermID
+	var inactiveTerms int
 	for _, form := range forms {
 		if _, ok := selected[form.id]; !ok {
 			continue
@@ -1364,12 +1567,18 @@ func unavailableArgumentLifecycleIssue(analysis *analysisState, forms []argument
 		state := argumentFormLifecycleState(analysis, form.id)
 		if state == LifecycleStateCurrent || state == LifecycleStateDeprecated {
 			state = LifecycleStateUnknown
-			for _, term := range form.Terms() {
+			for _, term := range form.terms {
 				termState := argumentTermLifecycleState(analysis, term.id)
 				if termState == LifecycleStateNotIntroduced ||
 					termState == LifecycleStateRemoved {
-					state = termState
-					break
+					if state == LifecycleStateUnknown {
+						state = termState
+					} else if state != termState {
+						// A mixed unavailable form has no singular lifecycle class.
+						return grammarIssueNone, 0
+					}
+					inactiveTerms++
+					exactTerm = term.id
 				}
 			}
 		}
@@ -1380,13 +1589,16 @@ func unavailableArgumentLifecycleIssue(analysis *analysisState, forms []argument
 		case LifecycleStateRemoved:
 			candidate = grammarIssueRemovedArgument
 		default:
-			return grammarIssueNone
+			return grammarIssueNone, 0
 		}
 		if kind == grammarIssueNone {
 			kind = candidate
 		} else if kind != candidate {
-			return grammarIssueNone
+			return grammarIssueNone, 0
 		}
 	}
-	return kind
+	if len(ids) != 1 || inactiveTerms != 1 {
+		exactTerm = 0
+	}
+	return kind, exactTerm
 }

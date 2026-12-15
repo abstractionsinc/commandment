@@ -7,9 +7,9 @@
         let byte = ($pair | into int --radix 16)
         $out = ($out + (match $byte {
             0x5c => "\\\\"
-            0x09 => "\t"
-            0x0a => "\n"
-            0x0d => "\r"
+            0x09 => "\\t"
+            0x0a => "\\n"
+            0x0d => "\\r"
             _ if $byte >= 0x20 and $byte <= 0x7e => ($pair | decode hex | decode utf-8)
             _ => ("\\x" + $pair)
         }))

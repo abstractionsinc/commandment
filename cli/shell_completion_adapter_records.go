@@ -10,153 +10,190 @@ import (
 	"unicode/utf8"
 )
 
+// shellCompletionRecordsReadError retains a failed field read independently
+// of whether the protocol boundary classifies it as malformed framing.
+type shellCompletionRecordsReadError struct{ cause error }
+
+func (e shellCompletionRecordsReadError) Error() string {
+	return "read Records field: " + e.cause.Error()
+}
+
+func (e shellCompletionRecordsReadError) Unwrap() error { return e.cause }
+
 const (
-	shellCompletionAdapterTokenInput           = "input"
-	shellCompletionAdapterTokenShell           = "shell"
-	shellCompletionAdapterTokenEnd             = "end"
-	shellCompletionAdapterWordRecordFieldCount = 3
-	shellCompletionAdapterHexNibbleShift       = 4
-	shellCompletionAdapterHexUpperLetterOffset = 10
+	shellTokenInput       = "input"
+	shellTokenShell       = "shell"
+	shellTokenEnd         = "end"
+	shellRecordFieldCount = 2
+	inputRecordFieldCount = 5
+	wordRecordFieldCount  = 3
+	hexNibbleShift        = 4
+	hexUpperLetterOffset  = 10
 )
 
-func decodeShellCompletionAdapterRecordsRequest(reader io.Reader) (shellCompletionAdapterRequest, error) {
-	request := shellCompletionAdapterRequest{
-		matching: shellCompletionAdapterMatchingPrefix,
+func decodeRecords(reader io.Reader) (shellRequest, error) {
+	request := shellRequest{
+		matching: shellMatchingPrefix,
 	}
-	var shellSeen, inputSeen, matchingSeen, responseSeen bool
-	words := make(map[int]CompletionObservedWord)
-	capabilities := make([]string, 0)
-	nativeCapabilities := make([]string, 0)
-	err := readShellCompletionAdapterRecords(reader, func(kind string, fields []string) error {
+	const (
+		responseRecord = iota + 1
+		shellRecord
+		inputRecord
+		wordRecord
+		matchingRecord
+		capabilityRecord
+		nativeRecord
+	)
+	stage := 0
+	var capabilities []string
+	var nativeCapabilities []string
+	accept := func(kind string, fields []string) error {
 		switch kind {
 		case "response-encoding":
-			if responseSeen || len(fields) != 1 {
+			if stage != 0 {
 				return errInvalidShellCompletionAdapter
 			}
-			responseSeen = true
-			codec, ok := shellCompletionAdapterCodecFromToken(fields[0])
+			if len(fields) != 1 {
+				return errInvalidShellCompletionAdapter
+			}
+			stage = responseRecord
+			codec, ok := parseShellCodec(fields[0])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
 			request.responseCodec = codec
-		case shellCompletionAdapterTokenShell:
-			if shellSeen || len(fields) != 2 {
+		case shellTokenShell:
+			if stage != 0 && stage != responseRecord {
 				return errInvalidShellCompletionAdapter
 			}
-			shellSeen = true
+			if len(fields) != shellRecordFieldCount {
+				return errInvalidShellCompletionAdapter
+			}
+			stage = shellRecord
 			request.shellFamily, request.shellVersion = fields[0], fields[1]
-		case shellCompletionAdapterTokenInput:
-			if inputSeen || len(fields) != 5 {
+		case shellTokenInput:
+			if stage != shellRecord {
 				return errInvalidShellCompletionAdapter
 			}
-			inputSeen = true
+			if len(fields) != inputRecordFieldCount {
+				return errInvalidShellCompletionAdapter
+			}
+			stage = inputRecord
 			var ok bool
-			request.input.Topology, ok = shellCompletionAdapterTopologyFromToken(fields[0])
+			request.input.Topology, ok = parseTopology(fields[0])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
-			request.input.ExactArgvPrefix, ok = shellCompletionAdapterParseInt(fields[1])
+			request.input.ExactArgvPrefix, ok = parseRecordInt(fields[1])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
-			request.input.Cursor.Word, ok = shellCompletionAdapterParseInt(fields[2])
+			request.input.Cursor.Word, ok = parseRecordInt(fields[2])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
-			request.input.Cursor.Byte, ok = shellCompletionAdapterParseInt(fields[3])
+			request.input.Cursor.Byte, ok = parseRecordInt(fields[3])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
-			request.input.Cursor.Space, ok = shellCompletionAdapterCursorSpaceFromToken(fields[4])
+			request.input.Cursor.Space, ok = parseCursorSpace(fields[4])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
 		case "word":
-			if len(fields) != shellCompletionAdapterWordRecordFieldCount {
+			if stage != inputRecord && stage != wordRecord {
 				return errInvalidShellCompletionAdapter
 			}
-			index, ok := shellCompletionAdapterParseInt(fields[0])
-			if !ok || index < 0 {
+			if len(fields) != wordRecordFieldCount {
 				return errInvalidShellCompletionAdapter
 			}
-			if _, duplicate := words[index]; duplicate {
-				return errInvalidShellCompletionAdapter
-			}
-			fidelity, ok := shellCompletionAdapterFidelityFromToken(fields[2])
+			index, ok := parseRecordInt(fields[0])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
-			words[index] = CompletionObservedWord{
-				Value:    fields[1],
-				Fidelity: fidelity,
-			}
-		case "matching":
-			if matchingSeen || len(fields) != 1 {
+			if index != len(request.input.Words) {
 				return errInvalidShellCompletionAdapter
 			}
-			matchingSeen = true
+			stage = wordRecord
+			fidelity, ok := parseFidelity(fields[2])
+			if !ok {
+				return errInvalidShellCompletionAdapter
+			}
+			request.input.Words = append(request.input.Words, CompletionObservedWord{
+				Value:    fields[1],
+				Fidelity: fidelity,
+			})
+		case "matching":
+			if stage != wordRecord {
+				return errInvalidShellCompletionAdapter
+			}
+			if len(fields) != 1 {
+				return errInvalidShellCompletionAdapter
+			}
+			stage = matchingRecord
 			var ok bool
-			request.matching, ok = shellCompletionAdapterMatchingFromToken(fields[0])
+			request.matching, ok = parseMatching(fields[0])
 			if !ok {
 				return errInvalidShellCompletionAdapter
 			}
 		case "capability":
+			if stage < wordRecord || stage > capabilityRecord {
+				return errInvalidShellCompletionAdapter
+			}
 			if len(fields) != 1 {
 				return errInvalidShellCompletionAdapter
 			}
+			stage = capabilityRecord
 			capabilities = append(capabilities, fields[0])
 		case "native-capability":
+			if stage < wordRecord || stage > nativeRecord {
+				return errInvalidShellCompletionAdapter
+			}
 			if len(fields) != 1 {
 				return errInvalidShellCompletionAdapter
 			}
+			stage = nativeRecord
 			nativeCapabilities = append(nativeCapabilities, fields[0])
 		default:
 			return errInvalidShellCompletionAdapter
 		}
 		return nil
-	})
+	}
+	err := readRecords(reader, accept)
 	if err != nil {
-		return shellCompletionAdapterRequest{}, err
+		return shellRequest{}, err
 	}
-	if !shellSeen || !inputSeen || len(words) == 0 {
-		return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
+	if stage < wordRecord {
+		return shellRequest{}, errInvalidShellCompletionAdapter
 	}
-	request.input.Words = make([]CompletionObservedWord, len(words))
-	for index := range len(words) {
-		word, ok := words[index]
-		if !ok {
-			return shellCompletionAdapterRequest{}, errInvalidShellCompletionAdapter
-		}
-		request.input.Words[index] = word
-	}
-	applyShellCompletionAdapterCapabilities(&request.capabilities, capabilities, nativeCapabilities)
+	applyShellCapabilities(&request.capabilities, capabilities, nativeCapabilities)
 	return request, nil
 }
 
 // Read each Records field as it arrives. A request retains its semantic words
 // and capabilities, not a second copy of every encoded physical line or record.
-func readShellCompletionAdapterRecords(reader io.Reader, accept func(string, []string) error) error {
+func readRecords(reader io.Reader, accept func(string, []string) error) error {
 	buffered := bufio.NewReader(reader)
 	for {
-		kind, delimiter, err := readShellCompletionAdapterRecordField(buffered, false)
+		kind, delimiter, err := readRecordField(buffered, false)
 		if err != nil {
-			return shellCompletionAdapterRecordsReadError(err)
+			return recordsReadFailure(err)
 		}
-		fields := make([]string, 0)
+		var fields []string
 		for delimiter == '\t' {
 			var field string
-			field, delimiter, err = readShellCompletionAdapterRecordField(buffered, true)
+			field, delimiter, err = readRecordField(buffered, true)
 			if err != nil {
-				return shellCompletionAdapterRecordsReadError(err)
+				return recordsReadFailure(err)
 			}
 			fields = append(fields, field)
 		}
-		if kind == shellCompletionAdapterTokenEnd {
+		if kind == shellTokenEnd {
 			if len(fields) != 0 {
 				return errInvalidShellCompletionAdapter
 			}
 			if _, err := buffered.ReadByte(); err != io.EOF {
-				return shellCompletionAdapterRecordsReadError(err)
+				return recordsReadFailure(err)
 			}
 			return nil
 		}
@@ -169,25 +206,24 @@ func readShellCompletionAdapterRecords(reader io.Reader, accept func(string, []s
 	}
 }
 
-func shellCompletionAdapterRecordsReadError(err error) error {
+func recordsReadFailure(err error) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, errInvalidShellCompletionAdapter) {
 		return errInvalidShellCompletionAdapter
 	}
-	failure := &shellCompletionAdapterError{
-		detail: "read request",
-		cause:  err,
+	failure := &shellProtocolError{
+		operation: shellReadRequest,
+		cause:     err,
 	}
 	return failure
 }
 
-func readShellCompletionAdapterRecordField(reader *bufio.Reader, escaped bool) (string, byte, error) {
+func readRecordField(reader *bufio.Reader, escaped bool) (string, byte, error) {
 	var value []byte
 	for {
 		character, err := reader.ReadByte()
 		if err != nil {
-			failure := &shellCompletionAdapterReadError{
-				subject: "read Records field",
-				cause:   err,
+			failure := shellCompletionRecordsReadError{
+				cause: err,
 			}
 			return "", 0, failure
 		}
@@ -230,10 +266,16 @@ func readShellCompletionAdapterRecordField(reader *bufio.Reader, escaped bool) (
 			if err != nil {
 				return "", 0, errInvalidShellCompletionAdapter
 			}
-			high, highOK := shellCompletionAdapterHexUpper(highByte)
-			low, lowOK := shellCompletionAdapterHexUpper(lowByte)
-			decoded := high<<shellCompletionAdapterHexNibbleShift | low
-			if !highOK || !lowOK || decoded == 0 {
+			high, highOK := upperHexDigit(highByte)
+			low, lowOK := upperHexDigit(lowByte)
+			if !highOK {
+				return "", 0, errInvalidShellCompletionAdapter
+			}
+			if !lowOK {
+				return "", 0, errInvalidShellCompletionAdapter
+			}
+			decoded := high<<hexNibbleShift | low
+			if decoded == 0 {
 				return "", 0, errInvalidShellCompletionAdapter
 			}
 			value = append(value, decoded)
@@ -243,13 +285,16 @@ func readShellCompletionAdapterRecordField(reader *bufio.Reader, escaped bool) (
 	}
 }
 
-func writeShellCompletionAdapterRecord(staged *bytes.Buffer, kind string, fields ...string) error {
-	if kind == "" || strings.ContainsAny(kind, "\t\r\n") {
+func writeRecord(staged *bytes.Buffer, kind string, fields ...string) error {
+	if kind == "" {
+		return errInvalidShellCompletionAdapter
+	}
+	if strings.ContainsAny(kind, "\t\r\n") {
 		return errInvalidShellCompletionAdapter
 	}
 	staged.WriteString(kind)
 	for _, field := range fields {
-		encoded, err := escapeShellCompletionAdapterRecordField(field)
+		encoded, err := escapeRecordField(field)
 		if err != nil {
 			return errInvalidShellCompletionAdapter
 		}
@@ -260,19 +305,19 @@ func writeShellCompletionAdapterRecord(staged *bytes.Buffer, kind string, fields
 	return nil
 }
 
-func shellCompletionAdapterParseInt(value string) (int, bool) {
-	if value == "" || (len(value) > 1 && value[0] == '0') || strings.HasPrefix(value, "+") || value == "-0" {
+func parseRecordInt(value string) (int, bool) {
+	if !canonicalDecimal(value) {
 		return 0, false
 	}
 	parsed, err := strconv.ParseInt(value, 10, 0)
-	if err != nil || strconv.FormatInt(parsed, 10) != value {
+	if err != nil {
 		return 0, false
 	}
 	return int(parsed), true
 }
 
-func encodeShellCompletionAdapterRecordsResponse(writer io.Writer, response shellCompletionAdapterResponse) error {
-	encoded, err := encodeShellCompletionAdapterRecords(response)
+func writeRecords(writer io.Writer, response shellResponse) error {
+	encoded, err := encodeRecords(response)
 	if err != nil {
 		return err
 	}
@@ -281,76 +326,89 @@ func encodeShellCompletionAdapterRecordsResponse(writer io.Writer, response shel
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		failure := &shellCompletionAdapterError{
-			detail: "write Records response",
-			cause:  err,
+		failure := &shellProtocolError{
+			operation: shellWriteRecords,
+			cause:     err,
 		}
 		return failure
 	}
 	return nil
 }
 
-func encodeShellCompletionAdapterRecords(response shellCompletionAdapterResponse) ([]byte, error) {
+func encodeRecords(response shellResponse) ([]byte, error) {
 	var staged bytes.Buffer
-	spacing, ok := shellCompletionAdapterSpacingToken(response.Spacing)
+	spacing, ok := spacingToken(response.Spacing)
 	if !ok {
 		return nil, errInvalidShellCompletionAdapter
 	}
-	if err := writeShellCompletionAdapterRecord(&staged, "result", strconv.FormatBool(response.Failed)); err != nil {
+	failed := strconv.FormatBool(response.Failed)
+	if err := writeRecord(&staged, "result", failed); err != nil {
 		return nil, err
 	}
-	if err := writeShellCompletionAdapterRecord(&staged, "replace", strconv.Itoa(response.Replace.Argument), strconv.Itoa(response.Replace.Start), strconv.Itoa(response.Replace.End)); err != nil {
+	argument := strconv.Itoa(response.Replace.Argument)
+	start := strconv.Itoa(response.Replace.Start)
+	end := strconv.Itoa(response.Replace.End)
+	if err := writeRecord(&staged, "replace", argument, start, end); err != nil {
 		return nil, err
 	}
-	if err := writeShellCompletionAdapterRecord(&staged, "spacing", spacing); err != nil {
+	if err := writeRecord(&staged, "spacing", spacing); err != nil {
 		return nil, err
 	}
 	for index, item := range response.Items {
-		itemSpacing, ok := shellCompletionAdapterSpacingToken(item.Spacing)
-		if !ok || item.ReplacementSet && len(item.Replacement) == 0 {
+		itemSpacing, ok := spacingToken(item.Spacing)
+		if !ok {
 			return nil, errInvalidShellCompletionAdapter
 		}
-		if err := writeShellCompletionAdapterRecord(&staged, "item", strconv.Itoa(index), item.Value, strconv.FormatBool(item.ReplacementSet), itemSpacing); err != nil {
+		if item.Replacement != nil && len(item.Replacement) == 0 {
+			return nil, errInvalidShellCompletionAdapter
+		}
+		itemIndex := strconv.Itoa(index)
+		replacement := strconv.FormatBool(item.Replacement != nil)
+		if err := writeRecord(&staged, "item", itemIndex, item.Value, replacement, itemSpacing); err != nil {
 			return nil, err
 		}
-		if item.ReplacementSet {
+		if item.Replacement != nil {
 			for replacementIndex, value := range item.Replacement {
-				if err := writeShellCompletionAdapterRecord(&staged, "item-replacement", strconv.Itoa(index), strconv.Itoa(replacementIndex), value); err != nil {
+				coordinate := strconv.Itoa(replacementIndex)
+				if err := writeRecord(&staged, "item-replacement", itemIndex, coordinate, value); err != nil {
 					return nil, err
 				}
 			}
 		}
 		if item.DisplayText != "" {
-			if err := writeShellCompletionAdapterRecord(&staged, "item-display", strconv.Itoa(index), item.DisplayText); err != nil {
+			if err := writeRecord(&staged, "item-display", itemIndex, item.DisplayText); err != nil {
 				return nil, err
 			}
 		}
 		if item.Description != "" {
-			if err := writeShellCompletionAdapterRecord(&staged, "item-description", strconv.Itoa(index), item.Description); err != nil {
+			if err := writeRecord(&staged, "item-description", itemIndex, item.Description); err != nil {
 				return nil, err
 			}
 		}
 		if item.Detail != "" {
-			if err := writeShellCompletionAdapterRecord(&staged, "item-detail", strconv.Itoa(index), item.Detail); err != nil {
+			if err := writeRecord(&staged, "item-detail", itemIndex, item.Detail); err != nil {
 				return nil, err
 			}
 		}
 		if item.Kind != CompletionCandidateUnknown {
-			kind, ok := shellCompletionAdapterCandidateKindToken(item.Kind)
+			kind, ok := candidateKindToken(item.Kind)
 			if !ok {
 				return nil, errInvalidShellCompletionAdapter
 			}
-			if err := writeShellCompletionAdapterRecord(&staged, "item-kind", strconv.Itoa(index), kind); err != nil {
+			if err := writeRecord(&staged, "item-kind", itemIndex, kind); err != nil {
 				return nil, err
 			}
 		}
 		if item.Group != "" {
-			if err := writeShellCompletionAdapterRecord(&staged, "item-group", strconv.Itoa(index), item.Group); err != nil {
+			if err := writeRecord(&staged, "item-group", itemIndex, item.Group); err != nil {
 				return nil, err
 			}
 		}
 		for rangeIndex, matchRange := range item.MatchRanges {
-			if err := writeShellCompletionAdapterRecord(&staged, "item-match-range", strconv.Itoa(index), strconv.Itoa(rangeIndex), strconv.Itoa(matchRange.Start), strconv.Itoa(matchRange.End)); err != nil {
+			coordinate := strconv.Itoa(rangeIndex)
+			start := strconv.Itoa(matchRange.Start)
+			end := strconv.Itoa(matchRange.End)
+			if err := writeRecord(&staged, "item-match-range", itemIndex, coordinate, start, end); err != nil {
 				return nil, err
 			}
 		}
@@ -358,51 +416,64 @@ func encodeShellCompletionAdapterRecords(response shellCompletionAdapterResponse
 			if utf8.RuneCountInString(character) != 1 {
 				return nil, errInvalidShellCompletionAdapter
 			}
-			if err := writeShellCompletionAdapterRecord(&staged, "item-commit-character", strconv.Itoa(index), strconv.Itoa(characterIndex), character); err != nil {
+			coordinate := strconv.Itoa(characterIndex)
+			if err := writeRecord(&staged, "item-commit-character", itemIndex, coordinate, character); err != nil {
 				return nil, err
 			}
 		}
 	}
 	for index, group := range response.Groups {
-		if err := writeShellCompletionAdapterRecord(&staged, "group", strconv.Itoa(index), group.ID, group.Label); err != nil {
+		coordinate := strconv.Itoa(index)
+		if err := writeRecord(&staged, "group", coordinate, group.ID, group.Label); err != nil {
 			return nil, err
 		}
 	}
 	for index, message := range response.Messages {
-		kind, ok := shellCompletionAdapterMessageKindToken(message.Kind)
-		if !ok || kind == shellCompletionAdapterTokenUnknown {
+		kind, ok := messageKindToken(message.Kind)
+		if !ok {
 			return nil, errInvalidShellCompletionAdapter
 		}
-		if err := writeShellCompletionAdapterRecord(&staged, "message", strconv.Itoa(index), kind, message.Text); err != nil {
+		if kind == shellTokenUnknown {
+			return nil, errInvalidShellCompletionAdapter
+		}
+		coordinate := strconv.Itoa(index)
+		if err := writeRecord(&staged, "message", coordinate, kind, message.Text); err != nil {
 			return nil, err
 		}
 	}
 	for index, native := range response.Native {
-		kind, ok := shellCompletionAdapterNativeKindToken(native)
-		if !ok || kind == shellCompletionAdapterTokenUnknown {
+		kind, ok := nativeKindToken(native)
+		if !ok {
 			return nil, errInvalidShellCompletionAdapter
 		}
-		if err := writeShellCompletionAdapterRecord(&staged, "native", strconv.Itoa(index), kind); err != nil {
+		if kind == shellTokenUnknown {
+			return nil, errInvalidShellCompletionAdapter
+		}
+		coordinate := strconv.Itoa(index)
+		if err := writeRecord(&staged, "native", coordinate, kind); err != nil {
 			return nil, err
 		}
 	}
 	if response.Delegation != nil {
-		if err := writeShellCompletionAdapterRecord(&staged, shellCompletionAdapterTokenDelegation, strconv.Itoa(response.Delegation.Cursor.Argument), strconv.Itoa(response.Delegation.Cursor.Byte)); err != nil {
+		argument := strconv.Itoa(response.Delegation.Cursor.Argument)
+		offset := strconv.Itoa(response.Delegation.Cursor.Byte)
+		if err := writeRecord(&staged, shellTokenDelegation, argument, offset); err != nil {
 			return nil, err
 		}
 		for index, arg := range response.Delegation.Args {
-			if err := writeShellCompletionAdapterRecord(&staged, "delegation-arg", strconv.Itoa(index), arg); err != nil {
+			coordinate := strconv.Itoa(index)
+			if err := writeRecord(&staged, "delegation-arg", coordinate, arg); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := writeShellCompletionAdapterRecord(&staged, shellCompletionAdapterTokenEnd); err != nil {
+	if err := writeRecord(&staged, shellTokenEnd); err != nil {
 		return nil, err
 	}
 	return staged.Bytes(), nil
 }
 
-func escapeShellCompletionAdapterRecordField(value string) (string, error) {
+func escapeRecordField(value string) (string, error) {
 	var builder strings.Builder
 	for index := range len(value) {
 		character := value[index]
@@ -431,12 +502,14 @@ func escapeShellCompletionAdapterRecordField(value string) (string, error) {
 	return builder.String(), nil
 }
 
-func shellCompletionAdapterHexUpper(value byte) (byte, bool) {
+func upperHexDigit(value byte) (byte, bool) {
 	switch {
 	case value >= '0' && value <= '9':
-		return value - '0', true
+		digit := value - '0'
+		return digit, true
 	case value >= 'A' && value <= 'F':
-		return value - 'A' + shellCompletionAdapterHexUpperLetterOffset, true
+		digit := value - 'A' + hexUpperLetterOffset
+		return digit, true
 	default:
 		return 0, false
 	}

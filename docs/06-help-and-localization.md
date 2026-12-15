@@ -4,6 +4,8 @@ Help should stay correct because it is a projection of the CLI you declared, not
 
 Commandment's built-in Help can project commands, aliases, shortcuts, argument forms, flag spellings, finite value domains, lifecycle state, inherited flags, examples, and intrinsic actions from the accepted application model.
 
+Use `help <shortcut>` to inspect the canonical target without applying the shortcut. A Help flag can do the same when its action ownership is already established before shortcut application. Help lookup does not open response files or demand application callbacks to discover such a flag. Once the shortcut applies, Help follows the effective grammar and does not undo earlier input or effects.
+
 ## Start from the Help your declarations already imply
 
 A realistic declaration can produce output such as this without another command registry.

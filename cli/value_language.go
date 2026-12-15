@@ -4,208 +4,8 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"sync"
 )
-
-type conversionMemo struct {
-	mu      sync.Mutex
-	results map[conversionEvaluationKey]*frozenConversionEvaluation
-}
-
-type conversionEvaluationKind uint8
-
-const (
-	conversionEvaluationValue conversionEvaluationKind = iota + 1
-	conversionEvaluationFlagTokenLanguage
-	conversionEvaluationArgumentTokenLanguage
-)
-
-type conversionEvaluationKey struct {
-	kind        conversionEvaluationKind
-	destination ValueID
-	flag        FlagID
-	term        ArgumentTermID
-	rangeKey    string
-}
-
-type conversionRangeCoordinate struct {
-	origin        InputOriginID
-	physicalIndex int
-	start         int
-	end           int
-}
-
-type frozenConversionEvaluation struct {
-	done       chan struct{}
-	outcome    conversionOutcome
-	panicked   bool
-	panicValue any
-}
-
-func (operation *invocation) evaluateConversion(analysis *analysisState, key conversionEvaluationKey, evaluate func() conversionOutcome) conversionOutcome {
-	if operation == nil || analysis == nil || evaluate == nil {
-		panic("invocation: invalid parser evaluation")
-	}
-	release := analysis.work.enter()
-	defer release()
-
-	analysis.conversions.mu.Lock()
-	if analysis.conversions.results == nil {
-		analysis.conversions.results = make(map[conversionEvaluationKey]*frozenConversionEvaluation)
-	}
-	frozen := analysis.conversions.results[key]
-	leader := frozen == nil
-	if leader {
-		frozen = &frozenConversionEvaluation{
-			done: make(chan struct{}),
-		}
-		analysis.conversions.results[key] = frozen
-	}
-	analysis.conversions.mu.Unlock()
-
-	if leader {
-		func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					frozen.panicked = true
-					frozen.panicValue = recovered
-				}
-				close(frozen.done)
-			}()
-			frozen.outcome = evaluate().Clone()
-		}()
-	} else {
-		<-frozen.done
-	}
-	if frozen.panicked {
-		panic(frozen.panicValue)
-	}
-	return frozen.outcome.Clone()
-}
-
-func conversionRangeKey(coordinates []conversionRangeCoordinate) string {
-	var builder strings.Builder
-	builder.WriteString(strconv.Itoa(len(coordinates)))
-	builder.WriteByte('|')
-	for _, coordinate := range coordinates {
-		builder.WriteString(strconv.FormatUint(uint64(coordinate.origin.uint32()), 10))
-		builder.WriteByte(':')
-		builder.WriteString(strconv.Itoa(coordinate.physicalIndex))
-		builder.WriteByte(':')
-		builder.WriteString(strconv.Itoa(coordinate.start))
-		builder.WriteByte(':')
-		builder.WriteString(strconv.Itoa(coordinate.end))
-		builder.WriteByte('|')
-	}
-	return builder.String()
-}
-
-func (operation *invocation) argumentConversionRange(analysis *analysisState, indices []int) ([]conversionRangeCoordinate, bool) {
-	if operation == nil || analysis == nil {
-		return nil, false
-	}
-	coordinates := make([]conversionRangeCoordinate, len(indices))
-	for i, index := range indices {
-		if index < 0 || index >= len(analysis.args) {
-			return nil, false
-		}
-		origin, ok := analysis.argumentOrigin(index)
-		if !ok {
-			return nil, false
-		}
-		coordinates[i] = conversionRangeCoordinate{
-			origin:        origin.ID(),
-			physicalIndex: index,
-			start:         0,
-			end:           len(analysis.args[index]),
-		}
-	}
-	return coordinates, true
-}
-
-func (operation *invocation) flagConversionRange(analysis *analysisState, occurrence flagOccurrence) ([]conversionRangeCoordinate, bool) {
-	if operation == nil || analysis == nil {
-		return nil, false
-	}
-	attached, hasAttached := occurrence.attachedValue()
-	if !hasAttached {
-		return operation.argumentConversionRange(analysis, occurrence.ValueIndices)
-	}
-	index := occurrence.TokenIndex
-	if index < 0 || index >= len(analysis.args) || !strings.HasSuffix(analysis.args[index], attached) {
-		return nil, false
-	}
-	origin, ok := analysis.argumentOrigin(index)
-	if !ok {
-		return nil, false
-	}
-	separate, ok := operation.argumentConversionRange(analysis, occurrence.ValueIndices)
-	if !ok {
-		return nil, false
-	}
-	end := len(analysis.args[index])
-	attachedCoordinate := conversionRangeCoordinate{
-		origin:        origin.ID(),
-		physicalIndex: index,
-		start:         end - len(attached),
-		end:           end,
-	}
-	coordinates := make([]conversionRangeCoordinate, 0, 1+len(separate))
-	coordinates = append(coordinates, attachedCoordinate)
-	coordinates = append(coordinates, separate...)
-	return coordinates, true
-}
-
-func (operation *invocation) evaluateValueLanguage(analysis *analysisState, destination ValueID, language valueLanguage, text string, index int) conversionOutcome {
-	coordinates, ok := operation.argumentConversionRange(analysis, []int{index})
-	if !ok {
-		return failedConversion(errInvalidValueLanguageInput)
-	}
-	key := conversionEvaluationKey{
-		kind:        conversionEvaluationValue,
-		destination: destination,
-		rangeKey:    conversionRangeKey(coordinates),
-	}
-	return operation.evaluateConversion(analysis, key, func() conversionOutcome {
-		outcome := language.Evaluate(text)
-		return normalizeRejectedConversion(analysis, outcome, []string{text}, coordinates)
-	})
-}
-
-func (operation *invocation) evaluateFlagTokenLanguage(ctx context.Context, analysis *analysisState, flag FlagID, language tokenLanguage, occurrence flagOccurrence, tokens []string) conversionOutcome {
-	coordinates, ok := operation.flagConversionRange(analysis, occurrence)
-	if !ok {
-		return failedConversion(errInvalidValueLanguageInput)
-	}
-	key := conversionEvaluationKey{
-		kind:     conversionEvaluationFlagTokenLanguage,
-		flag:     flag,
-		rangeKey: conversionRangeKey(coordinates),
-	}
-	evaluate := func() conversionOutcome {
-		outcome := language.Evaluate(ctx, tokens)
-		return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
-	}
-	return operation.evaluateConversion(analysis, key, evaluate)
-}
-
-func (operation *invocation) evaluateArgumentTokenLanguage(ctx context.Context, analysis *analysisState, term ArgumentTermID, language tokenLanguage, indices []int, tokens []string) conversionOutcome {
-	coordinates, ok := operation.argumentConversionRange(analysis, indices)
-	if !ok {
-		return failedConversion(errInvalidValueLanguageInput)
-	}
-	key := conversionEvaluationKey{
-		kind:     conversionEvaluationArgumentTokenLanguage,
-		term:     term,
-		rangeKey: conversionRangeKey(coordinates),
-	}
-	evaluate := func() conversionOutcome {
-		outcome := language.Evaluate(ctx, tokens)
-		return normalizeRejectedConversion(analysis, outcome, tokens, coordinates)
-	}
-	return operation.evaluateConversion(analysis, key, evaluate)
-}
 
 // ValueLanguage is a typed scalar language accepted by value-producing declarations. Built-in
 // languages, ValueCodec values, and ValueDomain values implement this contract.
@@ -282,39 +82,39 @@ type keyValueLanguageState struct {
 
 // KeyOnly returns a copy of the keyed language that accepts a key without a separator and maps
 // that key to value. Applying KeyOnly more than once makes the language invalid at compilation.
-func (language KeyValueLanguage[K, V]) KeyOnly(value V) KeyValueLanguage[K, V] {
-	if language.state == nil {
-		return language
+func (l KeyValueLanguage[K, V]) KeyOnly(value V) KeyValueLanguage[K, V] {
+	if l.state == nil {
+		return l
 	}
-	state := *language.state
+	state := *l.state
 	if state.keyOnly {
 		state.valid = false
 	}
 	state.keyOnly = true
 	state.keyOnlyValue = value
-	keyValueLanguage := KeyValueLanguage[K, V]{
+	language := KeyValueLanguage[K, V]{
 		state: &state,
 	}
-	return keyValueLanguage
+	return language
 }
 
 // SeparatedBy returns a copy of the keyed language using separator between encoded keys and values.
 // An empty separator or repeated separator configuration makes the language invalid at compilation.
-func (language KeyValueLanguage[K, V]) SeparatedBy(separator string) KeyValueLanguage[K, V] {
-	if language.state == nil {
-		return language
+func (l KeyValueLanguage[K, V]) SeparatedBy(separator string) KeyValueLanguage[K, V] {
+	if l.state == nil {
+		return l
 	}
-	state := *language.state
+	state := *l.state
 	if separator == "" || state.separatorSet {
 		state.valid = false
 	} else {
 		state.separator = separator
 		state.separatorSet = true
 	}
-	keyValueLanguage := KeyValueLanguage[K, V]{
+	language := KeyValueLanguage[K, V]{
 		state: &state,
 	}
-	return keyValueLanguage
+	return language
 }
 
 var (
@@ -336,11 +136,9 @@ type authoringDomainUse struct {
 	kind  ValueDomainUseKind
 }
 
-type domainLanguageEntry[T any] struct {
-	name      string
-	value     T
-	canonical bool
-}
+// An authored position is independent of the model's accepted entry IDs.
+// Zero means no established finite-domain match.
+type domainEntryMatch int
 
 type normalizedValueLanguage[T any] struct {
 	kind     normalizedValueLanguageKind
@@ -358,16 +156,26 @@ func normalizeValueLanguage[T any](language ValueLanguage[T]) (normalizedValueLa
 		if !ok {
 			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
 		}
+		snapshotIdentity := func(value T) T { return value }
 		result := normalizedValueLanguage[T]{
 			kind:     normalizedValueLanguageBuiltin,
 			name:     language.name,
 			parse:    parse,
 			format:   format,
-			snapshot: func(value T) T { return value },
+			snapshot: snapshotIdentity,
 		}
 		return result, nil
 	case ValueCodec[T]:
-		if language.Name == "" || language.Parse == nil || language.Format == nil || language.Snapshot == nil {
+		if language.Name == "" {
+			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
+		}
+		if language.Parse == nil {
+			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
+		}
+		if language.Format == nil {
+			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
+		}
+		if language.Snapshot == nil {
 			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
 		}
 		record := normalizedValueLanguage[T]{
@@ -393,20 +201,21 @@ func normalizeValueLanguage[T any](language ValueLanguage[T]) (normalizedValueLa
 		if state.snapshot == nil {
 			return normalizedValueLanguage[T]{}, errInvalidValueLanguage
 		}
+		snapshotDomain := func(value T) T {
+			snap, ok := state.snapshot(value)
+			if !ok {
+				return value
+			}
+			typed, ok := erasedValue[T](snap)
+			if !ok {
+				return value
+			}
+			return typed
+		}
 		built := normalizedValueLanguage[T]{
-			kind:   normalizedValueLanguageDomain,
-			domain: state,
-			snapshot: func(value T) T {
-				snap, ok := state.snapshot(value)
-				if !ok {
-					return value
-				}
-				typed, ok := snap.(T)
-				if !ok {
-					return value
-				}
-				return typed
-			},
+			kind:     normalizedValueLanguageDomain,
+			domain:   state,
+			snapshot: snapshotDomain,
 		}
 		return built, nil
 	}
@@ -465,154 +274,428 @@ func builtinValueLanguageFunctions[T any](name string) (func(string) (T, error),
 	}
 }
 
-// eraseEffectiveDomainValueLanguage snapshots only entries that are effective
-// for the application's evaluated release. The immutable semantic language is
-// therefore the same membership authority used by runtime parsing and
-// canonical formatting; lifecycle-inactive names cannot leak through the
-// authoring-time language snapshot.
+// The release-effective language retains both active entries and the exact
+// positions of inactive matches. Authoring without a release uses all entries.
 func eraseEffectiveDomainValueLanguage(state *valueDomainState, scheme ReleaseScheme) (valueLanguage, bool) {
 	if !validValueDomainState(state) {
 		return valueLanguage{}, false
 	}
+	return eraseAdmittedEffectiveDomainValueLanguage(state, scheme)
+}
+
+func eraseAdmittedEffectiveDomainValueLanguage(state *valueDomainState, scheme ReleaseScheme) (valueLanguage, bool) {
+	states := make([]LifecycleState, len(state.entries))
+	for index, entry := range state.entries {
+		lifecycle, err := evaluateLifecycle(scheme, entry.lifecycle, "")
+		if err != nil {
+			return valueLanguage{}, false
+		}
+		states[index] = lifecycle
+	}
+	return eraseDomainValueLanguage(state, states)
+}
+
+func eraseDomainValueLanguage(state *valueDomainState, states []LifecycleState) (valueLanguage, bool) {
+	if state.snapshot == nil {
+		return valueLanguage{}, false
+	}
 	if state.dynamic != nil {
-		return dynamicDomainValueLanguage, true
+		payload := deferredDomainValueLanguage{
+			snapshot: state.snapshot,
+		}
+		language := valueLanguage{
+			kind:    valueLanguageKindDomain,
+			payload: payload,
+		}
+		return language, true
 	}
 	type entrySnapshot struct {
 		name      string
 		value     any
+		match     domainEntryMatch
 		canonical bool
 	}
-	effective := make([]bool, len(state.entries))
-	for index, entry := range state.entries {
-		lifecycle := entry.lifecycle
-		LifecycleState, err := evaluateLifecycle(scheme, lifecycle, "")
-		if err != nil {
-			return valueLanguage{}, false
-		}
-		effective[index] = LifecycleState == LifecycleStateCurrent ||
-			LifecycleState == LifecycleStateDeprecated
+	type inactiveEntry struct {
+		name      string
+		rejection domainLifecycleRejection
 	}
-
+	available := func(index int) bool { return states == nil || referenceAvailable(states[index]) }
 	entries := make([]entrySnapshot, 0, len(state.entries))
+	var inactive []inactiveEntry
 	for index, entry := range state.entries {
-		if !effective[index] {
+		match := domainEntryMatch(index + 1)
+		if !available(index) {
+			rejection := domainLifecycleRejection{
+				match: match,
+				state: states[index],
+			}
+			inactive = append(inactive, inactiveEntry{
+				name:      entry.name,
+				rejection: rejection,
+			})
 			continue
+		}
+		snapshot := entrySnapshot{
+			name:  entry.name,
+			match: match,
 		}
 		switch entry.kind {
 		case domainDeclarationValue:
-			entrySnapshotValue := entrySnapshot{
-				name:      entry.name,
-				value:     entry.value,
-				canonical: true,
-			}
-			entries = append(entries, entrySnapshotValue)
+			snapshot.value = entry.value
+			snapshot.canonical = true
 		case domainDeclarationAlias:
-			if entry.target < 0 || entry.target >= len(state.entries) || !effective[entry.target] {
+			if entry.target < 0 || entry.target >= len(state.entries) {
+				return valueLanguage{}, false
+			}
+			if !available(entry.target) {
 				return valueLanguage{}, false
 			}
 			canonical := state.entries[entry.target]
 			if canonical.kind != domainDeclarationValue {
 				return valueLanguage{}, false
 			}
-			entries = append(entries, entrySnapshot{
-				name:  entry.name,
-				value: canonical.value,
-			})
+			snapshot.value = canonical.value
 		default:
 			return valueLanguage{}, false
 		}
+		entries = append(entries, snapshot)
 	}
-
-	parse := func(text string) (any, error) {
+	evaluate := func(text string) conversionOutcome {
 		for _, entry := range entries {
 			if entry.name == text {
-				return entry.value, nil
+				outcome := acceptedConversion(entry.value)
+				outcome.domainMatch = entry.match
+				return outcome
 			}
 		}
-		return nil, errInvalidValueLanguage
+		for _, entry := range inactive {
+			if entry.name == text {
+				outcome := conversionOutcome{
+					kind: conversionOutcomeRejected,
+					err: &inputRejectionError{
+						cause:  errInvalidValueLanguage,
+						domain: entry.rejection,
+					},
+				}
+				return outcome
+			}
+		}
+		return rejectedConversion(errInvalidValueLanguage)
 	}
-	format := func(value any) (string, bool) {
+	equal := state.equal
+	format := func(value any) (formattedValue, bool) {
 		for _, entry := range entries {
-			if entry.canonical && state.equal.Equal(entry.value, value) {
-				return entry.name, true
+			if entry.canonical && equal.Equal(entry.value, value) {
+				formatted := formattedValue{
+					text:  entry.name,
+					match: entry.match,
+				}
+				return formatted, true
 			}
 		}
-		return "", false
+		return formattedValue{}, false
 	}
-	language := acceptValueLanguage(valueLanguageKindDomain, "", parse, format)
-	if state.snapshot == nil {
-		return valueLanguage{}, false
-	}
-	language = language.WithSnapshot(state.snapshot)
-	return language, language.Valid()
+	language := acceptValueLanguage(valueLanguageKindDomain, "", evaluate, format, state.snapshot)
+	return language, true
 }
 
-func eraseNormalizedValueLanguage[T any](language normalizedValueLanguage[T]) (valueLanguage, bool) {
-	if language.kind == normalizedValueLanguageDomain {
-		return eraseDomainValueLanguage[T](language.domain)
+// erasedValue restores the authored type T from an erased value. A nil
+// interface has no dynamic type, so a direct assertion can never recover an
+// interface-typed T; when T can itself be nil (an interface type), a nil
+// erased value is exactly T's zero value. This keeps an authored nil
+// representation representable instead of turning it into a type mismatch.
+func erasedValue[T any](value any) (T, bool) {
+	if typed, ok := value.(T); ok {
+		return typed, true
 	}
-	if language.kind != normalizedValueLanguageBuiltin && language.kind != normalizedValueLanguageCodec {
-		return valueLanguage{}, false
+	var zero T
+	if value == nil && any(zero) == nil {
+		return zero, true
 	}
-	if language.parse == nil || language.format == nil || language.snapshot == nil {
-		return valueLanguage{}, false
+	return zero, false
+}
+
+func (l normalizedValueLanguage[T]) erase() (valueLanguage, bool) {
+	if l.kind == normalizedValueLanguageDomain {
+		return eraseDomainValueLanguage(l.domain, nil)
 	}
 	kind := valueLanguageKindCodec
-	if language.kind == normalizedValueLanguageBuiltin {
+	if l.kind == normalizedValueLanguageBuiltin {
 		kind = valueLanguageKindBuiltin
 	}
 	parse := func(text string) conversionOutcome {
-		value, err := language.parse(text)
+		value, err := l.parse(text)
 		if err != nil {
-			if language.kind == normalizedValueLanguageBuiltin {
+			if l.kind == normalizedValueLanguageBuiltin {
 				return rejectedConversion(err)
 			}
-			if collectInputRejections(err, []string{text}) {
-				return rejectedConversion(err)
-			}
-			return failedConversion(err)
+			texts := []string{text}
+			return parserFailure(err, texts)
 		}
 		return acceptedConversion(value)
 	}
-	format := func(value any) (string, bool) {
-		typed, ok := value.(T)
+	format := func(value any) (formattedValue, bool) {
+		typed, ok := erasedValue[T](value)
 		if !ok {
-			return "", false
+			return formattedValue{}, false
 		}
-		return language.format(typed), true
+		text := l.format(typed)
+		formatted := formattedValue{
+			text: text,
+		}
+		return formatted, true
 	}
-	erased := acceptValueLanguageWithEvaluation(kind, language.name, parse, format)
-	erased = erased.WithSnapshot(func(value any) (any, bool) {
-		typed, ok := value.(T)
+	snapshotValue := func(value any) (any, bool) {
+		typed, ok := erasedValue[T](value)
 		if !ok {
 			return nil, false
 		}
-		return language.snapshot(typed), true
-	})
-	return erased, erased.Valid()
+		owned := l.snapshot(typed)
+		return owned, true
+	}
+	erased := acceptValueLanguage(kind, l.name, parse, format, snapshotValue)
+	return erased, true
 }
 
-func eraseNormalizedTokenLanguage[T any](language normalizedTokenLanguage[T]) (tokenLanguage, bool) {
-	if _, ok := prepareCountRange(language.count); !ok || language.name == "" || language.parse == nil ||
-		language.format == nil {
-		return tokenLanguage{}, false
+func (l normalizedValueLanguage[T]) scalarDefinition() (destinationDefinition, bool, []authoringDomainUse) {
+	erased, complete := l.erase()
+	if !complete {
+		return destinationDefinition{}, false, nil
 	}
-	parse := func(ctx context.Context, tokens []string) conversionOutcome {
-		value, err := language.parse(ctx, append([]string(nil), tokens...))
-		if err != nil {
-			if collectInputRejections(err, tokens) {
-				return rejectedConversion(err)
-			}
-			return failedConversion(err)
+
+	var uses []authoringDomainUse
+	if l.kind == normalizedValueLanguageDomain {
+		use := authoringDomainUse{
+			state: l.domain,
+			kind:  ValueDomainUseDestination,
 		}
-		// Parse owns the returned T. TokenLanguage has no caller-retained input value, so
-		// its explicit snapshot policy is typed assignment rather than shape discovery.
-		frozen := value
-		return acceptedTokenConversion(frozen, func() []string {
-			return append([]string(nil), language.format(frozen)...)
-		})
+		uses = []authoringDomainUse{use}
 	}
-	return compileTokenLanguage(language.name, parse), true
+
+	valueType := erased.valueType()
+	payload := scalarDestinationPayload{
+		language: erased,
+	}
+	definition := destinationDefinition{
+		payload:   payload,
+		valueType: valueType,
+		snapshot:  erased.Snapshot,
+	}
+
+	return definition, true, uses
+}
+
+func (l normalizedValueLanguage[T]) sequenceDefinition() (destinationDefinition, bool, []authoringDomainUse) {
+	erased, complete := l.erase()
+	if !complete {
+		return destinationDefinition{}, false, nil
+	}
+	var uses []authoringDomainUse
+	if l.kind == normalizedValueLanguageDomain {
+		use := authoringDomainUse{
+			state: l.domain,
+			kind:  ValueDomainUseSequenceElement,
+		}
+		uses = []authoringDomainUse{use}
+	}
+	assembleSequence := func(values []any) (any, bool) {
+		result := make([]T, len(values))
+		for i, value := range values {
+			typed, ok := erasedValue[T](value)
+			if !ok {
+				return nil, false
+			}
+			result[i] = typed
+		}
+		return result, true
+	}
+	splitSequence := func(value any) ([]any, bool) {
+		typed, ok := value.([]T)
+		if !ok {
+			return nil, false
+		}
+		if len(typed) == 0 {
+			return nil, true
+		}
+		result := make([]any, len(typed))
+		for i := range typed {
+			result[i] = typed[i]
+		}
+		return result, true
+	}
+	snapshotValue := func(value any) (any, bool) {
+		typed, ok := value.([]T)
+		if !ok {
+			return nil, false
+		}
+		result := make([]T, len(typed))
+		for i := range typed {
+			result[i] = l.snapshot(typed[i])
+		}
+		return result, true
+	}
+	payload := sequenceDestinationPayload{
+		language: erased,
+		pack:     assembleSequence,
+		unpack:   splitSequence,
+	}
+	valueType := acceptValueType(ValueKindSequence, "")
+	definition := destinationDefinition{
+		payload:   payload,
+		valueType: valueType,
+		snapshot:  snapshotValue,
+	}
+	return definition, true, uses
+}
+
+func (l KeyValueLanguage[K, V]) definition() (destinationDefinition, bool, []authoringDomainUse) {
+	if l.state == nil {
+		return destinationDefinition{}, false, nil
+	}
+	if !l.state.valid {
+		return destinationDefinition{}, false, nil
+	}
+	key, ok := l.state.key.(ValueLanguage[K])
+	if !ok {
+		return destinationDefinition{}, false, nil
+	}
+	value, ok := l.state.value.(ValueLanguage[V])
+	if !ok {
+		return destinationDefinition{}, false, nil
+	}
+	keyNormalized, err := normalizeValueLanguage(key)
+	if err != nil {
+		return destinationDefinition{}, false, nil
+	}
+	valueNormalized, err := normalizeValueLanguage(value)
+	if err != nil {
+		return destinationDefinition{}, false, nil
+	}
+	keyErased, keyComplete := keyNormalized.erase()
+	valueErased, valueComplete := valueNormalized.erase()
+	if !keyComplete {
+		return destinationDefinition{}, false, nil
+	}
+	if !valueComplete {
+		return destinationDefinition{}, false, nil
+	}
+	if l.state.separator == "" {
+		panic("semantic: invalid keyed value language")
+	}
+	keyed := keyedValueLanguage{
+		key:       keyErased,
+		value:     valueErased,
+		separator: l.state.separator,
+	}
+	if l.state.keyOnly {
+		keyOnly, ok := erasedValue[V](l.state.keyOnlyValue)
+		if !ok {
+			return destinationDefinition{}, false, nil
+		}
+		keyed.keyOnly = true
+		keyed.keyOnlyValue = keyOnly
+	}
+	uses := make([]authoringDomainUse, 0, keyedDestinationDomainUseCapacity)
+	if keyNormalized.kind == normalizedValueLanguageDomain {
+		use := authoringDomainUse{
+			state: keyNormalized.domain,
+			kind:  ValueDomainUseMapKey,
+		}
+		uses = append(uses, use)
+	}
+	if valueNormalized.kind == normalizedValueLanguageDomain {
+		use := authoringDomainUse{
+			state: valueNormalized.domain,
+			kind:  ValueDomainUseMapValue,
+		}
+		uses = append(uses, use)
+	}
+	snapshotValue := func(value any) (any, bool) {
+		typed, ok := value.(map[K]V)
+		if !ok {
+			return nil, false
+		}
+		result := make(map[K]V, len(typed))
+		for key, item := range typed {
+			snapshotKey := keyNormalized.snapshot(key)
+			snapshotItem := valueNormalized.snapshot(item)
+			result[snapshotKey] = snapshotItem
+		}
+		return result, true
+	}
+	assembleMap := func(entries []keyedValueEntry) (any, bool) {
+		result := make(map[K]V, len(entries))
+		for _, entry := range entries {
+			key, ok := erasedValue[K](entry.Key)
+			if !ok {
+				return nil, false
+			}
+			item, ok := erasedValue[V](entry.Value)
+			if !ok {
+				return nil, false
+			}
+			result[key] = item
+		}
+		return result, true
+	}
+	splitMap := func(value any) ([]keyedValueEntry, bool) {
+		typed, ok := value.(map[K]V)
+		if !ok {
+			return nil, false
+		}
+		entries := make([]keyedValueEntry, 0, len(typed))
+		for key, item := range typed {
+			entry := keyedValueEntry{
+				Key:   key,
+				Value: item,
+			}
+			entries = append(entries, entry)
+		}
+		return entries, true
+	}
+	sameKey := func(left, right any) bool {
+		leftKey, leftOK := erasedValue[K](left)
+		rightKey, rightOK := erasedValue[K](right)
+		if !leftOK {
+			return false
+		}
+		if !rightOK {
+			return false
+		}
+		return leftKey == rightKey
+	}
+	payload := keyedDestinationPayload{
+		language: keyed,
+		pack:     assembleMap,
+		unpack:   splitMap,
+		equal:    sameKey,
+	}
+	valueType := acceptValueType(ValueKindKeyed, "")
+	definition := destinationDefinition{
+		payload:   payload,
+		valueType: valueType,
+		snapshot:  snapshotValue,
+	}
+	return definition, true, uses
+}
+
+func eraseNormalizedTokenLanguage[T any](language normalizedTokenLanguage[T]) tokenLanguage {
+	parse := func(ctx context.Context, tokens []string) conversionOutcome {
+		owned := append([]string(nil), tokens...)
+		value, err := language.parse(ctx, owned)
+		if err != nil {
+			return parserFailure(err, tokens)
+		}
+
+		format := func() []string {
+			return language.format(value)
+		}
+
+		return acceptedTokenConversion(value, format)
+	}
+
+	erased := compileTokenLanguage(language.name, parse)
+	return erased
 }
 
 type normalizedTokenLanguage[T any] struct {
@@ -623,32 +706,40 @@ type normalizedTokenLanguage[T any] struct {
 	format func(T) []string
 }
 
-func (language normalizedTokenLanguage[T]) tokenLanguageSyntax() []string {
-	return append([]string(nil), language.syntax...)
+func (l normalizedTokenLanguage[T]) tokenLanguageSyntax() []string {
+	return append([]string(nil), l.syntax...)
 }
 
-func (language normalizedTokenLanguage[T]) erasedTokenLanguage() (tokenLanguage, bool) {
-	return eraseNormalizedTokenLanguage(language)
+func (l normalizedTokenLanguage[T]) erasedTokenLanguage() tokenLanguage {
+	return eraseNormalizedTokenLanguage(l)
 }
 
 func eraseTokenLanguageAny(raw any) (tokenLanguage, []string, bool) {
 	language, ok := raw.(interface {
-		erasedTokenLanguage() (tokenLanguage, bool)
+		erasedTokenLanguage() tokenLanguage
 		tokenLanguageSyntax() []string
 	})
 	if !ok {
 		return tokenLanguage{}, nil, false
 	}
-	erased, valid := language.erasedTokenLanguage()
-	if !valid {
-		return tokenLanguage{}, nil, false
-	}
+	erased := language.erasedTokenLanguage()
 	return erased, language.tokenLanguageSyntax(), true
 }
 
 func normalizeTokenLanguage[T any](language TokenLanguage[T]) (normalizedTokenLanguage[T], error) {
-	if language.Name == "" || !language.Count.valid || language.Count.minimum < 1 || language.Parse == nil ||
-		language.Format == nil {
+	if language.Name == "" {
+		return normalizedTokenLanguage[T]{}, errInvalidTokenLanguage
+	}
+	if !language.Count.valid {
+		return normalizedTokenLanguage[T]{}, errInvalidTokenLanguage
+	}
+	if language.Count.minimum < 1 {
+		return normalizedTokenLanguage[T]{}, errInvalidTokenLanguage
+	}
+	if language.Parse == nil {
+		return normalizedTokenLanguage[T]{}, errInvalidTokenLanguage
+	}
+	if language.Format == nil {
 		return normalizedTokenLanguage[T]{}, errInvalidTokenLanguage
 	}
 	result := normalizedTokenLanguage[T]{
@@ -670,44 +761,21 @@ const (
 	conversionOutcomeFailed
 )
 
-type frozenTokenRepresentation struct {
-	once   sync.Once
-	format func() []string
-	tokens []string
-}
-
-func freezeTokenRepresentation(format func() []string) *frozenTokenRepresentation {
-	if format == nil {
-		return nil
-	}
-	representation := &frozenTokenRepresentation{
-		format: format,
-	}
-	return representation
-}
-
-func (representation *frozenTokenRepresentation) tokensSnapshot() []string {
-	if representation == nil {
-		return nil
-	}
-	representation.once.Do(func() {
-		representation.tokens = append([]string(nil), representation.format()...)
-		representation.format = nil
-	})
-	return append([]string(nil), representation.tokens...)
-}
-
 type conversionOutcome struct {
+	// Bind the authored position only after a potentially shared conversion.
+	domainMatch         domainEntryMatch
 	kind                conversionOutcomeKind
 	value               any
 	err                 error
-	tokenRepresentation *frozenTokenRepresentation
+	rejections          []InputRejection
+	tokenRepresentation func() []string
 }
 
 func acceptedConversion(value any) conversionOutcome {
+	snapshotValue := snapshotMutableValue(value)
 	outcome := conversionOutcome{
 		kind:  conversionOutcomeAccepted,
-		value: snapshotMutableValue(value),
+		value: snapshotValue,
 	}
 	return outcome
 }
@@ -716,10 +784,16 @@ func acceptedTokenConversion(value any, format func() []string) conversionOutcom
 	if format == nil {
 		panic("semantic: nil token formatter")
 	}
+	capture := func() []string {
+		formatted := format()
+		return append([]string(nil), formatted...)
+	}
+	settle := sync.OnceValue(capture)
+	snapshotValue := snapshotMutableValue(value)
 	result := conversionOutcome{
 		kind:                conversionOutcomeAccepted,
-		value:               snapshotMutableValue(value),
-		tokenRepresentation: freezeTokenRepresentation(format),
+		value:               snapshotValue,
+		tokenRepresentation: settle,
 	}
 
 	return result
@@ -729,9 +803,12 @@ func rejectedConversion(err error) conversionOutcome {
 	if err == nil {
 		panic("semantic: nil conversion rejection")
 	}
+	failure := &inputRejectionError{
+		cause: err,
+	}
 	outcome := conversionOutcome{
 		kind: conversionOutcomeRejected,
-		err:  err,
+		err:  failure,
 	}
 	return outcome
 }
@@ -747,31 +824,46 @@ func failedConversion(err error) conversionOutcome {
 	return outcome
 }
 
-func (outcome conversionOutcome) Kind() conversionOutcomeKind { return outcome.kind }
-
-func (outcome conversionOutcome) Value() (any, bool) {
-	if outcome.kind != conversionOutcomeAccepted {
+func (o conversionOutcome) Value() (any, bool) {
+	if o.kind != conversionOutcomeAccepted {
 		return nil, false
 	}
-	return snapshotMutableValue(outcome.value), true
+	return snapshotMutableValue(o.value), true
 }
 
-func (outcome conversionOutcome) Err() error { return outcome.err }
+// Preserve the exact conversion address with the failure across settlement.
+// Lifecycle binding can copy the rejection carrier without changing its key.
+func (o conversionOutcome) withFailureKey(key conversionKey) conversionOutcome {
+	switch err := o.err.(type) { //nolint:errorlint // Exact conversion-owned carriers.
+	case inputParserFailureError:
+		err.key = &key
+		o.err = err
+	case *inputRejectionError:
+		owned := *err
+		owned.key = &key
+		o.err = &owned
+	}
+	return o
+}
 
-func (outcome conversionOutcome) Clone() conversionOutcome {
-	outcome.value = snapshotMutableValue(outcome.value)
-	return outcome
+func (o conversionOutcome) Clone() conversionOutcome {
+	o.value = snapshotMutableValue(o.value)
+	return o
 }
 
 // TokenRepresentation returns the canonical token spelling bound to the exact
 // accepted typed TokenLanguage result. Count belongs to the owning grammar
 // declaration, so callers supply that one structural authority for validation.
-func (outcome conversionOutcome) TokenRepresentation(count semanticCountRange) ([]string, bool, error) {
-	if outcome.kind != conversionOutcomeAccepted || outcome.tokenRepresentation == nil {
+func (o conversionOutcome) TokenRepresentation(count semanticCountRange) ([]string, bool, error) {
+	if o.kind != conversionOutcomeAccepted || o.tokenRepresentation == nil {
 		return nil, false, nil
 	}
-	tokens := outcome.tokenRepresentation.tokensSnapshot()
-	if !count.valid() || len(tokens) < count.Minimum() {
+	tokenSpelling := o.tokenRepresentation()
+	tokens := append([]string(nil), tokenSpelling...)
+	if !count.valid() {
+		return nil, true, errInvalidValueLanguageInput
+	}
+	if len(tokens) < count.minimum {
 		return nil, true, errInvalidValueLanguageInput
 	}
 	if maximum, bounded := count.Maximum(); bounded && len(tokens) > maximum {
@@ -784,29 +876,31 @@ func (outcome conversionOutcome) TokenRepresentation(count semanticCountRange) (
 // token-language declaration. Structural cardinality remains on the owning
 // FlagGrammar or ArgumentTermGrammar; this carrier owns executable conversion.
 type tokenLanguage struct {
+	*tokenLanguageExecutable
+}
+
+type tokenLanguageExecutable struct {
 	name     string
 	evaluate func(context.Context, []string) conversionOutcome
 }
 
 func compileTokenLanguage(name string, evaluate func(context.Context, []string) conversionOutcome) tokenLanguage {
-	if name == "" || evaluate == nil {
-		panic("semantic: invalid token language")
-	}
 	language := tokenLanguage{
-		name:     name,
-		evaluate: evaluate,
+		tokenLanguageExecutable: &tokenLanguageExecutable{
+			name:     name,
+			evaluate: evaluate,
+		},
 	}
 	return language
 }
 
-func (language tokenLanguage) Valid() bool { return language.name != "" && language.evaluate != nil }
+func (*tokenLanguageExecutable) conversionExecutable() {}
 
-func (language tokenLanguage) Name() string { return language.name }
+func (l tokenLanguage) Valid() bool { return l.tokenLanguageExecutable != nil }
 
-func (language tokenLanguage) Evaluate(ctx context.Context, tokens []string) conversionOutcome {
-	if !language.Valid() {
-		return failedConversion(errInvalidValueLanguageInput)
+func (l tokenLanguage) Name() string {
+	if !l.Valid() {
+		return ""
 	}
-	owned := append([]string(nil), tokens...)
-	return language.evaluate(ctx, owned).Clone()
+	return l.name
 }

@@ -9,19 +9,45 @@ import (
 	"time"
 )
 
+type processSignalOperation uint8
+
+const (
+	signalSubscribeContext processSignalOperation = iota + 1
+	signalWatchContext
+	signalFindProcess
+	signalHostReraise
+)
+
+// processSignalError owns the host signal operation, independently of the
+// watched signal's speculative/accepted invocation state.
+type processSignalError struct {
+	operation processSignalOperation
+	cause     error
+}
+
+func (e processSignalError) Error() string {
+	var operation string
+	switch e.operation {
+	case signalSubscribeContext:
+		operation = "process signal subscription context"
+	case signalWatchContext:
+		operation = "set process signal watch context"
+	case signalFindProcess:
+		operation = "find current process for signal reraise"
+	case signalHostReraise:
+		operation = "reraise process signal"
+	default:
+		panic("cli: invalid host signal failure operation")
+	}
+	return operation + ": " + e.cause.Error()
+}
+
+func (e processSignalError) Unwrap() error { return e.cause }
+
 const (
 	processSignalEventCapacity = 64
 	processSignalRawCapacity   = 64
 )
-
-type processSignalError struct {
-	operation string
-	cause     error
-}
-
-func (err *processSignalError) Error() string { return err.operation + ": " + err.cause.Error() }
-
-func (err *processSignalError) Unwrap() error { return err.cause }
 
 func processSignalSourceValue() SignalWatchSource[os.Signal] {
 	platform := processPlatformSignalDescriptors()
@@ -33,12 +59,13 @@ func processSignalSourceValue() SignalWatchSource[os.Signal] {
 		Fidelity:     SignalSourceDeliveryFidelityCoalesced,
 	}
 	descriptors = append(descriptors, platform...)
+	reraise := func(_ context.Context, signal os.Signal) error {
+		return processSignalReraise(signal)
+	}
 	signalWatchSource := SignalWatchSource[os.Signal]{
 		Signals:   descriptors,
 		Subscribe: processSignalSubscribe,
-		Reraise: func(_ context.Context, signal os.Signal) error {
-			return processSignalReraise(signal)
-		},
+		Reraise:   reraise,
 	}
 
 	return signalWatchSource
@@ -49,8 +76,10 @@ func registerProcessSignalSource(draft *applicationDraft) (signalSourceScope[os.
 		return signalSourceScope[os.Signal]{}, false
 	}
 	before := len(draft.signalSources)
-	scope := registerSignalSource(draft, nil, processSignalSourceValue().signalSourceDefinition())
-	if !scope.valid || len(draft.signalSources) != before+1 {
+	source := processSignalSourceValue()
+	sourceDefinition := source.signalSourceDefinition()
+	scope := registerSignalSource(draft, nil, sourceDefinition)
+	if !scope.valid {
 		return scope, false
 	}
 	draft.signalSources[before].process = true
@@ -58,13 +87,17 @@ func registerProcessSignalSource(draft *applicationDraft) (signalSourceScope[os.
 }
 
 func processSignalSubscribe(ctx context.Context, revision SignalWatchRevision, watched []os.Signal) (SignalSubscription[os.Signal], error) {
-	if ctx == nil || revision == 0 {
+	if ctx == nil {
+		return SignalSubscription[os.Signal]{}, context.Canceled
+	}
+	if revision == 0 {
 		return SignalSubscription[os.Signal]{}, context.Canceled
 	}
 	if err := ctx.Err(); err != nil {
-		failure := &processSignalError{
-			operation: "process signal subscription context",
-			cause:     context.Cause(ctx),
+		cause := context.Cause(ctx)
+		failure := processSignalError{
+			operation: signalSubscribeContext,
+			cause:     cause,
 		}
 		return SignalSubscription[os.Signal]{}, failure
 	}
@@ -101,68 +134,73 @@ type processSignalSubscription struct {
 
 // SetWatch applies the SignalSubscription watched-state transition contract to the
 // process adapter. A successful call establishes the supplied revision boundary.
-func (subscription *processSignalSubscription) SetWatch(ctx context.Context, revision SignalWatchRevision, watched []os.Signal) error {
-	if ctx == nil || revision == 0 {
+func (s *processSignalSubscription) SetWatch(ctx context.Context, revision SignalWatchRevision, watched []os.Signal) error {
+	if ctx == nil {
 		return context.Canceled
 	}
-	subscription.mu.Lock()
-	defer subscription.mu.Unlock()
-	if subscription.closed {
+	if revision == 0 {
+		return context.Canceled
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return context.Canceled
 	}
 	if err := ctx.Err(); err != nil {
-		failure := &processSignalError{
-			operation: "set process signal watch context",
-			cause:     context.Cause(ctx),
+		cause := context.Cause(ctx)
+		failure := processSignalError{
+			operation: signalWatchContext,
+			cause:     cause,
 		}
 		return failure
 	}
-	subscription.revision = revision
-	subscription.setWatchLocked(watched)
+	s.revision = revision
+	s.setWatchLocked(watched)
 	return nil
 }
 
-func (subscription *processSignalSubscription) setWatchLocked(watched []os.Signal) {
-	signal.Stop(subscription.raw)
-	subscription.watched = append(subscription.watched[:0], watched...)
+func (s *processSignalSubscription) setWatchLocked(watched []os.Signal) {
+	signal.Stop(s.raw)
+	s.watched = slices.Replace(s.watched, 0, len(s.watched), watched...)
 	if len(watched) != 0 {
-		signal.Notify(subscription.raw, watched...)
+		signal.Notify(s.raw, watched...)
 	}
 }
 
 // run owns the process adapter's source event loop for one subscription and
 // closes the ordered event stream when that subscription stops.
-func (subscription *processSignalSubscription) run() {
-	defer close(subscription.events)
-	defer close(subscription.done)
+func (s *processSignalSubscription) run() {
+	defer close(s.events)
+	defer close(s.done)
 	for {
 		select {
-		case <-subscription.stop:
+		case <-s.stop:
 			return
-		case signal := <-subscription.raw:
-			subscription.mu.Lock()
-			if subscription.closed {
-				subscription.mu.Unlock()
+		case signal := <-s.raw:
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
 				return
 			}
-			revision := subscription.revision
-			watched := slices.Contains(subscription.watched, signal)
-			subscription.mu.Unlock()
+			revision := s.revision
+			watched := slices.Contains(s.watched, signal)
+			s.mu.Unlock()
 			if !watched {
 				continue
 			}
+			observedAt := time.Now()
 			event := SignalSubscriptionEvent[os.Signal]{
 				Kind:     SignalSubscriptionEventNotification,
 				Revision: revision,
 				Notification: SignalNotification[os.Signal]{
 					Signal:     signal,
 					Origin:     SignalOriginProcess,
-					ObservedAt: time.Now(),
+					ObservedAt: observedAt,
 				},
 			}
 			select {
-			case subscription.events <- event:
-			case <-subscription.stop:
+			case s.events <- event:
+			case <-s.stop:
 				return
 			}
 		}
@@ -171,18 +209,18 @@ func (subscription *processSignalSubscription) run() {
 
 // Close ends the process adapter subscription according to SignalSubscription.Close.
 // It is idempotent and leaves Events as the same closed channel.
-func (subscription *processSignalSubscription) Close() error {
-	if subscription == nil {
+func (s *processSignalSubscription) Close() error {
+	if s == nil {
 		return nil
 	}
-	subscription.closeOnce.Do(func() {
-		subscription.mu.Lock()
-		subscription.closed = true
-		signal.Stop(subscription.raw)
-		close(subscription.stop)
-		subscription.mu.Unlock()
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		signal.Stop(s.raw)
+		close(s.stop)
+		s.mu.Unlock()
 	})
-	<-subscription.done
+	<-s.done
 	return nil
 }
 

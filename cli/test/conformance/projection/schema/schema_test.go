@@ -2,7 +2,7 @@ package conformance
 
 import (
 	"context"
-	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -23,13 +23,12 @@ func TestZeroApplicationRejectsSchemaUse(t *testing.T) {
 
 func TestApplicationSchemaRetainsRootName(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "schema",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.RootCommand().Name("schema"))
 }
-
-var _ = errors.Is
 
 func schemaMustCompilePublic[C any](t testing.TB, definition cli.Definition[C]) cli.Application {
 	t.Helper()
@@ -116,8 +115,6 @@ type schemaOldFlagNewFlagOldArgNewArgOldEnvNewEnvOldMapNewMapConfig struct {
 	OldMap, NewMap   map[string]string
 }
 
-type schemaOldNewLegacyCurrentConfig2 struct{ Old, New, Legacy, Current string }
-
 type schemaValuesConfig struct{ Values [10]string }
 
 type schemaNSConfig struct {
@@ -187,7 +184,7 @@ func assertRedactedSchemaScalarTextBlank(t *testing.T, schema cli.Schema) {
 		}
 	}
 	for id, spelling := range schema.FlagSpellings {
-		if literal := spelling.Spelling.FixedValue; literal != nil && literal.Redacted && literal.Text != "" {
+		if literal := spelling.Spelling.FixedValue; literal != nil && literal.Scalar != nil && literal.Redacted && literal.Scalar.Text != "" {
 			t.Errorf("spelling %v published redacted fixed text", id)
 		}
 	}
@@ -386,7 +383,7 @@ func TestCompiledApplicationPublishesStaticPolicyAndEndpointFreeSignalSchema(t *
 			Name:          "peer",
 			MatchesSender: func(context.Context, *config, cli.SignalSender) (bool, error) { return false, nil },
 		}
-		capabilityApp := clitest.Compile(t, cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: "commandment",
 			Declare: func(root *cli.CommandBuilder[config]) {
 				root.Signals.Policy(
@@ -394,7 +391,8 @@ func TestCompiledApplicationPublishesStaticPolicyAndEndpointFreeSignalSchema(t *
 					root.Signals.Action.Abort(17),
 				)
 			},
-		})
+		}
+		capabilityApp := clitest.Compile(t, definition)
 		capabilityPolicy := clitest.RootCommand().SignalPolicyAt(0)
 		clitest.Schema(capabilityApp).Require(t,
 			capabilityPolicy.RequiredSourceCapabilities(cli.SignalSourceCapabilityOrigin|cli.SignalSourceCapabilitySender),
@@ -583,6 +581,133 @@ func TestCompilePublishesStaticArtifactAuthorityJoins(t *testing.T) {
 			}
 			schemaProof := clitest.Schema(app)
 			schemaProof.Require(t, clitest.RootCommand().Exists())
+			schema := schemaProof.Schema()
+			root := schema.Commands[schema.Root]
+			switch test.name {
+			case "command condition target identity":
+				if len(root.Values) != 1 || len(root.Conditions) != 1 ||
+					root.Conditions[0].Target.Kind != cli.DeclarationKindCommand ||
+					root.Conditions[0].Target.Command != schema.Root ||
+					root.Conditions[0].Expression.Kind != cli.ConditionExpressionResolved ||
+					root.Conditions[0].Expression.Destination != root.Values[0] {
+					t.Fatalf("command condition identity = %#v, values = %v", root.Conditions, root.Values)
+				}
+			case "condition match pattern carrier":
+				if len(root.Values) != 2 || len(root.Flags) != 1 || len(root.Conditions) != 1 ||
+					root.Conditions[0].Target.Kind != cli.DeclarationKindFlag ||
+					root.Conditions[0].Target.Flag != root.Flags[0] ||
+					root.Conditions[0].Expression.Kind != cli.ConditionExpressionMatch ||
+					root.Conditions[0].Expression.Destination != root.Values[0] ||
+					root.Conditions[0].Expression.Pattern != "^[a-z]+$" {
+					t.Fatalf("flag condition pattern/destination = %#v", root.Conditions)
+				}
+			case "rule match pattern carrier":
+				if len(root.Values) != 1 || len(root.Rules) != 1 ||
+					root.Rules[0].Kind != cli.RuleMatch || root.Rules[0].Pattern != "^[a-z]+$" ||
+					len(root.Rules[0].Subjects) != 1 || root.Rules[0].Subjects[0] != root.Values[0] {
+					t.Fatalf("match rule = %#v, values = %v", root.Rules, root.Values)
+				}
+			case "rule item-count range carrier":
+				if len(root.Values) != 1 || len(root.Rules) != 1 ||
+					root.Rules[0].Kind != cli.RuleItemCount || root.Rules[0].Count != cli.Count.Between(1, 2) ||
+					len(root.Rules[0].Subjects) != 1 || root.Rules[0].Subjects[0] != root.Values[0] {
+					t.Fatalf("item-count rule = %#v, values = %v", root.Rules, root.Values)
+				}
+			case "non-scalar static default literal encoding":
+				if len(root.Values) != 1 {
+					t.Fatalf("default value declarations = %v", root.Values)
+				}
+				value := schema.Values[root.Values[0]]
+				if value.Kind != cli.ValueDestinationSequence || !value.HasStaticDefault ||
+					!value.StaticDefault.HasRepresentation || value.StaticDefault.Sequence == nil ||
+					len(value.StaticDefault.Sequence.Elements) != 2 ||
+					value.StaticDefault.Sequence.Elements[0].Text != "one" ||
+					value.StaticDefault.Sequence.Elements[1].Text != "two" {
+					t.Fatalf("sequence static default = %#v", value)
+				}
+			case "opaque destination value type":
+				if len(root.Values) != 1 {
+					t.Fatalf("opaque value declarations = %v", root.Values)
+				}
+				value := schema.Values[root.Values[0]]
+				if value.Kind != cli.ValueDestinationOpaque || value.HasType || !value.HasStaticDefault ||
+					value.StaticDefault.HasRepresentation || value.StaticDefault.Scalar != nil ||
+					value.StaticDefault.Sequence != nil || value.StaticDefault.Keyed != nil {
+					t.Fatalf("opaque default exposure = %#v", value)
+				}
+			case "signal endpoint capacity":
+				if len(root.SignalPolicies) != 1 {
+					t.Fatalf("signal policy IDs = %v", root.SignalPolicies)
+				}
+				policyID := root.SignalPolicies[0]
+				policy, ok := schema.SignalPolicies[policyID]
+				if !ok || policy.Selector.Kind != cli.SignalSelectorInterrupt ||
+					len(policy.Actions) != 1 || policy.Actions[0].Kind != cli.SignalActionEmit {
+					t.Fatalf("signal policy = %#v", policy)
+				}
+				endpointID := policy.Actions[0].EndpointID
+				endpoint, exists := schema.SignalEndpoints[endpointID]
+				if endpointID == 0 || !exists || endpoint.Capacity != cli.SignalBacklogCapacity ||
+					endpoint.Command != schema.Root || len(endpoint.Policies) != 1 || endpoint.Policies[0] != policyID {
+					t.Fatalf("signal endpoint relation = %#v", endpoint)
+				}
+			case "replacement artifact presentation":
+				var oldID, newID cli.CommandEntryID
+				for _, entryID := range root.CommandEntries {
+					entry := schema.CommandEntries[entryID]
+					switch entry.Name {
+					case "old":
+						oldID = entryID
+					case "new":
+						newID = entryID
+					}
+				}
+				old := schema.CommandEntries[oldID]
+				if oldID == 0 || newID == 0 || old.Replacement == nil ||
+					old.Replacement.Target.Kind != cli.DeclarationKindCommandEntry ||
+					old.Replacement.Target.CommandEntry != newID || old.Replacement.Presentation != "new" {
+					t.Fatalf("command-entry replacement: old=%d new=%d record=%#v", oldID, newID, old)
+				}
+			case "flag-spelling replacement compatibility":
+				if len(root.Flags) != 1 {
+					t.Fatalf("flags = %v", root.Flags)
+				}
+				flag := schema.Flags[root.Flags[0]]
+				var oldID, newID cli.FlagSpellingID
+				for _, spellingID := range flag.Spellings {
+					spelling := schema.FlagSpellings[spellingID]
+					switch spelling.Spelling.Text {
+					case "--old":
+						oldID = spellingID
+					case "--new":
+						newID = spellingID
+					}
+				}
+				old := schema.FlagSpellings[oldID]
+				if oldID == 0 || newID == 0 || old.Flag != flag.ID || old.Replacement == nil ||
+					old.Replacement.Target.Kind != cli.DeclarationKindFlagSpelling ||
+					old.Replacement.Target.FlagSpelling != newID || old.Replacement.Presentation != "--new" {
+					t.Fatalf("flag-spelling replacement: old=%d new=%d record=%#v", oldID, newID, old)
+				}
+			case "positional-literal replacement compatibility":
+				if len(root.ArgumentForms) != 1 {
+					t.Fatalf("argument forms = %v", root.ArgumentForms)
+				}
+				form := schema.ArgumentForms[root.ArgumentForms[0]]
+				if len(form.Terms) != 2 {
+					t.Fatalf("literal terms = %v", form.Terms)
+				}
+				old := schema.ArgumentTerms[form.Terms[0]]
+				newer := schema.ArgumentTerms[form.Terms[1]]
+				if old.Literal != "old" || newer.Literal != "new" ||
+					old.Kind != cli.ArgumentTermLiteral || newer.Kind != cli.ArgumentTermLiteral ||
+					old.Replacement == nil || old.Replacement.Target.Kind != cli.DeclarationKindArgumentTerm ||
+					old.Replacement.Target.ArgumentTerm != newer.ID || old.Replacement.Presentation != "new" {
+					t.Fatalf("literal replacement: old=%#v new=%#v", old, newer)
+				}
+			default:
+				t.Fatalf("unreviewed static artifact table case %q", test.name)
+			}
 		})
 	}
 }
@@ -636,8 +761,10 @@ func TestSchemaProjectsStaticArtifactRepresentations(t *testing.T) {
 		case cli.ValueDestinationSequence:
 			if !value.HasType || !value.HasStaticDefault || value.StaticDefault.Sequence == nil ||
 				!value.StaticDefault.HasRepresentation ||
-				len(value.StaticDefault.Sequence.Elements) != 2 {
-				t.Fatalf("sequence value = %#v", value)
+				len(value.StaticDefault.Sequence.Elements) != 2 ||
+				value.StaticDefault.Sequence.Elements[0].Text != "two" ||
+				value.StaticDefault.Sequence.Elements[1].Text != "one" {
+				t.Fatalf("sequence value = %#v, want ordered [two,one]", value)
 			}
 			sawSequence = true
 		case cli.ValueDestinationOpaque:
@@ -799,7 +926,7 @@ func TestSchemaRemainsStaticAcrossIndependentProviderOperations(t *testing.T) {
 func TestSpellingAndFiniteDomainPresentationMetadataProjectAcrossArtifacts(t *testing.T) {
 	t.Parallel()
 	type config = schemaEnabledModeConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Flags.Bool(&root.Config.Enabled).Long("secret").Hidden()
@@ -808,7 +935,8 @@ func TestSpellingAndFiniteDomainPresentationMetadataProjectAcrossArtifacts(t *te
 			})
 			root.Flags.Value(&root.Config.Mode, domain).Long("mode")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	schema := clitest.Schema(app)
 	spelling := clitest.ResolveDeclaration(t, schema, root.Flag("--secret").Spelling("--secret"))
@@ -872,1312 +1000,10 @@ func TestProjectApplicationSchemaPreservesSchemaProjectionSemantics(t *testing.T
 	)
 }
 
-func TestSchemaCommandPathPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSchemaCommandsAndEntriesPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSchemaActionsAndGrammarPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSchemaValuesAndDomainsPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSchemaStaticRelationsPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectLifecycleStatePreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestValueTypePreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectPublicDialectPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectStaticReachabilityPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectGrammarProfileSetPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectHelpPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectCompletionPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectValueLiteralPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectShortcutDefaultValuesPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectStaticDefaultPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectValueDestinationKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestDeclarationOriginPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestActionEntryKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestInvocationActionPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectFlagSpellingKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectArgumentTermKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestValueDomainEntryKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestValueDomainUseKindPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestValueCandidateContributionPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestFlagOrderPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestShortClusteringPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestNameMatchingPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestNameNormalizationPreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestDashlessModePreservesSchemaProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectStaticReplacementsPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectReplacementIdentityPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestReplacementPresentationPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestSetGenericReplacementPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestActionEntryReplacementPresentationPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestDomainReplacementPresentationPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestTargetDeprecatedDuringMigrationPreservesReplacementProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectStaticSignalPoliciesPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalPolicySchemaPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalSelectorPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalActionPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalSelectorKindPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalAggregationPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalActionKindPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSchemaSignalOriginPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalPhaseSchemaPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectSignalHostCapabilitiesPreservesSignalProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectStaticPoliciesPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectConditionTargetPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectConditionEffectPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectConditionExpressionPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectPolicyConditionExpressionPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestDestinationSensitivePreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectRuleSchemaPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectRuleOperandPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestRuleOperandLanguagePreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectRuleFailurePreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectRuleKindPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectAdvisorySchemaPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectAdvisoryKindPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectNoticeSeverityPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectNoticeMatchPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
-func TestProjectValueProducerKindPreservesStaticPolicyProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = schemaNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareSchemaProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t,
-		clitest.RootCommand().Exists(),
-		clitest.Command("child").Exists(),
-	)
-}
-
 func TestProjectSchemaCommandsAndEntries(t *testing.T) {
 	t.Parallel()
 	type config = schemaModeConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			mode := root.Values.String(&root.Config.Mode)
@@ -2191,7 +1017,8 @@ func TestProjectSchemaCommandsAndEntries(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	quick := root.Shortcut("quick")
 	defaultValue := quick.ShortcutDefaultAt(0)
@@ -2352,7 +1179,7 @@ func TestProjectStaticReachability(t *testing.T) {
 		values.Value("active", "active")
 		values.Value("inactive", "inactive")
 	})
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			profile := root.Values.Value(&root.Config.Profile, domain)
@@ -2371,7 +1198,8 @@ func TestProjectStaticReachability(t *testing.T) {
 				Name: "never-default",
 			}).DefaultWhen(impossible)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	activeProfile := root.GrammarProfile("active")
 	defaultProfile := root.GrammarProfile("")
@@ -2386,12 +1214,21 @@ func TestProjectStaticReachability(t *testing.T) {
 		form.Reachability(cli.ReachabilityInherited),
 		conditionalDefault.Reachability(cli.ReachabilityUnreachable),
 	)
+	// Static proof is Schema metadata, not an invented runtime Notice or
+	// Diagnostic. There is no authored Advisory in this fixture.
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{})
+	if err != nil {
+		t.Fatalf("Inspect() after legal unreachability proof error = %v", err)
+	}
+	if len(inspection.Notices) != 0 || len(inspection.Diagnostics) != 0 {
+		t.Fatalf("static proof escaped as public presentation: notices=%#v diagnostics=%#v", inspection.Notices, inspection.Diagnostics)
+	}
 }
 
 func TestProjectStaticDefault(t *testing.T) {
 	t.Parallel()
 	type config = schemaItemsSecretLabelsLabelsConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			items := root.Values.Sequence(&root.Config.Items, cli.Value.String()).Sensitive()
@@ -2407,7 +1244,8 @@ func TestProjectStaticDefault(t *testing.T) {
 			root.Values.Default(labels, map[string]int{"z": 2, "a": 1})
 			root.Flags.Keyed(labels).Long("labels")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	itemsDefault := root.Flag("--items").Value().StaticDefault()
 	secretDefault := root.Flag("--secret-labels").Value().StaticDefault()
@@ -2426,12 +1264,13 @@ func TestProjectStaticDefault(t *testing.T) {
 func TestProjectFlagSpellingKind(t *testing.T) {
 	t.Parallel()
 	type config = schemaValueConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Flags.String(&root.Config.Value).Literal("/value")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	clitest.Schema(app).Require(t,
 		clitest.RootCommand().Flag("/value").Spelling("/value").Kind(cli.FlagSpellingLiteral),
@@ -2443,12 +1282,13 @@ func TestValueDomainUseKind(t *testing.T) {
 	type config = schemaLabelsConfig
 	keys := cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) { values.Value("key", "key") })
 	values := cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) { values.Value("value", "value") })
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Values.Keyed(&root.Config.Labels, cli.Value.Keyed(keys, values))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	value := clitest.RootCommand().ValueAt(0)
 	clitest.Schema(app).Require(t,
@@ -2547,39 +1387,6 @@ func TestReplacementPresentation(t *testing.T) {
 	)
 }
 
-func TestSetGenericReplacement(t *testing.T) {
-	t.Parallel()
-	type config = schemaOldNewLegacyCurrentConfig2
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2", "3"),
-		Declare: func(root *cli.CommandBuilder[config]) {
-			oldFlag := root.Flags.String(&root.Config.Old).Release(cli.ReleaseLifecycle{
-				DeprecatedIn: "2",
-			})
-			oldFlag.Long("old")
-			newFlag := root.Flags.String(&root.Config.New)
-			newFlag.Long("new")
-			oldFlag.ReplacedBy(newFlag)
-			oldEnv := root.Values.Environment(root.Values.String(&root.Config.Legacy), "OLD").
-				Release(cli.ReleaseLifecycle{
-					DeprecatedIn: "2",
-				})
-			newEnv := root.Values.Environment(root.Values.String(&root.Config.Current), "NEW").
-				Release(cli.ReleaseLifecycle{
-					IntroducedIn: "1",
-				})
-			oldEnv.ReplacedBy(newEnv)
-		},
-	}
-	app := clitest.Compile(t, definition)
-
-	clitest.Schema(app).Require(t,
-		clitest.RootCommand().Flag("--old").ReplacedBy(clitest.RootCommand().Flag("--new")),
-		clitest.RootCommand().Environment("OLD").ReplacedBy(clitest.RootCommand().Environment("NEW")),
-	)
-}
-
 func TestTargetDeprecatedDuringMigration(t *testing.T) {
 	t.Parallel()
 	type config = schemaValuesConfig
@@ -2635,7 +1442,7 @@ func TestTargetDeprecatedDuringMigration(t *testing.T) {
 func TestProjectPolicyConditionExpression(t *testing.T) {
 	t.Parallel()
 	type config = schemaNSConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			n := root.Values.Int(&root.Config.N)
@@ -2643,7 +1450,8 @@ func TestProjectPolicyConditionExpression(t *testing.T) {
 			root.Rule.When(root.When.All(root.When.Equal(n, 1), root.When.NotEqual(n, 2), root.When.In(n, 1, 2), root.When.NotIn(n, 3, 4), root.When.GreaterThan(n, 0), root.When.AtLeast(n, 1), root.When.LessThan(n, 9), root.When.AtMost(n, 8), root.When.Matches(s, "x+"))).
 				Require(n)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	n := root.ValueAt(0)
 	s := root.ValueAt(1)
@@ -2680,14 +1488,15 @@ func TestProjectPolicyConditionExpression(t *testing.T) {
 func TestProjectRuleOperand(t *testing.T) {
 	t.Parallel()
 	type config = schemaCountConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			count := root.Flags.Count(&root.Config.Count)
 			count.Long("verbose")
 			root.Rule.Equal(count, 2)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	rule := clitest.RootCommand().RuleAt(0)
 	clitest.Schema(app).Require(t,
 		rule.Kind(cli.RuleEqual), rule.OperandCount(1),
@@ -2699,7 +1508,7 @@ func TestRuleOperandLanguage(t *testing.T) {
 	t.Parallel()
 	type opaque = schemaNOpaque
 	type config = schemaDynamicItemsOpaqueConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			domain := root.Values.Domain(
@@ -2717,7 +1526,8 @@ func TestRuleOperandLanguage(t *testing.T) {
 				N: 1,
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	clitest.Schema(app).Require(t,
 		root.RulesExactly(root.RuleAt(0), root.RuleAt(1), root.RuleAt(2)),
@@ -2730,7 +1540,7 @@ func TestRuleOperandLanguage(t *testing.T) {
 func TestProjectRuleFailure(t *testing.T) {
 	t.Parallel()
 	type config = schemaSItemsConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			s := root.Values.String(&root.Config.S)
@@ -2739,7 +1549,8 @@ func TestProjectRuleFailure(t *testing.T) {
 			items := root.Values.Sequence(&root.Config.Items, cli.Value.String())
 			root.Rule.ItemCount(items, cli.Count.Between(1, 3))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	clitest.Schema(app).Require(t,
 		root.RulesExactly(root.RuleAt(0), root.RuleAt(1), root.RuleAt(2)),
@@ -2767,13 +1578,14 @@ func TestProjectValueProducerKind(t *testing.T) {
 		cli.ValueProducerKindResolvedFact,
 		cli.ValueProducerKindDerived,
 	}
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			s := root.Values.String(&root.Config.S)
 			root.Rule.When(root.Rule.ContributedBy(s, all[0], all[1:]...)).Require(s)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	activation := root.RuleAt(0).Activation()
 	clitest.Schema(app).Require(t,
@@ -2786,7 +1598,7 @@ func TestProjectValueProducerKind(t *testing.T) {
 func TestProjectSignalPolicySchema(t *testing.T) {
 	t.Parallel()
 	type config = schemaGateConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			gate := root.Values.String(&root.Config.Gate).Sensitive()
@@ -2795,7 +1607,8 @@ func TestProjectSignalPolicySchema(t *testing.T) {
 				root.Signals.Action.Ignore(),
 			)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	policy := clitest.RootCommand().SignalPolicyAt(0)
 	clitest.Schema(app).
 		Require(t, policy.Exists(), policy.Sensitive(), policy.Activation().Exists(), policy.Activation().Sensitive())
@@ -2803,7 +1616,7 @@ func TestProjectSignalPolicySchema(t *testing.T) {
 
 func TestProjectSignalSelector(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Signals.Policy(
@@ -2813,7 +1626,8 @@ func TestProjectSignalSelector(t *testing.T) {
 				root.Signals.Action.Ignore(),
 			)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	policy := clitest.RootCommand().SignalPolicyAt(0)
 	clitest.Schema(app).
 		Require(t, policy.Selector().ExcludedOriginsExactly(cli.SignalOriginTerminal, cli.SignalOriginProcess, cli.SignalOriginKernel, cli.SignalOriginChild, cli.SignalOriginRuntime))
@@ -2821,7 +1635,7 @@ func TestProjectSignalSelector(t *testing.T) {
 
 func TestProjectSchemaSignalOrigin(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Signals.Policy(
@@ -2831,7 +1645,8 @@ func TestProjectSchemaSignalOrigin(t *testing.T) {
 				root.Signals.Action.Ignore(),
 			)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).
 		Require(t, clitest.RootCommand().SignalPolicyAt(0).Selector().OriginsExactly(cli.SignalOriginTerminal, cli.SignalOriginKernel, cli.SignalOriginChild, cli.SignalOriginRuntime))
 }
@@ -2842,7 +1657,7 @@ func TestProjectSignalActionKind(t *testing.T) {
 		Name:    "target",
 		Deliver: func(context.Context, *struct{}, cli.SignalDelivery) error { return nil },
 	}
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			source := root.Signals.Source(cli.SignalSource[string]{
@@ -2867,7 +1682,8 @@ func TestProjectSignalActionKind(t *testing.T) {
 				root.Signals.Action.Forward(target).ThenSend(target, source.Signal("relay")).ThenReraise(),
 			)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	policy := clitest.RootCommand().SignalPolicyAt(0)
 	clitest.Schema(app).Require(t,
 		policy.ActionCount(3),
@@ -2884,7 +1700,7 @@ func TestProjectSignalAction(t *testing.T) {
 		Name:    "target",
 		Deliver: func(context.Context, *config, cli.SignalDelivery) error { return nil },
 	}
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			signal := root.Values.Destination(&root.Config.Signal, cli.Value.Assign[cli.Signal]()).Sensitive()
@@ -2894,7 +1710,8 @@ func TestProjectSignalAction(t *testing.T) {
 				root.Signals.Action.SendFrom(target, signal).AfterFrom(delay).Abort(2),
 			)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	policy := root.SignalPolicyAt(0)
 	send := policy.ActionAt(0)
@@ -2909,14 +1726,109 @@ func TestProjectSignalAction(t *testing.T) {
 
 func TestProjectSignalHostCapabilities(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Signals.Policy(root.Signals.Match.Interrupt().Each(), root.Signals.Action.Reraise())
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	clitest.Schema(app).Require(t,
 		clitest.RootCommand().SignalPolicyAt(0).RequiredSourceCapabilities(cli.SignalSourceCapabilityReraise),
 	)
+}
+
+func TestStaticDomainBlueprintCopiesAndDistinctConstructorsAcrossSchemaReference(t *testing.T) {
+	t.Parallel()
+	type config struct{ First, Second, Third string }
+	makeDomain := func() cli.ValueDomain[string] {
+		return cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) {
+			one := values.Value("one", "one")
+			values.Value("two", "two")
+			values.Alias("first", one)
+		})
+	}
+	shared := makeDomain()
+	independent := makeDomain()
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Values.Value(&root.Config.First, shared)
+			root.Values.Value(&root.Config.Second, shared)
+			root.Values.Value(&root.Config.Third, independent)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	schema := app.Schema()
+	ref, err := app.Reference(cli.ReferenceOptions{Visibility: cli.ReferenceVisibilityAll})
+	if err != nil {
+		t.Fatalf("Reference: %v", err)
+	}
+	ids := schema.Commands[schema.Root].Values
+	if len(ids) != 3 || ids[0] == 0 || ids[1] == 0 || ids[2] == 0 || ids[0] == ids[1] || ids[1] == ids[2] {
+		t.Fatalf("authored destinations = %#v, want three distinct ordered values", ids)
+	}
+	// Intrinsic shell option domains may be present. Filter by the three
+	// authored destination identities, not by the total domain slice size.
+	selectAuthored := func(domains []cli.ValueDomainSchema) []cli.ValueDomainSchema {
+		var selected []cli.ValueDomainSchema
+		for _, domain := range domains {
+			for _, use := range domain.Uses {
+				if use.Destination == ids[0] || use.Destination == ids[1] || use.Destination == ids[2] {
+					selected = append(selected, domain)
+					break
+				}
+			}
+		}
+		return selected
+	}
+	authoredSchema := selectAuthored(schema.ValueDomains)
+	var authoredReference []cli.ValueDomainReference
+	for _, domain := range ref.ValueDomains {
+		for _, use := range domain.Uses {
+			if use.Destination == ids[0] || use.Destination == ids[1] || use.Destination == ids[2] {
+				authoredReference = append(authoredReference, domain)
+				break
+			}
+		}
+	}
+	if len(authoredSchema) != 2 || len(authoredReference) != 2 {
+		t.Fatalf("authored domain count: Schema=%#v Reference=%#v, want two identities", authoredSchema, authoredReference)
+	}
+	wantUses := [][]cli.ValueDomainUse{
+		{{Destination: ids[0], Kind: cli.ValueDomainUseDestination}, {Destination: ids[1], Kind: cli.ValueDomainUseDestination}},
+		{{Destination: ids[2], Kind: cli.ValueDomainUseDestination}},
+	}
+	for i, sd := range authoredSchema {
+		rd := authoredReference[i]
+		if !reflect.DeepEqual(sd.Uses, wantUses[i]) || !reflect.DeepEqual(rd.Uses, wantUses[i]) {
+			t.Errorf("domain %d uses: Schema=%#v Reference=%#v, want %#v", i, sd.Uses, rd.Uses, wantUses[i])
+		}
+		if len(sd.Entries) != 3 || !reflect.DeepEqual(sd.Entries, rd.Entries) {
+			t.Fatalf("domain %d entry closure: Schema=%#v Reference=%#v", i, sd.Entries, rd.Entries)
+		}
+		for j, name := range []string{"one", "two", "first"} {
+			id := sd.Entries[j]
+			se, existsSchema := schema.ValueDomainEntries[id]
+			re, existsReference := ref.ValueDomainEntries[id]
+			if id == 0 || !existsSchema || !existsReference || se.Name != name || re.Name != name {
+				t.Errorf("domain %d entry %d: id=%d Schema=%#v Reference=%#v", i, j, id, se, re)
+			}
+			if j < 2 {
+				if se.Kind != cli.ValueDomainEntryCanonical || re.Kind != cli.ValueDomainEntryCanonical {
+					t.Errorf("domain %d canonical %q has wrong kind", i, name)
+				}
+			} else if se.Kind != cli.ValueDomainEntryAlias || re.Kind != cli.ValueDomainEntryAlias || se.Canonical != sd.Entries[0] || re.Canonical != rd.Entries[0] {
+				t.Errorf("domain %d alias must point to its own first entry: Schema=%#v Reference=%#v", i, se, re)
+			}
+		}
+	}
+	for _, left := range authoredSchema[0].Entries {
+		for _, right := range authoredSchema[1].Entries {
+			if left == right {
+				t.Errorf("independently authored equal-text domains share a scoped entry ID %d", left)
+			}
+		}
+	}
 }

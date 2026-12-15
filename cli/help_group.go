@@ -16,18 +16,18 @@ type helpGroupDeclaration struct {
 	group   helpGroupRef
 }
 
-func (declaration helpGroupDeclaration) OrderByName() helpGroupDeclaration {
-	if declaration.session == nil || !declaration.group.valid() {
+func (d helpGroupDeclaration) OrderByName() helpGroupDeclaration {
+	if d.session == nil || !d.group.valid() {
 		panicBuilderMisuse()
 	}
-	declaration.session.use(func(draft *declarationDraft, _ commandRef) {
-		record, ok := draft.helpGroups.resolve(draft, declaration.group)
+	d.session.use(func(draft *declarationDraft, _ commandRef) {
+		record, ok := draft.helpGroups.resolve(draft, d.group)
 		if !ok {
 			panic("cli: issued help-group draft cannot resolve")
 		}
 		record.order = HelpGroupOrderName
 	})
-	return declaration
+	return d
 }
 
 func stageHelpGroup(session *declarationSession, profile grammarProfileCaseRef, current helpGroupRef, family helpGroupFamily, title string, callbackPresent bool) (helpGroupRef, bool) {
@@ -36,11 +36,12 @@ func stageHelpGroup(session *declarationSession, profile grammarProfileCaseRef, 
 	}
 
 	var ref helpGroupRef
-	valid := false
+	var valid bool
 	session.use(func(draft *declarationDraft, command commandRef) {
 		valid = callbackPresent && family.Valid() && title != "" && !current.valid()
+		position := draft.nextPosition()
 		record := helpGroupDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  profile,
 			family:   family,
@@ -61,7 +62,7 @@ func declareSubcommandHelpGroup[C any](subcommands *Subcommands[C], title string
 		panicBuilderMisuse()
 	}
 	group, valid := stageHelpGroup(subcommands.session, subcommands.profile, subcommands.helpGroup, helpGroupFamilyCommand, title, declare != nil)
-	if valid && declare != nil {
+	if valid {
 		grouped := *subcommands
 		grouped.helpGroup = group
 		declare(&grouped)
@@ -78,7 +79,7 @@ func declareFlagHelpGroup[C any](flags *Flags[C], title string, declare func(*Fl
 		panicBuilderMisuse()
 	}
 	group, valid := stageHelpGroup(flags.session, flags.profile, flags.helpGroup, helpGroupFamilyFlag, title, declare != nil)
-	if valid && declare != nil {
+	if valid {
 		grouped := *flags
 		grouped.helpGroup = group
 		declare(&grouped)
@@ -135,120 +136,122 @@ func publishHelpGroups(draft *declarationCandidate, order []helpGroupAcceptanceK
 	}
 }
 
-func stageStaticHelpGroups(draft *declarationCandidate, input declarationPlan, source *declarationDraft, state *staticAcceptanceState) error {
+func (s *staticAcceptance) stageHelpGroups() error {
 	groups := make(map[helpGroupAcceptanceKey]*helpGroupAcceptanceState)
-	groupOrder := make([]helpGroupAcceptanceKey, 0)
-	for index := range len(input.records) {
-		record := input.records[index]
+	var groupOrder []helpGroupAcceptanceKey
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordHelpGroup {
 			continue
 		}
-		if !source.helpGroups.entries[record.familyIndex].value.valid {
+		if !s.plan.draft.helpGroups.entries[record.familyIndex].value.valid {
 			panic("cli: validated help group is invalid")
 		}
-		command := state.mustCommand(record.commandIndex)
-		profileID := GrammarProfileID(0)
+		command := s.mustCommand(record.commandIndex)
+		var profileID GrammarProfileID
 		if record.profileIndex >= 0 {
-			profileID = state.mustProfile(record.profileIndex).ID()
+			profile := s.mustProfile(record.profileIndex)
+			profileID = profile.id
 		}
 		key := helpGroupAcceptanceKey{
-			command: command.ID(),
+			command: command.id,
 			profile: profileID,
-			family:  source.helpGroups.entries[record.familyIndex].value.family,
-			title:   source.helpGroups.entries[record.familyIndex].value.title,
+			family:  s.plan.draft.helpGroups.entries[record.familyIndex].value.family,
+			title:   s.plan.draft.helpGroups.entries[record.familyIndex].value.title,
 		}
-		state.slots[index].helpGroupKey = key
-		state.slots[index].helpGroupSet = true
+		s.slots[index].helpGroupKey = key
+		s.slots[index].helpGroupSet = true
 		if existing := groups[key]; existing != nil {
-			if existing.order != source.helpGroups.entries[record.familyIndex].value.order {
+			if existing.order != s.plan.draft.helpGroups.entries[record.familyIndex].value.order {
 				return errStaticDeclarationRejected
 			}
 			continue
 		}
+		position := s.plan.positionFor(index)
 		groups[key] = &helpGroupAcceptanceState{
-			order:    source.helpGroups.entries[record.familyIndex].value.order,
-			position: input.positionFor(index),
+			order:    s.plan.draft.helpGroups.entries[record.familyIndex].value.order,
+			position: position,
 		}
 		groupOrder = append(groupOrder, key)
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
-		if err := stageStaticCommandHelpGroupMembership(index, record, input, state, groups); err != nil {
-			return err
-		}
-		if err := stageStaticFlagHelpGroupMembership(index, record, input, state, groups); err != nil {
-			return err
-		}
+	for index := range len(s.plan.records) {
+		s.commandHelp(index, groups)
+		s.flagHelp(index, groups)
 	}
 
-	publishHelpGroups(draft, groupOrder, groups)
+	publishHelpGroups(s.candidate, groupOrder, groups)
 	return nil
 }
 
-func stageStaticCommandHelpGroupMembership(index int, record declarationPlanRecord, input declarationPlan, state *staticAcceptanceState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) error {
+func (s *staticAcceptance) commandHelp(index int, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+	record := s.plan.records[index]
 	if record.commandHelpGroupIndex < 0 {
-		return nil
+		return
 	}
 	groupIndex := record.commandHelpGroupIndex
-	if groupIndex >= len(input.records) || !state.slots[groupIndex].helpGroupSet {
+	if groupIndex >= len(s.plan.records) || !s.slots[groupIndex].helpGroupSet {
 		panic("cli: command help-group coordinate is unavailable")
 	}
-	key := state.slots[groupIndex].helpGroupKey
+	key := s.slots[groupIndex].helpGroupKey
 	group := groups[key]
 	if group == nil || key.family != helpGroupFamilyCommand {
 		panic("cli: command help-group coordinate has invalid family")
 	}
 	switch record.kind {
 	case declarationRecordCommand:
-		entries := state.slots[index].commandEntries
+		entries := s.slots[index].commandEntries
 		if len(entries) == 0 {
 			panic("cli: accepted command has no help entry identity")
 		}
 		for _, entry := range entries {
-			if !entry.ID().present() {
+			id := entry.id
+			if !id.present() {
 				panic("cli: accepted command help entry identity is unavailable")
 			}
-			group.entries = append(group.entries, acceptHelpCommandEntry(entry.ID()))
+			member := acceptHelpCommandEntry(id)
+			group.entries = append(group.entries, member)
 		}
 	case declarationRecordProvider:
-		provider := state.slots[index].provider
-		if !provider.ID().present() {
+		provider := s.slots[index].provider
+		id := provider.id
+		if !id.present() {
 			panic("cli: accepted provider identity is unavailable")
 		}
-		group.entries = append(group.entries, acceptHelpProviderEntry(provider.ID()))
+		member := acceptHelpProviderEntry(id)
+		group.entries = append(group.entries, member)
 	case declarationRecordHelpGroup:
 	default:
 		panic("cli: declaration cannot belong to a command help group")
 	}
-	return nil
 }
 
-func stageStaticFlagHelpGroupMembership(index int, record declarationPlanRecord, input declarationPlan, state *staticAcceptanceState, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) error {
+func (s *staticAcceptance) flagHelp(index int, groups map[helpGroupAcceptanceKey]*helpGroupAcceptanceState) {
+	record := s.plan.records[index]
 	if record.flagHelpGroupIndex < 0 {
-		return nil
+		return
 	}
 	groupIndex := record.flagHelpGroupIndex
-	if groupIndex >= len(input.records) || !state.slots[groupIndex].helpGroupSet {
+	if groupIndex >= len(s.plan.records) || !s.slots[groupIndex].helpGroupSet {
 		panic("cli: flag help-group coordinate is unavailable")
 	}
-	key := state.slots[groupIndex].helpGroupKey
+	key := s.slots[groupIndex].helpGroupKey
 	group := groups[key]
 	if group == nil || key.family != helpGroupFamilyFlag {
 		panic("cli: flag help-group coordinate has invalid family")
 	}
 	switch record.kind {
 	case declarationRecordFlag:
-		flag := state.slots[index].flag
-		if !flag.ID().present() {
+		flag := s.slots[index].flag
+		flagID := flag.id
+		if !flagID.present() {
 			panic("cli: accepted flag identity is unavailable")
 		}
-		group.flags = append(group.flags, flag.ID())
+		group.flags = append(group.flags, flagID)
 	case declarationRecordFlagSpelling, declarationRecordFlagSpellingDirective, declarationRecordHelpGroup:
 	default:
 		panic("cli: declaration cannot belong to a flag help group")
 	}
-	return nil
 }
 
 type helpGroupFamily uint8
@@ -259,82 +262,68 @@ const (
 	helpGroupFamilyFlag
 )
 
-func (family helpGroupFamily) Valid() bool {
-	return family == helpGroupFamilyCommand || family == helpGroupFamilyFlag
+func (f helpGroupFamily) Valid() bool {
+	return f == helpGroupFamilyCommand || f == helpGroupFamilyFlag
 }
 
-func (order HelpGroupOrder) valid() bool {
-	return order == HelpGroupOrderDeclaration || order == HelpGroupOrderName
+func (o HelpGroupOrder) valid() bool {
+	return o == HelpGroupOrderDeclaration || o == HelpGroupOrderName
 }
 
-type (
-	helpCommandGroupIdentity  interface{ isHelpCommandGroupIdentity() }
-	helpCommandEntryIdentity  struct{ id CommandEntryID }
-	helpProviderEntryIdentity struct{ id CommandProviderID }
-)
-
-func (helpCommandEntryIdentity) isHelpCommandGroupIdentity()  {}
-func (helpProviderEntryIdentity) isHelpCommandGroupIdentity() {}
-
-type helpCommandGroupEntry struct{ identity helpCommandGroupIdentity }
+// A help command-group member identifies one accepted command spelling or
+// one provider slot. The other identity must be absent.
+type helpCommandGroupEntry struct {
+	kind     HelpCommandGroupEntryKind
+	command  CommandEntryID
+	provider CommandProviderID
+}
 
 func acceptHelpCommandEntry(entry CommandEntryID) helpCommandGroupEntry {
 	if !entry.present() {
 		panic("semantic: invalid help command-entry identity")
 	}
-	result := helpCommandGroupEntry{
-		identity: helpCommandEntryIdentity{
-			id: entry,
-		},
+	groupEntry := helpCommandGroupEntry{
+		kind:    HelpCommandGroupEntryCommandEntry,
+		command: entry,
 	}
-	return result
+	return groupEntry
 }
 
 func acceptHelpProviderEntry(provider CommandProviderID) helpCommandGroupEntry {
 	if !provider.present() {
 		panic("semantic: invalid help provider identity")
 	}
-	result := helpCommandGroupEntry{
-		identity: helpProviderEntryIdentity{
-			id: provider,
-		},
+	groupEntry := helpCommandGroupEntry{
+		kind:     HelpCommandGroupEntryCommandProvider,
+		provider: provider,
 	}
-	return result
+	return groupEntry
 }
 
-func (entry helpCommandGroupEntry) Kind() HelpCommandGroupEntryKind {
-	switch entry.identity.(type) {
-	case helpCommandEntryIdentity:
-		return HelpCommandGroupEntryCommandEntry
-	case helpProviderEntryIdentity:
-		return HelpCommandGroupEntryCommandProvider
-	default:
-		return HelpCommandGroupEntryUnknown
-	}
-}
-
-func (entry helpCommandGroupEntry) CommandEntry() CommandEntryID {
-	value, ok := entry.identity.(helpCommandEntryIdentity)
-	if ok {
-		return value.id
+func (e helpCommandGroupEntry) CommandEntry() CommandEntryID {
+	if e.kind == HelpCommandGroupEntryCommandEntry {
+		return e.command
 	}
 	return 0
 }
 
-func (entry helpCommandGroupEntry) Provider() CommandProviderID {
-	value, ok := entry.identity.(helpProviderEntryIdentity)
-	if ok {
-		return value.id
+func (e helpCommandGroupEntry) Provider() CommandProviderID {
+	if e.kind == HelpCommandGroupEntryCommandProvider {
+		return e.provider
 	}
 	return 0
 }
 
-func (entry helpCommandGroupEntry) Valid() bool {
-	switch value := entry.identity.(type) {
-	case helpCommandEntryIdentity:
-		return value.id.present()
-	case helpProviderEntryIdentity:
-		return value.id.present()
+func (e helpCommandGroupEntry) Valid() bool {
+	switch e.kind {
+	case HelpCommandGroupEntryCommandEntry:
+		commandPresent := e.command.present()
+		providerPresent := e.provider.present()
+		return commandPresent && !providerPresent
+	case HelpCommandGroupEntryCommandProvider:
+		commandPresent := e.command.present()
+		providerPresent := e.provider.present()
+		return providerPresent && !commandPresent
 	default:
 		return false
 	}
@@ -343,13 +332,13 @@ func (entry helpCommandGroupEntry) Valid() bool {
 // A published Help group has exactly one membership language. The authoring
 // accumulation state remains separate until group publication.
 type (
-	helpGroupPayload        interface{ isHelpGroupPayload() }
+	helpGroupPayload        interface{ helpGroupPayload() }
 	commandHelpGroupPayload struct{ entries []helpCommandGroupEntry }
 	flagHelpGroupPayload    struct{ flags []FlagID }
 )
 
-func (commandHelpGroupPayload) isHelpGroupPayload() {}
-func (flagHelpGroupPayload) isHelpGroupPayload()    {}
+func (commandHelpGroupPayload) helpGroupPayload() {}
+func (flagHelpGroupPayload) helpGroupPayload()    {}
 
 type helpGroupRecord struct {
 	command  CommandID
@@ -360,8 +349,8 @@ type helpGroupRecord struct {
 	position declarationPosition
 }
 
-func (record helpGroupRecord) Family() helpGroupFamily {
-	switch record.payload.(type) {
+func (r helpGroupRecord) Family() helpGroupFamily {
+	switch r.payload.(type) {
 	case commandHelpGroupPayload:
 		return helpGroupFamilyCommand
 	case flagHelpGroupPayload:
@@ -371,11 +360,21 @@ func (record helpGroupRecord) Family() helpGroupFamily {
 	}
 }
 
-func (record helpGroupRecord) Valid() bool {
-	if !record.command.present() || !record.Family().Valid() || !record.order.valid() || record.title == "" {
+func (r helpGroupRecord) Valid() bool {
+	if !r.command.present() {
 		return false
 	}
-	switch payload := record.payload.(type) {
+	family := r.Family()
+	if !family.Valid() {
+		return false
+	}
+	if !r.order.valid() {
+		return false
+	}
+	if r.title == "" {
+		return false
+	}
+	switch payload := r.payload.(type) {
 	case commandHelpGroupPayload:
 		for _, entry := range payload.entries {
 			if !entry.Valid() {
@@ -394,18 +393,18 @@ func (record helpGroupRecord) Valid() bool {
 	return true
 }
 
-func (record helpGroupRecord) CommandEntries() []helpCommandGroupEntry {
-	payload, ok := record.payload.(commandHelpGroupPayload)
+func (r helpGroupRecord) commandEntries() []helpCommandGroupEntry {
+	payload, ok := r.payload.(commandHelpGroupPayload)
 	if !ok {
 		return nil
 	}
-	return append([]helpCommandGroupEntry(nil), payload.entries...)
+	return payload.entries
 }
 
-func (record helpGroupRecord) Flags() []FlagID {
-	payload, ok := record.payload.(flagHelpGroupPayload)
+func (r helpGroupRecord) flags() []FlagID {
+	payload, ok := r.payload.(flagHelpGroupPayload)
 	if !ok {
 		return nil
 	}
-	return append([]FlagID(nil), payload.flags...)
+	return payload.flags
 }

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"slices"
-	"sync"
 )
 
 type analysisDestinationState uint8
@@ -27,7 +26,15 @@ const (
 	contributionShapeKeyedReplacement
 )
 
+type failedValueComponent struct {
+	role  componentRole
+	index int
+}
+
 type valueCandidateMeta struct {
+	failures      []failedValueComponent
+	committed     bool
+	ProducerIndex int
 	ID            valueCandidateRef
 	Destination   ValueID
 	ProducerKind  ValueProducerKind
@@ -42,42 +49,51 @@ type valueCandidateMeta struct {
 	ConflictsWith []valueCandidateRef
 }
 
-func (meta valueCandidateMeta) clone() valueCandidateMeta {
-	meta.Origins = append([]InputOriginID(nil), meta.Origins...)
-	meta.SuppressedBy = append([]valueCandidateRef(nil), meta.SuppressedBy...)
-	meta.ConflictsWith = append([]valueCandidateRef(nil), meta.ConflictsWith...)
-	return meta
+func (m valueCandidateMeta) clone() valueCandidateMeta {
+	m.failures = slices.Clone(m.failures)
+	m.Origins = append([]InputOriginID(nil), m.Origins...)
+	m.SuppressedBy = append([]valueCandidateRef(nil), m.SuppressedBy...)
+	m.ConflictsWith = append([]valueCandidateRef(nil), m.ConflictsWith...)
+	return m
 }
 
 type valueCandidateInput struct {
-	ProducerKind ValueProducerKind
-	Tier         ResolutionTier
-	Order        uint64
-	Sensitive    bool
-	Origins      []InputOriginID
+	deferredProducer bool
+	ProducerIndex    int
+	ProducerKind     ValueProducerKind
+	Tier             ResolutionTier
+	Order            uint64
+	Sensitive        bool
+	Origins          []InputOriginID
 }
 
-// candidateMeta publishes one validated candidate with a detached origin slice.
+// candidateMeta reserves result-local identity and detaches origins. Publication
+// requires an admitted contribution or a successfully committed producer result.
 // Keyed entries may use a derived order and a failing child may own narrower origins.
-func (input valueCandidateInput) candidateMeta(analysis *analysisState, destination ValueID, shape contributionShape, order uint64, origins []InputOriginID) valueCandidateMeta {
+func (i valueCandidateInput) candidateMeta(analysis *branch, destination ValueID, shape contributionShape, order uint64, origins []InputOriginID) valueCandidateMeta {
 	id := analysis.allocateValueCandidateRef()
 	detachedOrigins := append([]InputOriginID(nil), origins...)
 	meta := valueCandidateMeta{
-		ID:           id,
-		Destination:  destination,
-		ProducerKind: input.ProducerKind,
-		Tier:         input.Tier,
-		Order:        order,
-		Shape:        shape,
-		Sensitive:    input.Sensitive,
-		Origins:      detachedOrigins,
-		Disposition:  ValueCandidateDispositionUnresolved,
+		committed:     !i.deferredProducer,
+		ProducerIndex: i.ProducerIndex,
+		ID:            id,
+		Destination:   destination,
+		ProducerKind:  i.ProducerKind,
+		Tier:          i.Tier,
+		Order:         order,
+		Shape:         shape,
+		Sensitive:     i.Sensitive,
+		Origins:       detachedOrigins,
+		Disposition:   ValueCandidateDispositionUnresolved,
 	}
 	return meta
 }
 
 func validateValueCandidateInput(input valueCandidateInput) {
-	if input.ProducerKind == ValueProducerKindUnknown || input.Tier == ResolutionTierUnknown {
+	if input.ProducerKind == ValueProducerKindUnknown {
+		panic("invocation: invalid candidate producer kind/tier")
+	}
+	if input.Tier == ResolutionTierUnknown {
 		panic("invocation: invalid candidate producer kind/tier")
 	}
 	for _, origin := range input.Origins {
@@ -87,31 +103,6 @@ func validateValueCandidateInput(input valueCandidateInput) {
 	}
 }
 
-type lazyValue[T any] struct {
-	once  sync.Once
-	fn    func() (T, error)
-	value T
-	err   error
-}
-
-func prepareLazyValue[T any](fn func() (T, error)) *lazyValue[T] {
-	if fn == nil {
-		panic("invocation: nil candidate evaluator")
-	}
-	value := &lazyValue[T]{
-		fn: fn,
-	}
-	return value
-}
-
-func (lazy *lazyValue[T]) get() (T, error) {
-	lazy.once.Do(func() {
-		lazy.value, lazy.err = lazy.fn()
-		lazy.fn = nil
-	})
-	return lazy.value, lazy.err
-}
-
 type scalarValueCandidateInput[T any] struct {
 	valueCandidateInput
 
@@ -119,29 +110,69 @@ type scalarValueCandidateInput[T any] struct {
 }
 
 type scalarValueCandidate[T any] struct {
-	meta  valueCandidateMeta
-	value *lazyValue[T]
+	meta      valueCandidateMeta
+	evaluate  func() (T, error)
+	value     T
+	err       error
+	evaluated bool
+}
+
+func (c *scalarValueCandidate[T]) get() (T, error) {
+	if !c.evaluated {
+		c.evaluated = true
+		c.value, c.err = c.evaluate()
+		if c.err == nil || exactErrorIdentity(c.err, errDomainContributionMembership) {
+			c.meta.committed = true
+		}
+		c.evaluate = nil
+	}
+	return c.value, c.err
+}
+
+// valueResolutionFailure retains the exact participants selected by one failure decision.
+type valueResolutionFailure struct {
+	err          error
+	participants []valueIssueParticipant
+}
+
+func candidateFailureParticipants(meta valueCandidateMeta) []valueIssueParticipant {
+	participant := valueIssueParticipant{
+		producer: meta.ProducerIndex,
+	}
+	if !meta.committed {
+		return []valueIssueParticipant{participant}
+	}
+	participant.candidate = meta.ID
+	if len(meta.failures) == 0 {
+		return []valueIssueParticipant{participant}
+	}
+	result := make([]valueIssueParticipant, 0, len(meta.failures))
+	for _, component := range meta.failures {
+		participant.component = component
+		result = append(result, participant)
+	}
+	return result
+}
+
+func candidateResolutionFailure(err error, meta valueCandidateMeta) valueResolutionFailure {
+	participants := candidateFailureParticipants(meta)
+	failure := valueResolutionFailure{
+		err:          err,
+		participants: participants,
+	}
+	return failure
 }
 
 type scalarResolution[T any] struct {
-	State      analysisDestinationState
-	Value      T
-	Sensitive  bool
-	Candidates []valueCandidateMeta
-	Err        error
+	participants []valueIssueParticipant
+	State        analysisDestinationState
+	Value        T
+	Sensitive    bool
+	Candidates   []valueCandidateMeta
+	Err          error
 }
 
-type scalarResolver[T any] struct {
-	analysis    *analysisState
-	destination ValueID
-	policy      duplicateResolutionPolicy
-	strictTiers bool
-	candidates  []scalarValueCandidate[T]
-	once        sync.Once
-	result      scalarResolution[T]
-}
-
-func prepareScalarResolver[T any](analysis *analysisState, destination ValueID, policy duplicateResolutionPolicy, strictTiers bool, inputs []scalarValueCandidateInput[T]) *scalarResolver[T] {
+func resolveScalar[T any](analysis *branch, destination ValueID, policy duplicateResolutionPolicy, strictTiers bool, inputs []scalarValueCandidateInput[T]) (scalarResolution[T], []scalarValueCandidate[T]) {
 	if analysis == nil || !destination.present() {
 		panic("invocation: invalid scalar resolver")
 	}
@@ -149,15 +180,13 @@ func prepareScalarResolver[T any](analysis *analysisState, destination ValueID, 
 		panic("invocation: invalid duplicate policy")
 	}
 	prepared := append([]scalarValueCandidateInput[T](nil), inputs...)
-	slices.SortStableFunc(prepared, func(left, right scalarValueCandidateInput[T]) int {
-		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
-	})
-	resolver := &scalarResolver[T]{
-		analysis:    analysis,
-		destination: destination,
-		policy:      policy,
-		strictTiers: strictTiers,
+	compare := func(left, right scalarValueCandidateInput[T]) int {
+		tier := cmp.Compare(left.Tier, right.Tier)
+		order := cmp.Compare(left.Order, right.Order)
+		return cmp.Or(tier, order)
 	}
+	slices.SortStableFunc(prepared, compare)
+	candidates := make([]scalarValueCandidate[T], 0, len(prepared))
 	var previousTier ResolutionTier
 	var previousOrder uint64
 	for index, input := range prepared {
@@ -166,122 +195,231 @@ func prepareScalarResolver[T any](analysis *analysisState, destination ValueID, 
 			panic("invocation: duplicate candidate order")
 		}
 		previousTier, previousOrder = input.Tier, input.Order
-		resolver.candidates = append(resolver.candidates, scalarValueCandidate[T]{
-			meta:  input.candidateMeta(analysis, destination, contributionShapeWhole, input.Order, input.Origins),
-			value: prepareLazyValue(input.Evaluate),
+		if input.Evaluate == nil {
+			panic("invocation: nil candidate evaluator")
+		}
+		meta := input.candidateMeta(analysis, destination, contributionShapeWhole, input.Order, input.Origins)
+		candidates = append(candidates, scalarValueCandidate[T]{
+			meta:     meta,
+			evaluate: input.Evaluate,
 		})
 	}
-	return resolver
+	result := settleScalar(candidates, policy, strictTiers)
+	return result, candidates
 }
 
-func (resolver *scalarResolver[T]) Resolve() scalarResolution[T] {
-	if resolver == nil {
-		panic("invocation: nil scalar resolver")
-	}
-	resolver.once.Do(resolver.resolve)
-	return cloneScalarResolution(resolver.result)
-}
+// scalarConflictThreshold is the number of competing present contributions
+// that makes same-tier scalar resolution ambiguous.
+const scalarConflictThreshold = 2
 
-func (resolver *scalarResolver[T]) resolve() {
-	if len(resolver.candidates) == 0 {
-		resolver.result.State = destinationStateAbsent
-		return
-	}
-	if resolver.strictTiers {
-		tiers := 0
-		last := ResolutionTierUnknown
-		for _, candidate := range resolver.candidates {
-			if candidate.meta.Tier != last {
-				tiers++
-				last = candidate.meta.Tier
-			}
-		}
-		if tiers > 1 {
-			indices := make([]int, len(resolver.candidates))
-			for i := range indices {
-				indices[i] = i
-			}
-			markScalarConflicts(resolver.candidates, indices)
-			resolver.result = scalarResolution[T]{
-				State:      destinationStateFailed,
-				Candidates: scalarMetas(resolver.candidates),
-				Err:        errMultipleResolutionTiers,
-			}
-			return
+func settleScalar[T any](candidates []scalarValueCandidate[T], policy duplicateResolutionPolicy, strictTiers bool) scalarResolution[T] {
+	if strictTiers {
+		if failure := checkScalarTiers(candidates); failure.err != nil {
+			return scalarFailure(candidates, failure)
 		}
 	}
-	for start := 0; start < len(resolver.candidates); {
-		end := start + 1
-		for end < len(resolver.candidates) && resolver.candidates[end].meta.Tier == resolver.candidates[start].meta.Tier {
-			end++
-		}
-		group := resolver.candidates[start:end]
-		selected := 0
-		switch resolver.policy {
+	for start := 0; start < len(candidates); {
+		end := scalarTierEnd(candidates, start)
+		selected := -1
+		group := candidates[start:end]
+		switch policy {
 		case duplicateResolutionDefault:
-			if len(group) > 1 {
-				indices := make([]int, 0, end-start)
-				suppressors := make([]valueCandidateRef, 0, end-start)
-				for i := start; i < end; i++ {
-					indices = append(indices, i)
-					suppressors = append(suppressors, resolver.candidates[i].meta.ID)
-				}
-				markScalarConflicts(resolver.candidates, indices)
-				for i := end; i < len(resolver.candidates); i++ {
-					markScalarSuppressed(resolver.candidates, i, ValueCandidateSuppressionPrecedence, suppressors...)
-				}
-				resolver.result = scalarResolution[T]{
-					State:      destinationStateFailed,
-					Candidates: scalarMetas(resolver.candidates),
-					Err:        errSameTierConflict,
-				}
-				return
+			participants, failure := scalarParticipants(group, scalarConflictThreshold)
+			if failure.err != nil {
+				return scalarFailure(candidates, failure)
 			}
-		case duplicateResolutionKeepFirst:
-			selected = 0
-		case duplicateResolutionKeepLast:
-			selected = len(group) - 1
-		}
-		selectedID := resolver.candidates[start+selected].meta.ID
-		for i := range group {
-			if i != selected {
-				reason := ValueCandidateSuppressionKeepFirst
-				if resolver.policy == duplicateResolutionKeepLast {
-					reason = ValueCandidateSuppressionKeepLast
+			if len(participants) > 1 {
+				var suppressors []valueCandidateRef
+				for _, i := range participants {
+					suppressors = append(suppressors, group[i].meta.ID)
 				}
-				markScalarSuppressed(resolver.candidates, start+i, reason, selectedID)
+				markScalarConflicts(group, participants)
+				for i := end; i < len(candidates); i++ {
+					markScalarSuppressed(candidates, i, ValueCandidateSuppressionPrecedence, suppressors...)
+				}
+				conflict := scalarConflictFailure(group, participants, errSameTierConflict)
+				return scalarFailure(candidates, conflict)
+			}
+			if len(participants) == 1 {
+				selected = start + participants[0]
+			}
+		case duplicateResolutionKeepFirst, duplicateResolutionKeepLast:
+			for i := start; i < end; i++ {
+				index := i
+				if policy == duplicateResolutionKeepLast {
+					index = end - 1 - (i - start)
+				}
+				present, err := scalarContributionPresent(&candidates[index])
+				if err != nil {
+					failure := candidateResolutionFailure(err, candidates[index].meta)
+					return scalarFailure(candidates, failure)
+				}
+				if present {
+					selected = index
+					break
+				}
 			}
 		}
-		value, err := resolver.candidates[start+selected].value.get()
-		if errors.Is(err, errValueCandidateOmitted) {
-			resolver.candidates[start+selected].meta.Disposition = ValueCandidateDispositionNoEffect
+		if selected < 0 {
 			start = end
 			continue
 		}
+		candidate := &candidates[selected]
+		value, err := candidate.get()
 		if err != nil {
-			resolver.candidates[start+selected].meta.Disposition = ValueCandidateDispositionRejected
-			for i := end; i < len(resolver.candidates); i++ {
-				markScalarSuppressed(resolver.candidates, i, ValueCandidateSuppressionPrecedence, resolver.candidates[start+selected].meta.ID)
-			}
-			resolver.result = scalarResolution[T]{
-				State:      destinationStateFailed,
-				Candidates: scalarMetas(resolver.candidates),
-				Err:        err,
-			}
-			return
+			candidate.meta.Disposition = ValueCandidateDispositionRejected
+		} else {
+			candidate.meta.Disposition = ValueCandidateDispositionEffective
 		}
-		resolver.candidates[start+selected].meta.Disposition = ValueCandidateDispositionEffective
-		for i := end; i < len(resolver.candidates); i++ {
-			markScalarSuppressed(resolver.candidates, i, ValueCandidateSuppressionPrecedence, resolver.candidates[start+selected].meta.ID)
+		for i := start; i < end; i++ {
+			if i == selected {
+				continue
+			}
+			reason := ValueCandidateSuppressionKeepFirst
+			if policy == duplicateResolutionKeepLast {
+				reason = ValueCandidateSuppressionKeepLast
+			}
+			markScalarSuppressed(candidates, i, reason, candidate.meta.ID)
 		}
-		resolver.result = scalarResolution[T]{
+		for i := end; i < len(candidates); i++ {
+			markScalarSuppressed(candidates, i, ValueCandidateSuppressionPrecedence, candidate.meta.ID)
+		}
+		if err != nil {
+			failure := candidateResolutionFailure(err, candidate.meta)
+			return scalarFailure(candidates, failure)
+		}
+		resultMetas := scalarMetas(candidates)
+		result := scalarResolution[T]{
 			State:      destinationStateResolved,
 			Value:      value,
-			Sensitive:  resolver.candidates[start+selected].meta.Sensitive,
-			Candidates: scalarMetas(resolver.candidates),
+			Sensitive:  candidate.meta.Sensitive,
+			Candidates: resultMetas,
 		}
-		return
+		return result
 	}
+	absentMetas := scalarMetas(candidates)
+	result := scalarResolution[T]{
+		State:      destinationStateAbsent,
+		Candidates: absentMetas,
+	}
+	return result
+}
+
+// Already admitted candidates can establish a conflict without callback
+// evaluation. Demand prospective producers only until participation is known.
+func checkScalarTiers[T any](candidates []scalarValueCandidate[T]) valueResolutionFailure {
+	known := ResolutionTierUnknown
+	for _, candidate := range candidates {
+		if !candidate.meta.committed {
+			continue
+		}
+		if known != ResolutionTierUnknown && known != candidate.meta.Tier {
+			return markScalarTierConflict(candidates)
+		}
+		known = candidate.meta.Tier
+	}
+	for start := 0; start < len(candidates); {
+		end := scalarTierEnd(candidates, start)
+		tier := candidates[start].meta.Tier
+		if tier != known {
+			participants, failure := scalarParticipants(candidates[start:end], 1)
+			if failure.err != nil {
+				return failure
+			}
+			if len(participants) != 0 {
+				if known != ResolutionTierUnknown {
+					return markScalarTierConflict(candidates)
+				}
+				known = tier
+			}
+		}
+		start = end
+	}
+	return valueResolutionFailure{}
+}
+
+func markScalarTierConflict[T any](candidates []scalarValueCandidate[T]) valueResolutionFailure {
+	var conflicts []int
+	for i := range candidates {
+		if candidates[i].meta.committed {
+			conflicts = append(conflicts, i)
+		}
+	}
+	markScalarConflicts(candidates, conflicts)
+	return scalarConflictFailure(candidates, conflicts, errMultipleResolutionTiers)
+}
+
+func scalarTierEnd[T any](candidates []scalarValueCandidate[T], start int) int {
+	end := start + 1
+	for end < len(candidates) && candidates[end].meta.Tier == candidates[start].meta.Tier {
+		end++
+	}
+	return end
+}
+
+// An admitted input establishes participation without conversion. A prospective
+// producer establishes participation only after a present, valid evaluation.
+func scalarContributionPresent[T any](candidate *scalarValueCandidate[T]) (bool, error) {
+	if candidate.meta.committed {
+		return true, nil
+	}
+	_, err := candidate.get()
+	if exactErrorIdentity(err, errValueCandidateOmitted) {
+		return false, nil
+	}
+	if candidate.meta.committed {
+		return true, nil
+	}
+	return false, err
+}
+
+func scalarParticipants[T any](group []scalarValueCandidate[T], needed int) ([]int, valueResolutionFailure) {
+	var participants []int
+	for i := range group {
+		if group[i].meta.committed {
+			participants = append(participants, i)
+		}
+	}
+	for i := range group {
+		if len(participants) >= needed {
+			break
+		}
+		if group[i].meta.committed {
+			continue
+		}
+		present, err := scalarContributionPresent(&group[i])
+		if err != nil {
+			failure := candidateResolutionFailure(err, group[i].meta)
+			return nil, failure
+		}
+		if present {
+			participants = append(participants, i)
+		}
+	}
+	slices.Sort(participants)
+	return participants, valueResolutionFailure{}
+}
+
+func scalarFailure[T any](candidates []scalarValueCandidate[T], failure valueResolutionFailure) scalarResolution[T] {
+	metas := scalarMetas(candidates)
+	result := scalarResolution[T]{
+		State:        destinationStateFailed,
+		Candidates:   metas,
+		Err:          failure.err,
+		participants: failure.participants,
+	}
+	return result
+}
+
+func scalarConflictFailure[T any](candidates []scalarValueCandidate[T], indices []int, err error) valueResolutionFailure {
+	failure := valueResolutionFailure{
+		err: err,
+	}
+	for _, index := range indices {
+		participants := candidateFailureParticipants(candidates[index].meta)
+		failure.participants = append(failure.participants, participants...)
+	}
+	return failure
 }
 
 var (
@@ -292,6 +430,9 @@ var (
 )
 
 func markScalarSuppressed[T any](candidates []scalarValueCandidate[T], index int, reason ValueCandidateSuppression, suppressors ...valueCandidateRef) {
+	if !candidates[index].meta.committed {
+		return
+	}
 	candidates[index].meta.Disposition = ValueCandidateDispositionSuppressed
 	candidates[index].meta.Suppression = reason
 	candidates[index].meta.SuppressedBy = append([]valueCandidateRef(nil), suppressors...)
@@ -309,17 +450,12 @@ func markScalarConflicts[T any](candidates []scalarValueCandidate[T], indices []
 }
 
 func scalarMetas[T any](candidates []scalarValueCandidate[T]) []valueCandidateMeta {
-	result := make([]valueCandidateMeta, len(candidates))
-	for i := range candidates {
-		result[i] = candidates[i].meta.clone()
-	}
-	return result
-}
-
-func cloneScalarResolution[T any](result scalarResolution[T]) scalarResolution[T] {
-	result.Candidates = append([]valueCandidateMeta(nil), result.Candidates...)
-	for i := range result.Candidates {
-		result.Candidates[i] = result.Candidates[i].clone()
+	result := make([]valueCandidateMeta, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.meta.committed {
+			meta := candidate.meta.clone()
+			result = append(result, meta)
+		}
 	}
 	return result
 }
@@ -335,33 +471,48 @@ type sequenceValueCandidateInput[T any] struct {
 	valueCandidateInput
 
 	Kind     sequenceContributionKind
+	Textual  bool
 	Evaluate func() ([]T, error)
 }
 
 type sequenceValueCandidate[T any] struct {
-	meta  valueCandidateMeta
-	kind  sequenceContributionKind
-	value *lazyValue[[]T]
+	meta      valueCandidateMeta
+	kind      sequenceContributionKind
+	textual   bool
+	evaluate  func() ([]T, error)
+	value     []T
+	err       error
+	evaluated bool
+}
+
+func (c *sequenceValueCandidate[T]) get() ([]T, error) {
+	if !c.evaluated {
+		c.evaluated = true
+		c.value, c.err = c.evaluate()
+		if c.textual && c.err != nil {
+			c.meta.failures = []failedValueComponent{{
+				role:  componentElement,
+				index: len(c.value),
+			}}
+		}
+		if c.err == nil || exactErrorIdentity(c.err, errDomainContributionMembership) {
+			c.meta.committed = true
+		}
+		c.evaluate = nil
+	}
+	return c.value, c.err
 }
 
 type sequenceResolution[T any] struct {
-	State      analysisDestinationState
-	Value      []T
-	Sensitive  bool
-	Candidates []valueCandidateMeta
-	Err        error
+	participants []valueIssueParticipant
+	State        analysisDestinationState
+	Value        []T
+	Sensitive    bool
+	Candidates   []valueCandidateMeta
+	Err          error
 }
 
-type sequenceResolver[T any] struct {
-	analysis    *analysisState
-	destination ValueID
-	combine     ResolutionTierOrder
-	candidates  []sequenceValueCandidate[T]
-	once        sync.Once
-	result      sequenceResolution[T]
-}
-
-func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID, combine ResolutionTierOrder, inputs []sequenceValueCandidateInput[T]) *sequenceResolver[T] {
+func resolveSequence[T any](analysis *branch, destination ValueID, combine ResolutionTierOrder, inputs []sequenceValueCandidateInput[T]) (sequenceResolution[T], []sequenceValueCandidate[T]) {
 	if analysis == nil || !destination.present() {
 		panic("invocation: invalid sequence resolver")
 	}
@@ -370,14 +521,13 @@ func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID
 		panic("invocation: invalid resolution tier order")
 	}
 	prepared := append([]sequenceValueCandidateInput[T](nil), inputs...)
-	slices.SortStableFunc(prepared, func(left, right sequenceValueCandidateInput[T]) int {
-		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
-	})
-	resolver := &sequenceResolver[T]{
-		analysis:    analysis,
-		destination: destination,
-		combine:     combine,
+	compare := func(left, right sequenceValueCandidateInput[T]) int {
+		tier := cmp.Compare(left.Tier, right.Tier)
+		order := cmp.Compare(left.Order, right.Order)
+		return cmp.Or(tier, order)
 	}
+	slices.SortStableFunc(prepared, compare)
+	candidates := make([]sequenceValueCandidate[T], 0, len(prepared))
 	for _, input := range prepared {
 		validateValueCandidateInput(input.valueCandidateInput)
 		if input.Kind != sequenceContributionSegment && input.Kind != sequenceContributionWhole {
@@ -387,112 +537,110 @@ func prepareSequenceResolver[T any](analysis *analysisState, destination ValueID
 		if input.Kind == sequenceContributionWhole {
 			shape = contributionShapeWhole
 		}
-		composite := sequenceValueCandidate[T]{
-			meta:  input.candidateMeta(analysis, destination, shape, input.Order, input.Origins),
-			kind:  input.Kind,
-			value: prepareLazyValue(input.Evaluate),
+		if input.Evaluate == nil {
+			panic("invocation: nil candidate evaluator")
 		}
-		resolver.candidates = append(resolver.candidates, composite)
+		meta := input.candidateMeta(analysis, destination, shape, input.Order, input.Origins)
+		composite := sequenceValueCandidate[T]{
+			meta:     meta,
+			kind:     input.Kind,
+			textual:  input.Textual,
+			evaluate: input.Evaluate,
+		}
+		candidates = append(candidates, composite)
 	}
-	return resolver
+	result := settleSequence(combine, candidates)
+	return result, candidates
 }
 
-func (resolver *sequenceResolver[T]) Resolve() sequenceResolution[T] {
-	if resolver == nil {
-		panic("invocation: nil sequence resolver")
+func settleSequence[T any](combine ResolutionTierOrder, candidates []sequenceValueCandidate[T]) sequenceResolution[T] {
+	if len(candidates) == 0 {
+		result := sequenceResolution[T]{
+			State: destinationStateAbsent,
+		}
+		return result
 	}
-	resolver.once.Do(resolver.resolve)
-	result := resolver.result
-	result.Value = append([]T(nil), result.Value...)
-	result.Candidates = append([]valueCandidateMeta(nil), result.Candidates...)
-	for i := range result.Candidates {
-		result.Candidates[i] = result.Candidates[i].clone()
+	if combine == resolutionTierOrderUnknown {
+		result := settleHighestTier(candidates)
+		return result
 	}
+	result := settleCombined(candidates, combine)
 	return result
 }
 
-func (resolver *sequenceResolver[T]) resolve() {
-	if len(resolver.candidates) == 0 {
-		resolver.result.State = destinationStateAbsent
-		return
-	}
-	if resolver.combine == resolutionTierOrderUnknown {
-		resolver.resolveHighestTier()
-		return
-	}
-	resolver.resolveCombined()
-}
-
-func (resolver *sequenceResolver[T]) resolveHighestTier() {
-	for start := 0; start < len(resolver.candidates); {
+func settleHighestTier[T any](candidates []sequenceValueCandidate[T]) sequenceResolution[T] {
+	var result sequenceResolution[T]
+	for start := 0; start < len(candidates); {
 		end := start + 1
-		for end < len(resolver.candidates) && resolver.candidates[end].meta.Tier == resolver.candidates[start].meta.Tier {
+		for end < len(candidates) && candidates[end].meta.Tier == candidates[start].meta.Tier {
 			end++
 		}
 		var values []T
-		effective := false
-		sensitive := false
+		var effective bool
+		var sensitive bool
 		for i := start; i < end; i++ {
-			value, err := resolver.candidates[i].value.get()
-			if errors.Is(err, errValueCandidateOmitted) {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
+			value, err := candidates[i].get()
+			if exactErrorIdentity(err, errValueCandidateOmitted) {
+				candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
 				continue
 			}
 			if err != nil {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionRejected
-				for j := end; j < len(resolver.candidates); j++ {
-					markSequenceSuppressed(resolver.candidates, j, resolver.candidates[i].meta.ID)
+				if candidates[i].meta.committed {
+					candidates[i].meta.Disposition = ValueCandidateDispositionRejected
+					for j := end; j < len(candidates); j++ {
+						markSequenceSuppressed(candidates, j, candidates[i].meta.ID)
+					}
 				}
-				resolver.result = sequenceResolution[T]{
-					State:      destinationStateFailed,
-					Candidates: sequenceMetas(resolver.candidates),
-					Err:        err,
-				}
-				return
+				failure := candidateResolutionFailure(err, candidates[i].meta)
+				return sequenceFailure(candidates, failure)
 			}
-			if resolver.candidates[i].kind == sequenceContributionWhole || len(value) != 0 {
+			if candidates[i].kind == sequenceContributionWhole || len(value) != 0 {
 				effective = true
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionEffective
+				candidates[i].meta.Disposition = ValueCandidateDispositionEffective
 				values = append(values, value...)
-				if resolver.candidates[i].meta.Sensitive {
+				if candidates[i].meta.Sensitive {
 					sensitive = true
 				}
 			} else {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
+				candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
 			}
 		}
 		if effective {
 			var suppressors []valueCandidateRef
 			for i := start; i < end; i++ {
-				if resolver.candidates[i].meta.Disposition == ValueCandidateDispositionEffective {
-					suppressors = append(suppressors, resolver.candidates[i].meta.ID)
+				if candidates[i].meta.Disposition == ValueCandidateDispositionEffective {
+					suppressors = append(suppressors, candidates[i].meta.ID)
 				}
 			}
-			for i := end; i < len(resolver.candidates); i++ {
-				markSequenceSuppressed(resolver.candidates, i, suppressors...)
+			for i := end; i < len(candidates); i++ {
+				markSequenceSuppressed(candidates, i, suppressors...)
 			}
-			resolver.result = sequenceResolution[T]{
+			resolvedMetas := sequenceMetas(candidates)
+			result = sequenceResolution[T]{
 				State:      destinationStateResolved,
 				Value:      values,
 				Sensitive:  sensitive,
-				Candidates: sequenceMetas(resolver.candidates),
+				Candidates: resolvedMetas,
 			}
-			return
+			return result
 		}
 		start = end
 	}
-	resolver.result = sequenceResolution[T]{
+	absentMetas := sequenceMetas(candidates)
+	result = sequenceResolution[T]{
 		State:      destinationStateAbsent,
-		Candidates: sequenceMetas(resolver.candidates),
+		Candidates: absentMetas,
 	}
+	return result
 }
 
-func (resolver *sequenceResolver[T]) resolveCombined() {
+func settleCombined[T any](candidates []sequenceValueCandidate[T], combine ResolutionTierOrder) sequenceResolution[T] {
+	var result sequenceResolution[T]
 	type group struct{ start, end int }
 	var groups []group
-	for start := 0; start < len(resolver.candidates); {
+	for start := 0; start < len(candidates); {
 		end := start + 1
-		for end < len(resolver.candidates) && resolver.candidates[end].meta.Tier == resolver.candidates[start].meta.Tier {
+		for end < len(candidates) && candidates[end].meta.Tier == candidates[start].meta.Tier {
 			end++
 		}
 		groups = append(groups, group{
@@ -501,39 +649,35 @@ func (resolver *sequenceResolver[T]) resolveCombined() {
 		})
 		start = end
 	}
-	if resolver.combine == ResolutionTierLowerFirst {
+	if combine == ResolutionTierLowerFirst {
 		for i, j := 0, len(groups)-1; i < j; i, j = i+1, j-1 {
 			groups[i], groups[j] = groups[j], groups[i]
 		}
 	}
 	var values []T
-	sensitive := false
-	effective := false
+	var sensitive bool
+	var effective bool
 	for _, g := range groups {
 		for i := g.start; i < g.end; i++ {
-			value, err := resolver.candidates[i].value.get()
-			if errors.Is(err, errValueCandidateOmitted) {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
+			value, err := candidates[i].get()
+			if exactErrorIdentity(err, errValueCandidateOmitted) {
+				candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
 				continue
 			}
 			if err != nil {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionRejected
-				resolver.result = sequenceResolution[T]{
-					State:      destinationStateFailed,
-					Candidates: sequenceMetas(resolver.candidates),
-					Err:        err,
-				}
-				return
+				candidates[i].meta.Disposition = ValueCandidateDispositionRejected
+				failure := candidateResolutionFailure(err, candidates[i].meta)
+				return sequenceFailure(candidates, failure)
 			}
-			if resolver.candidates[i].kind == sequenceContributionWhole || len(value) != 0 {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionEffective
+			if candidates[i].kind == sequenceContributionWhole || len(value) != 0 {
+				candidates[i].meta.Disposition = ValueCandidateDispositionEffective
 				values = append(values, value...)
 				effective = true
-				if resolver.candidates[i].meta.Sensitive {
+				if candidates[i].meta.Sensitive {
 					sensitive = true
 				}
 			} else {
-				resolver.candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
+				candidates[i].meta.Disposition = ValueCandidateDispositionNoEffect
 			}
 		}
 	}
@@ -541,51 +685,88 @@ func (resolver *sequenceResolver[T]) resolveCombined() {
 	if effective {
 		state = destinationStateResolved
 	}
-	resolver.result = sequenceResolution[T]{
+	metas := sequenceMetas(candidates)
+	result = sequenceResolution[T]{
 		State:      state,
 		Value:      values,
 		Sensitive:  sensitive,
-		Candidates: sequenceMetas(resolver.candidates),
+		Candidates: metas,
 	}
+	return result
+}
+
+func sequenceFailure[T any](candidates []sequenceValueCandidate[T], failure valueResolutionFailure) sequenceResolution[T] {
+	for i := range candidates {
+		if candidates[i].meta.Disposition == ValueCandidateDispositionEffective {
+			candidates[i].meta.Disposition = ValueCandidateDispositionUnresolved
+		}
+	}
+	metas := sequenceMetas(candidates)
+	resolution := sequenceResolution[T]{
+		State:        destinationStateFailed,
+		Candidates:   metas,
+		Err:          failure.err,
+		participants: failure.participants,
+	}
+	return resolution
 }
 
 func markSequenceSuppressed[T any](candidates []sequenceValueCandidate[T], index int, suppressors ...valueCandidateRef) {
+	if !candidates[index].meta.committed {
+		return
+	}
 	candidates[index].meta.Disposition = ValueCandidateDispositionSuppressed
 	candidates[index].meta.Suppression = ValueCandidateSuppressionPrecedence
 	candidates[index].meta.SuppressedBy = append([]valueCandidateRef(nil), suppressors...)
 }
 
 func sequenceMetas[T any](candidates []sequenceValueCandidate[T]) []valueCandidateMeta {
-	result := make([]valueCandidateMeta, len(candidates))
-	for i := range candidates {
-		result[i] = candidates[i].meta.clone()
+	result := make([]valueCandidateMeta, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.meta.committed {
+			meta := candidate.meta.clone()
+			result = append(result, meta)
+		}
 	}
 	return result
 }
 
 // A keyed contribution is either an atomic batch of entries or a whole-value
 // replacement. Their conversion and failure semantics do not share nil slots.
-type keyedBatchPayload interface{ isKeyedBatchPayload() }
+type keyedBatchPayload interface{ keyedBatchPayload() }
 
 type keyedBatchEntryInput struct {
-	Key   func() (any, error)
-	Value func() (any, error)
+	Key   func() (evaluatedComponent, error)
+	Value func() (evaluatedComponent, error)
 }
 
 type keyedEntryBatch struct {
 	Entries      []keyedBatchEntryInput
-	Present      bool
 	FailureInput valueCandidateComponentInput
 	Err          error
 }
 
-func (keyedEntryBatch) isKeyedBatchPayload() {}
+func (keyedEntryBatch) keyedBatchPayload() {}
 
-type keyedReplacementBatch struct {
-	Whole func() ([]keyedValueEntry, error)
+type keyedDeferredEntryBatch struct {
+	evaluate func() keyedEntryBatch
 }
 
-func (keyedReplacementBatch) isKeyedBatchPayload() {}
+func (keyedDeferredEntryBatch) keyedBatchPayload() {}
+
+type keyedReplacementEvaluation struct {
+	entries []evaluatedEntry
+	failure failedValueComponent
+	key     evaluatedComponent
+	err     error
+}
+
+type keyedReplacementBatch struct {
+	FailureInput valueCandidateComponentInput
+	Whole        func() keyedReplacementEvaluation
+}
+
+func (keyedReplacementBatch) keyedBatchPayload() {}
 
 type keyedBatchInput struct {
 	valueCandidateInput
@@ -597,11 +778,11 @@ type keyedBatchValueCandidateResult struct {
 	Meta       valueCandidateMeta
 	BatchIndex int
 	EntryIndex int
-	Key        any
+	Key        evaluatedComponent
 	HasKey     bool
-	Value      any
+	Value      evaluatedComponent
 	HasValue   bool
-	Entries    []keyedValueEntry
+	Entries    []evaluatedEntry
 	Input      valueCandidateComponentInput
 }
 
@@ -611,98 +792,123 @@ type keyedBatchEntryReference struct {
 }
 
 type keyedBatchResolution struct {
-	State      analysisDestinationState
-	Entries    []keyedValueEntry
-	EntryRefs  []keyedBatchEntryReference
-	Sensitive  bool
-	Candidates []keyedBatchValueCandidateResult
-	Err        error
+	participants []valueIssueParticipant
+	// FailureProducer identifies the contribution whose input could not settle.
+	// The settlement owner determines the producer outcome separately.
+	FailureProducer *int
+	State           analysisDestinationState
+	Entries         []keyedValueEntry
+	EntryRefs       []keyedBatchEntryReference
+	Sensitive       bool
+	Candidates      []keyedBatchValueCandidateResult
+	Err             error
 }
 
 type keyedResolutionBatch struct {
+	inputIndex int
 	input      keyedBatchInput
 	candidates []int
-	whole      *lazyValue[[]keyedValueEntry]
+	whole      func() keyedReplacementEvaluation
+}
+
+func stageKeyedEntryBatch(analysis *branch, destination ValueID, batch *keyedResolutionBatch, payload keyedEntryBatch, candidates []keyedBatchValueCandidateResult) []keyedBatchValueCandidateResult {
+	input := batch.input
+	inputIndex := batch.inputIndex
+	if payload.Err != nil {
+		origins := input.Origins
+		if payload.FailureInput.present {
+			origins = payload.FailureInput.origins
+		}
+		batch.candidates = append(batch.candidates, len(candidates))
+		order := keyedValueCandidateOrder(input.Order, 0)
+		meta := input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, order, origins)
+		candidate := keyedBatchValueCandidateResult{
+			Meta:       meta,
+			BatchIndex: inputIndex,
+			EntryIndex: -1,
+			Input:      payload.FailureInput,
+		}
+		candidates = append(candidates, candidate)
+		return candidates
+	}
+
+	for entryIndex, entry := range payload.Entries {
+		if entry.Key == nil || entry.Value == nil {
+			panic("invocation: invalid keyed entry batch")
+		}
+		candidateIndex := len(candidates)
+		batch.candidates = append(batch.candidates, candidateIndex)
+		order := keyedValueCandidateOrder(input.Order, entryIndex)
+		meta := input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, order, input.Origins)
+		candidate := keyedBatchValueCandidateResult{
+			Meta:       meta,
+			BatchIndex: inputIndex,
+			EntryIndex: entryIndex,
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates
 }
 
 // resolveKeyedBatches is the operation-local keyed resolution kernel used by
 // value analysis. It deliberately stages every selected keyed value before
 // publishing any Effective disposition, preserving producer-batch atomicity.
-func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy duplicateResolutionPolicy, equalKey func(any, any) bool, inputs []keyedBatchInput) keyedBatchResolution {
-	if analysis == nil || !destination.present() || equalKey == nil {
+func resolveKeyedBatches(analysis *branch, destination ValueID, policy duplicateResolutionPolicy, definition destinationDefinition, inputs []keyedBatchInput) keyedBatchResolution {
+	if analysis == nil || !destination.present() {
 		panic("invocation: invalid keyed batch resolver")
 	}
+	equalKey := definition.EqualKey
 	inputsCopy := append([]keyedBatchInput(nil), inputs...)
 	order := make([]int, len(inputsCopy))
 	for i := range order {
 		order[i] = i
 	}
-	slices.SortStableFunc(order, func(leftIndex, rightIndex int) int {
+	compareOrder := func(leftIndex, rightIndex int) int {
 		left, right := inputsCopy[leftIndex], inputsCopy[rightIndex]
-		return cmp.Or(cmp.Compare(left.Tier, right.Tier), cmp.Compare(left.Order, right.Order))
-	})
+		tier := cmp.Compare(left.Tier, right.Tier)
+		orderCompare := cmp.Compare(left.Order, right.Order)
+		return cmp.Or(tier, orderCompare)
+	}
+	slices.SortStableFunc(order, compareOrder)
 
 	batches := make([]keyedResolutionBatch, 0, len(inputs))
 	var candidates []keyedBatchValueCandidateResult
-	presentEntryBatch := false
+	var presentEntryBatch bool
 	for _, inputIndex := range order {
 		input := inputsCopy[inputIndex]
 		validateValueCandidateInput(input.valueCandidateInput)
-		if entries, ok := input.Payload.(keyedEntryBatch); ok {
-			if entries.Err != nil {
-				origins := input.Origins
-				if entries.FailureInput.present {
-					origins = entries.FailureInput.origins
-				}
-				meta := input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, keyedValueCandidateOrder(input.Order, 0), origins)
-				meta.Disposition = ValueCandidateDispositionRejected
-				candidate := keyedBatchValueCandidateResult{
-					Meta:       meta,
-					BatchIndex: inputIndex,
-					EntryIndex: -1,
-					Input:      entries.FailureInput,
-				}
-				candidates = append(candidates, candidate)
-				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        entries.Err,
-				}
-				return result
-			}
-			if entries.Present {
-				presentEntryBatch = true
-			}
-		}
+
 		batch := keyedResolutionBatch{
-			input: input,
+			inputIndex: inputIndex,
+			input:      input,
 		}
 		switch payload := input.Payload.(type) {
 		case keyedEntryBatch:
-			for entryIndex, entry := range payload.Entries {
-				if entry.Key == nil || entry.Value == nil {
-					panic("invocation: invalid keyed entry batch")
-				}
-				candidateIndex := len(candidates)
-				batch.candidates = append(batch.candidates, candidateIndex)
-				candidate := keyedBatchValueCandidateResult{
-					Meta:       input.candidateMeta(analysis, destination, contributionShapeKeyedEntry, keyedValueCandidateOrder(input.Order, entryIndex), input.Origins),
-					BatchIndex: inputIndex,
-					EntryIndex: entryIndex,
-				}
-				candidates = append(candidates, candidate)
+			candidates = stageKeyedEntryBatch(analysis, destination, &batch, payload, candidates)
+			if payload.Err == nil {
+				presentEntryBatch = true
 			}
+		case keyedDeferredEntryBatch:
+			// The application decomposition has not been demanded.
+
 		case keyedReplacementBatch:
 			if payload.Whole == nil {
 				panic("invocation: invalid keyed replacement batch")
 			}
 			candidateIndex := len(candidates)
 			batch.candidates = []int{candidateIndex}
-			batch.whole = prepareLazyValue(payload.Whole)
+			batch.whole = payload.Whole
+			origins := input.Origins
+			if payload.FailureInput.present {
+				origins = payload.FailureInput.origins
+			}
+			candidateOrder := keyedValueCandidateOrder(input.Order, 0)
+			meta := input.candidateMeta(analysis, destination, contributionShapeKeyedReplacement, candidateOrder, origins)
 			candidate := keyedBatchValueCandidateResult{
-				Meta:       input.candidateMeta(analysis, destination, contributionShapeKeyedReplacement, keyedValueCandidateOrder(input.Order, 0), input.Origins),
+				Meta:       meta,
 				BatchIndex: inputIndex,
 				EntryIndex: -1,
+				Input:      payload.FailureInput,
 			}
 			candidates = append(candidates, candidate)
 		default:
@@ -722,40 +928,82 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			end++
 		}
 		var activeWholes []int
-		entryCount := 0
+		var entryCount int
 		for i := start; i < end; i++ {
 			batch := &batches[i]
+			if deferred, ok := batch.input.Payload.(keyedDeferredEntryBatch); ok {
+				payload := deferred.evaluate()
+				batch.input.Payload = payload
+				candidates = stageKeyedEntryBatch(analysis, destination, batch, payload, candidates)
+				if payload.Err == nil {
+					presentEntryBatch = true
+				}
+			}
 			if payload, ok := batch.input.Payload.(keyedEntryBatch); ok {
+				if payload.Err != nil {
+					candidate := &candidates[batch.candidates[0]]
+					candidate.Meta.Disposition = ValueCandidateDispositionRejected
+					clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+					participants := candidateFailureParticipants(candidate.Meta)
+					resolution := keyedBatchResolution{
+						State:           destinationStateFailed,
+						Candidates:      clonedCandidates,
+						Err:             payload.Err,
+						participants:    participants,
+						FailureProducer: &batch.input.ProducerIndex,
+					}
+					return resolution
+				}
 				entryCount += len(payload.Entries)
 				continue
 			}
-			values, err := batch.whole.get()
+			evaluation := batch.whole()
+			values, err := evaluation.entries, evaluation.err
 			candidate := &candidates[batch.candidates[0]]
-			if errors.Is(err, errValueCandidateOmitted) {
+			if exactErrorIdentity(err, errValueCandidateOmitted) {
 				candidate.Meta.Disposition = ValueCandidateDispositionNoEffect
 				continue
 			}
 			if err != nil {
-				candidate.Meta.Disposition = ValueCandidateDispositionRejected
-				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        err,
+				candidate.Entries = cloneEvaluatedEntries(values)
+				if evaluation.failure.role != 0 {
+					candidate.Meta.failures = []failedValueComponent{evaluation.failure}
+					if evaluation.failure.role == componentValue {
+						candidate.Key = cloneEvaluatedComponent(evaluation.key)
+						candidate.HasKey = true
+					}
 				}
-
+				if rejectedTypedContribution(err) {
+					candidate.Meta.committed = true
+				}
+				candidate.Meta.Disposition = ValueCandidateDispositionRejected
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+				participants := candidateFailureParticipants(candidate.Meta)
+				result := keyedBatchResolution{
+					State:        destinationStateFailed,
+					Candidates:   clonedCandidates,
+					Err:          err,
+					participants: participants,
+				}
+				result.FailureProducer = &batch.input.ProducerIndex
 				return result
 			}
 			if !validKeyedEntrySet(values, equalKey) {
 				candidate.Meta.Disposition = ValueCandidateDispositionRejected
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+				participants := candidateFailureParticipants(candidate.Meta)
 				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        errInvalidKeyedKey,
+					State:           destinationStateFailed,
+					Candidates:      clonedCandidates,
+					Err:             errInvalidKeyedKey,
+					participants:    participants,
+					FailureProducer: &batch.input.ProducerIndex,
 				}
 
 				return result
 			}
-			candidate.Entries = cloneKeyedEntries(values)
+			candidate.Meta.committed = true
+			candidate.Entries = cloneEvaluatedEntries(values)
 			activeWholes = append(activeWholes, i)
 		}
 		if len(activeWholes) == 0 {
@@ -764,9 +1012,10 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 		}
 		if len(activeWholes) != 1 || entryCount != 0 {
 			var conflictIDs []valueCandidateRef
+			var participants []valueIssueParticipant
 			for i := start; i < end; i++ {
 				for _, candidateIndex := range batches[i].candidates {
-					if candidates[candidateIndex].Meta.Disposition == ValueCandidateDispositionNoEffect {
+					if !candidates[candidateIndex].Meta.committed || candidates[candidateIndex].Meta.Disposition == ValueCandidateDispositionNoEffect {
 						continue
 					}
 					conflictIDs = append(conflictIDs, candidates[candidateIndex].Meta.ID)
@@ -775,10 +1024,12 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			for i := start; i < end; i++ {
 				for _, candidateIndex := range batches[i].candidates {
 					candidate := &candidates[candidateIndex]
-					if candidate.Meta.Disposition == ValueCandidateDispositionNoEffect {
+					if !candidate.Meta.committed || candidate.Meta.Disposition == ValueCandidateDispositionNoEffect {
 						continue
 					}
 					candidate.Meta.Disposition = ValueCandidateDispositionConflicting
+					participant := candidateFailureParticipants(candidate.Meta)
+					participants = append(participants, participant...)
 					for _, id := range conflictIDs {
 						if id != candidate.Meta.ID {
 							candidate.Meta.ConflictsWith = append(candidate.Meta.ConflictsWith, id)
@@ -786,10 +1037,12 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 					}
 				}
 			}
+			clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
 			result := keyedBatchResolution{
-				State:      destinationStateFailed,
-				Candidates: cloneKeyedBatchValueCandidates(candidates),
-				Err:        errSameTierConflict,
+				State:        destinationStateFailed,
+				Candidates:   clonedCandidates,
+				Err:          errSameTierConflict,
+				participants: participants,
 			}
 
 			return result
@@ -809,7 +1062,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			}
 			for _, candidateIndex := range batches[i].candidates {
 				candidate := &candidates[candidateIndex]
-				if candidate.Meta.Disposition != ValueCandidateDispositionUnresolved {
+				if !candidate.Meta.committed || candidate.Meta.Disposition != ValueCandidateDispositionUnresolved {
 					continue
 				}
 				candidate.Meta.Disposition = ValueCandidateDispositionSuppressed
@@ -829,7 +1082,7 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	type entryRef struct {
 		candidateIndex int
 		key            any
-		value          func() (any, error)
+		value          func() (evaluatedComponent, error)
 	}
 	var entries []entryRef
 	for batchIndex := range entryLimit {
@@ -844,34 +1097,51 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			candidate := &candidates[candidateIndex]
 			if err != nil {
 				candidate.Meta.Disposition = ValueCandidateDispositionRejected
+				candidate.Meta.failures = []failedValueComponent{{
+					role:  componentKey,
+					index: 0,
+				}}
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+				participants := candidateFailureParticipants(candidate.Meta)
 				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        err,
+					State:           destinationStateFailed,
+					Candidates:      clonedCandidates,
+					Err:             err,
+					participants:    participants,
+					FailureProducer: &batch.input.ProducerIndex,
 				}
 
 				return result
 			}
-			if !equalKey(key, key) {
+			// User-derived keys have already been validated at conversion.
+			// This guard also covers a typed contribution that violated its contract.
+			if !equalKey(key.value, key.value) {
 				candidate.Meta.Disposition = ValueCandidateDispositionRejected
+				candidate.Meta.failures = []failedValueComponent{{
+					role:  componentKey,
+					index: 0,
+				}}
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+				participants := candidateFailureParticipants(candidate.Meta)
 				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        errInvalidKeyedKey,
+					State:           destinationStateFailed,
+					Candidates:      clonedCandidates,
+					Err:             errInvalidKeyedKey,
+					participants:    participants,
+					FailureProducer: &batch.input.ProducerIndex,
 				}
-
 				return result
 			}
-			candidate.Key, candidate.HasKey = snapshotMutableValue(key), true
+			candidate.Key, candidate.HasKey = cloneEvaluatedComponent(key), true
 			entries = append(entries, entryRef{
 				candidateIndex: candidateIndex,
-				key:            key,
+				key:            key.value,
 				value:          entry.Value,
 			})
 		}
 	}
 
-	groups := make([][]entryRef, 0)
+	var groups [][]entryRef
 	for _, entry := range entries {
 		found := -1
 		for i := range groups {
@@ -903,12 +1173,19 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 			switch policy {
 			case duplicateResolutionDefault:
 				var ids []valueCandidateRef
+				var participants []valueIssueParticipant
 				for _, entry := range same {
 					ids = append(ids, candidates[entry.candidateIndex].Meta.ID)
 				}
 				for _, entry := range same {
 					candidate := &candidates[entry.candidateIndex]
 					candidate.Meta.Disposition = ValueCandidateDispositionConflicting
+					candidate.Meta.failures = []failedValueComponent{{
+						role:  componentKey,
+						index: 0,
+					}}
+					participant := candidateFailureParticipants(candidate.Meta)
+					participants = append(participants, participant...)
 					for _, id := range ids {
 						if id != candidate.Meta.ID {
 							candidate.Meta.ConflictsWith = append(candidate.Meta.ConflictsWith, id)
@@ -921,10 +1198,12 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 					candidate.Meta.Suppression = ValueCandidateSuppressionPrecedence
 					candidate.Meta.SuppressedBy = append([]valueCandidateRef(nil), ids...)
 				}
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
 				result := keyedBatchResolution{
-					State:      destinationStateFailed,
-					Candidates: cloneKeyedBatchValueCandidates(candidates),
-					Err:        errKeyedDuplicate,
+					State:        destinationStateFailed,
+					Candidates:   clonedCandidates,
+					Err:          errKeyedDuplicate,
+					participants: participants,
 				}
 
 				return result
@@ -956,32 +1235,15 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 		selected = append(selected, chosen)
 	}
 
-	// A selected higher entry can override one key of the effective whole map.
-	// Stage all selected values before marking any candidate Effective.
-	selectedValues := make([]keyedValueEntry, len(selected))
-	for i, entry := range selected {
-		value, err := entry.value()
-		candidate := &candidates[entry.candidateIndex]
-		if err != nil {
-			candidate.Meta.Disposition = ValueCandidateDispositionRejected
-			result := keyedBatchResolution{
-				State:      destinationStateFailed,
-				Candidates: cloneKeyedBatchValueCandidates(candidates),
-				Err:        err,
-			}
-
-			return result
-		}
-		candidate.Value, candidate.HasValue = snapshotMutableValue(value), true
-		selectedValues[i] = keyedValueEntry{
-			Key:   entry.key,
-			Value: value,
-		}
-	}
-
-	resultEntries := append([]keyedValueEntry(nil), selectedValues...)
-	entryRefs := make([]keyedBatchEntryReference, 0, len(selectedValues))
+	// Establish the effective key population before demanding selected values.
+	// Higher entries can override keys from the whole replacement, but unequal
+	// surviving keys must have distinct canonical text.
+	resultEntries := make([]keyedValueEntry, 0, len(selected))
+	entryRefs := make([]keyedBatchEntryReference, 0, len(selected))
 	for _, entry := range selected {
+		resultEntries = append(resultEntries, keyedValueEntry{
+			Key: entry.key,
+		})
 		entryRefs = append(entryRefs, keyedBatchEntryReference{
 			CandidateIndex: entry.candidateIndex,
 			EntryIndex:     0,
@@ -990,21 +1252,86 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	if boundaryBatch >= 0 {
 		wholeCandidate := &candidates[batches[boundaryBatch].candidates[0]]
 		for wholeEntryIndex, entry := range wholeCandidate.Entries {
-			overridden := false
-			for _, selectedEntry := range selectedValues {
-				if equalKey(entry.Key, selectedEntry.Key) {
+			var overridden bool
+			for _, selectedEntry := range selected {
+				if equalKey(entry.key.value, selectedEntry.key) {
 					overridden = true
 					break
 				}
 			}
 			if !overridden {
-				resultEntries = append(resultEntries, entry)
+				resultEntries = append(resultEntries, keyedValueEntry{
+					Key:   entry.key.value,
+					Value: entry.value.value,
+				})
 				entryRefs = append(entryRefs, keyedBatchEntryReference{
 					CandidateIndex: batches[boundaryBatch].candidates[0],
 					EntryIndex:     wholeEntryIndex,
 				})
 			}
 		}
+	}
+	language, ok := definition.KeyedLanguage()
+	if !ok {
+		panic("invocation: invalid keyed batch language")
+	}
+	if len(resultEntries) > 1 {
+		if !language.key.DynamicDomain() {
+			_, failed, err := definition.canonicalKeyedEntriesFor(resultEntries)
+			if err != nil {
+				var participants []valueIssueParticipant
+				for _, index := range failed {
+					ref := entryRefs[index]
+					meta := &candidates[ref.CandidateIndex].Meta
+					meta.Disposition = ValueCandidateDispositionRejected
+					component := failedValueComponent{
+						role:  componentKey,
+						index: ref.EntryIndex,
+					}
+					meta.failures = append(meta.failures, component)
+					participants = append(participants, valueIssueParticipant{
+						candidate: meta.ID,
+						producer:  meta.ProducerIndex,
+						component: component,
+					})
+				}
+				clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+				resolution := keyedBatchResolution{
+					State:        destinationStateFailed,
+					Candidates:   clonedCandidates,
+					Err:          err,
+					participants: participants,
+				}
+				return resolution
+			}
+		}
+	}
+	// No effective entry is published before every selected value succeeds.
+	for i, entry := range selected {
+		value, err := entry.value()
+		candidate := &candidates[entry.candidateIndex]
+		if err != nil {
+			candidate.Meta.Disposition = ValueCandidateDispositionRejected
+			candidate.Meta.failures = []failedValueComponent{{
+				role:  componentValue,
+				index: 0,
+			}}
+			clonedCandidates := cloneKeyedBatchValueCandidates(candidates)
+			participants := candidateFailureParticipants(candidate.Meta)
+			resolution := keyedBatchResolution{
+				State:           destinationStateFailed,
+				Candidates:      clonedCandidates,
+				Err:             err,
+				participants:    participants,
+				FailureProducer: &inputsCopy[candidate.BatchIndex].ProducerIndex,
+			}
+			return resolution
+		}
+		candidate.Value, candidate.HasValue = cloneEvaluatedComponent(value), true
+		resultEntries[i].Value = value.value
+	}
+	if boundaryBatch >= 0 {
+		wholeCandidate := &candidates[batches[boundaryBatch].candidates[0]]
 		wholeCandidate.Meta.Disposition = ValueCandidateDispositionEffective
 	}
 	for _, entry := range selected {
@@ -1016,18 +1343,20 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 	if boundaryBatch >= 0 || len(selected) != 0 || presentEntryBatch {
 		state = destinationStateResolved
 	}
-	sensitive := false
+	var sensitive bool
 	for i := range candidates {
 		if candidates[i].Meta.Disposition == ValueCandidateDispositionEffective && candidates[i].Meta.Sensitive {
 			sensitive = true
 		}
 	}
+	clonedEntries := cloneKeyedEntries(resultEntries)
+	resultCandidates := cloneKeyedBatchValueCandidates(candidates)
 	result := keyedBatchResolution{
 		State:      state,
-		Entries:    cloneKeyedEntries(resultEntries),
+		Entries:    clonedEntries,
 		EntryRefs:  append([]keyedBatchEntryReference(nil), entryRefs...),
 		Sensitive:  sensitive,
-		Candidates: cloneKeyedBatchValueCandidates(candidates),
+		Candidates: resultCandidates,
 	}
 
 	return result
@@ -1035,14 +1364,23 @@ func resolveKeyedBatches(analysis *analysisState, destination ValueID, policy du
 
 var errInvalidKeyedKey = errors.New("invalid keyed candidate key")
 
-func keyedValueCandidateOrder(order uint64, entryIndex int) uint64 {
-	const shift = 32
-	return order<<shift | uint64(checkedUint32FromInt(entryIndex+1))
+type canonicalKeyCollisionError struct {
+	first, second int
 }
 
-func validKeyedEntrySet(entries []keyedValueEntry, equalKey func(any, any) bool) bool {
+func (canonicalKeyCollisionError) Error() string {
+	return "distinct keyed candidate keys have identical canonical text"
+}
+
+func keyedValueCandidateOrder(order uint64, entryIndex int) uint64 {
+	const shift = 32
+	entryOrdinal := checkedUint32FromInt(entryIndex + 1)
+	return order<<shift | uint64(entryOrdinal)
+}
+
+func validKeyedEntrySet(entries []evaluatedEntry, equalKey func(any, any) bool) bool {
 	for _, entry := range entries {
-		if !equalKey(entry.Key, entry.Key) {
+		if !equalKey(entry.key.value, entry.key.value) {
 			return false
 		}
 	}
@@ -1052,9 +1390,29 @@ func validKeyedEntrySet(entries []keyedValueEntry, equalKey func(any, any) bool)
 func cloneKeyedEntries(entries []keyedValueEntry) []keyedValueEntry {
 	result := make([]keyedValueEntry, len(entries))
 	for i, entry := range entries {
+		key := snapshotMutableValue(entry.Key)
+		value := snapshotMutableValue(entry.Value)
 		result[i] = keyedValueEntry{
-			Key:   snapshotMutableValue(entry.Key),
-			Value: snapshotMutableValue(entry.Value),
+			Key:   key,
+			Value: value,
+		}
+	}
+	return result
+}
+
+func cloneEvaluatedComponent(component evaluatedComponent) evaluatedComponent {
+	component.value = snapshotMutableValue(component.value)
+	return component
+}
+
+func cloneEvaluatedEntries(entries []evaluatedEntry) []evaluatedEntry {
+	result := make([]evaluatedEntry, len(entries))
+	for i, entry := range entries {
+		entryKey := cloneEvaluatedComponent(entry.key)
+		entryValue := cloneEvaluatedComponent(entry.value)
+		result[i] = evaluatedEntry{
+			key:   entryKey,
+			value: entryValue,
 		}
 	}
 	return result
@@ -1065,9 +1423,9 @@ func cloneKeyedBatchValueCandidates(candidates []keyedBatchValueCandidateResult)
 	for i, candidate := range candidates {
 		result[i] = candidate
 		result[i].Meta = candidate.Meta.clone()
-		result[i].Key = snapshotMutableValue(candidate.Key)
-		result[i].Value = snapshotMutableValue(candidate.Value)
-		result[i].Entries = cloneKeyedEntries(candidate.Entries)
+		result[i].Key = cloneEvaluatedComponent(candidate.Key)
+		result[i].Value = cloneEvaluatedComponent(candidate.Value)
+		result[i].Entries = cloneEvaluatedEntries(candidate.Entries)
 	}
 	return result
 }

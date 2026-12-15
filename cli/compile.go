@@ -51,9 +51,23 @@ func Compile[C any](definition Definition[C]) (Application, error) {
 
 func compileDeclarationError(cause error) error {
 	if errors.Is(cause, errBuilderMisuse) {
-		return projectDiagnosticFailure(DiagnosticBuilderMisuse, "builder misuse", cause)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticBuilderMisuse),
+				Message:          "builder misuse",
+				FrameworkMessage: true,
+			}},
+		}
+		return retainDiagnosticFailure(report, cause)
 	}
-	return projectDiagnosticFailure(DiagnosticInvalidDeclaration, "invalid declaration", cause)
+	report := payload{
+		Diagnostics: []diagnostic{{
+			Code:             string(DiagnosticInvalidDeclaration),
+			Message:          "invalid declaration",
+			FrameworkMessage: true,
+		}},
+	}
+	return retainDiagnosticFailure(report, cause)
 }
 
 type applicationDraft struct {
@@ -75,11 +89,11 @@ type applicationDraft struct {
 	invalidSignalDeclaration bool
 }
 
-func (draft *applicationDraft) discard() {
-	if draft == nil || draft.closed {
+func (d *applicationDraft) discard() {
+	if d == nil || d.closed {
 		return
 	}
-	*draft = applicationDraft{
+	*d = applicationDraft{
 		closed: true,
 	}
 }
@@ -87,7 +101,10 @@ func (draft *applicationDraft) discard() {
 func compileRoot[C any](draft *applicationDraft, definition Definition[C]) (commandRef, ReleaseScheme, error) {
 	var root commandRef
 	var release ReleaseScheme
-	if draft == nil || definition.Name == "" {
+	if draft == nil {
+		return root, release, errInvalidAuthoringTransaction
+	}
+	if definition.Name == "" {
 		return root, release, errInvalidAuthoringTransaction
 	}
 
@@ -209,44 +226,44 @@ func compileShellCompletion(draft *applicationDraft, root commandRef, config She
 	return catalog, nil
 }
 
-func (draft *applicationDraft) commit() (staticProgram, declarationCallbacks, []compiledSignalSource, error) {
-	if draft == nil || draft.closed {
-		return staticProgram{}, declarationCallbacks{}, nil, errInvalidAuthoringTransaction
+func (d *applicationDraft) commit() (program, declarationCallbacks, []compiledSignalSource, error) {
+	if d == nil || d.closed {
+		return program{}, declarationCallbacks{}, nil, errInvalidAuthoringTransaction
 	}
-	if err := draft.declarations.rejectionError(); err != nil {
-		return staticProgram{}, declarationCallbacks{}, nil, err
+	if err := d.declarations.rejectionError(); err != nil {
+		return program{}, declarationCallbacks{}, nil, err
 	}
-	input, err := draft.declarations.declarationPlan()
+	input, _, err := d.declarations.plan()
 	if err != nil {
-		return staticProgram{}, declarationCallbacks{}, nil, err
+		return program{}, declarationCallbacks{}, nil, err
 	}
 	metadata := applicationMetadata{
-		name:                  draft.name,
-		description:           draft.description,
-		examples:              draft.examples,
-		release:               draft.release,
-		localization:          draft.localization,
-		frameworkLocalization: draft.frameworkLocalization,
+		name:                  d.name,
+		description:           d.description,
+		examples:              d.examples,
+		release:               d.release,
+		localization:          d.localization,
+		frameworkLocalization: d.frameworkLocalization,
 	}
-	prepared, err := prepareStaticCommit(input, &draft.declarations, metadata)
+	prepared, err := prepareStaticCommit(input, metadata)
 	if err != nil {
-		return staticProgram{}, declarationCallbacks{}, nil, err
+		return program{}, declarationCallbacks{}, nil, err
 	}
 	accepted := prepared.program
 	callbacks := prepared.callbacks
-	catalog := freezeCompiledSignalCatalog(draft.signalSources)
-	description, err := signalSourceDescription(catalog.sources)
+	catalog := freezeCompiledSignalSources(d.signalSources)
+	description, err := describeSignalSources(catalog)
 	if err != nil {
-		return staticProgram{}, declarationCallbacks{}, nil, err
+		return program{}, declarationCallbacks{}, nil, err
 	}
-	if err := validateCompiledSignalSourcePolicies(accepted, description); err != nil {
-		return staticProgram{}, declarationCallbacks{}, nil, err
+	if err := description.validateCompiledPolicies(accepted); err != nil {
+		return program{}, declarationCallbacks{}, nil, err
 	}
 
 	// No-failure publication region: every fallible acceptance/projection check is complete.
 	prepared.publishDestinations()
 	prepared.shellCompletion.publishIdentity()
-	draft.closed = true
+	d.closed = true
 
-	return accepted, callbacks, catalog.sources, nil
+	return accepted, callbacks, catalog, nil
 }

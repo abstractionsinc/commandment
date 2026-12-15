@@ -25,24 +25,24 @@ type CommandBatch[C any] struct {
 
 // Command contributes cmd to the active provider batch and returns its declaration handle in the
 // owning parent declaration scope.
-func (batch *CommandBatch[C]) Command[T any](cmd Command[T], source ...SourceOption) CommandDeclaration[C] {
-	return providerBatchCommand(batch, cmd, source)
+func (b *CommandBatch[C]) Command[T any](cmd Command[T], source ...SourceOption) CommandDeclaration[C] {
+	return providerBatchCommand(b, cmd, source)
 }
 
 // Localization contributes localization data to the active provider batch.
-func (batch *CommandBatch[C]) Localization(localization Localization) {
-	providerBatchLocalization(batch, localization)
+func (b *CommandBatch[C]) Localization(localization Localization) {
+	providerBatchLocalization(b, localization)
 }
 
 // Alias contributes alias for target to the active provider batch.
-func (batch *CommandBatch[C]) Alias(target CommandTarget, alias CommandAlias, source ...SourceOption) {
-	providerBatchAlias(batch, target, alias, source)
+func (b *CommandBatch[C]) Alias(target CommandTarget, alias CommandAlias, source ...SourceOption) {
+	providerBatchAlias(b, target, alias, source)
 }
 
 // Shortcut contributes shortcut for target and returns a batch-scoped binding for defaults or
 // replacement.
-func (batch *CommandBatch[C]) Shortcut(target CommandTarget, shortcut CommandShortcut, source ...SourceOption) CommandShortcutBinding {
-	return providerBatchShortcut(batch, target, shortcut, source)
+func (b *CommandBatch[C]) Shortcut(target CommandTarget, shortcut CommandShortcut, source ...SourceOption) CommandShortcutBinding {
+	return providerBatchShortcut(b, target, shortcut, source)
 }
 
 func declareCommandProvider[C any](subcommands *Subcommands[C], provider CommandProvider[C], dependencies []Dependency) {
@@ -60,9 +60,10 @@ func declareCommandProvider[C any](subcommands *Subcommands[C], provider Command
 		pending = nil
 	}
 	subcommands.session.use(func(draft *declarationDraft, command commandRef) {
-		frozen, ok := freezeAuthoringDestinationDependencies(draft, pending)
+		frozen, ok := draft.freezeDependencies(pending)
+		position := draft.nextPosition()
 		record := commandProviderDraft{
-			position:     draft.nextPosition(),
+			position:     position,
 			command:      command,
 			profile:      subcommands.profile,
 			helpGroup:    subcommands.helpGroup,
@@ -74,34 +75,43 @@ func declareCommandProvider[C any](subcommands *Subcommands[C], provider Command
 	})
 }
 
-func stageStaticProviderDefinitions(draft *declarationCandidate, input declarationPlan, source *declarationDraft, state *staticAcceptanceState) error {
-	for index := range len(input.records) {
-		record := input.records[index]
+func (s *staticAcceptance) stageProviders() error {
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordProvider {
 			continue
 		}
-		provider := state.slots[index].provider
-		value := source.providers.entries[record.familyIndex].value
-		if !provider.ID().present() || !value.valid || value.provide == nil {
+		provider := s.slots[index].provider
+		value := s.plan.draft.providers.entries[record.familyIndex].value
+		if !provider.id.present() {
+			panic("cli: validated provider has unavailable accepted state")
+		}
+		if !value.valid {
+			panic("cli: validated provider has unavailable accepted state")
+		}
+		if value.provide == nil {
 			panic("cli: validated provider has unavailable accepted state")
 		}
 		dependencies := make([]dependencyRequirement, 0, len(value.dependencies))
 		for _, dependency := range value.dependencies {
-			id := state.mustValueID(dependency.destination)
-			dependencies = append(dependencies, acceptDependencyRequirement(id, dependency.optional))
+			id := s.mustValueID(dependency.destination)
+			requirement := acceptDependencyRequirement(id, dependency.optional)
+			dependencies = append(dependencies, requirement)
 		}
 		provide := value.provide
 		definition := acceptProviderDefinition(dependencies)
-		draft.ProviderDefinition(provider, definition, provide, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.ProviderDefinition(provider, definition, provide, position)
 	}
 	return nil
 }
 
 type providerCall struct {
-	provider CommandProviderID
-	parent   CommandID
-	scope    identityScope
-	release  ReleaseScheme
+	provider      CommandProviderID
+	parent        CommandID
+	scope         identityScope
+	release       ReleaseScheme
+	localBindings *destinationMembership
 
 	config       any
 	dependencies Dependencies
@@ -123,109 +133,228 @@ func acceptProviderDefinition(dependencies []dependencyRequirement) providerDefi
 	return definition
 }
 
-func (definition providerDefinition) Valid() bool { return definition.valid }
-
-func (definition providerDefinition) Dependencies() []dependencyRequirement {
-	return append([]dependencyRequirement(nil), definition.dependencies...)
-}
+func (d providerDefinition) Valid() bool { return d.valid }
 
 // providerLexicalDisposition is the acceptance result for one provider batch
-// at the shared lexical-namespace boundary. A provider is first tested against
-// static authority and its own staged batch; only providers that survive that
-// intrinsic phase participate in peer collision settlement.
+// at the shared lexical-namespace boundary. Missing targets, intrinsic
+// invalidity and conflicts with static authority remove batches before peer
+// collision analysis. The caller rebuilds staged grammar after each removal.
+// This status is separate from the final callback/publication outcome.
 type providerLexicalDisposition uint8
 
 const (
 	providerLexicalAccepted providerLexicalDisposition = iota
-	providerLexicalRejectedIntrinsic
+	providerLexicalRejectedInvalid
+	providerLexicalRejectedTarget
+	providerLexicalRejectedStatic
 	providerLexicalRejectedPeer
 )
 
-// providerLexicalEntry is one staged provider contribution to a single
-// concrete lexical namespace. Provider is private caller identity used only to
-// keep complete batches atomic; it is not semantic declaration identity.
-type providerLexicalEntry[P comparable] struct {
-	Provider P
-	Name     string
+// providerTargetDependencies records the provisional canonical suppliers of
+// every explicit path. Ambiguous paths cannot contribute relationship spellings
+// until their canonical authority has settled.
+type providerTargetDependencies struct {
+	missing     []providerContributionRef
+	ambiguities []providerTargetAmbiguity
+	suppliers   map[CommandProviderID][]providerTargetSupplier
 }
 
-const minimumConflictingProviders = 2
+// providerTargetAmbiguity is one unresolved explicit relationship. The same
+// provider may own several independent relationships. Each slice occurrence
+// retains its own removable-peer frontier; never merge unrelated facts.
+type providerTargetAmbiguity struct {
+	contribution providerContributionRef
+	removable    []CommandProviderID
+}
 
-// settleProviderLexicalNamespace applies the same bounded normalization rule
-// used by static acceptance, then performs the provider-specific atomic
-// settlement required by materialization:
-//
-//   - collision with static authority rejects only the provider batch;
-//   - duplicate normalized names inside one provider reject that batch before
-//     peer settlement, so an intrinsically invalid batch cannot poison a peer;
-//   - collisions between surviving provider batches reject every participating
-//     provider, with no winner selected by declaration or completion order.
-//
-// The result contains an entry for every provider present in entries.
-func settleProviderLexicalNamespace[P comparable](mode NameNormalization, static []string, entries []providerLexicalEntry[P]) map[P]providerLexicalDisposition {
-	result := make(map[P]providerLexicalDisposition)
-	staticNames := make(map[string]struct{}, len(static))
-	for _, raw := range static {
-		name, ok := normalizeName(mode, raw)
-		if !ok || name == "" {
-			continue
-		}
-		staticNames[name] = struct{}{}
-	}
+// Each supplier edge belongs to the exact relationship that requires it.
+type providerTargetSupplier struct {
+	provider     CommandProviderID
+	contribution providerContributionRef
+}
 
-	type normalizedEntry struct {
-		provider P
-		name     string
-	}
-	prepared := make([]normalizedEntry, 0, len(entries))
-	perProvider := make(map[P]map[string]struct{})
-	for _, entry := range entries {
-		if _, seen := result[entry.Provider]; !seen {
-			result[entry.Provider] = providerLexicalAccepted
-		}
-		name, ok := normalizeName(mode, entry.Name)
-		if !ok || name == "" {
-			result[entry.Provider] = providerLexicalRejectedIntrinsic
-			continue
-		}
-		seen := perProvider[entry.Provider]
-		if seen == nil {
-			seen = make(map[string]struct{})
-			perProvider[entry.Provider] = seen
-		}
-		if _, duplicate := seen[name]; duplicate {
-			result[entry.Provider] = providerLexicalRejectedIntrinsic
-		}
-		seen[name] = struct{}{}
-		if _, collision := staticNames[name]; collision {
-			result[entry.Provider] = providerLexicalRejectedIntrinsic
-		}
-		prepared = append(prepared, normalizedEntry{
-			provider: entry.Provider,
-			name:     name,
-		})
-	}
+// A pending rejection is either one ambiguous target or a genuine shared
+// conflict between two batches. Neither is final while an earlier rejection
+// could remove its prerequisite. Independent rejections settle together;
+// mutually dependent rejections settle as a unit. The caller then rebuilds
+// from the surviving frozen batches before considering dependent spellings.
+type providerSettlementRejection struct {
+	left                    CommandProviderID
+	right                   CommandProviderID // absent for an ambiguous target
+	leftOutput, rightOutput providerContributionRef
+	canonical               bool
+	staticConflict          bool
+	ambiguousSuppliers      []CommandProviderID
+}
 
-	byName := make(map[string][]P)
-	for _, entry := range prepared {
-		if result[entry.provider] != providerLexicalAccepted {
+func providerSupplierClosure(roots []CommandProviderID, suppliers map[CommandProviderID][]providerTargetSupplier, excluded CommandProviderID) map[CommandProviderID]struct{} {
+	pending := append([]CommandProviderID(nil), roots...)
+	seen := make(map[CommandProviderID]struct{})
+	for len(pending) != 0 {
+		provider := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if provider == excluded {
 			continue
 		}
-		providers := byName[entry.name]
-		already := slices.Contains(providers, entry.provider)
-		if !already {
-			byName[entry.name] = append(providers, entry.provider)
-		}
-	}
-	for _, providers := range byName {
-		if len(providers) < minimumConflictingProviders {
+		if _, ok := seen[provider]; ok {
 			continue
 		}
-		for _, provider := range providers {
-			result[provider] = providerLexicalRejectedPeer
+		seen[provider] = struct{}{}
+		for _, supplier := range suppliers[provider] {
+			pending = append(pending, supplier.provider)
 		}
 	}
-	return result
+	return seen
+}
+
+// providerRejectionPrerequisites finds pending rejections that could change
+// this fact. For a conflict, the two conflicting batches themselves do not
+// supply external prerequisites. For an ambiguous path, any possible root
+// supplier other than its owner may disappear. An own canonical conflict
+// against a possible supplier is allowed to settle that ambiguity.
+func providerRejectionPrerequisites(index int, rejections []providerSettlementRejection, byProvider map[CommandProviderID][]int, suppliers map[CommandProviderID][]providerTargetSupplier) []int {
+	rejection := rejections[index]
+	if rejection.staticConflict {
+		return nil
+	}
+	var dependencies map[CommandProviderID]struct{}
+	if rejection.right.present() {
+		dependencies = providerSupplierClosure([]CommandProviderID{rejection.left, rejection.right}, suppliers, CommandProviderID(0))
+	} else {
+		dependencies = providerSupplierClosure(rejection.ambiguousSuppliers, suppliers, rejection.left)
+		for _, provider := range rejection.ambiguousSuppliers {
+			if provider != rejection.left {
+				dependencies[provider] = struct{}{}
+			}
+		}
+	}
+	delete(dependencies, rejection.left)
+	delete(dependencies, rejection.right)
+	var required []int
+	for provider := range dependencies {
+		required = append(required, byProvider[provider]...)
+	}
+	if !rejection.right.present() {
+		slices.Sort(required)
+		return required
+	}
+	for _, owner := range []CommandProviderID{rejection.left, rejection.right} {
+		other := rejection.left
+		if owner == rejection.left {
+			other = rejection.right
+		}
+		for _, candidate := range byProvider[owner] {
+			if candidate == index {
+				continue
+			}
+			prior := rejections[candidate]
+			if !prior.right.present() {
+				if !rejection.canonical || !slices.Contains(prior.ambiguousSuppliers, other) {
+					required = append(required, candidate)
+				}
+			}
+		}
+	}
+	slices.Sort(required)
+	return required
+}
+
+func settledProviderRejections(rejections []providerSettlementRejection, suppliers map[CommandProviderID][]providerTargetSupplier) []int {
+	byProvider := make(map[CommandProviderID][]int)
+	for index, rejection := range rejections {
+		byProvider[rejection.left] = append(byProvider[rejection.left], index)
+		if rejection.right.present() {
+			byProvider[rejection.right] = append(byProvider[rejection.right], index)
+		}
+	}
+	prerequisites := make([][]int, len(rejections))
+	var ready []int
+	for index := range rejections {
+		prerequisites[index] = providerRejectionPrerequisites(index, rejections, byProvider, suppliers)
+		if len(prerequisites[index]) == 0 {
+			ready = append(ready, index)
+		}
+	}
+	if len(ready) != 0 {
+		return ready
+	}
+	return closedRejectionComponents(prerequisites)
+}
+
+// closedRejectionComponents finds the prerequisite components with no outgoing
+// prerequisites. These are precisely the mutually dependent rejections that
+// can settle together. Use two ordered traversals, rather than repeating a
+// reachability proof for every rejection in a stable prerequisite graph.
+func closedRejectionComponents(prerequisites [][]int) []int {
+	dependents := make([][]int, len(prerequisites))
+	for index, required := range prerequisites {
+		for _, prerequisite := range required {
+			dependents[prerequisite] = append(dependents[prerequisite], index)
+		}
+	}
+	type frame struct{ node, next int }
+	var order []int
+	seen := make([]bool, len(prerequisites))
+	for root := range prerequisites {
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		stack := []frame{{
+			node: root,
+		}}
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.next == len(prerequisites[top.node]) {
+				order = append(order, top.node)
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			next := prerequisites[top.node][top.next]
+			top.next++
+			if !seen[next] {
+				seen[next] = true
+				stack = append(stack, frame{
+					node: next,
+				})
+			}
+		}
+	}
+	component := make([]int, len(prerequisites))
+	var count int
+	for _, root := range slices.Backward(order) {
+		if component[root] != 0 {
+			continue
+		}
+		count++
+		component[root] = count
+		pending := []int{root}
+		for len(pending) > 0 {
+			node := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			for _, next := range dependents[node] {
+				if component[next] == 0 {
+					component[next] = count
+					pending = append(pending, next)
+				}
+			}
+		}
+	}
+	open := make([]bool, count+1)
+	for node, edges := range prerequisites {
+		for _, next := range edges {
+			if component[node] != component[next] {
+				open[component[node]] = true
+			}
+		}
+	}
+	var ready []int
+	for node, id := range component {
+		if !open[id] {
+			ready = append(ready, node)
+		}
+	}
+	return ready
 }
 
 type providerRecord struct {
@@ -236,8 +365,9 @@ type providerRecord struct {
 
 func acceptProviderRecord(id CommandProviderID, parent CommandID, position declarationPosition) providerRecord {
 	mustCommand(parent)
+	recordMeta := acceptRecordMeta(id, position)
 	record := providerRecord{
-		meta:   acceptRecordMeta(id, position),
+		meta:   recordMeta,
 		parent: parent,
 	}
 	return record

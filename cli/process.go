@@ -9,24 +9,44 @@ import (
 	"strconv"
 )
 
-type processAdapterError struct {
-	operation string
-	subject   string
+type processHostOperation uint8
+
+const (
+	processCaptureEnvironment processHostOperation = iota + 1
+	processCaptureDirectory
+	processCheckResponseContext
+	processResolveResponseFile
+	processReadResponseFile
+)
+
+// processHostError retains the filesystem operation and path (when relevant),
+// with the original reader, filesystem, or cancellation cause accessible.
+type processHostError struct {
+	operation processHostOperation
+	path      string
 	cause     error
 }
 
-func (err *processAdapterError) Error() string {
-	text := "cli: " + err.operation
-	if err.subject != "" {
-		text += " " + err.subject
+func (e processHostError) Error() string {
+	var operation string
+	switch e.operation {
+	case processCaptureEnvironment:
+		operation = "cli: capture process environment"
+	case processCaptureDirectory:
+		operation = "cli: capture process working directory"
+	case processCheckResponseContext:
+		operation = "cli: check response-file context"
+	case processResolveResponseFile:
+		operation = "cli: resolve response file " + strconv.Quote(e.path)
+	case processReadResponseFile:
+		operation = "cli: read response file " + strconv.Quote(e.path)
+	default:
+		panic("cli: invalid process host failure operation")
 	}
-	if err.cause != nil {
-		text += ": " + err.cause.Error()
-	}
-	return text
+	return operation + ": " + e.cause.Error()
 }
 
-func (err *processAdapterError) Unwrap() error { return err.cause }
+func (e processHostError) Unwrap() error { return e.cause }
 
 // runApplicationFromProcess captures current-process inputs once and enters
 // the same private Run engine used by Application.Run.
@@ -34,15 +54,17 @@ func (err *processAdapterError) Unwrap() error { return err.cause }
 // command input.
 func runApplicationFromProcess(ctx context.Context, app Application) error {
 	model := app.mustStaticProgram()
-	activationName := shellCompletionActivationName(model.Application().name)
+	application := model.Application()
+	activationName := shellCompletionActivationName(application.name)
 	if activationValue, present := os.LookupEnv(activationName); present {
-		return serveCompletionProcessWithNativeLoader(ctx, app, activationName, activationValue, append([]string(nil), os.Args[1:]...), os.Stdin, os.Stdout, captureProcessHost, processResponseFileLoadBounded)
+		args := append([]string(nil), os.Args[1:]...)
+		return serveCompletion(ctx, app, activationName, activationValue, args, os.Stdin, os.Stdout)
 	}
 	environment, workingDirectory, responseFiles, err := captureProcessHost()
 	if err != nil {
 		return err
 	}
-	availableSignals := app.signalCatalog().available(true)
+	availableSignals := app.availableSignalSources(true)
 	request := RunRequest{
 		Args:             os.Args[1:],
 		Env:              environment,
@@ -63,18 +85,19 @@ func runApplicationFromProcess(ctx context.Context, app Application) error {
 // Ordinary Run captures immediately; shell completion invokes it only after the
 // protocol prelude has been validated.
 func captureProcessHost() (Env, string, ResponseFileAccess, error) {
-	environment, err := EnvFromEnviron(os.Environ())
+	environ := os.Environ()
+	environment, err := EnvFromEnviron(environ)
 	if err != nil {
-		failure := &processAdapterError{
-			operation: "capture process environment",
+		failure := processHostError{
+			operation: processCaptureEnvironment,
 			cause:     err,
 		}
 		return nil, "", ResponseFileAccess{}, failure
 	}
 	workingDirectory, err := os.Getwd()
 	if err != nil {
-		failure := &processAdapterError{
-			operation: "capture process working directory",
+		failure := processHostError{
+			operation: processCaptureDirectory,
 			cause:     err,
 		}
 		return nil, "", ResponseFileAccess{}, failure
@@ -93,9 +116,10 @@ func processResponseFileLoad(ctx context.Context, request ResponseFileRequest) (
 // limit is supplied by the response expansion owner, not via context values.
 func processResponseFileLoadBounded(ctx context.Context, request ResponseFileRequest, limit int) (ResponseFile, error) {
 	if ctx.Err() != nil {
-		failure := &processAdapterError{
-			operation: "check response-file context",
-			cause:     context.Cause(ctx),
+		cause := context.Cause(ctx)
+		failure := processHostError{
+			operation: processCheckResponseContext,
+			cause:     cause,
 		}
 		return ResponseFile{}, failure
 	}
@@ -105,9 +129,9 @@ func processResponseFileLoadBounded(ctx context.Context, request ResponseFileReq
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
-		result := &processAdapterError{
-			operation: "resolve response file",
-			subject:   strconv.Quote(request.Path),
+		result := processHostError{
+			operation: processResolveResponseFile,
+			path:      request.Path,
 			cause:     err,
 		}
 		return ResponseFile{}, result
@@ -115,9 +139,9 @@ func processResponseFileLoadBounded(ctx context.Context, request ResponseFileReq
 	// #nosec G304 -- response-file path is the requested host source, resolved above.
 	file, err := os.Open(path)
 	if err != nil {
-		result := &processAdapterError{
-			operation: "read response file",
-			subject:   strconv.Quote(path),
+		result := processHostError{
+			operation: processReadResponseFile,
+			path:      path,
 			cause:     err,
 		}
 		return ResponseFile{}, result
@@ -131,24 +155,26 @@ func processResponseFileLoadBounded(ctx context.Context, request ResponseFileReq
 	// A close failure belongs to this acquisition even when reading fails.
 	closeErr := file.Close()
 	if err = errors.Join(err, closeErr); err != nil {
-		result := &processAdapterError{
-			operation: "read response file",
-			subject:   strconv.Quote(path),
+		result := processHostError{
+			operation: processReadResponseFile,
+			path:      path,
 			cause:     err,
 		}
 		return ResponseFile{}, result
 	}
 	if ctx.Err() != nil {
-		failure := &processAdapterError{
-			operation: "check response-file context",
-			cause:     context.Cause(ctx),
+		cause := context.Cause(ctx)
+		failure := processHostError{
+			operation: processCheckResponseContext,
+			cause:     cause,
 		}
 		return ResponseFile{}, failure
 	}
+	includeBase := filepath.Dir(path)
 	responseFile := ResponseFile{
 		Key:         path,
 		Location:    path,
-		IncludeBase: filepath.Dir(path),
+		IncludeBase: includeBase,
 		Content:     content,
 	}
 	return responseFile, nil
@@ -162,7 +188,8 @@ var errResponseFileSourceBytesExceeded = errors.New("response file exceeds sourc
 // Separating the probe avoids int64(limit)+1 overflow at math.MaxInt.
 // An exact-limit EOF is valid; a read/probe fault retains its original cause.
 func readResponseFileContent(reader io.Reader, limit int) ([]byte, error) {
-	content, err := io.ReadAll(io.LimitReader(reader, int64(limit)))
+	limited := io.LimitReader(reader, int64(limit))
+	content, err := io.ReadAll(limited)
 	if err != nil || len(content) < limit {
 		return content, err //nolint:wrapcheck // The process adapter wraps the I/O cause without changing its identity.
 	}

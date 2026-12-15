@@ -74,208 +74,220 @@ type (
 	versionCommandEntry struct{ state *actionEntryDeclarationState }
 )
 
-func (entries *HelpActionEntries) Long(name string) helpFlagEntry {
-	if entries == nil {
+func (e *HelpActionEntries) Long(name string) helpFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		long: name,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := helpFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *HelpActionEntries) Short(name rune) helpFlagEntry {
-	if entries == nil {
+func (e *HelpActionEntries) Short(name rune) helpFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		short: name,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := helpFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *HelpActionEntries) Literal(spelling string) helpFlagEntry {
-	if entries == nil {
+func (e *HelpActionEntries) Literal(spelling string) helpFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		literal: spelling,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := helpFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *HelpActionEntries) Command(name string) helpCommandEntry {
-	if entries == nil {
+func (e *HelpActionEntries) Command(name string) helpCommandEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	command := actionCommand{
 		name: name,
 	}
+	state := declareActionCommand(e.session, command)
 	entry := helpCommandEntry{
-		state: declareActionCommand(entries.session, command),
+		state: state,
 	}
 	return entry
 }
 
-func (entry helpFlagEntry) helpEntryTarget() *actionEntryDeclarationState { return entry.state }
+func (e helpFlagEntry) helpEntryTarget() *actionEntryDeclarationState { return e.state }
 
-func (entry helpCommandEntry) helpEntryTarget() *actionEntryDeclarationState { return entry.state }
+func (e helpCommandEntry) helpEntryTarget() *actionEntryDeclarationState { return e.state }
 
-func (entry versionFlagEntry) versionEntryTarget() *actionEntryDeclarationState { return entry.state }
+func (e versionFlagEntry) versionEntryTarget() *actionEntryDeclarationState { return e.state }
 
-func (entry versionCommandEntry) versionEntryTarget() *actionEntryDeclarationState {
-	return entry.state
+func (e versionCommandEntry) versionEntryTarget() *actionEntryDeclarationState {
+	return e.state
 }
 
-func (entry helpFlagEntry) Hidden() helpFlagEntry {
-	setActionFlagHidden(entry.state)
-	return entry
+func (e helpFlagEntry) Hidden() helpFlagEntry {
+	setActionFlagHidden(e.state)
+	return e
 }
 
-func (entry helpFlagEntry) Description(description Description) helpFlagEntry {
-	setActionFlagDescription(entry.state, description)
-	return entry
+func (e helpFlagEntry) Description(description Description) helpFlagEntry {
+	setActionFlagDescription(e.state, description)
+	return e
 }
 
-func (entry helpFlagEntry) Placement(placement FlagPlacement) helpFlagEntry {
-	setActionFlagPlacement(entry.state, placement)
-	return entry
+func (e helpFlagEntry) Placement(placement FlagPlacement) helpFlagEntry {
+	setActionFlagPlacement(e.state, placement)
+	return e
 }
 
-func (entry helpFlagEntry) Release(release ReleaseLifecycle) helpFlagEntry {
-	setActionFlagRelease(entry.state, release)
-	return entry
+func (e helpFlagEntry) Release(release ReleaseLifecycle) helpFlagEntry {
+	setActionFlagRelease(e.state, release)
+	return e
 }
 
-func (entry helpFlagEntry) ReplacedBy(target helpEntryTarget) helpFlagEntry {
-	replaceActionEntry(entry.state, actionTargetState(target))
-	return entry
+func (e helpFlagEntry) ReplacedBy(target helpEntryTarget) helpFlagEntry {
+	targetState := actionTargetState(target)
+	replaceActionEntry(e.state, targetState)
+	return e
 }
 
-func (entry helpCommandEntry) Hidden() helpCommandEntry {
-	setActionCommandHidden(entry.state)
-	return entry
+func (e helpCommandEntry) Hidden() helpCommandEntry {
+	setActionCommandHidden(e.state)
+	return e
 }
 
-func (entry helpCommandEntry) Description(description Description) helpCommandEntry {
-	setActionCommandDescription(entry.state, description)
-	return entry
+func (e helpCommandEntry) Description(description Description) helpCommandEntry {
+	setActionCommandDescription(e.state, description)
+	return e
 }
 
-func (entry helpCommandEntry) Release(release ReleaseLifecycle) helpCommandEntry {
-	setActionCommandRelease(entry.state, release)
-	return entry
+func (e helpCommandEntry) Release(release ReleaseLifecycle) helpCommandEntry {
+	setActionCommandRelease(e.state, release)
+	return e
 }
 
-func (entry helpCommandEntry) ReplacedBy(target helpEntryTarget) helpCommandEntry {
-	replaceActionEntry(entry.state, actionTargetState(target))
-	return entry
+func (e helpCommandEntry) ReplacedBy(target helpEntryTarget) helpCommandEntry {
+	targetState := actionTargetState(target)
+	replaceActionEntry(e.state, targetState)
+	return e
 }
 
-func (entries *VersionActionEntries) Long(name string) versionFlagEntry {
-	if entries == nil {
+func (e *VersionActionEntries) Long(name string) versionFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		long: name,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := versionFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *VersionActionEntries) Short(name rune) versionFlagEntry {
-	if entries == nil {
+func (e *VersionActionEntries) Short(name rune) versionFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		short: name,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := versionFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *VersionActionEntries) Literal(spelling string) versionFlagEntry {
-	if entries == nil {
+func (e *VersionActionEntries) Literal(spelling string) versionFlagEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	flag := actionFlag{
 		literal: spelling,
 	}
+	state := declareActionFlag(e.session, flag)
 	entry := versionFlagEntry{
-		state: declareActionFlag(entries.session, flag),
+		state: state,
 	}
 	return entry
 }
 
-func (entries *VersionActionEntries) Command(name string) versionCommandEntry {
-	if entries == nil {
+func (e *VersionActionEntries) Command(name string) versionCommandEntry {
+	if e == nil {
 		panicBuilderMisuse()
 	}
 	command := actionCommand{
 		name: name,
 	}
+	state := declareActionCommand(e.session, command)
 	entry := versionCommandEntry{
-		state: declareActionCommand(entries.session, command),
+		state: state,
 	}
 	return entry
 }
 
-func (entry versionFlagEntry) Hidden() versionFlagEntry {
-	setActionFlagHidden(entry.state)
-	return entry
+func (e versionFlagEntry) Hidden() versionFlagEntry {
+	setActionFlagHidden(e.state)
+	return e
 }
 
-func (entry versionFlagEntry) Description(description Description) versionFlagEntry {
-	setActionFlagDescription(entry.state, description)
-	return entry
+func (e versionFlagEntry) Description(description Description) versionFlagEntry {
+	setActionFlagDescription(e.state, description)
+	return e
 }
 
-func (entry versionFlagEntry) Placement(placement FlagPlacement) versionFlagEntry {
-	setActionFlagPlacement(entry.state, placement)
-	return entry
+func (e versionFlagEntry) Placement(placement FlagPlacement) versionFlagEntry {
+	setActionFlagPlacement(e.state, placement)
+	return e
 }
 
-func (entry versionFlagEntry) Release(release ReleaseLifecycle) versionFlagEntry {
-	setActionFlagRelease(entry.state, release)
-	return entry
+func (e versionFlagEntry) Release(release ReleaseLifecycle) versionFlagEntry {
+	setActionFlagRelease(e.state, release)
+	return e
 }
 
-func (entry versionFlagEntry) ReplacedBy(target versionEntryTarget) versionFlagEntry {
-	replaceActionEntry(entry.state, versionActionTargetState(target))
-	return entry
+func (e versionFlagEntry) ReplacedBy(target versionEntryTarget) versionFlagEntry {
+	targetState := versionActionTargetState(target)
+	replaceActionEntry(e.state, targetState)
+	return e
 }
 
-func (entry versionCommandEntry) Hidden() versionCommandEntry {
-	setActionCommandHidden(entry.state)
-	return entry
+func (e versionCommandEntry) Hidden() versionCommandEntry {
+	setActionCommandHidden(e.state)
+	return e
 }
 
-func (entry versionCommandEntry) Description(description Description) versionCommandEntry {
-	setActionCommandDescription(entry.state, description)
-	return entry
+func (e versionCommandEntry) Description(description Description) versionCommandEntry {
+	setActionCommandDescription(e.state, description)
+	return e
 }
 
-func (entry versionCommandEntry) Release(release ReleaseLifecycle) versionCommandEntry {
-	setActionCommandRelease(entry.state, release)
-	return entry
+func (e versionCommandEntry) Release(release ReleaseLifecycle) versionCommandEntry {
+	setActionCommandRelease(e.state, release)
+	return e
 }
 
-func (entry versionCommandEntry) ReplacedBy(target versionEntryTarget) versionCommandEntry {
-	replaceActionEntry(entry.state, versionActionTargetState(target))
-	return entry
+func (e versionCommandEntry) ReplacedBy(target versionEntryTarget) versionCommandEntry {
+	targetState := versionActionTargetState(target)
+	replaceActionEntry(e.state, targetState)
+	return e
 }
 
 func actionTargetState(target helpEntryTarget) *actionEntryDeclarationState {
@@ -334,45 +346,45 @@ type actionEntrySession struct {
 	inUse bool
 }
 
-func (session *actionEntrySession) activate() {
-	if session == nil {
+func (s *actionEntrySession) activate() {
+	if s == nil {
 		panic("cli: nil action-entry session")
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != actionEntrySessionPrepared {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != actionEntrySessionPrepared {
 		panic("cli: invalid action-entry session transition")
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: prepared action-entry session has no draft")
 	}
-	session.state = actionEntrySessionActive
+	s.state = actionEntrySessionActive
 }
 
-func (session *actionEntrySession) close() bool {
-	if session == nil {
+func (s *actionEntrySession) close() bool {
+	if s == nil {
 		return false
 	}
-	session.mu.Lock()
-	retainedUse := session.inUse
-	session.state = actionEntrySessionClosed
-	session.mu.Unlock()
+	s.mu.Lock()
+	retainedUse := s.inUse
+	s.state = actionEntrySessionClosed
+	s.mu.Unlock()
 
-	session.uses.Wait()
+	s.uses.Wait()
 
-	session.mu.Lock()
-	session.inUse = false
-	session.draft = nil
-	session.mu.Unlock()
+	s.mu.Lock()
+	s.inUse = false
+	s.draft = nil
+	s.mu.Unlock()
 
 	return retainedUse
 }
 
-func (session *actionEntrySession) invoke(callback func()) (cause error) {
-	session.activate()
+func (s *actionEntrySession) invoke(callback func()) (cause error) {
+	s.activate()
 	defer func() {
 		recovered := recover()
-		retainedUse := session.close()
+		retainedUse := s.close()
 
 		switch recovered := recovered.(type) {
 		case nil:
@@ -391,36 +403,36 @@ func (session *actionEntrySession) invoke(callback func()) (cause error) {
 	return nil
 }
 
-func (session *actionEntrySession) acquire() (*actionEntryDeclarationScope, func()) {
-	if session == nil {
+func (s *actionEntrySession) acquire() (*actionEntryDeclarationScope, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if session.state != actionEntrySessionActive || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	if s.state != actionEntrySessionActive || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
-		session.mu.Unlock()
+	if s.draft == nil {
+		s.mu.Unlock()
 		panic("cli: active action-entry session has no draft")
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	draft := session.draft
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	draft := s.draft
+	s.mu.Unlock()
 
 	release := func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}
 
 	return draft, release
 }
 
-func (session *actionEntrySession) use(callback func(*actionEntryDeclarationScope)) {
-	draft, release := session.acquire()
+func (s *actionEntrySession) use(callback func(*actionEntryDeclarationScope)) {
+	draft, release := s.acquire()
 	defer release()
 	callback(draft)
 }
@@ -476,7 +488,7 @@ func declareActionFlag(session *actionEntrySession, flag actionFlag) *actionEntr
 		state = &actionEntryDeclarationState{
 			session:    session,
 			index:      index,
-			configured: map[actionEntryField]struct{}{},
+			configured: make(map[actionEntryField]struct{}),
 		}
 	})
 	return state
@@ -504,7 +516,7 @@ func declareActionCommand(session *actionEntrySession, command actionCommand) *a
 		state = &actionEntryDeclarationState{
 			session:    session,
 			index:      index,
-			configured: map[actionEntryField]struct{}{},
+			configured: make(map[actionEntryField]struct{}),
 		}
 	})
 	return state
@@ -536,73 +548,83 @@ func mutateActionEntry(state *actionEntryDeclarationState, field actionEntryFiel
 }
 
 func setActionFlagHidden(state *actionEntryDeclarationState) {
-	mutateActionEntry(state, actionEntryFieldHidden, func(entry *authoringActionEntry) bool {
+	hide := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryFlag {
 			return false
 		}
 		entry.flag.hidden = true
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldHidden, hide)
 }
 
 func setActionFlagDescription(state *actionEntryDeclarationState, description Description) {
-	mutateActionEntry(state, actionEntryFieldDescription, func(entry *authoringActionEntry) bool {
+	setDescription := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryFlag {
 			return false
 		}
 		entry.flag.description = description
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldDescription, setDescription)
 }
 
 func setActionFlagPlacement(state *actionEntryDeclarationState, placement FlagPlacement) {
-	mutateActionEntry(state, actionEntryFieldPlacement, func(entry *authoringActionEntry) bool {
-		if entry.kind != authoringActionEntryFlag || !validActionPlacement(placement) {
+	setPlacement := func(entry *authoringActionEntry) bool {
+		if entry.kind != authoringActionEntryFlag {
+			return false
+		}
+		if !placement.validOrUnspecified() {
 			return false
 		}
 		entry.flag.placement = placement
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldPlacement, setPlacement)
 }
 
 func setActionFlagRelease(state *actionEntryDeclarationState, release ReleaseLifecycle) {
-	mutateActionEntry(state, actionEntryFieldRelease, func(entry *authoringActionEntry) bool {
+	setRelease := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryFlag {
 			return false
 		}
 		entry.flag.release = release
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldRelease, setRelease)
 }
 
 func setActionCommandHidden(state *actionEntryDeclarationState) {
-	mutateActionEntry(state, actionEntryFieldHidden, func(entry *authoringActionEntry) bool {
+	hide := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryCommand {
 			return false
 		}
 		entry.command.hidden = true
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldHidden, hide)
 }
 
 func setActionCommandDescription(state *actionEntryDeclarationState, description Description) {
-	mutateActionEntry(state, actionEntryFieldDescription, func(entry *authoringActionEntry) bool {
+	setDescription := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryCommand {
 			return false
 		}
 		entry.command.description = description
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldDescription, setDescription)
 }
 
 func setActionCommandRelease(state *actionEntryDeclarationState, release ReleaseLifecycle) {
-	mutateActionEntry(state, actionEntryFieldRelease, func(entry *authoringActionEntry) bool {
+	setRelease := func(entry *authoringActionEntry) bool {
 		if entry.kind != authoringActionEntryCommand {
 			return false
 		}
 		entry.command.release = release
 		return true
-	})
+	}
+	mutateActionEntry(state, actionEntryFieldRelease, setRelease)
 }
 
 func replaceActionEntry(source, target *actionEntryDeclarationState) {
@@ -650,8 +672,15 @@ func stageIntrinsicActionEntries(draft *declarationDraft, entries []authoringAct
 func intrinsicVersionText(version VersionConfig, release ReleaseScheme) (string, bool, error) {
 	configured := version.Disabled || version.WhenEmpty || version.Commit != "" || version.CommitLength != 0 ||
 		version.ReplaceEntries != nil
-	if version.CommitLength < 0 || (version.CommitLength > 0 && version.Commit == "") ||
-		strings.ContainsAny(version.Commit, "\r\n") {
+	negativeCommitLength := version.CommitLength < 0
+	missingCommitText := version.CommitLength > 0 && version.Commit == ""
+	if negativeCommitLength {
+		return "", false, errInvalidAuthoringTransaction
+	}
+	if missingCommitText {
+		return "", false, errInvalidAuthoringTransaction
+	}
+	if strings.ContainsAny(version.Commit, "\r\n") {
 		return "", false, errInvalidAuthoringTransaction
 	}
 	if !release.valid() {
@@ -671,7 +700,8 @@ func intrinsicVersionText(version VersionConfig, release ReleaseScheme) (string,
 			commit = string(runes[:version.CommitLength])
 		}
 	}
-	return text + " (" + commit + ")", true, nil
+	versionText := text + " (" + commit + ")"
+	return versionText, true, nil
 }
 
 const (
@@ -737,11 +767,13 @@ func captureHelpActionEntries(replace func(*HelpActionEntries)) ([]authoringActi
 		draft: scope,
 		state: actionEntrySessionPrepared,
 	}
-	if cause := session.invoke(func() {
-		replace(&HelpActionEntries{
+	cause := session.invoke(func() {
+		entries := &HelpActionEntries{
 			session: session,
-		})
-	}); cause != nil {
+		}
+		replace(entries)
+	})
+	if cause != nil {
 		return nil, cause
 	}
 	return closeActionEntryScope(scope)
@@ -773,11 +805,13 @@ func captureVersionActionEntries(replace func(*VersionActionEntries)) ([]authori
 		draft: scope,
 		state: actionEntrySessionPrepared,
 	}
-	if cause := session.invoke(func() {
-		replace(&VersionActionEntries{
+	cause := session.invoke(func() {
+		entries := &VersionActionEntries{
 			session: session,
-		})
-	}); cause != nil {
+		}
+		replace(entries)
+	})
+	if cause != nil {
 		return nil, cause
 	}
 	return closeActionEntryScope(scope)
@@ -787,7 +821,10 @@ func closeActionEntryScope(scope *actionEntryDeclarationScope) ([]authoringActio
 	if scope == nil {
 		return nil, errInvalidAuthoringTransaction
 	}
-	if !scope.valid || !validActionReplacementGraph(scope.entries) {
+	if !scope.valid {
+		return nil, errInvalidAuthoringTransaction
+	}
+	if !validActionReplacementGraph(scope.entries) {
 		return nil, errInvalidAuthoringTransaction
 	}
 	result := make([]authoringActionEntry, len(scope.entries))
@@ -819,8 +856,8 @@ func validActionReplacementGraph(entries []authoringActionEntry) bool {
 	return true
 }
 
-func validActionPlacement(placement FlagPlacement) bool {
-	switch placement {
+func (p FlagPlacement) validOrUnspecified() bool {
+	switch p {
 	case FlagPlacementUnknown, FlagPlacementCommand, FlagPlacementSubtree:
 		return true
 	default:
@@ -829,7 +866,7 @@ func validActionPlacement(placement FlagPlacement) bool {
 }
 
 func validActionFlag(flag actionFlag) bool {
-	forms := 0
+	var forms int
 	if flag.long != "" {
 		forms++
 		if !validLongFlagName("--" + flag.long) {
@@ -848,7 +885,7 @@ func validActionFlag(flag actionFlag) bool {
 			return false
 		}
 	}
-	return forms == 1 && validActionPlacement(flag.placement)
+	return forms == 1 && flag.placement.validOrUnspecified()
 }
 
 func validActionCommand(command actionCommand) bool {
@@ -867,9 +904,11 @@ func containsForbiddenDeclarationText(text string) bool {
 func actionFlagGrammar(flag actionFlag) (FlagSpellingKind, string, bool) {
 	switch {
 	case flag.long != "":
-		return FlagSpellingLong, "--" + flag.long, true
+		text := "--" + flag.long
+		return FlagSpellingLong, text, true
 	case flag.short != 0:
-		return FlagSpellingShort, "-" + string(flag.short), true
+		text := "-" + string(flag.short)
+		return FlagSpellingShort, text, true
 	case flag.literal != "":
 		return FlagSpellingLiteral, flag.literal, true
 	default:
@@ -888,21 +927,20 @@ func actionEnabled(actions authoringIntrinsicActions, action intrinsicAction) bo
 	}
 }
 
-func (actions authoringIntrinsicActions) semanticDefinition() (intrinsicActions, bool) {
-	if actions.helpRenderer == nil {
+func (a authoringIntrinsicActions) semanticDefinition() (intrinsicActions, bool) {
+	if a.helpRenderer == nil {
 		return intrinsicActions{}, false
 	}
-	helpRenderer := actions.helpRenderer
 	help := helpActionDefinition{
-		disabled:  actions.helpDisabled,
-		whenEmpty: actions.helpWhenEmpty,
-		render:    helpRenderer,
+		disabled:  a.helpDisabled,
+		whenEmpty: a.helpWhenEmpty,
+		render:    a.helpRenderer,
 	}
 	version := versionActionDefinition{
-		text:      actions.versionText,
-		present:   actions.versionPresent,
-		disabled:  actions.versionDisabled,
-		whenEmpty: actions.versionWhenEmpty,
+		text:      a.versionText,
+		present:   a.versionPresent,
+		disabled:  a.versionDisabled,
+		whenEmpty: a.versionWhenEmpty,
 	}
 	return acceptIntrinsicActions(help, version), true
 }
@@ -937,11 +975,13 @@ func prepareIntrinsicActions(draft *declarationCandidate, root acceptanceCommand
 				}
 				draft.ActionFlagGrammar(ref, entry.action, kind, text, placement, enabled)
 			}
-			draft.ActionEntryPresentation(ref, snapshotPresentation(entry.flag.description, nil, entry.flag.hidden), position)
+			flagPresentation := snapshotPresentation(entry.flag.description, nil, entry.flag.hidden)
+			draft.ActionEntryPresentation(ref, flagPresentation, position)
 			draft.ActionEntryLifecycle(ref, entry.flag.release, position)
 		case authoringActionEntryCommand:
 			draft.ActionCommandGrammar(ref, entry.action, entry.command.name, enabled)
-			draft.ActionEntryPresentation(ref, snapshotPresentation(entry.command.description, nil, entry.command.hidden), position)
+			commandPresentation := snapshotPresentation(entry.command.description, nil, entry.command.hidden)
+			draft.ActionEntryPresentation(ref, commandPresentation, position)
 			draft.ActionEntryLifecycle(ref, entry.command.release, position)
 		default:
 			return errStaticDeclarationRejected
@@ -976,34 +1016,8 @@ type actionCommandGrammar struct {
 	enabled  bool
 }
 
-// actionCommandGrammarInput is the complete immutable payload of one intrinsic action command.
-type actionCommandGrammarInput struct {
-	ID       ActionEntryID
-	Parent   CommandID
-	Action   intrinsicAction
-	Name     string
-	Position declarationPosition
-	Enabled  bool
-}
-
-func validActionCommandGrammarInput(input actionCommandGrammarInput) bool {
-	return input.ID.present() && input.Parent.present() && input.Action != intrinsicActionInvalid && input.Name != ""
-}
-
-func acceptActionCommandGrammar(input actionCommandGrammarInput) actionCommandGrammar {
-	if !validActionCommandGrammarInput(input) {
-		panic("semantic: invalid action-command grammar")
-	}
-	grammar := actionCommandGrammar{
-		id:       input.ID,
-		parent:   input.Parent,
-		action:   input.Action,
-		name:     input.Name,
-		position: input.Position,
-		enabled:  input.Enabled,
-	}
-
-	return grammar
+func (g actionCommandGrammar) valid() bool {
+	return g.id.present() && g.parent.present() && g.action != intrinsicActionInvalid && g.name != ""
 }
 
 type semanticActionFlagGrammar struct {
@@ -1018,45 +1032,8 @@ type semanticActionFlagGrammar struct {
 	enabled          bool
 }
 
-// actionFlagGrammarInput is the complete immutable payload of one intrinsic action flag.
-type actionFlagGrammarInput struct {
-	ID        ActionEntryID
-	Parent    CommandID
-	Action    intrinsicAction
-	Kind      FlagSpellingKind
-	Text      string
-	Placement FlagPlacement
-	Position  declarationPosition
-	Enabled   bool
-}
-
-func validActionFlagGrammarInput(input actionFlagGrammarInput) bool {
-	return input.ID.present() && input.Parent.present() && input.Action != intrinsicActionInvalid &&
-		input.Kind != FlagSpellingUnknown && input.Text != "" && input.Placement != FlagPlacementUnknown
-}
-
-func acceptActionFlagGrammar(input actionFlagGrammarInput) semanticActionFlagGrammar {
-	if !validActionFlagGrammarInput(input) {
-		panic("semantic: invalid action-flag grammar")
-	}
-	grammar := semanticActionFlagGrammar{
-		id:        input.ID,
-		parent:    input.Parent,
-		action:    input.Action,
-		kind:      input.Kind,
-		text:      input.Text,
-		placement: input.Placement,
-		position:  input.Position,
-		enabled:   input.Enabled,
-	}
-
-	return grammar
-}
-
-func acceptDefaultedActionFlagGrammar(input actionFlagGrammarInput) semanticActionFlagGrammar {
-	entry := acceptActionFlagGrammar(input)
-	entry.defaultPlacement = true
-	return entry
+func (g semanticActionFlagGrammar) valid() bool {
+	return g.id.present() && g.parent.present() && g.action != intrinsicActionInvalid && g.kind != FlagSpellingUnknown && g.text != "" && g.placement != FlagPlacementUnknown
 }
 
 type helpActionDefinition struct {
@@ -1065,17 +1042,13 @@ type helpActionDefinition struct {
 	render    HelpRenderer
 }
 
-func (definition helpActionDefinition) Valid() bool { return definition.render != nil }
+func (d helpActionDefinition) Valid() bool { return d.render != nil }
 
-func (definition helpActionDefinition) Disabled() bool { return definition.disabled }
-
-func (definition helpActionDefinition) WhenEmpty() bool { return definition.whenEmpty }
-
-func (definition helpActionDefinition) Render(ctx context.Context, page HelpPage, format TextFormat) (string, error) {
-	if definition.render == nil {
+func (d helpActionDefinition) Render(ctx context.Context, page HelpPage, format TextFormat) (string, error) {
+	if d.render == nil {
 		panic("semantic: invalid help action definition")
 	}
-	return definition.render(ctx, page, format)
+	return d.render(ctx, page, format)
 }
 
 type versionActionDefinition struct {
@@ -1084,12 +1057,6 @@ type versionActionDefinition struct {
 	disabled  bool
 	whenEmpty bool
 }
-
-func (definition versionActionDefinition) Text() string { return definition.text }
-
-func (definition versionActionDefinition) Disabled() bool { return definition.disabled }
-
-func (definition versionActionDefinition) Present() bool { return definition.present }
 
 // intrinsicActions is the immutable static behavior retained for frontend-owned actions.
 type intrinsicActions struct {
@@ -1111,11 +1078,7 @@ func acceptIntrinsicActions(help helpActionDefinition, version versionActionDefi
 	return result
 }
 
-func (actions intrinsicActions) Valid() bool { return actions.valid && actions.help.Valid() }
-
-func (actions intrinsicActions) Help() helpActionDefinition { return actions.help }
-
-func (actions intrinsicActions) Version() versionActionDefinition { return actions.version }
+func (a intrinsicActions) Valid() bool { return a.valid && a.help.Valid() }
 
 type actionEntryRecord struct {
 	meta         recordMeta[ActionEntryID]
@@ -1128,13 +1091,14 @@ type actionEntryRecord struct {
 
 func acceptActionEntryRecord(id ActionEntryID, parent CommandID, position declarationPosition) actionEntryRecord {
 	mustCommand(parent)
+	meta := acceptRecordMeta(id, position)
 	record := actionEntryRecord{
-		meta:   acceptRecordMeta(id, position),
+		meta:   meta,
 		parent: parent,
 	}
 	return record
 }
 
-func (record actionEntryRecord) Replacement() (ActionEntryID, bool) {
-	return record.replacement, record.replacement.present()
+func (r actionEntryRecord) Replacement() (ActionEntryID, bool) {
+	return r.replacement, r.replacement.present()
 }

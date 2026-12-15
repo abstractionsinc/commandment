@@ -2,324 +2,189 @@ package cli
 
 import "context"
 
-type completionShortcutSettlement struct {
-	changed        bool
-	processedDelta int
+type completionShortcutState struct {
+	supplyBlocked  *grammarResult
+	tailFailure    error
 	trailingAppend int
 }
 
-type completionShortcutState struct {
-	trailingAppend                  int
-	candidateSensitiveResponseFiles bool
-}
-
-type completionResponseFileLoadKey struct {
-	path string
-	base string
-}
-
-type completionResponseFileLoadResult struct {
-	snapshot responseFileSnapshot
-	err      error
-}
-
-type completionResponseFileLoadCache struct {
-	values map[completionResponseFileLoadKey]completionResponseFileLoadResult
-}
-
-func (cache *completionResponseFileLoadCache) load(access ResponseFileAccess, sourceBytes int) analysisResponseFileLoad {
-	baseLoad := responseFileLoad(access, sourceBytes)
-	if baseLoad == nil {
-		return nil
-	}
-	if cache.values == nil {
-		cache.values = make(map[completionResponseFileLoadKey]completionResponseFileLoadResult)
-	}
-	return func(ctx context.Context, path, base string) (responseFileSnapshot, error) {
-		key := completionResponseFileLoadKey{
-			path: path,
-			base: base,
-		}
-		if cached, ok := cache.values[key]; ok {
-			return cloneCompletionResponseFileSnapshot(cached.snapshot), cached.err
-		}
-		snapshot, err := baseLoad(ctx, path, base)
-		cache.values[key] = completionResponseFileLoadResult{
-			snapshot: cloneCompletionResponseFileSnapshot(snapshot),
-			err:      err,
-		}
-		return cloneCompletionResponseFileSnapshot(snapshot), err
-	}
-}
-
-func cloneCompletionResponseFileSnapshot(snapshot responseFileSnapshot) responseFileSnapshot {
-	snapshot.Content = append([]byte(nil), snapshot.Content...)
-	return snapshot
-}
-
-// settleCompletionShortcutPrefix settles fixed shortcut input around the
+// settleShortcut settles fixed shortcut input around the
 // incomplete cursor without changing lexical order. Response references in
 // ordinary/prepended input and in the final fixed append suffix share one
 // operation-local expansion session; the cursor itself remains unowned while
 // the suffix is expanded and later analyzed under canonical target grammar.
-func settleCompletionShortcutPrefix(ctx context.Context, operation *completionOperation) (completionShortcutState, error) {
-	if !completionPrefixNeedsShortcutSettlement(operation) {
+func (op *completionOperation) settleShortcut(ctx context.Context) (completionShortcutState, error) {
+	if !op.needsShortcutSettlement() {
 		return completionShortcutState{}, nil
 	}
-	invocation := operation.invocation
-	expanded := make(map[InputOriginID]struct{})
-	trailingAppend := 0
-	for processed := 0; processed < operation.input.analysisCursorArgument; {
-		stop := processed + 1
-		settledStop, err := settleResponseRange(ctx, operation.invocation, operation.invocation.analysis, processed, stop, grammarTokenIndex{})
-		delta := settledStop - stop
-		operation.input.analysisCursorArgument += delta
-		if err != nil {
-			state := completionShortcutState{
-				trailingAppend: trailingAppend,
-			}
-			return state, err
-		}
-		processed = settledStop
-
-		for {
-			settlement, err := settleNextCompletionShortcut(ctx, operation, invocation, expanded, trailingAppend, processed)
-			if err != nil {
-				state := completionShortcutState{
-					trailingAppend: trailingAppend,
-				}
-				return state, err
-			}
-			trailingAppend = settlement.trailingAppend
-			if !settlement.changed {
-				break
-			}
-			processed += settlement.processedDelta
-		}
-	}
-
+	invocation := op.invocation
+	settled, err := settleInputRange(ctx, invocation, 0, op.input.analysisCursorArgument, grammarTokenIndex{}, false)
+	op.input.analysisCursorArgument = settled.stop
+	trailingAppend := settled.trailingAppend
 	state := completionShortcutState{
 		trailingAppend: trailingAppend,
+		supplyBlocked:  settled.supplyBlocked,
+	}
+	if err != nil {
+		return state, err
 	}
 	if trailingAppend == 0 {
 		return state, nil
 	}
+	if state.supplyBlocked != nil {
+		return state, nil
+	}
 
 	args := invocation.Args()
 	tailStart := len(args) - trailingAppend
-	if !completionShortcutTailHasResponseFileSensitiveToken(args[tailStart:]) {
+	// Settle the cursor-demanded facts and immediate namespace on the branch
+	// that becomes the common prefix. Candidate discovery may legitimately
+	// depend on a provider child already demanded at the cursor, but the fixed
+	// tail itself is not inspected here.
+	prefix := analyzeGrammarPrefix(ctx, invocation, op.input.analysisCursorArgument, standardGrammarDemands)
+	if prefix.CommandPathOpen() && prefix.PendingFlagValue == nil {
+		demand := grammarNamespaceDemand{
+			Command: prefix.Current,
+			Grammar: prefix.Grammar,
+		}
+		invocation.analysis.namespace(ctx, invocation, demand)
+	}
+	// Capture the one quiescent accepted prefix before any fixed-tail expansion.
+	// Ordinary residual work and every candidate-conditioned proof fork from this
+	// exact snapshot, so accepted facts and the input being proved share a
+	// source. The operation owns the acquisition ledger; each continuation owns
+	// its fixed-tail input, cursor, response accounting and publication.
+	op.commonPrefix = invocation.analysis.forkDetached()
+	op.commonPrefixTail = trailingAppend
+	if !hasResponseMarker(args[tailStart:]) {
 		return state, nil
 	}
 
-	if completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx, operation, trailingAppend) {
-		state.candidateSensitiveResponseFiles = true
+	if !op.ordinaryShortcutCursorPossible(ctx) {
 		return state, nil
 	}
+	// The ordinary continuation forks from the common prefix too; it must not
+	// publish its fixed-tail work into the shared prefix.
+	invocation.analysis = op.commonPrefix.forkDetached()
 
-	settledStop, err := settleResponseRange(ctx, operation.invocation, operation.invocation.analysis, tailStart, len(args), grammarTokenAt(operation.input.analysisCursorArgument))
+	skip := grammarTokenAt(op.input.analysisCursorArgument)
+	settled, err = settleInputRange(ctx, invocation, tailStart, len(args), skip, true)
 	if err != nil {
-		return state, err
+		state.tailFailure = acceptedResponseFailure(invocation, err)
+		// The failed ordinary continuation is not authority for independent
+		// candidate work. Restore a fresh ordinary view from the common
+		// prefix; candidate proofs fork from the common prefix directly.
+		invocation.analysis = op.commonPrefix.forkDetached()
+		return state, nil
 	}
-	state.trailingAppend = settledStop - tailStart
+	state.trailingAppend = settled.stop - tailStart
+	state.supplyBlocked = settled.supplyBlocked
 	return state, nil
 }
 
-func completionPrefixNeedsShortcutSettlement(operation *completionOperation) bool {
-	if operation == nil || operation.invocation == nil || operation.input.analysisCursorArgument <= 0 {
+func (op *completionOperation) needsShortcutSettlement() bool {
+	if op == nil || op.invocation == nil || op.invocation.analysis == nil || op.input.analysisCursorArgument <= 0 {
 		return false
 	}
-	args := operation.invocation.Args()
-	cursor := min(operation.input.analysisCursorArgument, len(args))
-	if completionShortcutTailHasResponseFileSensitiveToken(args[:cursor]) {
+	args := op.invocation.analysis.args
+	cursor := min(op.input.analysisCursorArgument, len(args))
+	if hasResponseMarker(args[:cursor]) {
 		return true
 	}
-	return shortcutSettlementPossible(operation.invocation)
+	return op.invocation.analysis.model.maySelectShortcut()
 }
 
-func completionShortcutTailNeedsCandidateSensitiveResponseFiles(ctx context.Context, operation *completionOperation, trailingAppend int) bool {
-	if operation == nil || operation.invocation == nil || trailingAppend <= 0 ||
-		operation.input.analysisCursorArgument < 0 || operation.input.analysisCursorArgument >= len(operation.invocation.Args()) {
+// ordinaryShortcutCursorPossible reports whether the cursor can own an ordinary
+// residual continuation under its own grammar. It is a structural frontier
+// check, not a candidate-selection decision.
+func (op *completionOperation) ordinaryShortcutCursorPossible(ctx context.Context) bool {
+	prefix := analyzeGrammarPrefix(ctx, op.invocation, op.input.analysisCursorArgument, standardGrammarDemands)
+	if prefix.PendingFlagValue != nil {
+		return true
+	}
+	if prefix.HelpPath() || prefix.TerminalAction() {
 		return false
 	}
-	invocation := operation.invocation
-	args := invocation.Args()
-	tailStart := len(args) - trailingAppend
-	if tailStart < 0 || !completionShortcutTailHasResponseFileSensitiveToken(args[tailStart:]) {
+	argument := op.invocation.analysis.args[op.input.analysisCursorArgument]
+	selected := analyzeCompletionDefaultScope(ctx, op.invocation, prefix, op.input.analysisCursorArgument, argument, standardGrammarDemands)
+	if !selected.Settled {
 		return false
 	}
-	prefix := analyzeGrammarPrefix(ctx, operation.invocation, operation.input.analysisCursorArgument, standardGrammarDemands)
-	cursor := args[operation.input.analysisCursorArgument]
-	if completionCursorMaySelectCommand(prefix, cursor) {
-		invocation.materializeGrammarNamespace(ctx, grammarNamespaceDemand{
-			Command: prefix.Current,
-			Grammar: prefix.Grammar,
-		})
-		prefix = analyzeGrammarPrefix(ctx, operation.invocation, operation.input.analysisCursorArgument, standardGrammarDemands)
+	if selected.StructuralOwner {
+		return false
 	}
-	syntax := analyzeCompletionSyntax(operation.invocation, prefix)
-	model := operation.invocation.analysis.effectiveModel
-	grammar, ok := model.EffectiveGrammar()
+	prefix = selected.Prefix
+	grammar, ok := operationGrammarScope(op.invocation, op.invocation.analysis, prefix.Grammar.SelectedProfiles)
 	if !ok {
 		return false
 	}
-	matcher := prepareCompletionMatcher(operation.input, completionMatchQuery(operation))
-	matches := func(value string) bool {
-		candidate := CompletionCandidate{
-			Value: value,
-		}
-		_, matched := matcher.matchCandidate(candidate, nil)
-		return matched
+	dialect, ok := grammar.Dialect(prefix.Current)
+	if !ok {
+		return false
 	}
-	for _, candidate := range syntax.CommandOrder {
-		if candidate.Kind() != completionSyntaxCandidateCommandEntry {
-			continue
-		}
-		for _, entry := range grammar.CommandEntries(prefix.Current) {
-			if entry.id == candidate.CommandEntry() && matches(entry.name) {
-				return true
-			}
-		}
+	frontier := prefix.argumentFrontier.clone()
+	forms := grammar.ArgumentForms(prefix.Current)
+	if !frontier.matches(forms) {
+		args := op.invocation.Args()
+		frontier.rebuild(forms, args, prefix.GenericEndOfOptions)
 	}
-	commands := append([]CommandID(nil), prefix.Grammar.Selection.Path...)
-	if len(commands) == 0 || commands[len(commands)-1] != prefix.Current {
-		commands = append(commands, prefix.Current)
-	}
-	for _, candidate := range syntax.FlagOrder {
-		switch candidate.Kind() {
-		case completionSyntaxCandidateFlagAction:
-			for _, command := range commands {
-				for _, action := range grammar.ActionFlags(command) {
-					if action.id == candidate.ActionEntry() && matches(action.text) {
-						return true
-					}
-				}
-			}
-		case completionSyntaxCandidateFlagSpelling:
-			for _, command := range commands {
-				for _, flag := range grammar.Flags(command) {
-					profileSelector := false
-					for _, profile := range model.GrammarProfilesForCommand(flag.command) {
-						selector, present := profile.Selector()
-						if present && selector == flag.destination {
-							profileSelector = true
-							break
-						}
-					}
-					if !profileSelector {
-						continue
-					}
-					for _, spelling := range flag.Spellings() {
-						if spelling.id == candidate.FlagSpelling() && matches(spelling.text) {
-							return true
-						}
-					}
-				}
-			}
-		default:
-			continue
-		}
-	}
-	return false
+	window := globalFlagRecognitionWindow(prefix.FlagsEnabled, prefix.route, dialect)
+	return frontier.hasCandidate(op.input.analysisCursorArgument, argument, prefix.GenericEndOfOptions, window)
 }
 
-func completionShortcutTailHasResponseFileSensitiveToken(args []string) bool {
+func hasResponseMarker(args []string) bool {
+	const minimumEscapedArgumentLength = 2
 	for _, argument := range args {
-		if len(argument) >= 2 && (argument[0] == '@' || (argument[0] == '\\' && argument[1] == '@')) {
+		if len(argument) < minimumEscapedArgumentLength {
+			continue
+		}
+		escapedMarker := argument[0] == '\\' && argument[1] == '@'
+		responseMarker := argument[0] == '@' || escapedMarker
+		if responseMarker {
 			return true
 		}
 	}
 	return false
 }
 
-func analyzeShortcutPendingFlagCompletion(ctx context.Context, operation *completionOperation, prefix grammarPrefixResult, invocation *invocation) (grammarPrefixResult, bool) {
-	if prefix.PendingFlagValue == nil || operation.input.analysisCursorArgument < 0 ||
-		operation.input.analysisCursorArgument >= len(operation.invocation.Args()) {
+func (op *completionOperation) shortcutPendingFlag(ctx context.Context, prefix grammarPrefixResult) (grammarPrefixResult, bool) {
+	if prefix.PendingFlagValue == nil {
+		return prefix, true
+	}
+	cursor := op.input.analysisCursorArgument
+	if cursor < 0 || cursor >= len(op.invocation.analysis.args) {
 		return prefix, true
 	}
 	pending := *prefix.PendingFlagValue
-	args := operation.invocation.Args()
-	// Grammar needs one complete representative token at the value-owned cursor
-	// in order to consume the immutable fixed suffix. The representative is
-	// never converted or published; the real pending occurrence is restored
-	// before the completion callback observes the request.
-	args[operation.input.analysisCursorArgument] = "shortcut-completion-value"
-	var demands grammarDemands
-	if invocation != nil {
-		demands = standardGrammarDemands
+	// Grammar consumes the fixed suffix with one representative value token.
+	// Restore the real pending occurrence before the callback observes it.
+	analysis := op.invocation.analysis
+	input := ownedGrammarInput(analysis, len(analysis.args))
+	binding := op.invocation.syntheticScannerBinding()
+	input.substitute(cursor, "shortcut-completion-value", binding)
+	continuation := analyzeGrammarArgumentsPrefix(ctx, op.invocation, input, grammarTokenIndex{}, standardGrammarDemands)
+	if cursor >= len(continuation.Grammar.Ownership) {
+		return continuation, false
 	}
-	branch := analyzeGrammarArgumentsPrefix(ctx, operation.invocation, args, grammarTokenIndex{}, demands)
-	cursor := operation.input.analysisCursorArgument
-	if cursor >= len(branch.Grammar.Ownership) || len(branch.Grammar.Issues) != 0 ||
-		len(branch.Grammar.IncompleteNamespaces) != 0 {
-		return branch, false
+	if continuation.Grammar.failed() {
+		return continuation, false
 	}
-	owner := branch.Grammar.Ownership[cursor]
-	if owner.Role != tokenRoleFlagValue ||
-		owner.Flag != pending.Flag || owner.FlagSpelling != pending.Spelling ||
-		owner.Command != pending.Command || owner.Destination != pending.Destination ||
-		owner.Form != pending.Form || owner.Occurrence != pending.Occurrence {
-		return branch, false
+	if len(continuation.Grammar.IncompleteNamespaces) != 0 {
+		return continuation, false
 	}
-	branch.PendingFlagValue = &pending
-	return branch, true
-}
-
-// settleNextCompletionShortcut applies the first not-yet-expanded shortcut
-// selected within the already-processed lexical frontier. Prefixes are
-// inspected through the ordinary grammar analyzer, so shortcut recognition and
-// the canonical target remain the same semantic selection operation.
-func settleNextCompletionShortcut(ctx context.Context, operation *completionOperation, invocation *invocation, expanded map[InputOriginID]struct{}, trailingAppend, processed int) (completionShortcutSettlement, error) {
-	cursor := operation.input.analysisCursorArgument
-	if processed > cursor {
-		processed = cursor
+	owner := continuation.Grammar.Ownership[cursor]
+	if owner.Role != tokenRoleFlagValue {
+		return continuation, false
 	}
-	for boundary := 1; boundary <= processed; boundary++ {
-		prefix := analyzeGrammarPrefix(ctx, operation.invocation, boundary, standardGrammarDemands)
-		if code, err := invocation.supplyFailure(); err != nil {
-			return completionShortcutSettlement{}, operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", err)
-		}
-		selection, ok := selectedShortcutFromPrefix(operation.invocation, prefix, expanded, boundary, cursor)
-		if !ok {
-			continue
-		}
-		residualEnd := len(operation.invocation.Args()) - trailingAppend
-		prepend := selection.definition.Args()
-		appendArgs := selection.definition.AppendArgs()
-		_, err := operation.invocation.ApplyShortcut(selection, residualEnd)
-		if err != nil {
-			panic("cli: accepted completion shortcut state is inconsistent")
-		}
-		expanded[selection.input] = struct{}{}
-		cursor += len(prepend)
-		processedDelta := len(prepend)
-
-		// Fixed prepend argv is lexically before every later residual token, so
-		// expand that generated range immediately through the shared response
-		// session. Fixed append argv remains physically after the residual cursor;
-		// settleCompletionShortcutPrefix expands the final trailing range only
-		// after all shortcut splices are complete, while leaving the cursor unowned.
-		prependStart := selection.selectorIndex + 1
-		prependStop := prependStart + len(prepend)
-		if len(prepend) != 0 {
-			settledStop, expandErr := settleResponseRange(ctx, operation.invocation, operation.invocation.analysis, prependStart, prependStop, grammarTokenIndex{})
-			delta := settledStop - prependStop
-			cursor += delta
-			processedDelta += delta
-			if expandErr != nil {
-				operation.input.analysisCursorArgument = cursor
-				return completionShortcutSettlement{}, expandErr
-			}
-		}
-		operation.input.analysisCursorArgument = cursor
-		result := completionShortcutSettlement{
-			changed:        true,
-			processedDelta: processedDelta,
-			trailingAppend: trailingAppend + len(appendArgs),
-		}
-		return result, nil
+	if owner.Flag != pending.Flag || owner.FlagSpelling != pending.Spelling {
+		return continuation, false
 	}
-	settlement := completionShortcutSettlement{
-		trailingAppend: trailingAppend,
+	if owner.Command != pending.Command || owner.Destination != pending.Destination {
+		return continuation, false
 	}
-	return settlement, nil
+	if owner.Form != pending.Form || owner.Occurrence != pending.Occurrence {
+		return continuation, false
+	}
+	continuation.PendingFlagValue = &pending
+	return continuation, true
 }

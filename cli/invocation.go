@@ -5,7 +5,12 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
+
+// errInvalidEnvironmentEntry is the fixed parse failure for a missing '='.
+var errInvalidEnvironmentEntry = errors.New("cli: malformed environment entry")
 
 // Env is an explicit environment snapshot for an invocation. Entry order is
 // preserved; use EnvFromMap when a deterministic name-sorted projection of a map
@@ -25,7 +30,7 @@ func EnvFromEnviron(entries []string) (Env, error) {
 	for _, entry := range entries {
 		name, value, found := strings.Cut(entry, "=")
 		if !found {
-			return nil, &invalidEnvironmentEntryError{}
+			return nil, errInvalidEnvironmentEntry
 		}
 		environment = append(environment, EnvEntry{
 			Name:  name,
@@ -51,11 +56,6 @@ func EnvFromMap(values map[string]string) Env {
 	}
 	return environment
 }
-
-type invalidEnvironmentEntryError struct{}
-
-// Error returns the stable malformed-environment-entry failure description.
-func (err *invalidEnvironmentEntryError) Error() string { return "cli: malformed environment entry" }
 
 // RunRequest supplies one explicit in-process execution. Its slices and host
 // capabilities belong to that operation; absent optional capabilities remain
@@ -120,6 +120,7 @@ var errInvalidEnvironment = errors.New("invalid prepared environment input")
 // invocationInput is the detached cross-frontend semantic input retained for one invocation.
 // Frontend-only process, completion, and inspection capabilities remain with their frontend owners.
 type invocationInput struct {
+	frontendExport   CommandID // Run-owned exact frontend export identity.
 	args             []string
 	environment      []EnvEntry
 	workingDirectory string
@@ -130,9 +131,9 @@ type invocationInput struct {
 	limits           AnalysisLimits
 }
 
-func (provider typedDefaultProvider[C]) validDefaultProvider() bool { return provider.provide != nil }
+func (p typedDefaultProvider[C]) validDefaultProvider() bool { return p.provide != nil }
 
-func (provider typedFactProvider[C]) validFactProvider() bool { return provider.provide != nil }
+func (p typedFactProvider[C]) validFactProvider() bool { return p.provide != nil }
 
 func snapshotInvocationInput(input invocationInput) (invocationInput, error) {
 	normalized, err := normalizeAnalysisLimits(input.limits)
@@ -141,7 +142,10 @@ func snapshotInvocationInput(input invocationInput) (invocationInput, error) {
 	}
 	defaultSnapshot := append([]DefaultProvider(nil), input.defaults...)
 	factSnapshot := append([]FactProvider(nil), input.facts...)
-	if !validDefaultProviderList(defaultSnapshot) || !validFactProviderList(factSnapshot) {
+	if !validDefaultProviderList(defaultSnapshot) {
+		return invocationInput{}, errInvalidInvocationProvider
+	}
+	if !validFactProviderList(factSnapshot) {
 		return invocationInput{}, errInvalidInvocationProvider
 	}
 	input.args = append([]string(nil), input.args...)
@@ -179,33 +183,51 @@ func validFactProviderList(providers []FactProvider) bool {
 }
 
 func validEnvironmentEntry(entry EnvEntry) bool {
-	return entry.Name != "" && !strings.ContainsAny(entry.Name, "=\x00") && !strings.ContainsRune(entry.Value, '\x00')
+	if entry.Name == "" || strings.ContainsAny(entry.Name, "=\x00") {
+		return false
+	}
+	return !strings.ContainsRune(entry.Value, '\x00')
 }
 
 type invocation struct {
-	scope identityScope
+	// factEvaluations is the operation-owned fact-provider evaluation store. It
+	// is keyed by the exact command declaration, provider and established fact
+	// configuration observation, so equivalent branch views reuse one evaluation
+	// while different observations evaluate independently.
+	factEvaluations map[factEvaluationKey][]factEvaluation
+	supplyMessage   string
 
-	program   staticProgram
+	// Operation-owned validated domain snapshots keyed by declaration birth and
+	// the exact authorized observation. Branch-local entry identities and
+	// publication remain per view.
+	domainEvaluations domainEvaluations
+
+	// responseFailureMu protects operation-owned failure wrappers keyed by exact
+	// acquisition or lexical admission. The receipt itself never stores a
+	// branch-local failure.
+	responseFailureMu sync.Mutex
+	responseFailures  map[responseFailureEvent]error
+	inputOccurrence   atomic.Uint64
+	scope             identityScope
+
+	program   program
 	callbacks declarationCallbacks
 	input     invocationInput
 
-	signalDescription semanticSignalSourceDescription
+	signalDescription signalDescription
 	presentation      *frameworkPresentationState
-	publication       publicationBarrier
 
-	analysis *analysisState
+	publication publicationBarrier
+	analysis    *branch
 }
 
 // beginInvocation creates the stable operation shell without starting semantic analysis.
-func beginInvocation(base staticProgram, callbacks declarationCallbacks, identity *applicationIdentity, signalDescription semanticSignalSourceDescription, input invocationInput) (*invocation, error) {
+func beginInvocation(base program, callbacks declarationCallbacks, identity *applicationIdentity, signalDescription signalDescription, input invocationInput) (*invocation, error) {
 	if !base.Valid() {
 		panic("invocation: invalid application declarations")
 	}
 	if identity == nil {
 		panic("invocation: invalid application identity")
-	}
-	if input.limits.Diagnostics < 0 {
-		panic("invocation: negative diagnostic limit")
 	}
 	for _, entry := range input.environment {
 		if !validEnvironmentEntry(entry) {
@@ -213,23 +235,22 @@ func beginInvocation(base staticProgram, callbacks declarationCallbacks, identit
 		}
 	}
 
+	application := base.Application()
+	presentation := prepareFrameworkPresentationState(application.frameworkLocalization, application.name)
 	operation := &invocation{
 		scope: identityScope{
 			application: identity,
 			operation:   &operationIdentity{},
 		},
 		program:           base,
+		supplyMessage:     "invocation value supply failed",
 		callbacks:         callbacks,
 		input:             input,
 		signalDescription: signalDescription,
-		presentation:      prepareFrameworkPresentationState(base.Application().frameworkLocalization, base.Application().name),
+		presentation:      presentation,
 	}
 
 	return operation, nil
 }
 
-func (operation *invocation) DiagnosticLimit() int { return operation.input.limits.Diagnostics }
-
-func (operation *invocation) Env() []EnvEntry {
-	return append([]EnvEntry(nil), operation.input.environment...)
-}
+func (op *invocation) DiagnosticLimit() int { return op.input.limits.Diagnostics }

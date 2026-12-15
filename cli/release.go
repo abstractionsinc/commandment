@@ -5,50 +5,50 @@ import "cmp"
 // Release attaches lifecycle to this exact flag-spelling declaration and returns the declaration
 // for continued fluent authoring; lifecycle belongs to the declaration rather than the destination
 // or replacement relation.
-func (declaration FlagSpellingDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) FlagSpellingDeclaration[C, T] {
-	return configureFlagSpellingRelease(declaration, lifecycle)
+func (d FlagSpellingDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) FlagSpellingDeclaration[C, T] {
+	return configureFlagSpellingRelease(d, lifecycle)
 }
 
 // Release attaches lifecycle to this exact environment-input declaration and returns it for
 // continued fluent authoring; lifecycle does not alter environment provenance or destination
 // identity.
-func (declaration EnvironmentInputDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) EnvironmentInputDeclaration[C, T] {
-	stageEnvironmentLifecycle(declaration.state, declaration.producer, lifecycle)
-	return declaration
+func (d EnvironmentInputDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) EnvironmentInputDeclaration[C, T] {
+	stageEnvironmentLifecycle(d.state, d.producer, lifecycle)
+	return d
 }
 
 // Release attaches lifecycle to this prefix environment-input declaration.
-func (declaration EnvironmentPrefixDeclaration[C, K, V]) Release(lifecycle ReleaseLifecycle) EnvironmentPrefixDeclaration[C, K, V] {
-	stageEnvironmentLifecycle(declaration.state, declaration.producer, lifecycle)
-	return declaration
+func (d EnvironmentPrefixDeclaration[C, K, V]) Release(lifecycle ReleaseLifecycle) EnvironmentPrefixDeclaration[C, K, V] {
+	stageEnvironmentLifecycle(d.state, d.producer, lifecycle)
+	return d
 }
 
 // Release attaches lifecycle to this exact argument-form declaration and returns it for continued
 // fluent authoring.
-func (declaration ArgumentFormDeclaration[C]) Release(lifecycle ReleaseLifecycle) ArgumentFormDeclaration[C] {
-	stageArgumentFormLifecycle(declaration.state, declaration.form, lifecycle)
-	return declaration
+func (d ArgumentFormDeclaration[C]) Release(lifecycle ReleaseLifecycle) ArgumentFormDeclaration[C] {
+	stageArgumentFormLifecycle(d.state, d.form, lifecycle)
+	return d
 }
 
 // Release attaches lifecycle to this exact argument-literal declaration and returns it for
 // continued fluent authoring.
-func (declaration ArgumentLiteralDeclaration[C]) Release(lifecycle ReleaseLifecycle) ArgumentLiteralDeclaration[C] {
-	stageArgumentTermLifecycle(declaration.state, declaration.term, lifecycle)
-	return declaration
+func (d ArgumentLiteralDeclaration[C]) Release(lifecycle ReleaseLifecycle) ArgumentLiteralDeclaration[C] {
+	stageArgumentTermLifecycle(d.state, d.term, lifecycle)
+	return d
 }
 
 // Release attaches lifecycle to this exact finite-domain value declaration and returns it for
 // continued fluent authoring.
-func (declaration DomainValueDeclaration[T]) Release(lifecycle ReleaseLifecycle) DomainValueDeclaration[T] {
-	declaration.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.lifecycle = lifecycle })
-	return declaration
+func (d DomainValueDeclaration[T]) Release(lifecycle ReleaseLifecycle) DomainValueDeclaration[T] {
+	d.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.lifecycle = lifecycle })
+	return d
 }
 
 // Release attaches lifecycle to this exact finite-domain alias declaration and returns it for
 // continued fluent authoring.
-func (declaration DomainAliasDeclaration[T]) Release(lifecycle ReleaseLifecycle) DomainAliasDeclaration[T] {
-	declaration.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.lifecycle = lifecycle })
-	return declaration
+func (d DomainAliasDeclaration[T]) Release(lifecycle ReleaseLifecycle) DomainAliasDeclaration[T] {
+	d.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.lifecycle = lifecycle })
+	return d
 }
 
 // ReleaseScheme is the immutable reusable application authority for comparing release identifiers.
@@ -164,7 +164,10 @@ func compileRelease(scheme ReleaseScheme) (ReleaseScheme, error) {
 	case releaseSchemeOrdered:
 		current := scheme.state.current
 		order := append([]string(nil), scheme.state.order...)
-		if current == "" || len(order) == 0 {
+		if current == "" {
+			return ReleaseScheme{}, errInvalidReleaseScheme
+		}
+		if len(order) == 0 {
 			return ReleaseScheme{}, errInvalidReleaseScheme
 		}
 
@@ -198,59 +201,70 @@ func compileRelease(scheme ReleaseScheme) (ReleaseScheme, error) {
 	}
 }
 
-func (scheme ReleaseScheme) valid() bool {
-	return scheme.state != nil &&
-		(scheme.state.kind == releaseSchemeSemVer || scheme.state.kind == releaseSchemeOrdered)
+func (s ReleaseScheme) valid() bool {
+	if s.state == nil {
+		return false
+	}
+	return s.state.kind == releaseSchemeSemVer || s.state.kind == releaseSchemeOrdered
 }
 
-func (scheme ReleaseScheme) current() string {
-	if !scheme.valid() {
+func (s ReleaseScheme) current() string {
+	if !s.valid() {
 		return ""
 	}
-	return scheme.state.current
+	return s.state.current
 }
 
-func (scheme ReleaseScheme) validate(release string) error {
-	if !scheme.valid() || release == "" {
-		return errInvalidRelease
+func (s *releaseSchemeImpl) resolveOrder(release string) (releaseOrderValue, error) {
+	if release == "" {
+		return releaseOrderValue{}, errInvalidRelease
 	}
-
-	switch scheme.state.kind {
+	switch s.kind {
 	case releaseSchemeSemVer:
-		if _, ok := parseSemVer(release); !ok {
-			return errInvalidRelease
+		version, ok := parseSemVer(release)
+		if !ok {
+			return releaseOrderValue{}, errInvalidRelease
 		}
-
+		result := releaseOrderValue{
+			version: version,
+		}
+		return result, nil
 	case releaseSchemeOrdered:
-		if _, ok := scheme.state.index[release]; !ok {
-			return errInvalidRelease
+		ordinal, ok := s.index[release]
+		if !ok {
+			return releaseOrderValue{}, errInvalidRelease
 		}
-
+		result := releaseOrderValue{
+			ordinal: ordinal,
+		}
+		return result, nil
 	default:
-		return errInvalidRelease
+		return releaseOrderValue{}, errInvalidRelease
 	}
-
-	return nil
 }
 
-func (scheme ReleaseScheme) compare(left, right string) (int, error) {
-	if err := scheme.validate(left); err != nil {
-		return 0, err
-	}
-	if err := scheme.validate(right); err != nil {
-		return 0, err
-	}
-
-	switch scheme.state.kind {
+func (s ReleaseScheme) compareOrder(left, right releaseOrderValue) int {
+	switch s.state.kind {
 	case releaseSchemeOrdered:
-		return cmp.Compare(scheme.state.index[left], scheme.state.index[right]), nil
-
+		return cmp.Compare(left.ordinal, right.ordinal)
 	case releaseSchemeSemVer:
-		l, _ := parseSemVer(left)
-		r, _ := parseSemVer(right)
-		return compareSemVer(l, r), nil
-
+		return compareSemVer(left.version, right.version)
 	default:
-		return 0, errInvalidReleaseScheme
+		return 0
 	}
+}
+
+func (s ReleaseScheme) compare(left, right string) (int, error) {
+	if !s.valid() {
+		return 0, errInvalidRelease
+	}
+	leftOrder, err := s.state.resolveOrder(left)
+	if err != nil {
+		return 0, err
+	}
+	rightOrder, err := s.state.resolveOrder(right)
+	if err != nil {
+		return 0, err
+	}
+	return s.compareOrder(leftOrder, rightOrder), nil
 }

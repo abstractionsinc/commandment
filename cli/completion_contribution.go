@@ -6,131 +6,363 @@ import (
 	"slices"
 )
 
-const completionHeapBranchingFactor = 2
-
 var errInvalidCompletionContribution = errors.New("cli: invalid completion contribution")
 
-func (operation *completionOperation) completionCallbackDependencies(ctx context.Context, model *effectiveModel, prefix grammarPrefixResult, requirements []dependencyRequirement) (Dependencies, valueAnalysis, bool) {
-	values := analyzeValues(ctx, operation.invocation, prefix.Grammar)
-	if values.Unsupported || len(values.Issues) != 0 {
-		return Dependencies{}, values, false
+const (
+	completionCallbackFailedMessage      = "completion callback failed"
+	invalidCompletionContributionMessage = "invalid completion contribution"
+)
+
+// invalidContribution reports a rejected proposal with its original cause.
+// The caller still owns partial results and final diagnostic admission.
+func (op *completionOperation) invalidContribution(cause error) *diagnosticFailureError {
+	presentation := op.invocation.FrameworkPresentation()
+	diagnostics := []diagnostic{
+		{
+			Code:             string(DiagnosticInvalidCompletionContribution),
+			Message:          invalidCompletionContributionMessage,
+			FrameworkMessage: true,
+		},
 	}
-	for _, requirement := range requirements {
-		resolution, ok := values.Destinations[requirement.Destination()]
-		if !dependencyRequirementReady(requirement, resolution, ok) {
-			return Dependencies{}, values, false
-		}
+	report := payload{
+		Presentation: presentation,
+		Diagnostics:  diagnostics,
 	}
-	return stateOnlyDependencies(operation.invocation.scope, model, requirements, values), values, true
+	return retainDiagnosticFailure(report, cause)
 }
 
-func completionDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, dependencies []dependencyRequirement) error {
-	return completionBlockedDependencyFailure(operation, model, values, blockedDependencyIDs(dependencies, values))
+// dependencies demands only the domains in the callback's
+// prerequisite closure, then settles the committed prefix. Prefix diagnostics
+// remain independent of the narrower callback observation authority.
+func (op *completionOperation) dependencies(ctx context.Context, prefix grammarPrefixResult, requirements []dependencyRequirement) (Dependencies, valueAnalysis, bool, error) {
+	invocation := op.invocation
+	state := invocation.analysis
+	grammar := prefix.Grammar
+	// A dependency-free callback observes no prerequisite value. Unrelated
+	// prefix/computed-default issues are not its readiness authority.
+	if len(requirements) == 0 {
+		return Dependencies{}, valueAnalysis{}, true, nil
+	}
+	model := state.model
+	var demanded []int
+	if len(grammar.Issues) == 0 {
+		facts := state.suppliedFactDestinations()
+		_, demanded = dependencyDemandClosure(model, grammar, requirements, facts)
+	}
+	// Dependency analysis owns both materialization and value settlement.
+	settled := invocation.analysis.dependencies(ctx, invocation, grammar, requirements)
+	outcomes := state.domains.settledOutcomes(demanded)
+	if len(outcomes) != len(demanded) {
+		panic("cli: demanded completion dependency domain has no outcome")
+	}
+	blocked := domainBlockers(outcomes)
+	for _, id := range settled.BlockedBy {
+		blocked = appendUniqueDestination(blocked, id)
+	}
+	failure := settled.failure()
+	if !settled.Ready || failure != nil || len(blocked) != 0 {
+		blockedFailure := op.blocked(model, blocked)
+		combined := joinOrdered(failure, blockedFailure)
+		return Dependencies{}, settled.Values, false, combined
+	}
+	requireDependencyScope(invocation.scope, model)
+	dependencies := settled.Values.dependencyHistories(invocation.scope, model, requirements)
+	return dependencies, settled.Values, true, nil
 }
 
-func completionBlockedDependencyFailure(operation *invocation, model *effectiveModel, values valueAnalysis, blocked []ValueID) error {
-	diagnostics, valueTruncated := runValueDiagnostics(operation, model, values)
-	if len(diagnostics) != 0 {
-		return valueDiagnosticFailure(operation, model, values, diagnostics, valueTruncated)
-	}
+// Completion can retain failed and independently blocked prerequisites in the
+// same result. Read the settled dependency graph, without demanding values or
+// treating a failed destination (or a deferred domain consumer) as missing.
+// The originating settlement already owns failed and invalid diagnostics.
+func (op *completionOperation) blocked(model *model, blocked []ValueID) error {
 	if len(blocked) == 0 {
 		return nil
 	}
-	return blockedDependencyFailure(operation, model, values, blocked)
+	state := op.invocation.analysis
+	outcomes := state.domains.outcomes()
+	state.dependencyMu.Lock()
+	missing := missingDependencyLeaves(model, state.dependencyValues, outcomes, blocked)
+	state.dependencyMu.Unlock()
+	return op.missing(model, missing)
 }
 
-func applyValueCompletionContribution(result Completion, operation *completionOperation, contribution CompletionContribution, declaration completionDeclaration) (Completion, error) {
-	staged := stageCompletion(result)
-	if contribution.Replace != nil {
-		current := operation.invocation.Args()[operation.input.analysisCursorArgument]
-		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start ||
-			contribution.Replace.End > len(current) {
-			return result, errInvalidCompletionContribution
+func missingDependencyLeaves(model *model, values valueAnalysis, outcomes map[int]dynamicDomainOutcome, blocked []ValueID) []ValueID {
+	seen := make(map[ValueID]struct{})
+	var missing []ValueID
+	var visit func(ValueID)
+	visit = func(id ValueID) {
+		if _, duplicate := seen[id]; duplicate {
+			return
 		}
-		staged.Replace.Start = contribution.Replace.Start
-		staged.Replace.End = contribution.Replace.End
+		seen[id] = struct{}{}
+		resolution, ok := values.Destinations[id]
+		if ok {
+			switch resolution.State {
+			case destinationStateResolved, destinationStateFailed, destinationStateInvalid:
+				return
+			case destinationStateBlocked:
+				if len(resolution.BlockedBy) != 0 {
+					for _, upstream := range resolution.BlockedBy {
+						visit(upstream)
+					}
+					return
+				}
+				// Deferred conversion has no value-level BlockedBy list.
+				// Its domain outcome owns the causal prerequisites instead.
+				if record, present := model.Destination(id); present {
+					if definition, defined := record.Definition(); defined && destinationHasDeferredDomain(definition) {
+						for _, index := range model.domainIndexes(id) {
+							for _, upstream := range outcomes[index].blockedBy {
+								visit(upstream)
+							}
+						}
+						return
+					}
+				}
+			case destinationStateAbsent, destinationStateInactive:
+			default:
+				panic("cli: blocked completion dependency has invalid destination state")
+			}
+		}
+		missing = append(missing, id)
+	}
+	for _, id := range blocked {
+		visit(id)
+	}
+	return missing
+}
+
+func (op *completionOperation) missing(model *model, missing []ValueID) error {
+	failures := make([]error, 0, len(missing))
+	for _, destination := range missing {
+		failure := op.missingFailures[destination]
+		if failure == nil {
+			presentation := op.invocation.FrameworkPresentation()
+			failureDiagnostic := missingDependencyDiagnostic(model, destination)
+			failurePayload := payload{
+				Presentation: presentation,
+				Diagnostics:  []diagnostic{failureDiagnostic},
+			}
+			failure = retainDiagnosticFailure(failurePayload, nil)
+			if op.missingFailures == nil {
+				op.missingFailures = make(map[ValueID]error)
+			}
+			op.missingFailures[destination] = failure
+		}
+		failures = append(failures, failure)
+	}
+	return joinOrdered(failures...)
+}
+
+// completionProposal is a producer-local set of independently authored edits
+// and presentation. Only the operation can admit it to the public result.
+type completionProposal struct {
+	Replace                            CompletionSpan
+	Items                              []CompletionItem
+	Groups                             []CompletionGroup
+	Spacing                            CompletionSpacing
+	Messages                           []CompletionMessage
+	NativeRequests                     []CompletionNativeRequest
+	Delegation                         *CompletionDelegation
+	Partial, Truncated, RefreshOnInput bool
+}
+
+func (op *completionOperation) valueProposal(local completionProposal, contribution CompletionContribution, declaration completionDeclaration, priorOrdinary int) (completionProposal, error) {
+	args := op.invocation.Args()
+	current := args[op.input.analysisCursorArgument]
+	kind, mode, declared := declaration.Native()
+	if declared && contribution.Native != nil {
+		return local, errInvalidCompletionContribution
+	}
+	native := contribution.Native
+	if declared {
+		native = &CompletionNativeIntent{
+			Kind: kind,
+			Mode: mode,
+		}
+	}
+	query := op.query()
+	return op.proposal(local, contribution, query, len(current), 0, priorOrdinary, native)
+}
+
+func (op *completionOperation) proposal(local completionProposal, contribution CompletionContribution, query string, textLength, offset, priorOrdinary int, native *CompletionNativeIntent) (completionProposal, error) {
+	input := op.input
+	// All callers create an empty producer proposal. No previously admitted
+	// items, groups, messages or requests are mutable here.
+	staged := local
+	if contribution.Replace != nil {
+		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start || contribution.Replace.End > textLength {
+			return local, errInvalidCompletionContribution
+		}
+		staged.Replace.Start = contribution.Replace.Start + offset
+		staged.Replace.End = contribution.Replace.End + offset
 	}
 	if contribution.Spacing > CompletionSpacingNoSpace {
-		return result, errInvalidCompletionContribution
+		return local, errInvalidCompletionContribution
 	}
-
-	groups, ordinary, fallback, ok := completionContributionCandidates(operation.input, contribution, completionMatchQuery(operation))
+	groups, ordinary, fallback, ok := completionContributionCandidates(input, contribution, query)
 	if !ok {
-		return result, errInvalidCompletionContribution
+		return local, errInvalidCompletionContribution
 	}
 	selected := ordinary
-	if len(selected) == 0 && len(staged.Items) == 0 {
+	if len(ordinary) == 0 && priorOrdinary == 0 {
 		selected = fallback
 	}
-	staged.Items = append(staged.Items, selected...)
+	messages, ok := projectCompletionMessages(contribution.Messages, input.client.Capabilities.Messages)
+	if !ok {
+		return local, errInvalidCompletionContribution
+	}
+	if native != nil {
+		if !native.Kind.valid() {
+			return local, errInvalidCompletionContribution
+		}
+		if !native.Mode.valid() {
+			return local, errInvalidCompletionContribution
+		}
+		if completionNativeSupported(input.client.Capabilities.Native, native.Kind) && nativeCompletionTierActive(native.Mode, priorOrdinary+len(ordinary), len(fallback)) {
+			staged.NativeRequests = []CompletionNativeRequest{{
+				Kind: native.Kind,
+				Mode: native.Mode,
+			}}
+		}
+	}
+	staged.Items = selected
 	staged.Groups = groups
 	staged.Spacing = contribution.Spacing
-	staged.Truncated = result.Truncated || contribution.Truncated
-	if operation.input.client.Capabilities.Messages {
-		messages, ok := normalizeCompletionMessages(contribution.Messages)
-		if !ok {
-			return result, errInvalidCompletionContribution
-		}
-		staged.Messages = messages
-	}
-	if contribution.RefreshOnInput && operation.input.client.Capabilities.RefreshOnInput {
-		staged.RefreshOnInput = true
-	}
-
-	declaredKind, declaredMode, hasDeclaredNative := declaration.Native()
-	if contribution.Native != nil && hasDeclaredNative {
-		// Native intent has one semantic home. A callback contribution cannot
-		// add a second Native request to a declaration that already owns one.
-		return result, errInvalidCompletionContribution
-	}
-	if contribution.Native != nil {
-		kind := contribution.Native.Kind
-		mode := contribution.Native.Mode
-		if !kind.valid() || !mode.valid() {
-			return result, errInvalidCompletionContribution
-		}
-		if completionNativeSupported(operation.input.client.Capabilities.Native, kind) &&
-			nativeCompletionTierActive(mode, len(staged.Items)+len(ordinary), len(fallback)) {
-			request := CompletionNativeRequest{
-				Kind:        contribution.Native.Kind,
-				Mode:        contribution.Native.Mode,
-				TargetIndex: 0,
-			}
-			staged.NativeRequests = append(staged.NativeRequests, request)
-		}
-	} else if hasDeclaredNative && completionNativeSupported(operation.input.client.Capabilities.Native, declaredKind) && nativeCompletionTierActive(declaredMode, len(staged.Items)+len(ordinary), len(fallback)) {
-		request2 := CompletionNativeRequest{
-			Kind:        declaredKind,
-			Mode:        declaredMode,
-			TargetIndex: 0,
-		}
-		staged.NativeRequests = append(staged.NativeRequests, request2)
-	}
-
+	staged.Messages = messages
+	staged.Truncated = contribution.Truncated
+	staged.RefreshOnInput = contribution.RefreshOnInput && input.client.Capabilities.RefreshOnInput
 	return staged, nil
 }
 
-// completionContributionCandidates owns candidate normalization for both value
+func admitContribution(result *Completion, local completionProposal, targetIndex int, baseReplace CompletionSpan) error {
+	replace := result.Replace
+	edits := len(local.Items) != 0 || len(local.NativeRequests) != 0
+	if edits || local.Replace != baseReplace {
+		var err error
+		replace, err = admitCompletionReplace(*result, local.Replace, edits)
+		if err != nil {
+			return err
+		}
+	}
+	spacing, ok := compatibleCompletionSpacing(*result, local)
+	if !ok {
+		return errInvalidCompletionContribution
+	}
+	// Group identity remains shared across targets. Preserve the first
+	// established presentation for that identity.
+	var groups []CompletionGroup
+	for _, group := range local.Groups {
+		var found bool
+		for _, existing := range result.Groups {
+			if existing.ID == group.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			groups = append(groups, group)
+		}
+	}
+	// Keep explicitly authored item overrides. Rebase inherited spacing only
+	// when changing the result-level representation would change its intent.
+	if result.Spacing != spacing {
+		for i := range result.Items {
+			if result.Items[i].Spacing == CompletionSpacingDefault {
+				result.Items[i].Spacing = result.Spacing
+			}
+		}
+	}
+	result.Replace = replace
+	result.Spacing = spacing
+	for _, item := range local.Items {
+		if item.Spacing == CompletionSpacingDefault && local.Spacing != spacing {
+			item.Spacing = local.Spacing
+		}
+		item.TargetIndexes = []int{targetIndex}
+		result.Items = append(result.Items, item)
+	}
+	for _, request := range local.NativeRequests {
+		request.TargetIndex = targetIndex
+		result.NativeRequests = append(result.NativeRequests, request)
+	}
+	result.Groups = append(result.Groups, groups...)
+	result.Messages = append(result.Messages, local.Messages...)
+	result.Truncated = result.Truncated || local.Truncated
+	result.RefreshOnInput = result.RefreshOnInput || local.RefreshOnInput
+	return nil
+}
+
+// Independently authored contributions must retain their spacing intent. A public
+// default override inherits the result, so it cannot encode client-default
+// intent when the result has explicit spacing. Native uses the result only.
+func compatibleCompletionSpacing(result Completion, local completionProposal) (CompletionSpacing, bool) {
+	if len(local.Items) == 0 && len(local.NativeRequests) == 0 {
+		return result.Spacing, true
+	}
+	requiresDefault := requiresClientDefaultSpacing(result.Spacing, result.Items) || requiresClientDefaultSpacing(local.Spacing, local.Items)
+	spacing := result.Spacing
+	switch {
+	case len(result.NativeRequests) != 0:
+		if len(local.NativeRequests) != 0 && local.Spacing != spacing {
+			return spacing, false
+		}
+	case len(local.NativeRequests) != 0:
+		spacing = local.Spacing
+	case requiresDefault:
+		spacing = CompletionSpacingDefault
+	case len(result.Items) == 0 || spacing == CompletionSpacingDefault:
+		spacing = local.Spacing
+	}
+	return spacing, !requiresDefault || spacing == CompletionSpacingDefault
+}
+
+func requiresClientDefaultSpacing(spacing CompletionSpacing, items []CompletionItem) bool {
+	if spacing != CompletionSpacingDefault {
+		return false
+	}
+	for _, item := range items {
+		if item.Spacing == CompletionSpacingDefault {
+			return true
+		}
+	}
+	return false
+}
+
+// admitCompletionReplace preserves the span of already admitted edits. A
+// contribution with no selected items or active native requests cannot change
+// that span, but its independently valid presentation may still be admitted.
+func admitCompletionReplace(result Completion, replace CompletionSpan, edits bool) (CompletionSpan, error) {
+	if len(result.Items) == 0 && len(result.NativeRequests) == 0 {
+		return replace, nil
+	}
+	if edits && result.Replace != replace {
+		return result.Replace, errInvalidCompletionContribution
+	}
+	return result.Replace, nil
+}
+
+// completionContributionCandidates owns candidate admission and projection for value
 // and response-file completion. Their replacement and native-request policies
 // remain separate because they belong to different input contexts.
 func completionContributionCandidates(input completionInput, contribution CompletionContribution, query string) ([]CompletionGroup, []CompletionItem, []CompletionItem, bool) {
-	groups, groupIDs, ok := normalizeCompletionGroups(contribution.Groups, input.client.Capabilities.Groups)
+	groups, groupIDs, ok := projectCompletionGroups(contribution.Groups, input.client.Capabilities.Groups)
 	if !ok {
 		return nil, nil, nil, false
 	}
 	ordinary := make([]CompletionItem, 0, len(contribution.Candidates))
 	fallback := make([]CompletionItem, 0, len(contribution.Candidates))
-	matcher := prepareCompletionMatcher(input, query)
-	scratch := completionMatchScratch{}
+	matcher := prepareMatcher(input, query)
+	scratch := matchScratch{}
 	for _, candidate := range contribution.Candidates {
+		if !candidate.valid(groupIDs) {
+			return nil, nil, nil, false
+		}
 		match, matched := matcher.matchCandidate(candidate, &scratch)
 		if !matched {
 			continue
 		}
-		item, valid := normalizeValueCompletionCandidate(candidate, input.client, groupIDs)
-		if !valid {
-			return nil, nil, nil, false
-		}
+		item := projectCompletionCandidate(candidate, input.client)
 		item.TargetIndexes = []int{0}
 		item.Match = match
 		if item.FallbackOnly {
@@ -140,15 +372,6 @@ func completionContributionCandidates(input completionInput, contribution Comple
 		}
 	}
 	return groups, ordinary, fallback, true
-}
-
-func stageCompletion(result Completion) Completion {
-	staged := result
-	staged.Items = append([]CompletionItem(nil), result.Items...)
-	staged.Groups = append([]CompletionGroup(nil), result.Groups...)
-	staged.Messages = append([]CompletionMessage(nil), result.Messages...)
-	staged.NativeRequests = append([]CompletionNativeRequest(nil), result.NativeRequests...)
-	return staged
 }
 
 func finalizeCompletionItems(result *Completion, input completionInput) {
@@ -170,120 +393,23 @@ func finalizeCompletionItems(result *Completion, input completionInput) {
 		return
 	}
 	if limit <= 0 || limit >= len(result.Items) {
-		applyStaticCompletionRanking(result.Items, input.client.Ranking)
+		rankCompletionItems(result.Items, input.client.Ranking)
 		return
 	}
-	result.Items = stableCompletionTopK(result.Items, input.client.Ranking, limit)
+	result.Items = topCompletionItems(result.Items, input.client.Ranking, limit)
 	result.Truncated = true
 }
 
-func stableCompletionTopK(items []CompletionItem, mode CompletionRankingMode, limit int) []CompletionItem {
-	if limit <= 0 || limit >= len(items) {
-		result := append([]CompletionItem(nil), items...)
-		applyStaticCompletionRanking(result, mode)
-		return result
+func (op *completionOperation) admitResponseFile(result Completion, contribution CompletionContribution, path string) (Completion, error) {
+	local := completionProposal{
+		Replace: result.Replace,
 	}
-	heap := make([]int, 0, limit)
-	for index := range items {
-		if len(heap) < limit {
-			heap = append(heap, index)
-			for child := len(heap) - 1; child > 0; {
-				parent := (child - 1) / completionHeapBranchingFactor
-				if !completionItemIndexLess(items, mode, heap[parent], heap[child]) {
-					break
-				}
-				heap[parent], heap[child] = heap[child], heap[parent]
-				child = parent
-			}
-			continue
-		}
-		if !completionItemIndexLess(items, mode, index, heap[0]) {
-			continue
-		}
-		heap[0] = index
-		completionTopKSiftDown(items, mode, heap, 0)
+	local, err := op.proposal(local, contribution, path, len(path), 1, 0, contribution.Native)
+	if err != nil {
+		return result, err
 	}
-	slices.SortFunc(heap, func(left, right int) int { return completionItemIndexCompare(items, mode, left, right) })
-	result := make([]CompletionItem, limit)
-	for i, index := range heap {
-		result[i] = items[index]
-	}
-	return result
-}
-
-func completionTopKSiftDown(items []CompletionItem, mode CompletionRankingMode, heap []int, parent int) {
-	for {
-		left := parent*completionHeapBranchingFactor + 1
-		if left >= len(heap) {
-			return
-		}
-		worst := left
-		right := left + 1
-		if right < len(heap) && completionItemIndexLess(items, mode, heap[left], heap[right]) {
-			worst = right
-		}
-		if !completionItemIndexLess(items, mode, heap[parent], heap[worst]) {
-			return
-		}
-		heap[parent], heap[worst] = heap[worst], heap[parent]
-		parent = worst
-	}
-}
-
-func applyResponseFileCompletionContribution(result Completion, operation *completionOperation, contribution CompletionContribution, path string) (Completion, error) {
-	staged := stageCompletion(result)
-	if contribution.Replace != nil {
-		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start ||
-			contribution.Replace.End > len(path) {
-			return result, errInvalidCompletionContribution
-		}
-		staged.Replace.Start = contribution.Replace.Start + 1
-		staged.Replace.End = contribution.Replace.End + 1
-	}
-	if contribution.Spacing > CompletionSpacingNoSpace {
-		return result, errInvalidCompletionContribution
-	}
-
-	groups, ordinary, fallback, ok := completionContributionCandidates(operation.input, contribution, path)
-	if !ok {
-		return result, errInvalidCompletionContribution
-	}
-	selected := ordinary
-	if len(selected) == 0 {
-		selected = fallback
-	}
-	staged.Items = append(staged.Items, selected...)
-	staged.Groups = groups
-	staged.Spacing = contribution.Spacing
-	staged.Truncated = result.Truncated || contribution.Truncated
-	if operation.input.client.Capabilities.Messages {
-		messages, ok := normalizeCompletionMessages(contribution.Messages)
-		if !ok {
-			return result, errInvalidCompletionContribution
-		}
-		staged.Messages = messages
-	}
-	if contribution.RefreshOnInput && operation.input.client.Capabilities.RefreshOnInput {
-		staged.RefreshOnInput = true
-	}
-	if contribution.Native != nil {
-		kind := contribution.Native.Kind
-		mode := contribution.Native.Mode
-		if !kind.valid() || !mode.valid() {
-			return result, errInvalidCompletionContribution
-		}
-		if completionNativeSupported(operation.input.client.Capabilities.Native, kind) &&
-			nativeCompletionTierActive(mode, len(ordinary), len(fallback)) {
-			request := CompletionNativeRequest{
-				Kind:        contribution.Native.Kind,
-				Mode:        contribution.Native.Mode,
-				TargetIndex: 0,
-			}
-			staged.NativeRequests = append(staged.NativeRequests, request)
-		}
-	}
-
-	return staged, nil
+	err = admitContribution(&result, local, 0, result.Replace)
+	return result, err
 }
 
 func nativeCompletionTierActive(mode CompletionNativeMode, ordinary, fallback int) bool {
@@ -297,9 +423,8 @@ func nativeCompletionTierActive(mode CompletionNativeMode, ordinary, fallback in
 	}
 }
 
-func normalizeCompletionGroups(groups []CompletionGroup, expose bool) ([]CompletionGroup, map[string]struct{}, bool) {
+func projectCompletionGroups(groups []CompletionGroup, expose bool) ([]CompletionGroup, map[string]struct{}, bool) {
 	ids := make(map[string]struct{}, len(groups))
-	result := make([]CompletionGroup, 0, len(groups))
 	for _, group := range groups {
 		if group.ID == "" {
 			return nil, nil, false
@@ -308,31 +433,43 @@ func normalizeCompletionGroups(groups []CompletionGroup, expose bool) ([]Complet
 			return nil, nil, false
 		}
 		ids[group.ID] = struct{}{}
+	}
+	if !expose {
+		return nil, ids, true
+	}
+	result := make([]CompletionGroup, 0, len(groups))
+	for _, group := range groups {
 		if group.Sensitive {
 			group.Label = ""
 		}
-		if expose {
-			result = append(result, group)
-		}
+		result = append(result, group)
 	}
 	return result, ids, true
 }
 
-func normalizeValueCompletionCandidate(candidate CompletionCandidate, client CompletionClient, groups map[string]struct{}) (CompletionItem, bool) {
-	if !validCompletionCandidateKind(candidate.Kind) || candidate.Spacing > CompletionSpacingNoSpace {
-		return CompletionItem{}, false
+// Validate authored facts before any client-specific discard or projection.
+func (c CompletionCandidate) valid(groups map[string]struct{}) bool {
+	if !c.Kind.valid() {
+		return false
 	}
-	if candidate.GroupID != "" {
-		if _, ok := groups[candidate.GroupID]; !ok {
-			return CompletionItem{}, false
-		}
-		if !client.Capabilities.Groups {
-			candidate.GroupID = ""
-		}
+	if c.Spacing > CompletionSpacingNoSpace {
+		return false
 	}
-	candidate.Replacement = append([]string(nil), candidate.Replacement...)
-	candidate.SearchTerms = append([]string(nil), candidate.SearchTerms...)
-	candidate.CommitCharacters = append([]rune(nil), candidate.CommitCharacters...)
+	if c.Replacement != nil && len(c.Replacement) == 0 {
+		return false
+	}
+	if c.GroupID != "" {
+		_, ok := groups[c.GroupID]
+		return ok
+	}
+	return true
+}
+
+// Only admitted or framework-authored candidates reach this projection.
+func projectCompletionCandidate(candidate CompletionCandidate, client CompletionClient) CompletionItem {
+	if !client.Capabilities.Groups {
+		candidate.GroupID = ""
+	}
 	if candidate.Sensitive {
 		candidate.Value = ""
 		candidate.Replacement = nil
@@ -342,6 +479,12 @@ func normalizeValueCompletionCandidate(candidate CompletionCandidate, client Com
 		candidate.SearchTerms = nil
 		candidate.SortText = ""
 		candidate.CommitCharacters = nil
+	} else {
+		candidate.Replacement = slices.Clone(candidate.Replacement)
+		candidate.SearchTerms = append([]string(nil), candidate.SearchTerms...)
+		if client.Capabilities.CommitCharacters {
+			candidate.CommitCharacters = append([]rune(nil), candidate.CommitCharacters...)
+		}
 	}
 	if !client.Capabilities.Descriptions {
 		candidate.Description = ""
@@ -358,11 +501,11 @@ func normalizeValueCompletionCandidate(candidate CompletionCandidate, client Com
 	item := CompletionItem{
 		CompletionCandidate: candidate,
 	}
-	return item, true
+	return item
 }
 
-func validCompletionCandidateKind(kind CompletionCandidateKind) bool {
-	switch kind {
+func (k CompletionCandidateKind) valid() bool {
+	switch k {
 	case CompletionCandidateUnknown,
 		CompletionCandidateValue,
 		CompletionCandidateCommand,
@@ -386,16 +529,21 @@ func validCompletionCandidateKind(kind CompletionCandidateKind) bool {
 	}
 }
 
-func normalizeCompletionMessages(messages []CompletionMessage) ([]CompletionMessage, bool) {
-	result := make([]CompletionMessage, len(messages))
+func projectCompletionMessages(messages []CompletionMessage, expose bool) ([]CompletionMessage, bool) {
+	var result []CompletionMessage
+	if expose {
+		result = make([]CompletionMessage, len(messages))
+	}
 	for i, message := range messages {
 		if message.Kind < CompletionMessageInformation || message.Kind > CompletionMessageError {
 			return nil, false
 		}
-		if message.Sensitive {
-			message.Text = ""
+		if expose {
+			if message.Sensitive {
+				message.Text = ""
+			}
+			result[i] = message
 		}
-		result[i] = message
 	}
 	return result, true
 }

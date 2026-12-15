@@ -53,33 +53,33 @@ type CommandBuilder[C any] struct {
 }
 
 // AvailableWhen makes the command structurally available only when condition holds.
-func (command *CommandBuilder[C]) AvailableWhen(condition Condition) *CommandBuilder[C] {
-	if command == nil || command.session == nil {
+func (c *CommandBuilder[C]) AvailableWhen(condition Condition) *CommandBuilder[C] {
+	if c == nil || c.session == nil {
 		panicBuilderMisuse()
 	}
 	target := authoringCommandConditionTarget{
-		reference: command.session.command,
+		reference: c.session.command,
 	}
-	stageAvailabilityCondition(command.session, command.profile, target, condition)
-	return command
+	stageAvailabilityCondition(c.session, c.profile, target, condition)
+	return c
 }
 
 // VisibleWhen makes the command visible only when condition holds.
-func (command *CommandBuilder[C]) VisibleWhen(condition Condition) *CommandBuilder[C] {
-	if command == nil || command.session == nil {
+func (c *CommandBuilder[C]) VisibleWhen(condition Condition) *CommandBuilder[C] {
+	if c == nil || c.session == nil {
 		panicBuilderMisuse()
 	}
 	target := authoringCommandConditionTarget{
-		reference: command.session.command,
+		reference: c.session.command,
 	}
-	stageVisibilityCondition(command.session, command.profile, target, condition)
-	return command
+	stageVisibilityCondition(c.session, c.profile, target, condition)
+	return c
 }
 
 // Shortcut declares a static shortcut in the current command scope and returns its declaration for
 // defaults or replacement.
-func (command *CommandBuilder[C]) Shortcut(shortcut CommandShortcut) CommandShortcutDeclaration[C] {
-	return declareCommandShortcut(command, shortcut)
+func (c *CommandBuilder[C]) Shortcut(shortcut CommandShortcut) CommandShortcutDeclaration[C] {
+	return declareCommandShortcut(c, shortcut)
 }
 
 type commandDeclaration interface {
@@ -93,14 +93,14 @@ type Commands []commandDeclaration
 
 func (Command[C]) commandDeclaration() {}
 
-func (command Command[C]) declareInto(session *declarationSession) {
+func (c Command[C]) declareInto(session *declarationSession) {
 	if session == nil {
 		return
 	}
 	subcommands := Subcommands[struct{}]{
 		session: session,
 	}
-	declareSubcommand(&subcommands, command)
+	declareSubcommand(&subcommands, c)
 }
 
 // Subcommands declares child commands, dynamic command providers, and subcommand help groups for
@@ -116,31 +116,31 @@ type Subcommands[C any] struct {
 
 // Command declares one child command and returns its declaration handle in the owning parent
 // declaration scope.
-func (subcommands *Subcommands[C]) Command[T any](cmd Command[T]) CommandDeclaration[C] {
-	return declareSubcommand(subcommands, cmd)
+func (s *Subcommands[C]) Command[T any](cmd Command[T]) CommandDeclaration[C] {
+	return declareSubcommand(s, cmd)
 }
 
 // Commands declares each non-nil command in the slice in slice order.
-func (subcommands *Subcommands[C]) Commands(commands Commands) {
-	if subcommands == nil || subcommands.session == nil {
+func (s *Subcommands[C]) Commands(commands Commands) {
+	if s == nil || s.session == nil {
 		panicBuilderMisuse()
 	}
 	for _, command := range commands {
 		if command == nil {
 			continue
 		}
-		command.declareInto(subcommands.session)
+		command.declareInto(s.session)
 	}
 }
 
 // CommandsFrom declares a dynamic command provider evaluated with the supplied dependencies.
-func (subcommands *Subcommands[C]) CommandsFrom(provider CommandProvider[C], dependencies ...Dependency) {
-	declareCommandProvider(subcommands, provider, dependencies)
+func (s *Subcommands[C]) CommandsFrom(provider CommandProvider[C], dependencies ...Dependency) {
+	declareCommandProvider(s, provider, dependencies)
 }
 
 // HelpGroup declares a titled group of subcommands through the callback.
-func (subcommands *Subcommands[C]) HelpGroup(title string, declare func(*Subcommands[C])) helpGroupDeclaration {
-	return declareSubcommandHelpGroup(subcommands, title, declare)
+func (s *Subcommands[C]) HelpGroup(title string, declare func(*Subcommands[C])) helpGroupDeclaration {
+	return declareSubcommandHelpGroup(s, title, declare)
 }
 
 // CommandTarget is the set of values that can identify a command when authoring aliases,
@@ -255,11 +255,11 @@ func declareSubcommand[C, T any](subcommands *Subcommands[C], command Command[T]
 	draft, parentCommand, resume := subcommands.session.suspend()
 	defer resume()
 
-	contribution := draft.beginContribution()
+	contribution := draft.beginContribution(subcommands.session.application)
 	defer contribution.rollback()
 
-	parent := stagedCommandParent{
-		command: parentCommand,
+	parent := commandParent{
+		staged: parentCommand,
 	}
 	child := stageCommand(draft, parent, command)
 	staged := draft.commands.mustResolve(draft, child)
@@ -272,7 +272,7 @@ func declareSubcommand[C, T any](subcommands *Subcommands[C], command Command[T]
 
 	if command.Declare != nil {
 		childSession := subcommands.session.prepareChild(child)
-		builder := commandBuilder(new(T), childSession, subcommands.profile)
+		builder := commandBuilder(new(T), childSession, grammarProfileCaseRef{})
 		if cause := childSession.invoke(func() {
 			command.Declare(builder)
 		}); cause != nil {
@@ -315,21 +315,21 @@ type commandDefaultDraft struct {
 
 // Default declares this exact staged child as an unconditional default of its owning parent scope
 // and returns the same declaration.
-func (declaration CommandDeclaration[C]) Default() CommandDeclaration[C] {
+func (d CommandDeclaration[C]) Default() CommandDeclaration[C] {
 	value := commandDefaultDraft{
 		state: commandDefaultUnconditional,
 	}
-	return stageCommandDefault(declaration, value)
+	return stageCommandDefault(d, value)
 }
 
 // DefaultWhen declares this exact staged child as a default of its owning parent scope when
 // condition holds and returns the same declaration.
-func (declaration CommandDeclaration[C]) DefaultWhen(condition Condition) CommandDeclaration[C] {
+func (d CommandDeclaration[C]) DefaultWhen(condition Condition) CommandDeclaration[C] {
 	value := commandDefaultDraft{
 		condition: condition,
 		state:     commandDefaultConditional,
 	}
-	return stageCommandDefault(declaration, value)
+	return stageCommandDefault(d, value)
 }
 
 func stageCommandDefault[C any](declaration CommandDeclaration[C], value commandDefaultDraft) CommandDeclaration[C] {
@@ -338,8 +338,15 @@ func stageCommandDefault[C any](declaration CommandDeclaration[C], value command
 	}
 	declaration.session.use(func(draft *declarationDraft, _ commandRef) {
 		command, ok := draft.commands.resolve(draft, declaration.command)
-		if !ok || command.defaults.state != commandDefaultUnspecified {
-			draft.reject(draft.nextPosition(), errInvalidAuthoringTransaction)
+		if !ok {
+			position := draft.nextPosition()
+			draft.reject(position, errInvalidAuthoringTransaction)
+			return
+		}
+		if command.defaults.state != commandDefaultUnspecified {
+			// The rejection belongs to the command even when the handle is
+			// configured after a later batch contribution was authored.
+			draft.reject(command.position, errInvalidAuthoringTransaction)
 			return
 		}
 		command.defaults = value
@@ -348,60 +355,60 @@ func stageCommandDefault[C any](declaration CommandDeclaration[C], value command
 }
 
 // AvailableWhen makes the command declaration structurally available only when condition holds.
-func (declaration CommandDeclaration[C]) AvailableWhen(condition Condition) CommandDeclaration[C] {
-	if !declaration.command.valid() {
+func (d CommandDeclaration[C]) AvailableWhen(condition Condition) CommandDeclaration[C] {
+	if !d.command.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringCommandConditionTarget{
-		reference: declaration.command,
+		reference: d.command,
 	}
-	stageAvailabilityCondition(declaration.session, grammarProfileCaseRef{}, target, condition)
-	return declaration
+	stageAvailabilityCondition(d.session, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // VisibleWhen makes the command declaration visible only when condition holds.
-func (declaration CommandDeclaration[C]) VisibleWhen(condition Condition) CommandDeclaration[C] {
-	if !declaration.command.valid() {
+func (d CommandDeclaration[C]) VisibleWhen(condition Condition) CommandDeclaration[C] {
+	if !d.command.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringCommandConditionTarget{
-		reference: declaration.command,
+		reference: d.command,
 	}
-	stageVisibilityCondition(declaration.session, grammarProfileCaseRef{}, target, condition)
-	return declaration
+	stageVisibilityCondition(d.session, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
-func stageStaticCommandIdentity(input declarationPlan, source *declarationDraft, draft *declarationCandidate, state *staticAcceptanceState) error {
-	for index := range len(input.records) {
-		record := input.records[index]
+func (s *staticAcceptance) stageCommands() error {
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind == declarationRecordShortcut {
-			if record.commandIndex < 0 || record.commandIndex >= len(input.records) {
+			if record.commandIndex < 0 || record.commandIndex >= len(s.plan.records) {
 				panic("cli: validated shortcut has invalid command index")
 			}
-			target := state.mustCommand(record.commandIndex)
-			commandRecord := input.records[record.commandIndex]
+			target := s.mustCommand(record.commandIndex)
+			commandRecord := s.plan.records[record.commandIndex]
 			if commandRecord.kind != declarationRecordCommand {
 				panic("cli: validated shortcut owner is not a command")
 			}
-			parent := state.mustCommand(commandRecord.commandIndex)
-			position := input.positionFor(index)
-			entry := draft.CommandEntry(parent, target, position)
-			draft.CommandEntryGrammar(entry, CommandEntryShortcut, source.shortcuts.entries[record.familyIndex].value.name, true)
-			shortcut := source.shortcuts.entries[record.familyIndex].value
+			parent := s.mustCommand(commandRecord.commandIndex)
+			position := s.plan.positionFor(index)
+			entry := s.candidate.CommandEntry(parent, target, position)
+			s.candidate.CommandEntryGrammar(entry, CommandEntryShortcut, s.plan.draft.shortcuts.entries[record.familyIndex].value.name, true)
+			shortcut := s.plan.draft.shortcuts.entries[record.familyIndex].value
 			presentation := snapshotPresentation(shortcut.description, shortcut.examples, shortcut.hidden)
-			draft.CommandEntryPresentation(entry, presentation, position)
-			draft.CommandEntryLifecycle(entry, source.shortcuts.entries[record.familyIndex].value.release, position)
-			state.slots[index].shortcutEntry = entry
-			state.slots[record.commandIndex].commandEntries = append(state.slots[record.commandIndex].commandEntries, entry)
+			s.candidate.CommandEntryPresentation(entry, presentation, position)
+			s.candidate.CommandEntryLifecycle(entry, s.plan.draft.shortcuts.entries[record.familyIndex].value.release, position)
+			s.slots[index].shortcutEntry = entry
+			s.slots[record.commandIndex].commandEntries = append(s.slots[record.commandIndex].commandEntries, entry)
 			continue
 		}
 		if record.kind != declarationRecordCommand {
 			continue
 		}
-		parent := state.mustCommand(record.commandIndex)
-		position := input.positionFor(index)
-		value := source.commands.entries[record.familyIndex].value
-		configuration := semanticCommandConfiguration{}
+		parent := s.mustCommand(record.commandIndex)
+		position := s.plan.positionFor(index)
+		value := s.plan.draft.commands.entries[record.familyIndex].value
+		var configuration *semanticCommandConfiguration
 		if value.makeConfig != nil {
 			configuration = acceptCommandConfiguration(value.makeConfig)
 		}
@@ -409,26 +416,27 @@ func stageStaticCommandIdentity(input declarationPlan, source *declarationDraft,
 		if value.intrinsic {
 			origin = DeclarationOriginFrontend
 		}
-		command := draft.Command(parent, position, configuration, value.requireSubcommand, origin)
-		state.slots[index].command = command
+		command := s.candidate.Command(parent, position, configuration, value.requireSubcommand, origin)
+		s.slots[index].command = command
 		commandPresentation := snapshotPresentation(value.description, value.examples, value.hidden)
-		draft.CommandPresentation(command, commandPresentation, position)
-		entry := draft.CommandEntry(parent, command, position)
-		draft.CommandEntryGrammar(entry, CommandEntryCanonical, value.name, true)
-		draft.CommandEntryPresentation(entry, commandPresentation, position)
-		draft.CommandEntryLifecycle(entry, value.release, position)
-		state.slots[index].commandEntries = append(state.slots[index].commandEntries, entry)
+		s.candidate.CommandPresentation(command, commandPresentation, position)
+		entry := s.candidate.CommandEntry(parent, command, position)
+		s.candidate.CommandEntryGrammar(entry, CommandEntryCanonical, value.name, true)
+		s.candidate.CommandEntryPresentation(entry, commandPresentation, position)
+		s.candidate.CommandEntryLifecycle(entry, value.release, position)
+		s.slots[index].commandEntries = append(s.slots[index].commandEntries, entry)
 		for _, alias := range value.aliases {
-			aliasEntry := draft.CommandEntry(parent, command, position)
-			draft.CommandEntryGrammar(aliasEntry, CommandEntryAlias, alias.Name, true)
-			draft.CommandEntryPresentation(aliasEntry, snapshotPresentation(alias.Description, nil, alias.Hidden), position)
-			draft.CommandEntryLifecycle(aliasEntry, alias.Release, position)
-			state.slots[index].commandEntries = append(state.slots[index].commandEntries, aliasEntry)
+			aliasEntry := s.candidate.CommandEntry(parent, command, position)
+			s.candidate.CommandEntryGrammar(aliasEntry, CommandEntryAlias, alias.Name, true)
+			aliasPresentation := snapshotPresentation(alias.Description, nil, alias.Hidden)
+			s.candidate.CommandEntryPresentation(aliasEntry, aliasPresentation, position)
+			s.candidate.CommandEntryLifecycle(aliasEntry, alias.Release, position)
+			s.slots[index].commandEntries = append(s.slots[index].commandEntries, aliasEntry)
 		}
 		switch value.defaults.state {
 		case commandDefaultUnspecified:
 		case commandDefaultUnconditional, commandDefaultConditional:
-			state.slots[index].defaultRef = draft.Default(parent, command, position)
+			s.slots[index].defaultRef = s.candidate.Default(parent, command, position)
 		default:
 			return errStaticDeclarationRejected
 		}
@@ -449,42 +457,20 @@ type commandEntryGrammar struct {
 	enabled  bool
 }
 
-// commandEntryGrammarInput is the complete immutable payload of one command-entry grammar record.
-type commandEntryGrammarInput struct {
-	ID       CommandEntryID
-	Parent   CommandID
-	Target   CommandID
-	Kind     CommandEntryKind
-	Name     string
-	Position declarationPosition
-	Enabled  bool
-}
-
-func validCommandEntryGrammarInput(input commandEntryGrammarInput) bool {
-	return input.ID.present() && input.Parent.present() && input.Target.present() && input.Kind != CommandEntryUnknown &&
-		input.Name != ""
-}
-
-func acceptCommandEntryGrammar(input commandEntryGrammarInput) commandEntryGrammar {
-	if !validCommandEntryGrammarInput(input) {
-		panic("semantic: invalid command-entry grammar")
+func (g commandEntryGrammar) valid() bool {
+	if !g.id.present() {
+		return false
 	}
-	grammar := commandEntryGrammar{
-		id:       input.ID,
-		parent:   input.Parent,
-		target:   input.Target,
-		kind:     input.Kind,
-		name:     input.Name,
-		position: input.Position,
-		enabled:  input.Enabled,
+	if !g.parent.present() {
+		return false
 	}
-
-	return grammar
-}
-
-type staticCommandParent struct {
-	id      CommandID
-	present bool
+	if !g.target.present() {
+		return false
+	}
+	if g.kind == CommandEntryUnknown {
+		return false
+	}
+	return g.name != ""
 }
 
 // commandRecord is the canonical static identity/topology record for one
@@ -492,21 +478,25 @@ type staticCommandParent struct {
 // attach to the same command identity in later semantic partitions.
 type commandRecord struct {
 	meta              recordMeta[CommandID]
-	parent            staticCommandParent
+	parent            CommandID
 	origin            DeclarationOrigin
-	configuration     semanticCommandConfiguration
+	configuration     *semanticCommandConfiguration
 	requireSubcommand bool
 	presentation      presentation
 	execution         commandExecution
 	access            executionAccess
 }
 
-func acceptRootCommandRecord(id CommandID, position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool) commandRecord {
-	if !configuration.Valid() {
+func acceptRootCommandRecord(id CommandID, position declarationPosition, configuration *semanticCommandConfiguration, requireSubcommand bool) commandRecord {
+	if configuration == nil {
 		panic("semantic: invalid command configuration")
 	}
+	if configuration.new == nil {
+		panic("semantic: invalid command configuration")
+	}
+	meta := acceptRecordMeta(id, position)
 	record := commandRecord{
-		meta:              acceptRecordMeta(id, position),
+		meta:              meta,
 		origin:            DeclarationOriginApplication,
 		configuration:     configuration,
 		requireSubcommand: requireSubcommand,
@@ -514,17 +504,17 @@ func acceptRootCommandRecord(id CommandID, position declarationPosition, configu
 	return record
 }
 
-func acceptCommandRecord(id, parent CommandID, position declarationPosition, configuration semanticCommandConfiguration, requireSubcommand bool, origin DeclarationOrigin) commandRecord {
-	if !parent.present() || !origin.valid() {
+func acceptCommandRecord(id, parent CommandID, position declarationPosition, configuration *semanticCommandConfiguration, requireSubcommand bool, origin DeclarationOrigin) commandRecord {
+	if !parent.present() {
 		panic("semantic: invalid parent command identity")
 	}
-	commandParent := staticCommandParent{
-		id:      parent,
-		present: true,
+	if !origin.valid() {
+		panic("semantic: invalid parent command identity")
 	}
+	meta := acceptRecordMeta(id, position)
 	record := commandRecord{
-		meta:              acceptRecordMeta(id, position),
-		parent:            commandParent,
+		meta:              meta,
+		parent:            parent,
 		origin:            origin,
 		configuration:     configuration,
 		requireSubcommand: requireSubcommand,
@@ -532,15 +522,20 @@ func acceptCommandRecord(id, parent CommandID, position declarationPosition, con
 	return record
 }
 
-func (record commandRecord) Parent() (CommandID, bool) {
-	return record.parent.id, record.parent.present
+func (r commandRecord) Parent() (CommandID, bool) {
+	return r.parent, r.parent.present()
 }
 
-func (record commandRecord) Configuration() (semanticCommandConfiguration, bool) {
-	return record.configuration, record.configuration.Valid()
+func (r commandRecord) newConfiguration() (any, bool) {
+	if r.configuration == nil {
+		return nil, false
+	}
+	if r.configuration.new == nil {
+		return nil, false
+	}
+	configuration := r.configuration.new()
+	return configuration, configuration != nil
 }
-
-func (record commandRecord) RequiresSubcommand() bool { return record.requireSubcommand }
 
 type commandEntryRecord struct {
 	meta         recordMeta[CommandEntryID]
@@ -555,8 +550,9 @@ type commandEntryRecord struct {
 func acceptCommandEntryRecord(id CommandEntryID, parent, target CommandID, position declarationPosition) commandEntryRecord {
 	mustCommand(parent)
 	mustCommand(target)
+	meta := acceptRecordMeta(id, position)
 	record := commandEntryRecord{
-		meta:   acceptRecordMeta(id, position),
+		meta:   meta,
 		parent: parent,
 		target: target,
 	}
@@ -564,15 +560,8 @@ func acceptCommandEntryRecord(id CommandEntryID, parent, target CommandID, posit
 	return record
 }
 
-func (record commandEntryRecord) Shortcut() (shortcutDefinition, bool) {
-	if record.shortcut == nil {
-		return shortcutDefinition{}, false
-	}
-	return acceptShortcutDefinition(record.shortcut.Args(), record.shortcut.AppendArgs(), record.shortcut.Defaults(), record.shortcut.Source()), true
-}
-
-func (record commandEntryRecord) Replacement() (CommandEntryID, bool) {
-	return record.replacement, record.replacement.present()
+func (r commandEntryRecord) Replacement() (CommandEntryID, bool) {
+	return r.replacement, r.replacement.present()
 }
 
 // Command describes one child command before compilation. During compilation, Declare receives a

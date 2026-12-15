@@ -10,21 +10,24 @@ type Application struct {
 	_ [0]func()
 
 	identity        *applicationIdentity
-	program         staticProgram
+	program         program
 	callbacks       declarationCallbacks
 	shellCompletion shellCompletionCatalog
 	signalSources   []compiledSignalSource
 }
 
-func (app Application) valid() bool {
-	return app.identity != nil && app.program.Valid()
+func (a Application) valid() bool {
+	if a.identity == nil {
+		return false
+	}
+	return a.program.Valid()
 }
 
-func (app Application) mustStaticProgram() staticProgram {
-	if !app.valid() {
+func (a Application) mustStaticProgram() program {
+	if !a.valid() {
 		panic("cli: invalid Application")
 	}
-	return app.program
+	return a.program
 }
 
 func requireContext(ctx context.Context) context.Context {
@@ -34,28 +37,30 @@ func requireContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func (app Application) signalCatalog() compiledSignalCatalog {
-	return freezeCompiledSignalCatalog(app.signalSources)
+func (a Application) availableSignalSources(includeProcess bool) []compiledSignalSource {
+	sources := freezeCompiledSignalSources(a.signalSources)
+	return availableSignalSources(sources, includeProcess)
 }
 
-// RunFromProcess runs app using the current process integration and the same
+// RunFromProcess runs the application using the current process integration and the same
 // invocation lifecycle as Run.
-func (app Application) RunFromProcess(ctx context.Context) error {
+func (a Application) RunFromProcess(ctx context.Context) error {
 	ctx = requireContext(ctx)
-	return runApplicationFromProcess(ctx, app)
+	return runApplicationFromProcess(ctx, a)
 }
 
 // Run executes one invocation using the explicit host state in request.
-func (app Application) Run(ctx context.Context, request RunRequest) error {
+func (a Application) Run(ctx context.Context, request RunRequest) error {
 	ctx = requireContext(ctx)
-	app.mustStaticProgram()
-	return runApplication(ctx, app, app.signalCatalog().available(false), request)
+	a.mustStaticProgram()
+	signalSources := a.availableSignalSources(false)
+	return runApplication(ctx, a, signalSources, request)
 }
 
-// Complete analyzes one completion request against app and returns its detached completion result.
-func (app Application) Complete(ctx context.Context, request CompletionRequest) (Completion, error) {
+// Complete analyzes one completion request against the application and returns its detached completion result.
+func (a Application) Complete(ctx context.Context, request CompletionRequest) (Completion, error) {
 	ctx = requireContext(ctx)
-	result, err := completeApplication(ctx, app, request)
+	result, err := completeApplication(ctx, a, request)
 	canonicalizeCompletionResult(&result)
 	return result, err
 }
@@ -63,12 +68,14 @@ func (app Application) Complete(ctx context.Context, request CompletionRequest) 
 // ShellCompletionScript returns the canonical generated source artifact for shell with
 // an empty ShellCompletionGeneration.TargetVersion. The provider need not belong to the
 // Definition-owned shell-completion catalog.
-func (app Application) ShellCompletionScript(shell ShellCompletionProvider) (string, error) {
+func (a Application) ShellCompletionScript(shell ShellCompletionProvider) (string, error) {
 	if shell == nil {
 		return "", errInvalidShellCompletionProvider
 	}
-	model := app.mustStaticProgram()
-	return generateShellCompletionScript(model.Application().name, shell(), "")
+	model := a.mustStaticProgram()
+	application := model.Application()
+	descriptor := shell()
+	return descriptor.generate(application.name, "")
 }
 
 // ShellCompletionScriptForVersion returns the generated source artifact targeting a
@@ -77,30 +84,37 @@ func (app Application) ShellCompletionScript(shell ShellCompletionProvider) (str
 // ignoring it. Version-sensitive built-ins interpret the target according to their
 // documented support contract. Custom generators receive version verbatim as
 // ShellCompletionGeneration.TargetVersion and own its interpretation and validation.
-func (app Application) ShellCompletionScriptForVersion(shell ShellCompletionProvider, version string) (string, error) {
-	if shell == nil || version == "" {
+func (a Application) ShellCompletionScriptForVersion(shell ShellCompletionProvider, version string) (string, error) {
+	if shell == nil {
 		return "", errInvalidShellCompletionProvider
 	}
-	model := app.mustStaticProgram()
-	return generateShellCompletionScript(model.Application().name, shell(), version)
+	if version == "" {
+		return "", errInvalidShellCompletionProvider
+	}
+	model := a.mustStaticProgram()
+	application := model.Application()
+	descriptor := shell()
+	return descriptor.generate(application.name, version)
 }
 
 // Inspect analyzes one explicit invocation request without executing application handlers.
-func (app Application) Inspect(ctx context.Context, request InspectionRequest) (Inspection, error) {
+func (a Application) Inspect(ctx context.Context, request InspectionRequest) (Inspection, error) {
 	ctx = requireContext(ctx)
-	return inspectApplication(ctx, app, request)
+	inspection, err := inspectApplication(ctx, a, request)
+	return inspection, preserveIndependentCallerCancellation(ctx, err)
 }
 
-// Schema returns the detached static schema of app.
-func (app Application) Schema() Schema {
-	model := app.mustStaticProgram()
-	schema, _ := projectApplicationSchema(model)
+// Schema returns the detached static schema of the application.
+func (a Application) Schema() Schema {
+	program := a.mustStaticProgram()
+	schema, _ := program.schema()
 	return *schema
 }
 
-// Reference returns a detached public reference projection of app according to options.
-func (app Application) Reference(options ReferenceOptions) (Reference, error) {
-	return projectApplicationReference(app.mustStaticProgram(), options)
+// Reference returns a detached public reference projection of the application according to options.
+func (a Application) Reference(options ReferenceOptions) (Reference, error) {
+	model := a.mustStaticProgram()
+	return model.reference(options)
 }
 
 // applicationMetadata is the canonical application-root metadata partition.
@@ -113,8 +127,4 @@ type applicationMetadata struct {
 	release               ReleaseScheme
 	localization          localizationSnapshot
 	frameworkLocalization localizationSnapshot
-}
-
-func (metadata applicationMetadata) Examples() []Example {
-	return append([]Example(nil), metadata.examples...)
 }

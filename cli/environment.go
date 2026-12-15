@@ -24,91 +24,20 @@ type environmentProducerMatch struct {
 	Sensitive    bool
 }
 
-// MatchEnvironmentProducers selects raw environment contributions from the
-// immutable static producer declarations and this operation's detached Env
-// snapshot. It performs no conversion, candidate reduction, or precedence
-// selection.
-func (operation *invocation) MatchEnvironmentProducers() ([]environmentProducerMatch, error) {
-	if operation == nil {
-		panic("invocation: nil operation")
-	}
-	return operation.matchEnvironmentProducersAt(operation.analysis)
-}
-
-func (operation *invocation) matchEnvironmentProducersAt(analysis *analysisState) ([]environmentProducerMatch, error) {
-	if operation == nil || analysis == nil {
+// matchEnvironment selects raw environment contributions from the effective model.
+func (b *branch) matchEnvironment(op *invocation) ([]environmentProducerMatch, error) {
+	if op == nil || b == nil {
 		panic("invocation: nil operation analysis")
 	}
 
-	producers := analysis.effectiveModel.EnvironmentInputs()
+	producers := b.model.EnvironmentInputs()
 	if len(producers) == 0 {
 		return nil, nil
 	}
-	if len(producers) == 1 && !producers[0].prefix {
-		producer := producers[0]
-		if producer.selector == "" || producer.contribution == environmentContributionInvalid {
-			return nil, errIncompleteEnvironmentProducer
-		}
-		var matches []environmentProducerMatch
-		for index, entry := range operation.input.environment {
-			keyText, matched := matchEnvironmentSelector(producer, entry.Name)
-			if !matched {
-				continue
-			}
-			origin, ok := analysis.environmentOrigin(index)
-			if !ok {
-				panic("invocation: missing prepared environment origin")
-			}
-			match := environmentProducerMatch{
-				Producer:     producer.meta.id,
-				Destination:  producer.destination,
-				Contribution: producer.contribution,
-				Delimiter:    producer.delimiter,
-				EntryIndex:   index,
-				Name:         entry.Name,
-				KeyText:      keyText,
-				ValueText:    entry.Value,
-				Origin:       origin.ID(),
-				Sensitive:    producer.sensitive,
-			}
-			matches = append(matches, match)
-		}
-		return matches, nil
-	}
-	hasExact := false
-	for _, producer := range producers {
-		if producer.selector == "" || producer.contribution == environmentContributionInvalid {
-			return nil, errIncompleteEnvironmentProducer
-		}
-		if !producer.prefix {
-			hasExact = true
-		}
-	}
-
-	type exactEnvironmentEntries struct {
-		first    int
-		overflow []int
-	}
-	var exactEntries map[string]exactEnvironmentEntries
-	if hasExact && len(operation.input.environment) != 0 {
-		exactEntries = make(map[string]exactEnvironmentEntries, len(operation.input.environment))
-		for index, entry := range operation.input.environment {
-			indexed, exists := exactEntries[entry.Name]
-			if !exists {
-				exactEntries[entry.Name] = exactEnvironmentEntries{
-					first: index,
-				}
-				continue
-			}
-			indexed.overflow = append(indexed.overflow, index)
-			exactEntries[entry.Name] = indexed
-		}
-	}
-
 	var matches []environmentProducerMatch
 	appendMatch := func(producer environmentInputRecord, index int, keyText string) {
-		entry := operation.input.environment[index]
-		origin, ok := analysis.environmentOrigin(index)
+		entry := op.input.environment[index]
+		origin, ok := b.environmentOrigin(index)
 		if !ok {
 			panic("invocation: missing prepared environment origin")
 		}
@@ -121,11 +50,61 @@ func (operation *invocation) matchEnvironmentProducersAt(analysis *analysisState
 			Name:         entry.Name,
 			KeyText:      keyText,
 			ValueText:    entry.Value,
-			Origin:       origin.ID(),
+			Origin:       origin.id,
 			Sensitive:    producer.sensitive,
 		}
 		matches = append(matches, match)
 	}
+	if len(producers) == 1 && !producers[0].prefix {
+		producer := producers[0]
+		if producer.selector == "" {
+			return nil, errIncompleteEnvironmentProducer
+		}
+		if producer.contribution == environmentContributionInvalid {
+			return nil, errIncompleteEnvironmentProducer
+		}
+		for index, entry := range op.input.environment {
+			keyText, matched := producer.match(entry.Name)
+			if !matched {
+				continue
+			}
+			appendMatch(producer, index, keyText)
+		}
+		return matches, nil
+	}
+	var hasExact bool
+	for _, producer := range producers {
+		if producer.selector == "" {
+			return nil, errIncompleteEnvironmentProducer
+		}
+		if producer.contribution == environmentContributionInvalid {
+			return nil, errIncompleteEnvironmentProducer
+		}
+		if !producer.prefix {
+			hasExact = true
+		}
+	}
+
+	type exactEnvironmentEntries struct {
+		first    int
+		overflow []int
+	}
+	var exactEntries map[string]exactEnvironmentEntries
+	if hasExact && len(op.input.environment) != 0 {
+		exactEntries = make(map[string]exactEnvironmentEntries, len(op.input.environment))
+		for index, entry := range op.input.environment {
+			indexed, exists := exactEntries[entry.Name]
+			if !exists {
+				exactEntries[entry.Name] = exactEnvironmentEntries{
+					first: index,
+				}
+				continue
+			}
+			indexed.overflow = append(indexed.overflow, index)
+			exactEntries[entry.Name] = indexed
+		}
+	}
+
 	for _, producer := range producers {
 		if !producer.prefix {
 			indexed, exists := exactEntries[producer.selector]
@@ -138,8 +117,8 @@ func (operation *invocation) matchEnvironmentProducersAt(analysis *analysisState
 			}
 			continue
 		}
-		for index, entry := range operation.input.environment {
-			keyText, matched := matchEnvironmentSelector(producer, entry.Name)
+		for index, entry := range op.input.environment {
+			keyText, matched := producer.match(entry.Name)
 			if matched {
 				appendMatch(producer, index, keyText)
 			}
@@ -148,14 +127,15 @@ func (operation *invocation) matchEnvironmentProducersAt(analysis *analysisState
 	return matches, nil
 }
 
-func matchEnvironmentSelector(producer environmentInputRecord, name string) (string, bool) {
-	if producer.prefix {
-		if !strings.HasPrefix(name, producer.selector) {
+func (r environmentInputRecord) match(name string) (string, bool) {
+	if r.prefix {
+		key, ok := strings.CutPrefix(name, r.selector)
+		if !ok {
 			return "", false
 		}
-		return name[len(producer.selector):], true
+		return key, true
 	}
-	return "", name == producer.selector
+	return "", name == r.selector
 }
 
 type environmentInputSyntax struct {
@@ -194,7 +174,10 @@ func prepareEnvironmentInputSyntax(directive environmentInputAcceptanceInput, de
 		return environmentInputSyntax{}, false
 	}
 	if syntax.prefix {
-		if destination.Kind() != destinationKindKeyed || adapterSet {
+		if destination.Kind() != destinationKindKeyed {
+			return environmentInputSyntax{}, false
+		}
+		if adapterSet {
 			return environmentInputSyntax{}, false
 		}
 		if language, ok := destination.KeyedLanguage(); !ok || !language.Valid() {
@@ -206,22 +189,44 @@ func prepareEnvironmentInputSyntax(directive environmentInputAcceptanceInput, de
 	switch destination.Kind() {
 	case destinationKindScalar:
 		language, ok := destination.Language()
-		if !ok || !language.Valid() || adapterSet {
+		if !ok {
+			return environmentInputSyntax{}, false
+		}
+		if !language.Valid() {
+			return environmentInputSyntax{}, false
+		}
+		if adapterSet {
 			return environmentInputSyntax{}, false
 		}
 		syntax.contribution = environmentContributionScalar
 	case destinationKindSequence:
 		language, ok := destination.Language()
-		if !ok || !language.Valid() || !adapterSet ||
-			(syntax.contribution != environmentContributionSequenceElements &&
-				syntax.contribution != environmentContributionWholeSequence) {
+		if !ok {
+			return environmentInputSyntax{}, false
+		}
+		if !language.Valid() {
+			return environmentInputSyntax{}, false
+		}
+		if !adapterSet {
+			return environmentInputSyntax{}, false
+		}
+		if syntax.contribution != environmentContributionSequenceElements &&
+			syntax.contribution != environmentContributionWholeSequence {
 			return environmentInputSyntax{}, false
 		}
 	case destinationKindKeyed:
 		language, ok := destination.KeyedLanguage()
-		if !ok || !language.Valid() || !adapterSet ||
-			(syntax.contribution != environmentContributionKeyedEntries &&
-				syntax.contribution != environmentContributionWholeKeyed) {
+		if !ok {
+			return environmentInputSyntax{}, false
+		}
+		if !language.Valid() {
+			return environmentInputSyntax{}, false
+		}
+		if !adapterSet {
+			return environmentInputSyntax{}, false
+		}
+		if syntax.contribution != environmentContributionKeyedEntries &&
+			syntax.contribution != environmentContributionWholeKeyed {
 			return environmentInputSyntax{}, false
 		}
 	default:
@@ -238,16 +243,16 @@ type environmentInputAcceptanceInput struct {
 	delimiter        string
 }
 
-func staticEnvironmentInputAcceptanceInput(value valueDirectiveDraft) (environmentInputAcceptanceInput, bool) {
-	if !value.valid {
+func (d valueDirectiveDraft) environmentInput() (environmentInputAcceptanceInput, bool) {
+	if !d.valid {
 		return environmentInputAcceptanceInput{}, false
 	}
 	input := environmentInputAcceptanceInput{
-		kind:             value.kind,
-		name:             value.name,
-		sensitive:        value.sensitive,
-		environmentShape: value.environmentShape,
-		delimiter:        value.delimiter,
+		kind:             d.kind,
+		name:             d.name,
+		sensitive:        d.sensitive,
+		environmentShape: d.environmentShape,
+		delimiter:        d.delimiter,
 	}
 
 	return input, true
@@ -280,81 +285,84 @@ const (
 
 // Environment declares an exact environment-variable producer for destination. Environment input
 // participates in ordinary value resolution and preserves environment-entry provenance.
-func (values *Values[C]) Environment[T any](destination destinationLike[C, T], name string) EnvironmentInputDeclaration[C, T] {
+func (v *Values[C]) Environment[T any](destination destinationLike[C, T], name string) EnvironmentInputDeclaration[C, T] {
 	state := destinationHandleOf(destination)
 	directive := valueDirectiveDraft{
 		kind:  valueDirectiveEnvironment,
 		name:  name,
 		valid: state != nil && name != "",
 	}
-	producer := stageValueDirective(values.session, values.profile, directive, state)
+	producer := stageValueDirective(v.session, v.profile, directive, state)
 	declaration := EnvironmentInputDeclaration[C, T]{
-		state:    values.session,
+		state:    v.session,
 		producer: producer,
 	}
 	return declaration
 }
 
 // EnvironmentPrefix declares a prefix-matched environment producer for a keyed destination.
-func (values *Values[C]) EnvironmentPrefix[K comparable, V any](destination destinationLike[C, map[K]V], prefix string) EnvironmentPrefixDeclaration[C, K, V] {
+func (v *Values[C]) EnvironmentPrefix[K comparable, V any](destination destinationLike[C, map[K]V], prefix string) EnvironmentPrefixDeclaration[C, K, V] {
 	state := destinationHandleOf(destination)
 	directive := valueDirectiveDraft{
 		kind:  valueDirectiveEnvironmentPrefix,
 		name:  prefix,
 		valid: state != nil && prefix != "",
 	}
-	producer := stageValueDirective(values.session, values.profile, directive, state)
+	producer := stageValueDirective(v.session, v.profile, directive, state)
 	declaration := EnvironmentPrefixDeclaration[C, K, V]{
-		state:    values.session,
+		state:    v.session,
 		producer: producer,
 	}
 	return declaration
 }
 
 func configureEnvironmentShape[C, T any](declaration EnvironmentInputDeclaration[C, T], shape environmentInputShape, delimiter string) EnvironmentInputDeclaration[C, T] {
-	mutateValueDirective(declaration.state, declaration.producer, func(producer *valueDirectiveDraft) {
+	configureShape := func(producer *valueDirectiveDraft) {
 		if producer.environmentShape != environmentInputShapeDefault || delimiter == "" {
 			producer.valid = false
 			return
 		}
 		producer.environmentShape = shape
 		producer.delimiter = delimiter
-	})
+	}
+	mutateValueDirective(declaration.state, declaration.producer, configureShape)
 	return declaration
 }
 
 // Elements treats delimiter-separated environment text as sequence elements.
-func (declaration EnvironmentInputDeclaration[C, T]) Elements(delimiter string) EnvironmentInputDeclaration[C, T] {
-	return configureEnvironmentShape(declaration, environmentInputShapeElements, delimiter)
+func (d EnvironmentInputDeclaration[C, T]) Elements(delimiter string) EnvironmentInputDeclaration[C, T] {
+	return configureEnvironmentShape(d, environmentInputShapeElements, delimiter)
 }
 
 // WholeSequence treats the complete environment entry as one sequence contribution.
-func (declaration EnvironmentInputDeclaration[C, T]) WholeSequence(delimiter string) EnvironmentInputDeclaration[C, T] {
-	return configureEnvironmentShape(declaration, environmentInputShapeWholeSequence, delimiter)
+func (d EnvironmentInputDeclaration[C, T]) WholeSequence(delimiter string) EnvironmentInputDeclaration[C, T] {
+	return configureEnvironmentShape(d, environmentInputShapeWholeSequence, delimiter)
 }
 
 // KeyedEntries treats delimiter-separated environment text as separate keyed entries.
-func (declaration EnvironmentInputDeclaration[C, T]) KeyedEntries(delimiter string) EnvironmentInputDeclaration[C, T] {
-	return configureEnvironmentShape(declaration, environmentInputShapeKeyedEntries, delimiter)
+func (d EnvironmentInputDeclaration[C, T]) KeyedEntries(delimiter string) EnvironmentInputDeclaration[C, T] {
+	return configureEnvironmentShape(d, environmentInputShapeKeyedEntries, delimiter)
 }
 
 // WholeKeyed treats the complete environment entry as one keyed contribution.
-func (declaration EnvironmentInputDeclaration[C, T]) WholeKeyed(delimiter string) EnvironmentInputDeclaration[C, T] {
-	return configureEnvironmentShape(declaration, environmentInputShapeWholeKeyed, delimiter)
+func (d EnvironmentInputDeclaration[C, T]) WholeKeyed(delimiter string) EnvironmentInputDeclaration[C, T] {
+	return configureEnvironmentShape(d, environmentInputShapeWholeKeyed, delimiter)
 }
 
-func (declaration EnvironmentInputDeclaration[C, T]) Sensitive() EnvironmentInputDeclaration[C, T] {
-	mutateValueDirective(declaration.state, declaration.producer, func(producer *valueDirectiveDraft) {
+func (d EnvironmentInputDeclaration[C, T]) Sensitive() EnvironmentInputDeclaration[C, T] {
+	markSensitive := func(producer *valueDirectiveDraft) {
 		producer.sensitive = true
-	})
-	return declaration
+	}
+	mutateValueDirective(d.state, d.producer, markSensitive)
+	return d
 }
 
-func (declaration EnvironmentPrefixDeclaration[C, K, V]) Sensitive() EnvironmentPrefixDeclaration[C, K, V] {
-	mutateValueDirective(declaration.state, declaration.producer, func(producer *valueDirectiveDraft) {
+func (d EnvironmentPrefixDeclaration[C, K, V]) Sensitive() EnvironmentPrefixDeclaration[C, K, V] {
+	markSensitive := func(producer *valueDirectiveDraft) {
 		producer.sensitive = true
-	})
-	return declaration
+	}
+	mutateValueDirective(d.state, d.producer, markSensitive)
+	return d
 }
 
 func stageEnvironmentLifecycle(session *declarationSession, target valueDirectiveRef, lifecycle ReleaseLifecycle) {
@@ -367,15 +375,17 @@ func stageEnvironmentLifecycle(session *declarationSession, target valueDirectiv
 		if source, ok := draft.valueDirectives.resolve(draft, target); ok {
 			profile = source.profile
 		}
+		position := draft.nextPosition()
+		valid := target.ownedBy(draft.identity)
 		record := lifecycleDirectiveDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  profile,
 			target: authoringEnvironmentLifecycleTarget{
 				reference: target,
 			},
 			lifecycle: lifecycle,
-			valid:     target.ownedBy(draft.identity),
+			valid:     valid,
 		}
 		draft.lifecycleDirectives.append(draft, record)
 	})
@@ -404,8 +414,9 @@ func validEnvironmentInputSyntax(record environmentInputRecord) bool {
 
 func environmentSelectorsOverlap(left, right environmentInputRecord) bool {
 	if left.prefix && right.prefix {
-		return strings.HasPrefix(left.selector, right.selector) ||
-			strings.HasPrefix(right.selector, left.selector)
+		leftContainsRight := strings.HasPrefix(left.selector, right.selector)
+		rightContainsLeft := strings.HasPrefix(right.selector, left.selector)
+		return leftContainsRight || rightContainsLeft
 	}
 	if left.prefix {
 		return strings.HasPrefix(right.selector, left.selector)
@@ -437,34 +448,4 @@ type environmentInputRecord struct {
 	delimiter    string
 	sensitive    bool
 	lifecycle    ReleaseLifecycle
-}
-
-// environmentInputRecordInput is the complete immutable payload of one environment input record.
-type environmentInputRecordInput struct {
-	ID           EnvironmentInputID
-	Command      CommandID
-	Destination  ValueID
-	Position     declarationPosition
-	Selector     string
-	Prefix       bool
-	Contribution environmentContribution
-	Delimiter    string
-	Sensitive    bool
-}
-
-func acceptEnvironmentInputRecordWithSyntax(input environmentInputRecordInput) environmentInputRecord {
-	mustCommand(input.Command)
-	mustDestination(input.Destination)
-	record := environmentInputRecord{
-		meta:         acceptRecordMeta(input.ID, input.Position),
-		command:      input.Command,
-		destination:  input.Destination,
-		selector:     input.Selector,
-		prefix:       input.Prefix,
-		contribution: input.Contribution,
-		delimiter:    input.Delimiter,
-		sensitive:    input.Sensitive,
-	}
-
-	return record
 }

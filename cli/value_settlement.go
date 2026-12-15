@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 )
 
 var errUnsupportedValueProducerKind = errors.New("invocation: unsupported value producer kind")
@@ -13,6 +15,7 @@ type valueSettlementProducer struct {
 	producer     valueProducerRecord
 	dependencies []dependencyRequirement
 	order        int
+	suppressed   bool
 }
 
 type valueSettlementNode struct {
@@ -21,24 +24,29 @@ type valueSettlementNode struct {
 	prerequisites []ValueID
 }
 
-func prepareValueSettlementNode(record destinationRecord, profiles map[CommandID]GrammarProfileID) valueSettlementNode {
+func prepareValueSettlementNode(record destinationRecord, profiles map[CommandID]GrammarProfileID, suppliedFacts map[ValueID]struct{}) valueSettlementNode {
 	node := valueSettlementNode{
 		record: record,
 	}
 	var seen map[ValueID]struct{}
-	for order, producer := range record.Producers() {
+	_, supplied := suppliedFacts[record.meta.id]
+	for order, producer := range record.producers {
 		if !grammarProfileApplies(profiles, record.command, producer.profile) {
 			continue
 		}
-		dependencies := producer.Dependencies()
-		valueSettlementProducerValue := valueSettlementProducer{
+		dependencies := producer.requirements()
+		settlement := valueSettlementProducer{
 			producer:     producer,
 			dependencies: dependencies,
 			order:        order,
+			suppressed:   supplied && producer.kind == declaredProducerKindFact,
 		}
-		node.producers = append(node.producers, valueSettlementProducerValue)
+		node.producers = append(node.producers, settlement)
+		if settlement.suppressed {
+			continue
+		}
 		for _, dependency := range dependencies {
-			id := dependency.Destination()
+			id := dependency.destination
 			if seen == nil {
 				seen = make(map[ValueID]struct{})
 			}
@@ -52,101 +60,65 @@ func prepareValueSettlementNode(record destinationRecord, profiles map[CommandID
 	return node
 }
 
-func settleValueDestinations(ctx context.Context, operation *invocation, state *analysisState, model grammarView, grammar grammarResult, nodes []valueSettlementNode, plans map[ValueID][]valueCandidatePlan, analysis *valueAnalysis) {
-	if len(nodes) == 0 {
-		return
-	}
-	activeInputProducers := activeInputProducerDestinations(state, model, grammar)
-	hasPrerequisites := false
-	for i := range nodes {
-		if len(nodes[i].prerequisites) != 0 {
-			hasPrerequisites = true
-			break
-		}
-	}
-	if !hasPrerequisites {
-		for i := range nodes {
-			node := nodes[i]
-			id := node.record.meta.id
-			if _, terminal := analysis.Destinations[id]; terminal {
-				continue
-			}
-			resolveDestination(ctx, operation, state, node, plans[id], analysis)
-			resolved := analysis.Destinations[id]
-			if resolved.State == destinationStateAbsent &&
-				!destinationProducerActive(activeInputProducers, node.record, len(node.producers) != 0) {
-				resolved.State = destinationStateInactive
-				analysis.Destinations[id] = resolved
-			}
-		}
-		return
-	}
+func settleValueDestinations(ctx context.Context, operation *invocation, state *branch, model grammarView, grammar grammarResult, nodes []valueSettlementNode, plans map[ValueID][]valueCandidatePlan, analysis *valueAnalysis) {
+	active := activeInputProducerDestinations(state, model, grammar)
 	indexes := make(map[ValueID]int, len(nodes))
-	for i := range nodes {
-		indexes[nodes[i].record.meta.id] = i
+	for i, node := range nodes {
+		indexes[node.record.meta.id] = i
 	}
-	reverse := make([][]int, len(nodes))
-	unmet := make([]int, len(nodes))
-	settled := make([]bool, len(nodes))
-	for i := range nodes {
-		id := nodes[i].record.meta.id
-		if _, terminal := analysis.Destinations[id]; terminal {
-			settled[i] = true
-			continue
-		}
-		for _, pre := range nodes[i].prerequisites {
-			if _, terminal := analysis.Destinations[pre]; terminal {
-				continue
+	prerequisites := make([][]int, len(nodes))
+	for i, node := range nodes {
+		for _, prerequisite := range node.prerequisites {
+			index, local := indexes[prerequisite]
+			if !local {
+				index = -1
 			}
-			pi, local := indexes[pre]
-			unmet[i]++
-			if local {
-				reverse[pi] = append(reverse[pi], i)
-			}
+			prerequisites[i] = append(prerequisites[i], index)
 		}
 	}
-	ready := make([]int, 0, len(nodes))
-	for i := range nodes {
-		if !settled[i] && unmet[i] == 0 {
-			ready = append(ready, i)
-		}
-	}
-	for at := 0; at < len(ready); at++ {
-		i := ready[at]
-		if settled[i] {
-			continue
-		}
+	ready, blocked := prerequisiteOrder(prerequisites)
+	for _, i := range ready {
 		node := nodes[i]
 		id := node.record.meta.id
-		resolveDestination(ctx, operation, state, node, plans[id], analysis)
-		resolved := analysis.Destinations[id]
-		if resolved.State == destinationStateAbsent &&
-			!destinationProducerActive(activeInputProducers, node.record, len(node.producers) != 0) {
-			resolved.State = destinationStateInactive
+		isActive := destinationProducerActive(active, node.record, len(node.producers) != 0)
+		population := analysis.population(state.model, node, plans[id], isActive)
+		prior := analysis.Destinations[id]
+		if !prior.population.sameRecipe(population) {
+			analysis.remove(id)
+			local := valueAnalysis{
+				Destinations: analysis.Destinations,
+				Candidates:   analysis.Candidates,
+			}
+			resolveDestination(ctx, operation, state, node, plans[id], &local)
+			resolved := analysis.Destinations[id]
+			if resolved.State == destinationStateAbsent && !isActive {
+				resolved.State = destinationStateInactive
+			}
+			population.state = resolved.State
+			population.sensitive = resolved.Sensitive
+			population.observations = resolved.Producers
+			population.retainHistory(resolved, analysis.Candidates)
+			resolved.population = population
+			resolved.unsupported = local.Unsupported
 			analysis.Destinations[id] = resolved
+			analysis.Issues = append(analysis.Issues, local.Issues...)
 		}
-		settled[i] = true
-		for _, dep := range reverse[i] {
-			if unmet[dep] > 0 {
-				unmet[dep]--
-			}
-			if unmet[dep] == 0 && !settled[dep] {
-				ready = append(ready, dep)
-			}
+		if analysis.Destinations[id].unsupported {
+			analysis.Unsupported = true
 		}
 	}
-	for i := range nodes {
-		if !settled[i] {
-			analysis.Unsupported = true
-			analysis.Issues = append(analysis.Issues, valueIssue{
-				Kind:        valueIssueUnsupported,
-				Destination: nodes[i].record.meta.id,
-			})
-		}
+	for _, i := range blocked {
+		id := nodes[i].record.meta.id
+		analysis.remove(id)
+		analysis.Unsupported = true
+		analysis.Issues = append(analysis.Issues, valueIssue{
+			Kind:        valueIssueUnsupported,
+			Destination: id,
+		})
 	}
 }
 
-func resolveDestination(ctx context.Context, operation *invocation, state *analysisState, node valueSettlementNode, plans []valueCandidatePlan, analysis *valueAnalysis) {
+func resolveDestination(ctx context.Context, operation *invocation, state *branch, node valueSettlementNode, plans []valueCandidatePlan, analysis *valueAnalysis) {
 	record := node.record
 	definition, ok := record.Definition()
 	if !ok {
@@ -155,6 +127,14 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 			State: destinationStateInvalid,
 		}
 		return
+	}
+	if len(plans) != 0 || len(node.producers) != 0 {
+		if destinationHasDeferredDomain(definition) {
+			analysis.Destinations[record.meta.id] = destinationResolution{
+				State: destinationStateBlocked,
+			}
+			return
+		}
 	}
 	allPlans := append([]valueCandidatePlan(nil), plans...)
 	producerObservations := make([]producerObservation, 0, len(plans)+len(node.producers))
@@ -171,7 +151,7 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 		producerObservations = append(producerObservations, observation2)
 	}
 	for _, pp := range node.producers {
-		observation, plan, hasPlan := producerValueCandidatePlan(ctx, operation, state, record, pp, analysis.Destinations)
+		observation, plan, hasPlan := producerValueCandidatePlan(ctx, operation, state, record, pp, analysis)
 		producerIndex := len(producerObservations)
 		producerObservations = append(producerObservations, observation)
 		if hasPlan {
@@ -188,6 +168,9 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 				Kind:        valueIssueProducerFailure,
 				Destination: record.meta.id,
 				Err:         observation.Err,
+				participants: []valueIssueParticipant{{
+					producer: producerIndex,
+				}},
 			}
 			analysis.Issues = append(analysis.Issues, issue)
 			return
@@ -201,51 +184,130 @@ func resolveDestination(ctx context.Context, operation *invocation, state *analy
 			analysis.Issues = append(analysis.Issues, valueIssue{
 				Kind:        valueIssueProducerBlocked,
 				Destination: record.meta.id,
+				participants: []valueIssueParticipant{{
+					producer: producerIndex,
+				}},
 			})
 			return
 		}
 	}
-	policy := definition.Resolution()
+	result := destinationResolution{
+		Producers: producerObservations,
+	}
+	settlement := destinationSettlement{
+		branch:     state,
+		analysis:   analysis,
+		record:     record,
+		definition: definition,
+		plans:      allPlans,
+		result:     result,
+	}
 	switch definition.Kind() {
 	case destinationKindScalar, destinationKindOpaque:
-		resolveScalarDestination(state, record, policy, allPlans, producerObservations, analysis)
+		settlement.scalar()
 	case destinationKindSequence:
-		resolveSequenceDestination(state, record, definition, allPlans, producerObservations, analysis)
+		settlement.sequence()
 	case destinationKindKeyed:
-		resolveKeyedDestination(state, record, definition, allPlans, producerObservations, analysis)
-	case destinationKindDerived,
-		destinationKindOptionalDerived,
-		destinationKindFactRequired,
-		destinationKindFactResolved:
-		resolveExclusiveDestination(state, record, definition, allPlans, producerObservations, analysis)
+		settlement.keyed()
+	case destinationKindDerived, destinationKindOptionalDerived:
+		settlement.derived()
+	case destinationKindFactRequired, destinationKindFactResolved:
+		settlement.fact()
 	default:
 		analysis.Unsupported = true
-		analysis.Destinations[record.meta.id] = destinationResolution{
-			State:     destinationStateInvalid,
-			Producers: producerObservations,
-		}
+		settlement.result.State = destinationStateInvalid
 	}
+	analysis.Destinations[record.meta.id] = settlement.result
 }
 
-func producerValueCandidatePlan(ctx context.Context, operation *invocation, state *analysisState, record destinationRecord, settlement valueSettlementProducer, settled map[ValueID]destinationResolution) (producerObservation, valueCandidatePlan, bool) {
-	producer := settlement.producer
+// evaluateDeclaredProducer resolves one callback-backed producer with the exact
+// prerequisite versions it is permitted to observe.
+func (b *branch) evaluateDeclaredProducer(ctx context.Context, operation *invocation, record destinationRecord, settlement valueSettlementProducer, analysis *valueAnalysis, tracker *producerTracker) (valueEvaluation, error) {
+	dependencies := settlement.dependencies
 	producerOrdinal := settlement.order
+	callback, ok := b.callbacks.valueProducer(record.meta.id, producerOrdinal)
+	if !ok {
+		panic("cli: accepted value producer has no callback")
+	}
+	definition, valid := record.Definition()
+	if !valid {
+		panic("cli: accepted producer has no destination definition")
+	}
+	versions := make([]*settlementPopulation, len(dependencies))
+	for i, dependency := range dependencies {
+		versions[i] = analysis.Destinations[dependency.destination].population
+		if versions[i] == nil {
+			panic("cli: ready dependency has no settlement population")
+		}
+	}
+	key, ok := settlement.producer.payload.(*executableProducerDependencies)
+	if !ok || key == nil {
+		panic("cli: accepted producer has no executable declaration")
+	}
+	invoke := func() (valueEvaluation, error) {
+		authorized := dependencyRequirementIDs(dependencies)
+		configuration, valid := b.configurationForDestinations(record.command, authorized, analysis.Destinations)
+		if !valid {
+			panic("cli: accepted producer configuration unavailable")
+		}
+		requireDependencyScope(operation.scope, b.model)
+		view := valueAnalysis{
+			Destinations: analysis.Destinations,
+			Candidates:   analysis.Candidates,
+		}
+		if !view.requirementsReady(dependencies) {
+			panic("cli: value producer dependencies are not ready")
+		}
+		dependencyView := view.dependencyView(operation.scope, b.model, authorized)
+		return callback(ctx, configuration, dependencyView)
+	}
+	result, evaluation, err := b.evaluateProducer(key, versions, definition, invoke)
+	tracker.evaluation = evaluation
+	return result, err
+}
+
+func producerValueCandidatePlan(ctx context.Context, operation *invocation, state *branch, record destinationRecord, settlement valueSettlementProducer, analysis *valueAnalysis) (producerObservation, valueCandidatePlan, bool) {
+	settled := analysis.Destinations
+	producer := settlement.producer
 	dependencies := settlement.dependencies
 	order := producerResolutionOrderBase + checkedUint64FromInt(settlement.order)
 	observation := producerObservation{
 		Kind:    producer.kind,
 		Outcome: producerOutcomeSkipped,
 	}
-	sensitive := producer.source.Sensitive()
+	var producerKind ValueProducerKind
+	var tier ResolutionTier
+	switch producer.kind {
+	case declaredProducerKindDefault:
+		producerKind, tier = ValueProducerKindStaticDefault, ResolutionTierStaticDefault
+	case declaredProducerKindComputedDefault, declaredProducerKindOptionalComputedDefault:
+		producerKind, tier = ValueProducerKindComputedDefault, ResolutionTierComputedDefault
+	case declaredProducerKindDerived, declaredProducerKindOptionalDerived:
+		producerKind = ValueProducerKindDerived
+	case declaredProducerKindFact:
+		producerKind = ValueProducerKindResolvedFact
+	default:
+		observation.Err = errUnsupportedValueProducerKind
+		return observation, valueCandidatePlan{}, false
+	}
+	observation.ProducerKind, observation.Tier = producerKind, tier
+	sensitive := producer.source.sensitive
+	if settlement.suppressed {
+		observation.Sensitive = sensitive
+		for _, dependency := range dependencies {
+			observation.Dependencies = append(observation.Dependencies, dependency.destination)
+		}
+		return observation, valueCandidatePlan{}, false
+	}
 	var blockedBy []ValueID
 	for _, dependency := range dependencies {
-		observation.Dependencies = append(observation.Dependencies, dependency.Destination())
-		resolution, ok := settled[dependency.Destination()]
+		observation.Dependencies = append(observation.Dependencies, dependency.destination)
+		resolution, ok := settled[dependency.destination]
 		if ok && resolution.State == destinationStateResolved && resolution.Sensitive {
 			sensitive = true
 		}
 		if !dependencyRequirementReady(dependency, resolution, ok) {
-			blockedBy = append(blockedBy, dependency.Destination())
+			blockedBy = append(blockedBy, dependency.destination)
 		}
 	}
 	observation.Sensitive = sensitive
@@ -263,32 +325,15 @@ func producerValueCandidatePlan(ctx context.Context, operation *invocation, stat
 			declaredProducerKindOptionalComputedDefault:
 		}
 	}
-	configuration, _ := operation.analysisConfigurationForDependenciesAt(state, record.command, dependencies, settled)
-	var producerKind ValueProducerKind
-	var tier ResolutionTier
-	switch producer.kind {
-	case declaredProducerKindDefault:
-		producerKind, tier = ValueProducerKindStaticDefault, ResolutionTierStaticDefault
-	case declaredProducerKindComputedDefault, declaredProducerKindOptionalComputedDefault:
-		producerKind, tier = ValueProducerKindComputedDefault, ResolutionTierComputedDefault
-	case declaredProducerKindDerived, declaredProducerKindOptionalDerived:
-		producerKind = ValueProducerKindDerived
-	case declaredProducerKindFact:
-		producerKind = ValueProducerKindResolvedFact
-	default:
-		observation.Err = errUnsupportedValueProducerKind
-		return observation, valueCandidatePlan{}, false
-	}
-	observation.ProducerKind, observation.Tier = producerKind, tier
 	tracker := &producerTracker{}
-	evaluate := func() (any, error) {
+	evaluate := func() (evaluatedWhole, error) {
 		tracker.called = true
 		if len(blockedBy) != 0 {
 			tracker.blockedBy = append([]ValueID(nil), blockedBy...)
 			failure := producerBlockedError{
 				destinations: append([]ValueID(nil), blockedBy...),
 			}
-			return nil, failure
+			return evaluatedWhole{}, failure
 		}
 		var result valueEvaluation
 		var err error
@@ -299,40 +344,36 @@ func producerValueCandidatePlan(ctx context.Context, operation *invocation, stat
 			}
 			result = valuePresent(value)
 		} else {
-			callback, ok := state.valueProducerCallback(record.meta.id, producerOrdinal)
-			if !ok {
-				panic("cli: accepted value producer has no callback")
-			}
-			settledAnalysis := valueAnalysis{
-				Destinations: settled,
-			}
-			dependencyView, ready := dependenciesFromValueAnalysis(operation.scope, state.effectiveModel, dependencies, settledAnalysis)
-			if !ready {
-				panic("cli: value producer dependencies are not ready")
-			}
-			result, err = callback(ctx, configuration, dependencyView)
+			result, err = state.evaluateDeclaredProducer(ctx, operation, record, settlement, analysis, tracker)
 		}
 		if err != nil {
 			tracker.err = err
-			return nil, err
+			failure := valueProducerError{
+				err: err,
+			}
+			return evaluatedWhole{}, failure
 		}
 		value, present := result.Value()
-		tracker.present = present
 		if !present {
-			return nil, errValueCandidateOmitted
+			return evaluatedWhole{}, errValueCandidateOmitted
 		}
-		return value, nil
+		definition, ok := record.Definition()
+		if !ok {
+			panic("cli: accepted producer has no destination definition")
+		}
+		return validateProducerContribution(state.model, record.meta.id, definition, value, tracker)
 	}
 	if producer.kind == declaredProducerKindDefault {
 		observation.Outcome = producerOutcomeContributed
 	}
 	plan := valueCandidatePlan{
-		producerKind:  producerKind,
-		tier:          tier,
-		order:         order,
-		sensitive:     sensitive,
-		producerIndex: -1,
-		tracker:       tracker,
+		deferredProducer: producer.kind != declaredProducerKindDefault,
+		producerKind:     producerKind,
+		tier:             tier,
+		order:            order,
+		sensitive:        sensitive,
+		producerIndex:    -1,
+		tracker:          tracker,
 		contribution: wholeValueContribution{
 			evaluate: evaluate,
 		},
@@ -340,348 +381,475 @@ func producerValueCandidatePlan(ctx context.Context, operation *invocation, stat
 	return observation, plan, true
 }
 
-func resolveScalarDestination(state *analysisState, record destinationRecord, policy semanticResolutionPolicy, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
-	inputs := make([]scalarValueCandidateInput[any], 0, len(plans))
-	for _, plan := range plans {
+// A malformed typed output is a producer failure. A well-formed typed
+// output outside an effective domain establishes a candidate which is
+// rejected at validation, as required by the finite-domain contract.
+func validateProducerContribution(model *model, destination ValueID, definition destinationDefinition, value any, tracker *producerTracker) (evaluatedWhole, error) {
+	result, err := evaluateTypedContribution(model, destination, definition, value)
+	if err != nil && !exactErrorIdentity(err, errDomainContributionMembership) {
+		if tracker != nil {
+			tracker.err = err
+		}
+		failure := valueProducerError{
+			err: err,
+		}
+		return evaluatedWhole{}, failure
+	}
+	if tracker != nil {
+		tracker.present = true
+	}
+	return result, err
+}
+
+// destinationSettlement owns one attempt to settle the current destination's
+// candidate population and the observations produced by that attempt.
+type destinationSettlement struct {
+	branch     *branch
+	analysis   *valueAnalysis
+	record     destinationRecord
+	definition destinationDefinition
+	plans      []valueCandidatePlan
+	result     destinationResolution
+}
+
+func (s *destinationSettlement) resolved(state analysisDestinationState, sensitive bool, err error) {
+	s.result.State = state
+	s.result.Sensitive = s.record.sensitive || sensitive
+	s.result.Err = err
+	if blocked, ok := err.(producerBlockedError); ok { //nolint:errorlint // Exact internal result, not a callback cause.
+		s.result.State = destinationStateBlocked
+		s.result.BlockedBy = append([]ValueID(nil), blocked.destinations...)
+	}
+}
+
+func (s *destinationSettlement) observe(observation valueCandidateObservation) {
+	meta := observation.Meta
+	s.analysis.Candidates[meta.ID] = observation
+	s.result.Candidates = append(s.result.Candidates, meta.ID)
+	if meta.Disposition == ValueCandidateDispositionEffective {
+		s.result.Contributors = append(s.result.Contributors, meta.ID)
+	}
+}
+
+func (s *destinationSettlement) recordFailure(participants []valueIssueParticipant) {
+	if s.result.Err == nil {
+		return
+	}
+	kind := resolutionIssueKind(s.result.Err)
+	if s.result.State == destinationStateBlocked {
+		kind = valueIssueProducerBlocked
+	}
+	issue := valueIssue{
+		Kind:         kind,
+		Destination:  s.record.meta.id,
+		Err:          s.result.Err,
+		participants: participants,
+	}
+	s.analysis.retainRejectedDomainMatch(issue)
+	s.analysis.Issues = append(s.analysis.Issues, issue)
+}
+
+func (s *destinationSettlement) finish() {
+	s.result.Producers = finalizeProducerOutcomes(s.result.Producers, s.plans)
+}
+
+func (s *destinationSettlement) scalar() {
+	inputs := make([]scalarValueCandidateInput[evaluatedComponent], 0, len(s.plans))
+	for _, plan := range s.plans {
 		whole, ok := plan.contribution.(wholeValueContribution)
-		if !ok || whole.evaluate == nil {
-			analysis.Unsupported = true
+		if !ok {
+			s.analysis.Unsupported = true
 			continue
 		}
-		composite := scalarValueCandidateInput[any]{
-			valueCandidateInput: plan.candidateInput(),
-			Evaluate:            whole.evaluate,
+		if whole.evaluate == nil {
+			s.analysis.Unsupported = true
+			continue
+		}
+		input := plan.candidateInput()
+		evaluate := func() (evaluatedComponent, error) {
+			value, err := whole.evaluate()
+			return value.scalar, err
+		}
+		composite := scalarValueCandidateInput[evaluatedComponent]{
+			valueCandidateInput: input,
+			Evaluate:            evaluate,
 		}
 		inputs = append(inputs, composite)
 	}
-	resolver := prepareScalarResolver[any](state, record.meta.id, policy.Duplicate(), policy.RejectMultipleTiers(), inputs)
-	resolved := resolver.Resolve()
-	result := destinationResolution{
-		State:     resolved.State,
-		Sensitive: record.sensitive || resolved.Sensitive,
-		Producers: producers,
-		Err:       resolved.Err,
+	policy := s.definition.resolution
+	resolved, candidates := resolveScalar[evaluatedComponent](s.branch, s.record.meta.id, policy.duplicate, policy.rejectMultipleTiers, inputs)
+	s.resolved(resolved.State, resolved.Sensitive, resolved.Err)
+	for _, candidate := range candidates {
+		if candidate.evaluated {
+			observeInputProducerFailure(s.result.Producers, candidate.meta.ProducerIndex, candidate.err)
+		}
 	}
-	if blocked, ok := errors.AsType[producerBlockedError](resolved.Err); ok {
-		result.State = destinationStateBlocked
-		result.BlockedBy = append([]ValueID(nil), blocked.destinations...)
-	}
-	projectValueCandidateMetas(plans, resolver.candidates, resolved.Candidates, analysis, &result)
+	s.observeScalars(candidates, resolved.Candidates)
 	if resolved.State == destinationStateResolved {
-		result.Value = snapshotMutableValue(resolved.Value)
+		s.result.Value = snapshotMutableValue(resolved.Value.value)
 	}
-	if resolved.Err != nil {
-		kind := resolutionIssueKind(resolved.Err)
-		if result.State == destinationStateBlocked {
-			kind = valueIssueProducerBlocked
-		}
-		issue := valueIssue{
-			Kind:        kind,
-			Destination: record.meta.id,
-			Err:         resolved.Err,
-		}
-		analysis.Issues = append(analysis.Issues, issue)
-	}
-	result.Producers = finalizeProducerOutcomes(record.meta.id, result.Producers, plans, analysis.Candidates)
-	analysis.Destinations[record.meta.id] = result
+	s.recordFailure(resolved.participants)
+	s.finish()
 }
 
-func resolveSequenceDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
-	policy := definition.Resolution()
-	inputs := make([]sequenceValueCandidateInput[any], 0, len(plans))
-	keptPlans := make([]valueCandidatePlan, 0, len(plans))
-	for _, plan := range plans {
-		var evaluate func() ([]any, error)
+func (s *destinationSettlement) sequence() {
+	combination := s.definition.resolution.combination
+	inputs := make([]sequenceValueCandidateInput[evaluatedComponent], 0, len(s.plans))
+	keptPlans := make([]valueCandidatePlan, 0, len(s.plans))
+	for _, plan := range s.plans {
+		var evaluate func() ([]evaluatedComponent, error)
 		var kind sequenceContributionKind
+		var textual bool
 		switch contribution := plan.contribution.(type) {
 		case sequenceValueContribution:
 			evaluate = contribution.evaluate
 			kind = contribution.kind
+			textual = len(contribution.inputs) != 0
 		case wholeValueContribution:
 			kind = sequenceContributionWhole
 			whole := contribution.evaluate
-			evaluate = func() ([]any, error) {
+			evaluate = func() ([]evaluatedComponent, error) {
 				value, err := whole()
-				if err != nil {
-					return nil, err
-				}
-				values, ok := definition.UnpackSequence(value)
-				if !ok {
-					return nil, errValueLanguageTypeMismatch
-				}
-				return values, nil
+				return value.elements, err
 			}
 		default:
-			analysis.Unsupported = true
+			s.analysis.Unsupported = true
 			continue
 		}
-		composite := sequenceValueCandidateInput[any]{
-			valueCandidateInput: plan.candidateInput(),
+		candidate := plan.candidateInput()
+		composite := sequenceValueCandidateInput[evaluatedComponent]{
+			valueCandidateInput: candidate,
 			Kind:                kind,
+			Textual:             textual,
 			Evaluate:            evaluate,
 		}
 		inputs = append(inputs, composite)
 		keptPlans = append(keptPlans, plan)
 	}
-	resolver := prepareSequenceResolver[any](state, record.meta.id, policy.Combination(), inputs)
-	resolved := resolver.Resolve()
-	result := destinationResolution{
-		State:     resolved.State,
-		Sensitive: record.sensitive || resolved.Sensitive,
-		Producers: producers,
-		Err:       resolved.Err,
+	resolved, candidates := resolveSequence[evaluatedComponent](s.branch, s.record.meta.id, combination, inputs)
+	s.resolved(resolved.State, resolved.Sensitive, resolved.Err)
+	for _, candidate := range candidates {
+		if candidate.evaluated {
+			observeInputProducerFailure(s.result.Producers, candidate.meta.ProducerIndex, candidate.err)
+		}
 	}
-	if blocked, ok := errors.AsType[producerBlockedError](resolved.Err); ok {
-		result.State = destinationStateBlocked
-		result.BlockedBy = append([]ValueID(nil), blocked.destinations...)
-	}
-	projectSequenceValueCandidateMetas(keptPlans, resolver.candidates, resolved.Candidates, analysis, &result)
+	s.observeSequence(keptPlans, candidates, resolved.Candidates)
 	if resolved.State == destinationStateResolved {
-		result.Elements = sequenceComponentReferences(resolved.Candidates, analysis.Candidates, policy.Combination())
-		packed, ok := definition.PackSequence(resolved.Value)
+		s.result.Elements = sequenceComponentReferences(resolved.Candidates, s.analysis.Candidates, combination)
+		values := make([]any, len(resolved.Value))
+		for i, component := range resolved.Value {
+			values[i] = component.value
+		}
+		packed, ok := s.definition.PackSequence(values)
 		if !ok {
-			analysis.Unsupported = true
-			result.State = destinationStateInvalid
+			s.analysis.Unsupported = true
+			s.result.State = destinationStateInvalid
 		} else {
-			result.Value = snapshotMutableValue(packed)
+			s.result.Value = snapshotMutableValue(packed)
 		}
 	}
-	if resolved.Err != nil {
-		kind := resolutionIssueKind(resolved.Err)
-		if result.State == destinationStateBlocked {
-			kind = valueIssueProducerBlocked
-		}
-		issue := valueIssue{
-			Kind:        kind,
-			Destination: record.meta.id,
-			Err:         resolved.Err,
-		}
-		analysis.Issues = append(analysis.Issues, issue)
-	}
-	result.Producers = finalizeProducerOutcomes(record.meta.id, result.Producers, plans, analysis.Candidates)
-	analysis.Destinations[record.meta.id] = result
+	s.recordFailure(resolved.participants)
+	s.finish()
 }
 
-func resolveKeyedDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
-	policy := definition.Resolution()
-	inputs := make([]keyedBatchInput, 0, len(plans))
-	keptPlans := make([]valueCandidatePlan, 0, len(plans))
-	for _, plan := range plans {
+// A rejected lifecycle match is established even though conversion produced no
+// value. Retain that fact on the exact failed component before storing history.
+func (a *valueAnalysis) retainRejectedDomainMatch(issue valueIssue) {
+	rejection, ok := issue.Err.(*inputRejectionError) //nolint:errorlint // Exact conversion-owned result.
+	if !ok || !rejection.domain.entry.present() {
+		return
+	}
+	for _, participant := range issue.participants {
+		if !participant.candidate.valid() {
+			continue
+		}
+		candidate, ok := a.Candidates[participant.candidate]
+		if !ok {
+			panic("cli: rejected domain match has no candidate")
+		}
+		component := participant.component
+		switch component.role {
+		case componentScalar, 0:
+			candidate.DomainEntry = rejection.domain.entry
+		case componentElement:
+			if component.index < 0 || component.index >= len(candidate.Elements) {
+				panic("cli: rejected domain match has no component")
+			}
+			candidate.Elements[component.index].DomainEntry = rejection.domain.entry
+		case componentKey:
+			if component.index < 0 || component.index >= len(candidate.Entries) {
+				panic("cli: rejected domain match has no component")
+			}
+			candidate.Entries[component.index].Key.DomainEntry = rejection.domain.entry
+		case componentValue:
+			if component.index < 0 || component.index >= len(candidate.Entries) {
+				panic("cli: rejected domain match has no component")
+			}
+			candidate.Entries[component.index].Value.DomainEntry = rejection.domain.entry
+		}
+		a.Candidates[participant.candidate] = candidate
+	}
+}
+
+func keyedBatchFromContribution(contribution keyedEntryContribution) keyedEntryBatch {
+	entries := make([]keyedBatchEntryInput, 0, len(contribution.entries))
+	for _, entry := range contribution.entries {
+		entries = append(entries, keyedBatchEntryInput{
+			Key:   entry.key,
+			Value: entry.value,
+		})
+	}
+	batch := keyedEntryBatch{
+		Entries:      entries,
+		FailureInput: contribution.failureInput,
+		Err:          contribution.err,
+	}
+	return batch
+}
+
+func (s *destinationSettlement) keyed() {
+	duplicate := s.definition.resolution.duplicate
+	inputs := make([]keyedBatchInput, 0, len(s.plans))
+	keptPlans := make([]valueCandidatePlan, 0, len(s.plans))
+	for _, plan := range s.plans {
+		candidate := plan.candidateInput()
 		input := keyedBatchInput{
-			valueCandidateInput: plan.candidateInput(),
+			valueCandidateInput: candidate,
 		}
 		switch contribution := plan.contribution.(type) {
 		case keyedEntryContribution:
-			entries := make([]keyedBatchEntryInput, 0, len(contribution.entries))
-			for _, entry := range contribution.entries {
-				entries = append(entries, keyedBatchEntryInput{
-					Key:   entry.key,
-					Value: entry.value,
-				})
+			input.Payload = keyedBatchFromContribution(contribution)
+		case keyedDecompositionContribution:
+			planIndex := len(keptPlans)
+			evaluate := func() keyedEntryBatch {
+				entries := contribution.evaluate()
+				keptPlans[planIndex].contribution = entries
+				return keyedBatchFromContribution(entries)
 			}
-			input.Payload = keyedEntryBatch{
-				Entries:      entries,
-				Present:      contribution.present,
-				FailureInput: contribution.failureInput,
-				Err:          contribution.err,
+			input.Payload = keyedDeferredEntryBatch{
+				evaluate: evaluate,
 			}
 		case keyedReplacementContribution:
 			entries := append([]keyedEntryPlan(nil), contribution.entries...)
+			evaluate := func() keyedReplacementEvaluation {
+				if contribution.err != nil {
+					evaluation := keyedReplacementEvaluation{
+						err: contribution.err,
+					}
+					return evaluation
+				}
+				return evaluateKeyedEntryPlans(entries)
+			}
 			input.Payload = keyedReplacementBatch{
-				Whole: func() ([]keyedValueEntry, error) {
-					return evaluateKeyedEntryPlans(entries)
-				},
+				FailureInput: contribution.failureInput,
+				Whole:        evaluate,
 			}
 		case wholeValueContribution:
 			whole := contribution.evaluate
+			evaluate := func() keyedReplacementEvaluation {
+				value, err := whole()
+				if err != nil {
+					evaluation := keyedReplacementEvaluation{
+						err: err,
+					}
+					return evaluation
+				}
+				entries, err := orderEvaluatedEntries(s.definition, value.entries)
+				if err != nil && plan.tracker != nil {
+					if !rejectedTypedContribution(err) {
+						plan.tracker.err = err
+						evaluation := keyedReplacementEvaluation{
+							err: valueProducerError{
+								err: err,
+							},
+						}
+						return evaluation
+					}
+				}
+				evaluation := keyedReplacementEvaluation{
+					entries: entries,
+					err:     err,
+				}
+				return evaluation
+			}
 			input.Payload = keyedReplacementBatch{
-				Whole: func() ([]keyedValueEntry, error) {
-					value, err := whole()
-					if err != nil {
-						return nil, err
-					}
-					entries, ok := definition.UnpackKeyed(value)
-					if !ok {
-						return nil, errValueLanguageTypeMismatch
-					}
-					return entries, nil
-				},
+				Whole: evaluate,
 			}
 		default:
-			analysis.Unsupported = true
+			s.analysis.Unsupported = true
 			continue
 		}
 		inputs = append(inputs, input)
 		keptPlans = append(keptPlans, plan)
 	}
 
-	resolved := resolveKeyedBatches(state, record.meta.id, policy.Duplicate(), definition.EqualKey, inputs)
-	result := destinationResolution{
-		State:     resolved.State,
-		Sensitive: record.sensitive || resolved.Sensitive,
-		Producers: producers,
-		Err:       resolved.Err,
+	resolved := resolveKeyedBatches(s.branch, s.record.meta.id, duplicate, s.definition, inputs)
+	s.resolved(resolved.State, resolved.Sensitive, resolved.Err)
+	s.observeKeyed(keptPlans, resolved.Candidates)
+	s.packKeyed(resolved)
+	s.recordFailure(resolved.participants)
+	if resolved.FailureProducer != nil {
+		s.keyedProducerFailure(keptPlans, *resolved.FailureProducer, resolved.Err)
 	}
-	if blocked, ok := errors.AsType[producerBlockedError](resolved.Err); ok {
-		result.State = destinationStateBlocked
-		result.BlockedBy = append([]ValueID(nil), blocked.destinations...)
-	}
-	projectKeyedBatchValueCandidates(keptPlans, resolved.Candidates, analysis, &result)
-	installResolvedKeyedDestination(definition, resolved, analysis, &result)
-	if resolved.Err != nil {
-		kind := resolutionIssueKind(resolved.Err)
-		if result.State == destinationStateBlocked {
-			kind = valueIssueProducerBlocked
-		}
-		issue := valueIssue{
-			Kind:        kind,
-			Destination: record.meta.id,
-			Err:         resolved.Err,
-		}
-		analysis.Issues = append(analysis.Issues, issue)
-	}
-	result.Producers = finalizeProducerOutcomes(record.meta.id, result.Producers, plans, analysis.Candidates)
-	analysis.Destinations[record.meta.id] = result
+	s.finish()
 }
 
-func installResolvedKeyedDestination(definition destinationDefinition, resolved keyedBatchResolution, analysis *valueAnalysis, result *destinationResolution) {
+// A rejection describes conversion, not fulfillment of a producer contract.
+// The prefix declaration owns one atomic contribution across matching entries.
+func (s *destinationSettlement) keyedProducerFailure(plans []valueCandidatePlan, index int, err error) {
+	for _, plan := range plans {
+		if plan.producerIndex != index {
+			continue
+		}
+		environment, ok := plan.declaration.(candidateEnvironmentDeclaration)
+		if ok {
+			record, found := s.branch.model.EnvironmentInput(environment.input)
+			if found && record.prefix {
+				for _, peer := range plans {
+					declaration, match := peer.declaration.(candidateEnvironmentDeclaration)
+					if match && declaration.input == environment.input {
+						recordInputProducerFailure(s.result.Producers, peer.producerIndex, err)
+					}
+				}
+				return
+			}
+		}
+		if _, rejected := err.(*inputRejectionError); !rejected && !rejectedTypedContribution(err) { //nolint:errorlint // Exact settled disposition.
+			recordInputProducerFailure(s.result.Producers, index, err)
+		}
+		return
+	}
+}
+
+func (s *destinationSettlement) packKeyed(resolved keyedBatchResolution) {
 	if resolved.State != destinationStateResolved {
 		return
 	}
 	for _, ref := range resolved.EntryRefs {
 		if ref.CandidateIndex < 0 || ref.CandidateIndex >= len(resolved.Candidates) {
-			analysis.Unsupported = true
+			s.analysis.Unsupported = true
 			continue
 		}
 		candidate := resolved.Candidates[ref.CandidateIndex]
-		result.Entries = append(result.Entries, valueCandidateComponentReference{
+		s.result.Entries = append(s.result.Entries, valueCandidateComponentReference{
 			Candidate: candidate.Meta.ID,
 			Index:     ref.EntryIndex,
 		})
 	}
-	packed, ok := definition.PackKeyed(resolved.Entries)
+	packed, ok := s.definition.PackKeyed(resolved.Entries)
 	if !ok {
-		analysis.Unsupported = true
-		result.State = destinationStateInvalid
+		s.analysis.Unsupported = true
+		s.result.State = destinationStateInvalid
 		return
 	}
-	result.Value = snapshotMutableValue(packed)
+	s.result.Value = snapshotMutableValue(packed)
 }
 
-func evaluateKeyedEntryPlans(entries []keyedEntryPlan) ([]keyedValueEntry, error) {
-	result := make([]keyedValueEntry, len(entries))
+func orderEvaluatedEntries(definition destinationDefinition, entries []evaluatedEntry) ([]evaluatedEntry, error) {
+	values := make([]keyedValueEntry, len(entries))
 	for i, entry := range entries {
-		if entry.key == nil || entry.value == nil {
-			return nil, errValueLanguageTypeMismatch
+		values[i] = keyedValueEntry{
+			Key:   entry.key.value,
+			Value: entry.value.value,
 		}
-		key, err := entry.key()
-		if err != nil {
-			return nil, err
-		}
-		value, err := entry.value()
-		if err != nil {
-			return nil, err
-		}
-		result[i] = keyedValueEntry{
-			Key:   key,
-			Value: value,
-		}
+	}
+	ordered, _, err := definition.canonicalKeyedEntriesFor(values)
+	if err != nil {
+		return nil, err
+	}
+	compare := func(left, right canonicalKeyedEntry) int {
+		return cmp.Compare(left.text, right.text)
+	}
+	slices.SortFunc(ordered, compare)
+	result := make([]evaluatedEntry, len(ordered))
+	for i, item := range ordered {
+		result[i] = entries[item.index]
 	}
 	return result, nil
 }
 
-func resolveExclusiveDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
-	if definition.Kind() == destinationKindFactRequired ||
-		definition.Kind() == destinationKindFactResolved {
-		resolveFactDestination(state, record, definition, plans, producers, analysis)
-		return
-	}
-	if len(plans) == 0 {
-		state := destinationStateAbsent
-		if definition.Kind() == destinationKindDerived {
-			state = destinationStateBlocked
+func evaluateKeyedEntryPlans(entries []keyedEntryPlan) keyedReplacementEvaluation {
+	result := make([]evaluatedEntry, 0, len(entries))
+	for i, entry := range entries {
+		if entry.key == nil || entry.value == nil {
+			evaluation := keyedReplacementEvaluation{
+				err: errValueLanguageTypeMismatch,
+			}
+			return evaluation
 		}
-		analysis.Destinations[record.meta.id] = destinationResolution{
-			State:     state,
-			Producers: finalizeProducerOutcomes(record.meta.id, producers, plans, analysis.Candidates),
+		key, err := entry.key()
+		if err != nil {
+			evaluation := keyedReplacementEvaluation{
+				entries: result,
+				failure: failedValueComponent{
+					role:  componentKey,
+					index: i,
+				},
+				err: err,
+			}
+			return evaluation
 		}
-		return
-	}
-	if len(plans) != 1 {
-		analysis.Unsupported = true
-		analysis.Destinations[record.meta.id] = destinationResolution{
-			State:     destinationStateInvalid,
-			Producers: producers,
+		value, err := entry.value()
+		if err != nil {
+			evaluation := keyedReplacementEvaluation{
+				entries: result,
+				failure: failedValueComponent{
+					role:  componentValue,
+					index: i,
+				},
+				key: key,
+				err: err,
+			}
+			return evaluation
 		}
-		return
+		result = append(result, evaluatedEntry{
+			key:   key,
+			value: value,
+		})
 	}
-	plan := plans[0]
-	whole, ok := plan.contribution.(wholeValueContribution)
-	if !ok || whole.evaluate == nil {
-		analysis.Unsupported = true
-		analysis.Destinations[record.meta.id] = destinationResolution{
-			State:     destinationStateInvalid,
-			Producers: producers,
-		}
-		return
+	evaluation := keyedReplacementEvaluation{
+		entries: result,
 	}
-	meta := exclusiveValueCandidateMeta(state, record.meta.id, plan)
-	value, err := whole.evaluate()
-	result := destinationResolution{
-		Producers: producers,
-	}
-	observation := valueCandidateObservation{
-		Meta:          meta,
-		ProducerIndex: plan.producerIndex,
-		Declaration:   plan.declaration,
-	}
-	switch {
-	case errors.Is(err, errValueCandidateOmitted):
-		meta.Disposition = ValueCandidateDispositionNoEffect
-		observation.Meta = meta
-		result.State = destinationStateAbsent
-		if definition.Kind() == destinationKindDerived {
-			result.State = destinationStateBlocked
-		}
-	case err != nil:
-		meta.Disposition = ValueCandidateDispositionRejected
-		observation.Meta = meta
-		result.State, result.Err = destinationStateFailed, err
-		issue := valueIssue{
-			Kind:        valueIssueProducerFailure,
-			Destination: record.meta.id,
-			Err:         err,
-		}
-		analysis.Issues = append(analysis.Issues, issue)
-	default:
-		meta.Disposition = ValueCandidateDispositionEffective
-		observation.Meta, observation.Value, observation.HasValue = meta, snapshotMutableValue(value), true
-		result.State, result.Value, result.Sensitive = destinationStateResolved, snapshotMutableValue(value), record.sensitive ||
-			plan.sensitive
-	}
-	analysis.Candidates[meta.ID] = observation
-	result.Candidates = []valueCandidateRef{meta.ID}
-	if meta.Disposition == ValueCandidateDispositionEffective {
-		result.Contributors = []valueCandidateRef{meta.ID}
-	}
-	result.Producers = finalizeProducerOutcomes(record.meta.id, producers, plans, analysis.Candidates)
-	analysis.Destinations[record.meta.id] = result
+	return evaluation
 }
 
-func resolveFactDestination(state *analysisState, record destinationRecord, definition destinationDefinition, plans []valueCandidatePlan, producers []producerObservation, analysis *valueAnalysis) {
+func (s *destinationSettlement) derived() {
+	if len(s.plans) == 0 {
+		state := destinationStateAbsent
+		if s.definition.Kind() == destinationKindDerived {
+			state = destinationStateBlocked
+		}
+		s.result.State = state
+		s.finish()
+		return
+	}
+	if len(s.plans) != 1 {
+		s.analysis.Unsupported = true
+		s.result.State = destinationStateInvalid
+		return
+	}
+	plan := s.plans[0]
+	whole, ok := plan.contribution.(wholeValueContribution)
+	if !ok || whole.evaluate == nil {
+		s.analysis.Unsupported = true
+		s.result.State = destinationStateInvalid
+		return
+	}
+	s.exclusive(plan, whole)
+	s.finish()
+}
+
+func (s *destinationSettlement) fact() {
 	var supplied, resolved []valueCandidatePlan
-	for _, plan := range plans {
+	for _, plan := range s.plans {
 		switch plan.producerKind {
 		case ValueProducerKindSuppliedFact:
 			supplied = append(supplied, plan)
 		case ValueProducerKindResolvedFact:
 			resolved = append(resolved, plan)
 		default:
-			analysis.Unsupported = true
+			s.analysis.Unsupported = true
 		}
-	}
-	result := destinationResolution{
-		Producers: producers,
 	}
 	if len(supplied) > 1 || (len(supplied) == 0 && len(resolved) > 1) {
 		conflicting := supplied
@@ -689,9 +857,10 @@ func resolveFactDestination(state *analysisState, record destinationRecord, defi
 			conflicting = resolved
 		}
 		ids := make([]valueCandidateRef, len(conflicting))
+		participants := make([]valueIssueParticipant, 0, len(conflicting))
 		metas := make([]valueCandidateMeta, len(conflicting))
 		for i, plan := range conflicting {
-			metas[i] = exclusiveValueCandidateMeta(state, record.meta.id, plan)
+			metas[i] = s.exclusiveMeta(plan)
 			ids[i] = metas[i].ID
 		}
 		for i, plan := range conflicting {
@@ -702,36 +871,25 @@ func resolveFactDestination(state *analysisState, record destinationRecord, defi
 					meta.ConflictsWith = append(meta.ConflictsWith, id)
 				}
 			}
-			analysis.Candidates[meta.ID] = valueCandidateObservation{
+			observation := valueCandidateObservation{
 				Meta:          meta,
 				ProducerIndex: plan.producerIndex,
 				Declaration:   plan.declaration,
 			}
-			result.Candidates = append(result.Candidates, meta.ID)
+			s.observe(observation)
+			candidateParticipants := candidateFailureParticipants(meta)
+			participants = append(participants, candidateParticipants...)
 		}
-		for _, plan := range resolved {
-			if len(supplied) == 0 {
-				break
-			}
-			meta := exclusiveValueCandidateMeta(state, record.meta.id, plan)
-			meta.Disposition, meta.Suppression = ValueCandidateDispositionSuppressed, ValueCandidateSuppressionPrecedence
-			meta.SuppressedBy = append([]valueCandidateRef(nil), ids...)
-			analysis.Candidates[meta.ID] = valueCandidateObservation{
-				Meta:          meta,
-				ProducerIndex: plan.producerIndex,
-				Declaration:   plan.declaration,
-			}
-			result.Candidates = append(result.Candidates, meta.ID)
-		}
-		result.State, result.Err = destinationStateFailed, errSameTierConflict
+
+		s.result.State, s.result.Err = destinationStateFailed, errSameTierConflict
 		issue := valueIssue{
-			Kind:        valueIssueResolutionConflict,
-			Destination: record.meta.id,
-			Err:         result.Err,
+			Kind:         valueIssueResolutionConflict,
+			Destination:  s.record.meta.id,
+			Err:          s.result.Err,
+			participants: participants,
 		}
-		analysis.Issues = append(analysis.Issues, issue)
-		result.Producers = finalizeProducerOutcomes(record.meta.id, producers, plans, analysis.Candidates)
-		analysis.Destinations[record.meta.id] = result
+		s.analysis.Issues = append(s.analysis.Issues, issue)
+		s.finish()
 		return
 	}
 
@@ -742,78 +900,69 @@ func resolveFactDestination(state *analysisState, record destinationRecord, defi
 		selected = &resolved[0]
 	}
 	if selected == nil {
-		result.State = destinationStateAbsent
-		if definition.Kind() == destinationKindFactRequired {
-			result.State = destinationStateBlocked
+		s.result.State = destinationStateAbsent
+		if s.definition.Kind() == destinationKindFactRequired {
+			s.result.State = destinationStateBlocked
 		}
-		result.Producers = finalizeProducerOutcomes(record.meta.id, producers, plans, analysis.Candidates)
-		analysis.Destinations[record.meta.id] = result
+		s.finish()
 		return
 	}
 
-	meta := exclusiveValueCandidateMeta(state, record.meta.id, *selected)
 	whole, ok := selected.contribution.(wholeValueContribution)
 	if !ok || whole.evaluate == nil {
-		analysis.Unsupported = true
-		analysis.Destinations[record.meta.id] = destinationResolution{
-			State:     destinationStateInvalid,
-			Producers: producers,
+		s.analysis.Unsupported = true
+		s.result.State = destinationStateInvalid
+		return
+	}
+	s.exclusive(*selected, whole)
+	s.finish()
+}
+
+func (s *destinationSettlement) exclusive(plan valueCandidatePlan, whole wholeValueContribution) {
+	value, err := whole.evaluate()
+	if exactErrorIdentity(err, errValueCandidateOmitted) {
+		s.result.State = destinationStateAbsent
+		if s.definition.Kind() == destinationKindDerived || s.definition.Kind() == destinationKindFactRequired {
+			s.result.State = destinationStateBlocked
 		}
 		return
 	}
-	value, err := whole.evaluate()
-	observation := valueCandidateObservation{
-		Meta:          meta,
-		ProducerIndex: selected.producerIndex,
-		Declaration:   selected.declaration,
-	}
-	switch {
-	case errors.Is(err, errValueCandidateOmitted):
-		meta.Disposition = ValueCandidateDispositionNoEffect
-		result.State = destinationStateAbsent
-		if definition.Kind() == destinationKindFactRequired {
-			result.State = destinationStateBlocked
-		}
-	case err != nil:
-		meta.Disposition = ValueCandidateDispositionRejected
-		result.State, result.Err = destinationStateFailed, err
+	if err != nil {
+		s.result.State = destinationStateFailed
+		s.result.Err = err
 		issue := valueIssue{
 			Kind:        valueIssueProducerFailure,
-			Destination: record.meta.id,
+			Destination: s.record.meta.id,
 			Err:         err,
+			participants: []valueIssueParticipant{{
+				producer: plan.producerIndex,
+			}},
 		}
-		analysis.Issues = append(analysis.Issues, issue)
-	default:
-		meta.Disposition = ValueCandidateDispositionEffective
-		observation.Value, observation.HasValue = snapshotMutableValue(value), true
-		result.State, result.Value, result.Sensitive = destinationStateResolved, snapshotMutableValue(value), record.sensitive ||
-			selected.sensitive
-		result.Contributors = []valueCandidateRef{meta.ID}
+		s.analysis.Issues = append(s.analysis.Issues, issue)
+		return
 	}
-	observation.Meta = meta
-	analysis.Candidates[meta.ID] = observation
-	result.Candidates = append(result.Candidates, meta.ID)
-	if len(supplied) == 1 {
-		for _, plan := range resolved {
-			suppressed := exclusiveValueCandidateMeta(state, record.meta.id, plan)
-			suppressed.Disposition, suppressed.Suppression = ValueCandidateDispositionSuppressed, ValueCandidateSuppressionPrecedence
-			suppressed.SuppressedBy = []valueCandidateRef{meta.ID}
-			analysis.Candidates[suppressed.ID] = valueCandidateObservation{
-				Meta:          suppressed,
-				ProducerIndex: plan.producerIndex,
-				Declaration:   plan.declaration,
-			}
-			result.Candidates = append(result.Candidates, suppressed.ID)
-		}
+	meta := s.exclusiveMeta(plan)
+	meta.Disposition = ValueCandidateDispositionEffective
+	observationValue := snapshotMutableValue(value.scalar.value)
+	observation := valueCandidateObservation{
+		Meta:          meta,
+		ProducerIndex: plan.producerIndex,
+		Declaration:   plan.declaration,
+		Value:         observationValue,
+		HasValue:      true,
 	}
-	result.Producers = finalizeProducerOutcomes(record.meta.id, producers, plans, analysis.Candidates)
-	analysis.Destinations[record.meta.id] = result
+	s.observe(observation)
+	s.result.State = destinationStateResolved
+	s.result.Value = snapshotMutableValue(value.scalar.value)
+	s.result.Sensitive = s.record.sensitive || plan.sensitive
 }
 
-func exclusiveValueCandidateMeta(state *analysisState, destination ValueID, plan valueCandidatePlan) valueCandidateMeta {
+func (s *destinationSettlement) exclusiveMeta(plan valueCandidatePlan) valueCandidateMeta {
+	candidateRef := s.branch.allocateValueCandidateRef()
 	result := valueCandidateMeta{
-		ID:           state.allocateValueCandidateRef(),
-		Destination:  destination,
+		committed:    true,
+		ID:           candidateRef,
+		Destination:  s.record.meta.id,
 		ProducerKind: plan.producerKind,
 		Tier:         plan.tier,
 		Order:        plan.order,
@@ -826,17 +975,17 @@ func exclusiveValueCandidateMeta(state *analysisState, destination ValueID, plan
 	return result
 }
 
-func projectValueCandidateMetas(plans []valueCandidatePlan, candidates []scalarValueCandidate[any], metas []valueCandidateMeta, analysis *valueAnalysis, result *destinationResolution) {
-	evaluated := make(map[valueCandidateRef]*lazyValue[any], len(candidates))
+func (s *destinationSettlement) observeScalars(candidates []scalarValueCandidate[evaluatedComponent], metas []valueCandidateMeta) {
+	evaluated := make(map[valueCandidateRef]scalarValueCandidate[evaluatedComponent], len(candidates))
 	for _, candidate := range candidates {
-		evaluated[candidate.meta.ID] = candidate.value
+		evaluated[candidate.meta.ID] = candidate
 	}
 	for _, meta := range metas {
-		planIndex := findPlanIndex(plans, meta.ProducerKind, meta.Tier, meta.Order)
+		planIndex := findPlanIndex(s.plans, meta.ProducerKind, meta.Tier, meta.Order)
 		if planIndex < 0 {
 			continue
 		}
-		plan := plans[planIndex]
+		plan := s.plans[planIndex]
 		observation := valueCandidateObservation{
 			Meta:          meta,
 			ProducerIndex: plan.producerIndex,
@@ -845,31 +994,28 @@ func projectValueCandidateMetas(plans []valueCandidatePlan, candidates []scalarV
 			HasInput:      plan.hasInput,
 			InputSource:   plan.inputSource,
 		}
-		if candidate := evaluated[meta.ID]; candidate != nil && candidate.fn == nil {
-			observation.Value, observation.HasValue = snapshotMutableValue(candidate.value), candidate.err == nil
+		if candidate, ok := evaluated[meta.ID]; ok && candidate.evaluated {
+			observation.Value, observation.HasValue = snapshotMutableValue(candidate.value.value), candidate.err == nil
+			observation.DomainEntry = candidate.value.entry
 			whole, ok := plan.contribution.(wholeValueContribution)
 			if observation.HasValue && ok && whole.tokenRepresentation != nil {
 				tokens, available, err := whole.tokenRepresentation()
 				if err != nil {
-					analysis.Unsupported = true
+					s.analysis.Unsupported = true
 				} else if available {
 					observation.TokenRepresentation = tokens
 					observation.HasTokenRepresentation = true
 				}
 			}
 		}
-		analysis.Candidates[meta.ID] = observation
-		result.Candidates = append(result.Candidates, meta.ID)
-		if meta.Disposition == ValueCandidateDispositionEffective {
-			result.Contributors = append(result.Contributors, meta.ID)
-		}
+		s.observe(observation)
 	}
 }
 
-func projectSequenceValueCandidateMetas(plans []valueCandidatePlan, candidates []sequenceValueCandidate[any], metas []valueCandidateMeta, analysis *valueAnalysis, result *destinationResolution) {
-	evaluated := make(map[valueCandidateRef]*lazyValue[[]any], len(candidates))
+func (s *destinationSettlement) observeSequence(plans []valueCandidatePlan, candidates []sequenceValueCandidate[evaluatedComponent], metas []valueCandidateMeta) {
+	evaluated := make(map[valueCandidateRef]sequenceValueCandidate[evaluatedComponent], len(candidates))
 	for _, candidate := range candidates {
-		evaluated[candidate.meta.ID] = candidate.value
+		evaluated[candidate.meta.ID] = candidate
 	}
 	for _, meta := range metas {
 		index := findPlanIndex(plans, meta.ProducerKind, meta.Tier, meta.Order)
@@ -898,27 +1044,35 @@ func projectSequenceValueCandidateMetas(plans []valueCandidatePlan, candidates [
 			}
 			observation.Elements = append(observation.Elements, observation2)
 		}
-		if candidate := evaluated[meta.ID]; candidate != nil && candidate.fn == nil && candidate.err == nil {
+		if candidate, ok := evaluated[meta.ID]; ok && candidate.evaluated && (candidate.err == nil || candidate.textual) {
 			for elementIndex, value := range candidate.value {
 				if elementIndex >= len(observation.Elements) {
 					observation.Elements = append(observation.Elements, valueCandidateComponentObservation{
 						Sensitive: plan.sensitive,
 					})
 				}
-				observation.Elements[elementIndex].Value = snapshotMutableValue(value)
+				observation.Elements[elementIndex].Value = snapshotMutableValue(value.value)
+				observation.Elements[elementIndex].DomainEntry = value.entry
 				observation.Elements[elementIndex].HasValue = true
 			}
 		}
-		analysis.Candidates[meta.ID] = observation
-		result.Candidates = append(result.Candidates, meta.ID)
-		if meta.Disposition == ValueCandidateDispositionEffective {
-			result.Contributors = append(result.Contributors, meta.ID)
-		}
+		s.observe(observation)
 	}
 }
 
-func projectKeyedBatchValueCandidates(plans []valueCandidatePlan, candidates []keyedBatchValueCandidateResult, analysis *valueAnalysis, result *destinationResolution) {
-	for _, candidate := range candidates {
+func (s *destinationSettlement) observeKeyed(plans []valueCandidatePlan, candidates []keyedBatchValueCandidateResult) {
+	ordered := slices.Clone(candidates)
+	compare := func(left, right keyedBatchValueCandidateResult) int {
+		if left.Meta.Tier != right.Meta.Tier {
+			return cmp.Compare(left.Meta.Tier, right.Meta.Tier)
+		}
+		return cmp.Compare(left.Meta.Order, right.Meta.Order)
+	}
+	slices.SortStableFunc(ordered, compare)
+	for _, candidate := range ordered {
+		if !candidate.Meta.committed {
+			continue
+		}
 		if candidate.BatchIndex < 0 || candidate.BatchIndex >= len(plans) {
 			continue
 		}
@@ -944,53 +1098,69 @@ func projectKeyedBatchValueCandidates(plans []valueCandidatePlan, candidates []k
 		case keyedReplacementContribution:
 			entries = keyed.entries
 		}
-		if candidate.EntryIndex >= 0 {
-			entry := valueCandidateEntryObservation{}
-			if candidate.EntryIndex < len(entries) {
-				raw := entries[candidate.EntryIndex]
-				entry.Key = componentObservation(raw.keyInput, candidate.Key, candidate.HasKey, plan.sensitive)
-				entry.Value = componentObservation(raw.valueInput, candidate.Value, candidate.HasValue, plan.sensitive)
-			} else {
-				entry.Key = componentObservation(valueCandidateComponentInput{}, candidate.Key, candidate.HasKey, plan.sensitive)
-				entry.Value = componentObservation(valueCandidateComponentInput{}, candidate.Value, candidate.HasValue, plan.sensitive)
-			}
-			observation.Entries = []valueCandidateEntryObservation{entry}
-		} else {
-			for entryIndex, typed := range candidate.Entries {
-				var keyInput, valueInput valueCandidateComponentInput
-				if entryIndex < len(entries) {
-					keyInput = entries[entryIndex].keyInput
-					valueInput = entries[entryIndex].valueInput
-				}
-				observation.Entries = append(observation.Entries, valueCandidateEntryObservation{
-					Key:   componentObservation(keyInput, typed.Key, true, plan.sensitive),
-					Value: componentObservation(valueInput, typed.Value, true, plan.sensitive),
-				})
-			}
-		}
-		analysis.Candidates[candidate.Meta.ID] = observation
-		result.Candidates = append(result.Candidates, candidate.Meta.ID)
-		if candidate.Meta.Disposition == ValueCandidateDispositionEffective {
-			result.Contributors = append(result.Contributors, candidate.Meta.ID)
-		}
+		observation.Entries = keyedCandidateEntryObservations(plan, candidate, entries)
+		s.observe(observation)
 	}
 }
 
-func componentObservation(input valueCandidateComponentInput, value any, present, sensitive bool) valueCandidateComponentObservation {
+func keyedCandidateEntryObservations(plan valueCandidatePlan, candidate keyedBatchValueCandidateResult, entries []keyedEntryPlan) []valueCandidateEntryObservation {
+	if candidate.EntryIndex >= 0 {
+		entry := valueCandidateEntryObservation{}
+		if candidate.EntryIndex < len(entries) {
+			raw := entries[candidate.EntryIndex]
+			entry.Key = componentObservation(raw.keyInput, candidate.Key, candidate.HasKey, plan.sensitive)
+			entry.Value = componentObservation(raw.valueInput, candidate.Value, candidate.HasValue, plan.sensitive)
+		} else {
+			entry.Key = componentObservation(valueCandidateComponentInput{}, candidate.Key, candidate.HasKey, plan.sensitive)
+			entry.Value = componentObservation(valueCandidateComponentInput{}, candidate.Value, candidate.HasValue, plan.sensitive)
+		}
+		return []valueCandidateEntryObservation{entry}
+	}
+	count := max(len(entries), len(candidate.Entries))
+	result := make([]valueCandidateEntryObservation, 0, count)
+	for entryIndex := range count {
+		var keyInput, valueInput valueCandidateComponentInput
+		if entryIndex < len(entries) {
+			keyInput = entries[entryIndex].keyInput
+			valueInput = entries[entryIndex].valueInput
+		}
+		var typed evaluatedEntry
+		complete := entryIndex < len(candidate.Entries)
+		hasKey := complete
+		if complete {
+			typed = candidate.Entries[entryIndex]
+		} else if candidate.HasKey && entryIndex == len(candidate.Entries) {
+			typed.key = candidate.Key
+			hasKey = true
+		}
+		keyObservation := componentObservation(keyInput, typed.key, hasKey, plan.sensitive)
+		valueObservation := componentObservation(valueInput, typed.value, complete, plan.sensitive)
+		entryObservation := valueCandidateEntryObservation{
+			Key:   keyObservation,
+			Value: valueObservation,
+		}
+		result = append(result, entryObservation)
+	}
+	return result
+}
+
+func componentObservation(input valueCandidateComponentInput, value evaluatedComponent, present, sensitive bool) valueCandidateComponentObservation {
+	observationValue := snapshotMutableValue(value.value)
 	result := valueCandidateComponentObservation{
-		Input:     input.text,
-		HasInput:  input.present,
-		Value:     snapshotMutableValue(value),
-		HasValue:  present,
-		Origins:   append([]InputOriginID(nil), input.origins...),
-		Sensitive: sensitive,
+		Input:       input.text,
+		HasInput:    input.present,
+		Value:       observationValue,
+		DomainEntry: value.entry,
+		HasValue:    present,
+		Origins:     append([]InputOriginID(nil), input.origins...),
+		Sensitive:   sensitive,
 	}
 
 	return result
 }
 
 func sequenceComponentReferences(metas []valueCandidateMeta, candidates map[valueCandidateRef]valueCandidateObservation, order ResolutionTierOrder) []valueCandidateComponentReference {
-	groups := make([][]valueCandidateMeta, 0)
+	var groups [][]valueCandidateMeta
 	for _, meta := range metas {
 		if meta.Disposition != ValueCandidateDispositionEffective {
 			continue
@@ -1021,19 +1191,36 @@ func sequenceComponentReferences(metas []valueCandidateMeta, candidates map[valu
 	return result
 }
 
-func finalizeProducerOutcomes(destination ValueID, producers []producerObservation, plans []valueCandidatePlan, candidates map[valueCandidateRef]valueCandidateObservation) []producerObservation {
+func observeInputProducerFailure(producers []producerObservation, index int, err error) {
+	switch err.(type) { //nolint:errorlint // Exact owner of classification.
+	case inputParserFailureError, valueProducerError:
+		recordInputProducerFailure(producers, index, err)
+	}
+}
+
+func recordInputProducerFailure(producers []producerObservation, index int, err error) {
+	if index >= 0 && index < len(producers) {
+		producers[index].Outcome = producerOutcomeFailed
+		producers[index].Err = err
+	}
+}
+
+func finalizeProducerOutcomes(producers []producerObservation, plans []valueCandidatePlan) []producerObservation {
 	result := append([]producerObservation(nil), producers...)
 	for _, plan := range plans {
 		if plan.producerIndex < 0 || plan.producerIndex >= len(result) {
 			continue
 		}
 		producer := &result[plan.producerIndex]
+		if plan.tracker != nil {
+			producer.evaluation = plan.tracker.evaluation
+		}
+		if producer.Outcome == producerOutcomeFailed {
+			continue
+		}
 		if plan.tracker == nil {
-			for _, candidate := range candidates {
-				if candidate.Meta.Destination == destination && candidate.ProducerIndex == plan.producerIndex {
-					producer.Outcome = producerOutcomeContributed
-					break
-				}
+			if producer.Outcome != producerOutcomeFailed {
+				producer.Outcome = producerOutcomeContributed
 			}
 			continue
 		}

@@ -1,7 +1,7 @@
 package conformance
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,10 +11,12 @@ import (
 
 func valueFuzzInspect(t *testing.T, app cli.Application, request cli.InspectionRequest) (cli.Inspection, error) {
 	t.Helper()
-	return clitest.Inspect(t.Context(), app, request).Inspection()
+	inspection, err := clitest.Inspect(t.Context(), app, request).Inspection()
+	if err != nil {
+		return inspection, fmt.Errorf("inspect value domain: %w", err)
+	}
+	return inspection, nil
 }
-
-var _ = errors.Is
 
 func valueFuzzBoundedFuzzText(value string, maximum int) string {
 	if len(value) > maximum {
@@ -23,7 +25,7 @@ func valueFuzzBoundedFuzzText(value string, maximum int) string {
 	return value
 }
 
-func valueFuzzFuzzASCIIFragment(value string, maximum int, preserveEmpty bool) string {
+func valueFuzzFuzzASCIIFragment(value string, maximum int) string {
 	value = valueFuzzBoundedFuzzText(value, maximum)
 	var b strings.Builder
 	for _, r := range value {
@@ -33,9 +35,6 @@ func valueFuzzFuzzASCIIFragment(value string, maximum int, preserveEmpty bool) s
 		default:
 			b.WriteByte('_')
 		}
-	}
-	if b.Len() == 0 && !preserveEmpty {
-		return "value"
 	}
 	return b.String()
 }
@@ -106,10 +105,10 @@ func FuzzValueLanguageAndFiniteDomainProperties(f *testing.F) {
 	f.Add("prod", "prod", "collision", "value", false)
 	f.Add("value", "prod", "", "ignored", true)
 	f.Fuzz(func(t *testing.T, raw, mode, key, keyedValue string, keyOnly bool) {
-		raw = valueFuzzFuzzASCIIFragment(raw, 32, true)
-		mode = valueFuzzFuzzASCIIFragment(mode, 16, true)
-		key = valueFuzzFuzzASCIIFragment(key, 20, true)
-		keyedValue = valueFuzzFuzzASCIIFragment(keyedValue, 20, true)
+		raw = valueFuzzFuzzASCIIFragment(raw, 32)
+		mode = valueFuzzFuzzASCIIFragment(mode, 16)
+		key = valueFuzzFuzzASCIIFragment(key, 20)
+		keyedValue = valueFuzzFuzzASCIIFragment(keyedValue, 20)
 		// An empty environment value encodes an empty keyed collection, not a
 		// key-only entry with an empty key. Keep this property inside the
 		// representable key-only-entry domain.

@@ -21,158 +21,114 @@ type GrammarProfileCases[C any, T comparable] struct {
 
 // Switch declares a grammar-profile switch selected by destination and populates its cases through
 // the callback.
-func (profiles *GrammarProfiles[C]) Switch[T comparable](selector destinationLike[C, T], declare func(*GrammarProfileCases[C, T])) {
-	stageGrammarProfileSwitch(profiles, selector, declare)
-}
-
-// Case declares a profile selected when the switch destination equals value.
-func (cases *GrammarProfileCases[C, T]) Case(value T, declare func(*CommandBuilder[C])) {
-	stageGrammarProfileCase(cases, value, declare)
-}
-
-// Default declares the fallback profile used when no explicit case matches.
-func (cases *GrammarProfileCases[C, T]) Default(declare func(*CommandBuilder[C])) {
-	stageGrammarProfileDefaultCase(cases, declare)
-}
-
-func stageGrammarProfileSwitch[C any, T comparable](profiles *GrammarProfiles[C], selector destinationLike[C, T], declare func(*GrammarProfileCases[C, T])) {
-	if profiles == nil || profiles.session == nil {
+func (p *GrammarProfiles[C]) Switch[T comparable](selector destinationLike[C, T], declare func(*GrammarProfileCases[C, T])) {
+	if p == nil || p.session == nil {
 		panicBuilderMisuse()
 	}
 
 	selectorHandle := destinationHandleOf(selector)
-	switchRef, valid := stageProfileSwitch(profiles.session, selectorHandle, comparableValueEquality[T](), declare != nil)
+	equality := comparableValueEquality[T]()
+	switchRef, valid := p.session.stageProfileSwitch(selectorHandle, equality, declare != nil)
 	if !valid || declare == nil {
 		return
 	}
 
 	cases := GrammarProfileCases[C, T]{
-		Config:    profiles.Config,
-		session:   profiles.session,
+		Config:    p.Config,
+		session:   p.session,
 		switchRef: switchRef,
 	}
 	declare(&cases)
 }
 
-func stageGrammarProfileCase[C any, T comparable](cases *GrammarProfileCases[C, T], value T, declare func(*CommandBuilder[C])) {
-	if cases == nil || cases.session == nil || !cases.switchRef.valid() {
+// Case declares a profile selected when the switch destination equals value.
+func (c *GrammarProfileCases[C, T]) Case(value T, declare func(*CommandBuilder[C])) {
+	record := grammarProfileCaseDraft{
+		value: value,
+	}
+	c.declareCase(record, declare)
+}
+
+// Default declares the fallback profile used when no explicit case matches.
+func (c *GrammarProfileCases[C, T]) Default(declare func(*CommandBuilder[C])) {
+	record := grammarProfileCaseDraft{
+		defaultCase: true,
+	}
+	c.declareCase(record, declare)
+}
+
+func (c *GrammarProfileCases[C, T]) declareCase(record grammarProfileCaseDraft, declare func(*CommandBuilder[C])) {
+	if c == nil {
 		panicBuilderMisuse()
 	}
-
-	session := cases.session
+	if c.session == nil {
+		panicBuilderMisuse()
+	}
+	if !c.switchRef.valid() {
+		panicBuilderMisuse()
+	}
+	session := c.session
 	draft, command, resume := session.suspend()
 	defer resume()
 
-	contribution := draft.beginContribution()
+	contribution := draft.beginContribution(session.application)
 	defer contribution.rollback()
 
-	profile, valid := stageProfileCaseOnDraft(draft, command, cases.switchRef, value, declare != nil)
-	if !valid || declare == nil {
+	_, switchOK := draft.grammarProfileSwitches.resolve(draft, c.switchRef)
+	record.command = command
+	record.switchRef = c.switchRef
+	record.position = draft.nextPosition()
+	record.valid = declare != nil
+	if !switchOK {
+		record.valid = false
+	}
+	profile := draft.grammarProfileCases.append(draft, record)
+	if !record.valid {
+		draft.reject(record.position, errInvalidAuthoringTransaction)
 		return
 	}
 
 	child := session.prepareChild(command)
-	builder := commandBuilder(cases.Config, child, profile)
-	if cause := child.invoke(func() {
+	builder := commandBuilder(c.Config, child, profile)
+	invoke := func() {
 		declare(builder)
-	}); cause != nil {
+	}
+	if cause := child.invoke(invoke); cause != nil {
 		abortBuilder(cause)
 	}
 	if contribution.rejected() {
 		return
 	}
-
 	contribution.commit()
 }
 
-func stageGrammarProfileDefaultCase[C any, T comparable](cases *GrammarProfileCases[C, T], declare func(*CommandBuilder[C])) {
-	if cases == nil || cases.session == nil || !cases.switchRef.valid() {
-		panicBuilderMisuse()
-	}
-
-	session := cases.session
-	draft, command, resume := session.suspend()
-	defer resume()
-
-	contribution := draft.beginContribution()
-	defer contribution.rollback()
-
-	profile, valid := stageDefaultProfileCaseOnDraft(draft, command, cases.switchRef, declare != nil)
-	if !valid || declare == nil {
-		return
-	}
-
-	child := session.prepareChild(command)
-	builder := commandBuilder(cases.Config, child, profile)
-	if cause := child.invoke(func() {
-		declare(builder)
-	}); cause != nil {
-		abortBuilder(cause)
-	}
-	if contribution.rejected() {
-		return
-	}
-
-	contribution.commit()
-}
-
-func stageProfileSwitch(session *declarationSession, selector *destinationHandle, equal valueEquality, callbackPresent bool) (grammarProfileSwitchRef, bool) {
-	if session == nil {
+func (s *declarationSession) stageProfileSwitch(selector *destinationHandle, equal valueEquality, callbackPresent bool) (grammarProfileSwitchRef, bool) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
 	if selector == nil {
 		return grammarProfileSwitchRef{}, false
 	}
 
-	var ref grammarProfileSwitchRef
-	valid := false
-	session.use(func(draft *declarationDraft, command commandRef) {
-		relation, relationOK := captureAuthoringDestinationIdentity(draft, selector)
-		valid = callbackPresent && relationOK && equal != nil
-		record := grammarProfileSwitchDraft{
-			position: draft.nextPosition(),
-			command:  command,
-			selector: relation,
-			equal:    equal,
-			valid:    valid,
-		}
-		ref = draft.grammarProfileSwitches.append(draft, record)
-		if !valid {
-			draft.reject(record.position, errInvalidAuthoringTransaction)
-		}
-	})
-
-	return ref, valid
-}
-
-func stageProfileCaseOnDraft(draft *declarationDraft, command commandRef, switchRef grammarProfileSwitchRef, value any, callbackPresent bool) (grammarProfileCaseRef, bool) {
-	record := grammarProfileCaseDraft{
-		command:   command,
-		switchRef: switchRef,
-		value:     value,
+	draft, command, release := s.acquire()
+	defer release()
+	relation, relationOK := draft.captureDestination(selector)
+	valid := callbackPresent
+	if valid {
+		valid = relationOK
 	}
-	return stageGrammarProfileCaseRecord(draft, record, callbackPresent)
-}
-
-func stageDefaultProfileCaseOnDraft(draft *declarationDraft, command commandRef, switchRef grammarProfileSwitchRef, callbackPresent bool) (grammarProfileCaseRef, bool) {
-	record := grammarProfileCaseDraft{
-		command:     command,
-		switchRef:   switchRef,
-		defaultCase: true,
+	if valid {
+		valid = equal != nil
 	}
-	return stageGrammarProfileCaseRecord(draft, record, callbackPresent)
-}
-
-func stageGrammarProfileCaseRecord(draft *declarationDraft, record grammarProfileCaseDraft, callbackPresent bool) (grammarProfileCaseRef, bool) {
-	if draft == nil || !record.switchRef.valid() {
-		return grammarProfileCaseRef{}, false
+	position := draft.nextPosition()
+	record := grammarProfileSwitchDraft{
+		position: position,
+		command:  command,
+		selector: relation,
+		equal:    equal,
+		valid:    valid,
 	}
-
-	_, switchOK := draft.grammarProfileSwitches.resolve(draft, record.switchRef)
-	valid := callbackPresent && switchOK
-	record.position = draft.nextPosition()
-	record.valid = valid
-	ref := draft.grammarProfileCases.append(draft, record)
+	ref := draft.grammarProfileSwitches.append(draft, record)
 	if !valid {
 		draft.reject(record.position, errInvalidAuthoringTransaction)
 	}
@@ -180,76 +136,69 @@ func stageGrammarProfileCaseRecord(draft *declarationDraft, record grammarProfil
 	return ref, valid
 }
 
-func stageStaticGrammarProfiles(input declarationPlan, source *declarationDraft, rootInitial dialectInput, draft *declarationCandidate, state *staticAcceptanceState) (dialectInput, error) {
-	rootDialect, err := applyStaticDialectDirectives(rootInitial, input, source, -1, -1)
+func (s *staticAcceptance) stageProfiles(rootInitial dialectInput) error {
+	rootDialect, err := s.plan.dialect(rootInitial, -1, -1)
 	if err != nil {
-		return dialectInput{}, err
+		return err
 	}
-	state.rootDialect = rootDialect
-	draft.Dialect(state.root, rootDialect)
-	for index := range len(input.records) {
-		record := input.records[index]
+	s.rootDialect = rootDialect
+	s.candidate.Dialect(s.root, rootDialect)
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		kind := record.kind
-		if kind == declarationRecordGrammarProfileSwitch && !source.grammarProfileSwitches.entries[record.familyIndex].value.valid {
+		if kind == declarationRecordGrammarProfileSwitch && !s.plan.draft.grammarProfileSwitches.entries[record.familyIndex].value.valid {
 			panic("cli: validated grammar profile switch is invalid")
 		}
-		if kind == declarationRecordGrammarProfileCase && !source.grammarProfileCases.entries[record.familyIndex].value.valid {
+		if kind == declarationRecordGrammarProfileCase && !s.plan.draft.grammarProfileCases.entries[record.familyIndex].value.valid {
 			panic("cli: validated grammar profile case is invalid")
 		}
 	}
-	for index := range len(input.records) {
-		record := input.records[index]
-		position := input.positionFor(index)
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		position := s.plan.positionFor(index)
 		switch record.kind {
 		case declarationRecordGrammarProfileCase:
 			var base dialectInput
-			var ok bool
 			if record.commandIndex == -1 {
-				base, ok = state.rootDialect, true
+				base = s.rootDialect
 			} else {
-				ownerSlot := state.mustSlot(record.commandIndex)
-				base, ok = ownerSlot.dialect, validDialectInput(ownerSlot.dialect)
+				ownerSlot := s.mustSlot(record.commandIndex)
+				base = ownerSlot.dialect
 			}
-			if !ok {
-				panic("cli: static grammar profile owner has invalid dialect")
-			}
-			owner := state.mustCommand(record.commandIndex)
-			dialect, err := applyStaticDialectDirectives(base, input, source, record.commandIndex, index)
+			owner := s.mustCommand(record.commandIndex)
+			dialect, err := s.plan.dialect(base, record.commandIndex, index)
 			if err != nil {
-				return dialectInput{}, err
+				return err
 			}
-			state.slots[index].profile = draft.GrammarProfile(owner, position)
-			state.slots[index].dialect = dialect
+			s.slots[index].profile = s.candidate.GrammarProfile(owner, position)
+			s.slots[index].dialect = dialect
 		case declarationRecordCommand:
 			var base dialectInput
-			var ok bool
 			switch {
 			case record.profileIndex >= 0:
-				profileSlot := state.mustSlot(record.profileIndex)
-				base, ok = profileSlot.dialect, validDialectInput(profileSlot.dialect)
+				profileSlot := s.mustSlot(record.profileIndex)
+				base = profileSlot.dialect
 			case record.commandIndex == -1:
-				base, ok = state.rootDialect, true
+				base = s.rootDialect
 			default:
-				parentSlot := state.mustSlot(record.commandIndex)
-				base, ok = parentSlot.dialect, validDialectInput(parentSlot.dialect)
+				parentSlot := s.mustSlot(record.commandIndex)
+				base = parentSlot.dialect
 			}
-			if !ok {
-				panic("cli: static command has invalid inherited dialect")
-			}
-			dialect, err := applyStaticDialectDirectives(base, input, source, index, -1)
+			dialect, err := s.plan.dialect(base, index, -1)
 			if err != nil {
-				return dialectInput{}, err
+				return err
 			}
-			state.slots[index].dialect = dialect
-			command := state.mustCommand(index)
-			draft.Dialect(command, dialect)
+			s.slots[index].dialect = dialect
+			command := s.mustCommand(index)
+			s.candidate.Dialect(command, dialect)
 			if record.profileIndex >= 0 {
-				profile := state.mustProfile(record.profileIndex)
-				for _, entry := range state.slots[index].commandEntries {
-					draft.CommandEntryProfile(entry, profile, position)
+				profile := s.mustProfile(record.profileIndex)
+				for _, entry := range s.slots[index].commandEntries {
+					s.candidate.CommandEntryProfile(entry, profile, position)
 				}
-				if def := state.slots[index].defaultRef; def.ID().present() {
-					draft.DefaultProfile(def, profile, position)
+				def := s.slots[index].defaultRef
+				if def.id.present() {
+					s.candidate.DefaultProfile(def, profile, position)
 				}
 			}
 		default:
@@ -257,227 +206,228 @@ func stageStaticGrammarProfiles(input declarationPlan, source *declarationDraft,
 		}
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordShortcut || record.profileIndex < 0 {
 			continue
 		}
-		entry := state.slots[index].shortcutEntry
-		profile := state.mustProfile(record.profileIndex)
-		if !entry.ID().present() {
+		entry := s.slots[index].shortcutEntry
+		profile := s.mustProfile(record.profileIndex)
+		if !entry.id.present() {
 			panic("cli: accepted shortcut entry identity is unavailable")
 		}
-		draft.CommandEntryProfile(entry, profile, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.CommandEntryProfile(entry, profile, position)
 	}
-	return rootDialect, nil
+	return nil
 }
 
-func (draft *declarationCandidate) GrammarProfileCase(profile grammarProfileRef, selector acceptanceDestinationRef, value any, equal valueEquality, dialect dialectInput, position declarationPosition) {
-	draft.mustOpen()
-	if !profile.OwnedBy(draft.owner) || !selector.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) GrammarProfileCase(profile grammarProfileRef, selector acceptanceDestinationRef, value any, equal valueEquality, dialect dialectInput, position declarationPosition) {
+	c.mustOpen()
+	if !profile.OwnedBy(c.owner) || !selector.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	profileIndex, profileRecord, profileOK := draft.grammarProfileRecordForRef(profile)
-	_, selectorRecord, selectorOK := draft.destinationRecordForRef(selector)
+	profileIndex, profileRecord, profileOK := c.grammarProfileRecord(profile)
+	_, selectorRecord, selectorOK := c.destinationRecord(selector)
 	if !profileOK || !selectorOK || profileRecord.command != selectorRecord.command {
-		draft.reject(position)
+		c.reject(position)
 		return
 	}
 	if equal == nil {
 		panic("semantic: invalid grammar-profile case")
 	}
-	profileRecord.selector = selector.ID()
+	profileRecord.selector = selector.id
 	profileRecord.value = value
 	profileRecord.equal = equal
 	profileRecord.dialect = acceptDialect(dialect)
-	draft.input.GrammarProfiles[profileIndex] = profileRecord
+	c.input.GrammarProfiles[profileIndex] = profileRecord
 }
 
-func (draft *declarationCandidate) GrammarProfileDefaultCase(profile grammarProfileRef, selector acceptanceDestinationRef, value any, equal valueEquality, dialect dialectInput, position declarationPosition) {
-	draft.mustOpen()
-	if !profile.OwnedBy(draft.owner) || !selector.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) GrammarProfileDefaultCase(profile grammarProfileRef, selector acceptanceDestinationRef, value any, equal valueEquality, dialect dialectInput, position declarationPosition) {
+	c.mustOpen()
+	if !profile.OwnedBy(c.owner) || !selector.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	profileIndex, profileRecord, profileOK := draft.grammarProfileRecordForRef(profile)
-	_, selectorRecord, selectorOK := draft.destinationRecordForRef(selector)
+	profileIndex, profileRecord, profileOK := c.grammarProfileRecord(profile)
+	_, selectorRecord, selectorOK := c.destinationRecord(selector)
 	if !profileOK || !selectorOK || profileRecord.command != selectorRecord.command {
-		draft.reject(position)
+		c.reject(position)
 		return
 	}
 	if equal == nil {
 		panic("semantic: invalid grammar-profile case")
 	}
-	profileRecord.selector = selector.ID()
+	profileRecord.selector = selector.id
 	profileRecord.value = value
 	profileRecord.equal = equal
 	profileRecord.defaultCase = true
 	profileRecord.dialect = acceptDialect(dialect)
-	draft.input.GrammarProfiles[profileIndex] = profileRecord
+	c.input.GrammarProfiles[profileIndex] = profileRecord
 }
 
-func (draft *declarationCandidate) DestinationProfile(destination acceptanceDestinationRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !destination.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) DestinationProfile(destination acceptanceDestinationRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !destination.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.destinationRecordForRef(destination)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.destinationRecord(destination)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Destinations[index] = record
+	record.meta.profile = profile.id
+	c.input.Destinations[index] = record
 }
 
-func (draft *declarationCandidate) FlagProfile(flag acceptanceFlagRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !flag.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) FlagProfile(flag acceptanceFlagRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !flag.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.flagRecordForRef(flag)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.flagRecord(flag)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Flags[index] = record
+	record.meta.profile = profile.id
+	c.input.Flags[index] = record
 }
 
-func (draft *declarationCandidate) ArgumentFormProfile(form argumentFormRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !form.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) ArgumentFormProfile(form argumentFormRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !form.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.argumentFormRecordForRef(form)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.argumentFormRecord(form)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.ArgumentForms[index] = record
+	record.meta.profile = profile.id
+	c.input.ArgumentForms[index] = record
 }
 
-func (draft *declarationCandidate) CommandEntryProfile(entry commandEntryRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !entry.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) CommandEntryProfile(entry commandEntryRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !entry.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.commandEntryRecordForRef(entry)
-	if !ok || record.parent != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.commandEntryRecord(entry)
+	if !ok || record.parent != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.CommandEntries[index] = record
+	record.meta.profile = profile.id
+	c.input.CommandEntries[index] = record
 }
 
-func (draft *declarationCandidate) DefaultProfile(def defaultRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !def.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) DefaultProfile(def defaultRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !def.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.defaultRecordForRef(def)
-	if !ok || record.parent != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.defaultRecord(def)
+	if !ok || record.parent != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Defaults[index] = record
+	record.meta.profile = profile.id
+	c.input.Defaults[index] = record
 }
 
-func (draft *declarationCandidate) EnvironmentInputProfile(input environmentInputRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !input.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) EnvironmentInputProfile(input environmentInputRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !input.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.environmentInputRecordForRef(input)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.environmentInputRecord(input)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.EnvironmentInputs[index] = record
+	record.meta.profile = profile.id
+	c.input.EnvironmentInputs[index] = record
 }
 
-func (draft *declarationCandidate) grammarProfileCommand(profile grammarProfileRef) CommandID {
-	_, record, ok := draft.grammarProfileRecordForRef(profile)
+func (c *declarationCandidate) grammarProfileCommand(profile grammarProfileRef) CommandID {
+	_, record, ok := c.grammarProfileRecord(profile)
 	if !ok {
 		return CommandID(0)
 	}
 	return record.command
 }
 
-func (draft *declarationCandidate) ConditionPolicyCount() int {
-	draft.mustOpen()
-	return len(draft.input.ConditionPolicies)
+func (c *declarationCandidate) ConditionPolicyCount() int {
+	c.mustOpen()
+	return len(c.input.ConditionPolicies)
 }
 
-func (draft *declarationCandidate) ProviderProfile(provider providerRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !provider.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) ProviderProfile(provider providerRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !provider.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.providerRecordForRef(provider)
-	if !ok || record.parent != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.providerRecord(provider)
+	if !ok || record.parent != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Providers[index] = record
+	record.meta.profile = profile.id
+	c.input.Providers[index] = record
 }
 
-func (draft *declarationCandidate) RuleProfile(rule ruleRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !rule.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) RuleProfile(rule ruleRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !rule.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.ruleRecordForRef(rule)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.ruleRecord(rule)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Rules[index] = record
+	record.meta.profile = profile.id
+	c.input.Rules[index] = record
 }
 
-func (draft *declarationCandidate) AdvisoryProfile(advisory advisoryRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !advisory.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) AdvisoryProfile(advisory advisoryRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !advisory.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.advisoryRecordForRef(advisory)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.advisoryRecord(advisory)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.Advisories[index] = record
+	record.meta.profile = profile.id
+	c.input.Advisories[index] = record
 }
 
-func (draft *declarationCandidate) SignalPolicyProfile(policy signalPolicyRef, profile grammarProfileRef, position declarationPosition) {
-	draft.mustOpen()
-	if !policy.OwnedBy(draft.owner) || !profile.OwnedBy(draft.owner) {
-		draft.reject(position)
+func (c *declarationCandidate) SignalPolicyProfile(policy signalPolicyRef, profile grammarProfileRef, position declarationPosition) {
+	c.mustOpen()
+	if !policy.OwnedBy(c.owner) || !profile.OwnedBy(c.owner) {
+		c.reject(position)
 		return
 	}
-	index, record, ok := draft.signalPolicyRecordForRef(policy)
-	if !ok || record.command != draft.grammarProfileCommand(profile) {
-		draft.reject(position)
+	index, record, ok := c.signalPolicyRecord(policy)
+	if !ok || record.command != c.grammarProfileCommand(profile) {
+		c.reject(position)
 		return
 	}
-	record.meta.profile = profile.ID()
-	draft.input.SignalPolicies[index] = record
+	record.meta.profile = profile.id
+	c.input.SignalPolicies[index] = record
 }
 
 // replacementSubject is a bounded declaration-validation view over declaration
@@ -500,19 +450,28 @@ func validReplacementProfile(source, target GrammarProfileID) bool {
 }
 
 func validReplacementLifecycle(scheme ReleaseScheme, source, target ReleaseLifecycle) bool {
-	if !scheme.valid() || validateLifecycle(scheme, source) != nil || validateLifecycle(scheme, target) != nil {
+	if !scheme.valid() {
 		return false
 	}
-	start := source.DeprecatedIn
-	if start == "" {
-		start = source.RemovedIn
+	sourceOrders, err := resolveLifecycle(scheme, source)
+	if err != nil {
+		return false
 	}
-	if start == "" {
+	targetOrders, err := resolveLifecycle(scheme, target)
+	if err != nil {
+		return false
+	}
+	var startOrder releaseOrderValue
+	switch {
+	case source.DeprecatedIn != "":
+		startOrder = sourceOrders.deprecated
+	case source.RemovedIn != "":
+		startOrder = sourceOrders.removed
+	default:
 		return false
 	}
 	if target.IntroducedIn != "" {
-		cmp, err := scheme.compare(target.IntroducedIn, start)
-		if err != nil || cmp > 0 {
+		if scheme.compareOrder(targetOrders.introduced, startOrder) > 0 {
 			return false
 		}
 	}
@@ -520,8 +479,7 @@ func validReplacementLifecycle(scheme ReleaseScheme, source, target ReleaseLifec
 		return target.RemovedIn == ""
 	}
 	if target.RemovedIn != "" {
-		cmp, err := scheme.compare(target.RemovedIn, source.RemovedIn)
-		if err != nil || cmp < 0 {
+		if scheme.compareOrder(targetOrders.removed, sourceOrders.removed) < 0 {
 			return false
 		}
 	}
@@ -549,33 +507,34 @@ type grammarProfileRecord struct {
 
 func acceptGrammarProfileRecord(id GrammarProfileID, command CommandID, position declarationPosition) grammarProfileRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := grammarProfileRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record
 }
 
-func (record grammarProfileRecord) Selector() (ValueID, bool) {
-	return record.selector, record.selector.present()
+func (r grammarProfileRecord) Selector() (ValueID, bool) {
+	return r.selector, r.selector.present()
 }
 
-func (record grammarProfileRecord) Value() (any, bool) {
-	return record.value, !record.defaultCase && record.selector.present()
+func (r grammarProfileRecord) Value() (any, bool) {
+	return r.value, !r.defaultCase && r.selector.present()
 }
 
 // ValuesEqual compares two erased selector values through the typed equality
 // relation captured by this grammar profile.
-func (record grammarProfileRecord) ValuesEqual(left, right any) bool {
-	return record.equal.Equal(left, right)
+func (r grammarProfileRecord) ValuesEqual(left, right any) bool {
+	return r.equal.Equal(left, right)
 }
 
 // MatchesValue reports whether value matches one of this profile's cases using
 // the same captured equality relation used at validation time.
-func (record grammarProfileRecord) MatchesValue(value any) bool {
-	return !record.defaultCase && record.selector.present() && record.equal.Equal(record.value, value)
+func (r grammarProfileRecord) MatchesValue(value any) bool {
+	return !r.defaultCase && r.selector.present() && r.equal.Equal(r.value, value)
 }
 
-func (record grammarProfileRecord) Dialect() (dialect, bool) {
-	return record.dialect, record.dialect.CommandMatching() != NameMatchingUnknown
+func (r grammarProfileRecord) Dialect() (dialect, bool) {
+	return r.dialect, r.dialect.commandMatching != NameMatchingUnknown
 }

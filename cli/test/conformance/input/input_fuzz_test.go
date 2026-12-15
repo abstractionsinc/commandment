@@ -2,7 +2,7 @@ package conformance
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -13,10 +13,12 @@ import (
 
 func inputFuzzInspect(t *testing.T, app cli.Application, request cli.InspectionRequest) (cli.Inspection, error) {
 	t.Helper()
-	return clitest.Inspect(t.Context(), app, request).Inspection()
+	inspection, err := clitest.Inspect(t.Context(), app, request).Inspection()
+	if err != nil {
+		return inspection, fmt.Errorf("inspect input: %w", err)
+	}
+	return inspection, nil
 }
-
-var _ = errors.Is
 
 func inputFuzzBoundedFuzzText(value string, maximum int) string {
 	if len(value) > maximum {
@@ -58,7 +60,7 @@ func FuzzTokenLanguageRuntimeProperties(f *testing.F) {
 		type config = inputFuzzValueConfig
 		calls := 0
 		var received []string
-		app, err := cli.Compile(cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: "tool",
 			Declare: func(root *cli.CommandBuilder[config]) {
 				value := root.Values.String(&root.Config.Value)
@@ -84,7 +86,8 @@ func FuzzTokenLanguageRuntimeProperties(f *testing.F) {
 					form.Literal("tail")
 				})
 			},
-		})
+		}
+		app, err := cli.Compile(definition)
 		if err != nil {
 			t.Fatalf("Compile() error = %v", err)
 		}

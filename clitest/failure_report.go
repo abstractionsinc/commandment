@@ -353,13 +353,29 @@ func renderFlagSpellingField(writer *boundedReportWriter, value cli.FlagSpelling
 	renderLiteralPresence(writer, value.ImplicitValue)
 }
 
-func renderLiteralPresence(writer *boundedReportWriter, value *cli.ValueLiteral) {
+func renderLiteralPresence(writer *boundedReportWriter, value *cli.ValueDefault) {
 	if value == nil {
 		writer.writeLiteral("absent")
 		return
 	}
-	writer.writeLiteral("present(type=")
-	renderValueTypeField(writer, value.Type)
+	writer.writeLiteral("present(")
+	switch {
+	case !value.HasRepresentation:
+		writer.writeLiteral("representation unavailable")
+	case value.Scalar != nil:
+		writer.writeLiteral("type=")
+		renderValueTypeField(writer, value.Scalar.Type)
+	case value.Sequence != nil:
+		writer.writeLiteral("sequence element type=")
+		renderValueTypeField(writer, value.Sequence.ElementType)
+	case value.Keyed != nil:
+		writer.writeLiteral("key type=")
+		renderValueTypeField(writer, value.Keyed.KeyType)
+		writer.writeLiteral("; value type=")
+		renderValueTypeField(writer, value.Keyed.ValueType)
+	default:
+		writer.writeLiteral("invalid representation")
+	}
 	writer.writeLiteral("; sensitive=")
 	if value.Sensitive {
 		writer.writeLiteral("true")

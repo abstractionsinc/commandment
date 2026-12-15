@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
@@ -616,6 +617,17 @@ func TestHelpActionEntryCapabilityExpiresAfterAuthoringCallback(t *testing.T) {
 func TestExpiredDeclarationCapabilityPanicsBeforeInputValidation(t *testing.T) {
 	t.Parallel()
 	type config struct{ Value string }
+	// While a declaration capability is live, the malformed literal is a
+	// declaration error, rather than a callback-lifetime failure.
+	clitest.CompileFails(t, cli.Definition[config]{
+		Name: "active",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.Literal("")
+			})
+		},
+	}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+
 	var retained *cli.ArgumentFormBuilder[config]
 	expiredDefinition := cli.Definition[config]{
 		Name: "expired",
@@ -636,4 +648,91 @@ func TestExpiredDeclarationCapabilityPanicsBeforeInputValidation(t *testing.T) {
 		}
 	}()
 	retained.Literal("")
+}
+
+// A zero command builder never owns a declaration session. Each public Rule
+// operation must fail as builder misuse, not panic outside Compile's protocol.
+func TestZeroRuleCapabilityPreservesBuilderMisuse(t *testing.T) {
+	t.Parallel()
+	type config struct{ V string }
+	cases := []struct {
+		name string
+		call func(*cli.CommandBuilder[config])
+	}{
+		{
+			name: "All",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.All(cli.Condition{}) },
+		},
+		{
+			name: "Any",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.Any(cli.Condition{}) },
+		},
+		{
+			name: "Not",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.Not(cli.Condition{}) },
+		},
+		{
+			name: "CommandSelected",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.CommandSelected() },
+		},
+		{
+			name: "ContributedBy",
+			call: func(b *cli.CommandBuilder[config]) {
+				b.Rule.ContributedBy(cli.Destination[config, string]{}, cli.ValueProducerKindFlag)
+			},
+		},
+		{
+			name: "When",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.When(cli.Condition{}) },
+		},
+		{
+			name: "Unless",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.Unless(cli.Condition{}) },
+		},
+		{
+			name: "Check",
+			call: func(b *cli.CommandBuilder[config]) {
+				b.Rule.Check("code", func(context.Context, *config, cli.Dependencies) (bool, error) { return true, nil })
+			},
+		},
+		{
+			name: "Validate",
+			call: func(b *cli.CommandBuilder[config]) {
+				b.Rule.Validate("code", func(context.Context, *config, cli.Dependencies) ([]cli.Violation, error) { return nil, nil })
+			},
+		},
+		{
+			name: "Require",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.Require(cli.Destination[config, string]{}) },
+		},
+		{
+			name: "Between",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.Between(cli.Destination[config, string]{}, "z", "a") },
+		},
+		{
+			name: "Compare",
+			call: func(b *cli.CommandBuilder[config]) {
+				b.Rule.Compare.Equal(cli.Destination[config, string]{}, cli.Destination[config, string]{})
+			},
+		},
+		{
+			name: "Group",
+			call: func(b *cli.CommandBuilder[config]) { b.Rule.ExactlyOne(nil, nil) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[config]{
+				Name: "alienctl",
+				Declare: func(*cli.CommandBuilder[config]) {
+					var unbound cli.CommandBuilder[config]
+					tc.call(&unbound)
+				},
+			}
+			clitest.CompileFails(t, definition).Require(t,
+				clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticBuilderMisuse)),
+			)
+		})
+	}
 }

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -12,53 +11,63 @@ import (
 // It resolves only the requested destinations and their declared producer
 // predecessors from ownership already committed in grammar.
 type dependencyAnalysis struct {
-	Values    valueAnalysis
-	Ready     bool
-	BlockedBy []ValueID
+	Values        valueAnalysis
+	ValueFailure  error
+	DomainFailure error
+	Ready         bool
+	BlockedBy     []ValueID
+}
+
+func (a dependencyAnalysis) failure() error {
+	return joinOrdered(a.DomainFailure, a.ValueFailure)
 }
 
 // analyzeDependencies resolves one declared dependency set without evaluating
 // unrelated destinations. Required dependencies must resolve. Optional
 // dependencies may be absent or inactive, but failure/blocking/invalidity is
 // never converted into absence.
-func analyzeDependencies(ctx context.Context, operation *invocation, grammar grammarResult, requirements []dependencyRequirement) dependencyAnalysis {
-	if operation == nil || operation.analysis == nil {
-		panic("invocation: nil operation")
-	}
-	return analyzeDependenciesAt(ctx, operation, operation.analysis, grammar, requirements)
-}
-
-func analyzeDependenciesAt(ctx context.Context, operation *invocation, state *analysisState, grammar grammarResult, requirements []dependencyRequirement) dependencyAnalysis {
-	if operation == nil || state == nil {
+func (b *branch) dependencies(ctx context.Context, op *invocation, grammar grammarResult, requirements []dependencyRequirement) dependencyAnalysis {
+	if op == nil {
 		panic("invocation: nil operation analysis")
 	}
-	release := state.work.enter()
+	if b == nil {
+		panic("invocation: nil operation analysis")
+	}
+	release := b.work.enter()
 	defer release()
 
 	if len(requirements) == 0 {
 		analysis := dependencyAnalysis{
-			Values: operationDependencySeed(state),
-			Ready:  true,
+			Ready: true,
 		}
 		return analysis
 	}
 	if len(grammar.Issues) != 0 {
-		analysis := operationDependencySeed(state)
-		analysis.Unsupported = true
+		analysis := valueAnalysis{
+			Unsupported: true,
+		}
+		blocked := dependencyRequirementIDs(requirements)
 		result := dependencyAnalysis{
 			Values:    analysis,
-			BlockedBy: dependencyRequirementIDs(requirements),
+			BlockedBy: blocked,
 		}
 		return result
 	}
-	view := state.effectiveModel
+	view := b.model
+	// Materialize before locking the settlement seed: a domain callback may
+	// itself require a narrower dependency settlement on this branch.
+	facts := b.suppliedFactDestinations()
+	_, demandedDomains := dependencyDemandClosure(view, grammar, requirements, facts)
+	b.materializeDomains(ctx, op, grammar, demandedDomains)
 	model, ok := view.EffectiveGrammar()
 	if !ok {
-		analysis := operationDependencySeed(state)
-		analysis.Unsupported = true
+		analysis := valueAnalysis{
+			Unsupported: true,
+		}
+		blocked := dependencyRequirementIDs(requirements)
 		result := dependencyAnalysis{
 			Values:    analysis,
-			BlockedBy: dependencyRequirementIDs(requirements),
+			BlockedBy: blocked,
 		}
 		return result
 	}
@@ -69,24 +78,27 @@ func analyzeDependenciesAt(ctx context.Context, operation *invocation, state *an
 	// The returned ValueAnalysis is still a detached snapshot, but it is bounded
 	// to the exact transitive closure requested by this call rather than leaking
 	// unrelated cached destinations from earlier dependency demands.
-	state.dependencyMu.Lock()
-	defer state.dependencyMu.Unlock()
-	analysis := &state.dependencyValues
+	b.dependencyMu.Lock()
+	defer b.dependencyMu.Unlock()
+	analysis := &b.dependencyValues
+	analysis.Unsupported = false
 	ensureValueAnalysisMaps(analysis)
 
 	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
 	for _, command := range grammar.Selection.Path {
 		selected[command] = struct{}{}
 	}
+	suppliedFacts := b.suppliedFactDestinations()
 	needed := make(map[ValueID]struct{})
 	nodes := make([]valueSettlementNode, 0, len(requirements))
 	queue := make([]ValueID, 0, len(requirements))
 	for _, requirement := range requirements {
-		if !requirement.Destination().present() {
+		id := requirement.destination
+		if !id.present() {
 			analysis.Unsupported = true
 			continue
 		}
-		queue = append(queue, requirement.Destination())
+		queue = append(queue, id)
 	}
 	for len(queue) != 0 {
 		id := queue[0]
@@ -99,43 +111,48 @@ func analyzeDependenciesAt(ctx context.Context, operation *invocation, state *an
 			analysis.Unsupported = true
 			continue
 		}
-		if _, ok := selected[record.command]; !ok ||
-			!grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
+		if _, ok := selected[record.command]; !ok {
+			continue
+		}
+		if !grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
 			continue
 		}
 		needed[id] = struct{}{}
-		node := prepareValueSettlementNode(record, grammar.SelectedProfiles)
+		node := prepareValueSettlementNode(record, grammar.SelectedProfiles, suppliedFacts)
 		nodes = append(nodes, node)
-		for _, producer := range node.producers {
-			for _, dependency := range producer.dependencies {
-				queue = append(queue, dependency.Destination())
-			}
-		}
+		queue = append(queue, node.prerequisites...)
 	}
-	plans := make(map[ValueID][]valueCandidatePlan)
 	builder := valuePlanBuilder{
-		state:    state,
+		state:    b,
 		profiles: grammar.SelectedProfiles,
 		selected: selected,
 		include:  needed,
-		plans:    plans,
+		plans:    make(map[ValueID][]valueCandidatePlan),
 		analysis: analysis,
 	}
-	builder.appendGrammarValueCandidatePlans(ctx, operation, model, grammar)
-	builder.appendEnvironmentValueCandidatePlans(operation)
-	builder.appendValueSupplyPlans(ctx)
-	builder.appendShortcutDefaultPlans(model)
-	settleValueDestinations(ctx, operation, state, model, grammar, nodes, plans, analysis)
+	builder.addGrammar(ctx, model, grammar)
+	builder.addEnvironment(op)
+	builder.addSupplies(ctx)
+	builder.addShortcutDefaults(ctx, model)
+	settleValueDestinations(ctx, op, b, model, grammar, nodes, builder.plans, analysis)
 
+	values := cloneValueAnalysisDestinations(*analysis, needed)
 	result := dependencyAnalysis{
-		Values: cloneValueAnalysisDestinations(*analysis, needed),
+		Values: values,
 		Ready:  !analysis.Unsupported,
 	}
+	// Settlement is the source of an established value failure. The seed may
+	// later be restored or replaced; it is not a failure-publication history.
+	outcomes := b.domains.settledOutcomes(demandedDomains)
+	failures := domainFailures(outcomes)
+	result.DomainFailure = failures.failure()
+	result.ValueFailure = b.settledValueFailures(op, view, result.Values)
 	for _, requirement := range requirements {
-		resolution, ok := analysis.Destinations[requirement.Destination()]
+		id := requirement.destination
+		resolution, ok := result.Values.Destinations[id]
 		if !dependencyRequirementReady(requirement, resolution, ok) {
 			result.Ready = false
-			result.BlockedBy = appendUniqueDestinationID(result.BlockedBy, requirement.Destination())
+			result.BlockedBy = appendUniqueDestination(result.BlockedBy, id)
 		}
 	}
 	return result
@@ -149,46 +166,54 @@ func dependencyRequirementReady(requirement dependencyRequirement, resolution de
 	case destinationStateResolved:
 		return true
 	case destinationStateAbsent, destinationStateInactive:
-		return requirement.Optional()
+		return requirement.optional
 	default:
 		return false
 	}
 }
 
-func (operation *invocation) settleDependencies(ctx context.Context, grammar grammarResult, requirements []dependencyRequirement) (valueAnalysis, error) {
-	if operation == nil || operation.analysis == nil {
+func (op *invocation) settleDependencies(ctx context.Context, grammar grammarResult, requirements []dependencyRequirement) (valueAnalysis, error) {
+	if op == nil || op.analysis == nil {
 		panic("cli: dependency settlement requires an invocation analysis")
 	}
 	if len(requirements) == 0 {
 		return valueAnalysis{}, nil
 	}
 
-	model := operation.analysis.effectiveModel
-	destinations, domains := dependencyDemandClosure(model, grammar, requirements)
-	if dependencyDestinationsNeedFacts(model, destinations) && !operation.supplyFacts(ctx, grammar.Selection.Path) {
-		return valueAnalysis{}, operation.supplyDiagnosticFailure()
+	model := op.analysis.model
+	suppliedFacts := op.analysis.suppliedFactDestinations()
+	destinations, domains := dependencyDemandClosure(model, grammar, requirements, suppliedFacts)
+	if dependencyDestinationsNeedFacts(model, destinations) {
+		if !op.analysis.supplyFacts(ctx, op, grammar.Selection.Path) {
+			return valueAnalysis{}, op.supplyFailure()
+		}
+		suppliedFacts = op.analysis.suppliedFactDestinations()
+		destinations, domains = dependencyDemandClosure(model, grammar, requirements, suppliedFacts)
 	}
-	if dependencyDestinationsNeedDefaults(model, destinations) && !operation.supplyDefaults(ctx, grammar.Selection) {
-		return valueAnalysis{}, operation.supplyDiagnosticFailure()
+	if dependencyDestinationsNeedDefaults(model, destinations) && !op.analysis.supplyDefaults(ctx, op, grammar.Selection) {
+		return valueAnalysis{}, op.supplyFailure()
 	}
 
-	materializeDependencyDomains(ctx, operation, grammar, domains)
-	outcomes := operation.dynamicDomainResults()
-	domainDiagnostics, domainCause := dynamicDomainMaterializationDiagnostics(outcomes)
-	if len(domainDiagnostics) != 0 {
-		return valueAnalysis{}, dynamicDomainDiagnosticFailure(operation, outcomes, domainCause)
+	op.analysis.materializeDomains(ctx, op, grammar, domains)
+	outcomes := op.analysis.domains.outcomes()
+	domainFailureSet := domainFailures(outcomes)
+	if failure := domainFailureSet.failure(); failure != nil {
+		return valueAnalysis{}, failure
 	}
 	if !dynamicDomainOutcomesComplete(outcomes, domains) {
-		panic("cli: settled dependency domains are incomplete without a diagnostic failure")
+		values := op.analysis.dependencySnapshot()
+		if failure := op.analysis.settledValueFailures(op, op.analysis.model, values); failure != nil {
+			return valueAnalysis{}, failure
+		}
+		failure := runDynamicDomainBlockedFailure(op, op.analysis.model, values, outcomes, domains)
+		return valueAnalysis{}, failure
 	}
 
-	model = operation.analysis.effectiveModel
-	dependencyAnalysis := analyzeDependencies(ctx, operation, grammar, requirements)
+	model = op.analysis.model
+	dependencyAnalysis := op.analysis.dependencies(ctx, op, grammar, requirements)
 	values := dependencyAnalysis.Values
-	enforceEffectiveDomainMembership(model, &values)
-	diagnostics, valueTruncated := runValueDiagnostics(operation, model, values)
-	if len(diagnostics) != 0 {
-		return valueAnalysis{}, valueDiagnosticFailure(operation, model, values, diagnostics, grammar.Truncated || valueTruncated)
+	if failure := dependencyAnalysis.failure(); failure != nil {
+		return valueAnalysis{}, failure
 	}
 	if !dependencyAnalysis.Ready || valueAnalysisIncomplete(values) {
 		blocked := dependencyAnalysis.BlockedBy
@@ -198,55 +223,50 @@ func (operation *invocation) settleDependencies(ctx context.Context, grammar gra
 		if len(blocked) == 0 {
 			panic("cli: dependency settlement is incomplete without a blocking dependency")
 		}
-		return valueAnalysis{}, blockedDependencyFailure(operation, model, values, blocked)
+		failure := blockedDependencyFailure(op, model, values, blocked)
+		return valueAnalysis{}, failure
 	}
 	return values, nil
 }
 
-func (operation *invocation) supplyDiagnosticFailure() error {
-	if operation == nil {
-		panic("cli: nil invocation supply failure")
-	}
-	code, err := operation.supplyFailure()
-	if err == nil {
-		panic("cli: incomplete invocation supply has no failure")
-	}
-	return operationDiagnosticFailure(operation, code, "invocation value supply failed", err)
-}
-
-func dependencyDemandClosure(model *effectiveModel, grammar grammarResult, requirements []dependencyRequirement) (map[ValueID]struct{}, []int) {
+func dependencyDemandClosure(model *model, grammar grammarResult, requirements []dependencyRequirement, suppliedFacts map[ValueID]struct{}) (map[ValueID]struct{}, []int) {
 	destinations := make(map[ValueID]struct{})
-	queue := make([]ValueID, 0, len(requirements))
+	queue := make([]destinationRecord, 0, len(requirements))
+	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
+	for _, command := range grammar.Selection.Path {
+		selected[command] = struct{}{}
+	}
 	addDestination := func(id ValueID) {
-		if !id.present() {
+		record, ok := model.Destination(id)
+		if !ok {
+			return
+		}
+		if !grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
+			return
+		}
+		if _, active := selected[record.command]; !active {
 			return
 		}
 		if _, exists := destinations[id]; exists {
 			return
 		}
 		destinations[id] = struct{}{}
-		queue = append(queue, id)
+		queue = append(queue, record)
 	}
 	for _, requirement := range requirements {
-		addDestination(requirement.Destination())
+		addDestination(requirement.destination)
 	}
 
 	demanded := make(map[int]struct{})
 	for len(queue) != 0 {
-		destination := queue[0]
+		record := queue[0]
+		clear(queue[:1])
 		queue = queue[1:]
-		record, ok := model.Destination(destination)
-		if ok {
-			for _, producer := range record.Producers() {
-				if !grammarProfileApplies(grammar.SelectedProfiles, record.command, producer.profile) {
-					continue
-				}
-				for _, dependency := range producer.Dependencies() {
-					addDestination(dependency.Destination())
-				}
-			}
+		node := prepareValueSettlementNode(record, grammar.SelectedProfiles, suppliedFacts)
+		for _, dependency := range node.prerequisites {
+			addDestination(dependency)
 		}
-		for _, index := range model.ValueDomainIndexesForDestination(destination) {
+		for _, index := range model.ValueDomainIndexesForDestination(record.meta.id) {
 			domain, ok := model.ValueDomain(index)
 			if !ok {
 				panic("cli: accepted dependency destination references an absent value domain")
@@ -255,12 +275,15 @@ func dependencyDemandClosure(model *effectiveModel, grammar grammarResult, requi
 			if !dynamic {
 				continue
 			}
+			if _, active := selected[definition.owner]; !active {
+				continue
+			}
 			if _, exists := demanded[index]; exists {
 				continue
 			}
 			demanded[index] = struct{}{}
-			for _, dependency := range definition.Dependencies() {
-				addDestination(dependency.Destination())
+			for _, dependency := range definition.dependencies {
+				addDestination(dependency.destination)
 			}
 		}
 	}
@@ -273,7 +296,7 @@ func dependencyDemandClosure(model *effectiveModel, grammar grammarResult, requi
 	return destinations, domains
 }
 
-func dependencyDestinationsNeedFacts(model *effectiveModel, destinations map[ValueID]struct{}) bool {
+func dependencyDestinationsNeedFacts(model *model, destinations map[ValueID]struct{}) bool {
 	for destination := range destinations {
 		record, ok := model.Destination(destination)
 		if !ok {
@@ -298,7 +321,7 @@ func dependencyDestinationsNeedFacts(model *effectiveModel, destinations map[Val
 	return false
 }
 
-func dependencyDestinationsNeedDefaults(model *effectiveModel, destinations map[ValueID]struct{}) bool {
+func dependencyDestinationsNeedDefaults(model *model, destinations map[ValueID]struct{}) bool {
 	for destination := range destinations {
 		record, ok := model.Destination(destination)
 		if !ok {
@@ -324,71 +347,156 @@ func dependencyDestinationsNeedDefaults(model *effectiveModel, destinations map[
 	return false
 }
 
-func materializeDependencyDomains(ctx context.Context, operation *invocation, grammar grammarResult, demanded []int) {
+// prerequisiteOrder returns the stable ready order and the residual nodes.
+// An unavailable external prerequisite is represented by -1. Cyclic and
+// unavailable nodes never prevent an independent ready component from running.
+func prerequisiteOrder(prerequisites [][]int) ([]int, []int) {
+	reverse := make([][]int, len(prerequisites))
+	unmet := make([]int, len(prerequisites))
+	var ready []int
+	for i, required := range prerequisites {
+		unmet[i] = len(required)
+		for _, predecessor := range required {
+			if predecessor >= 0 {
+				reverse[predecessor] = append(reverse[predecessor], i)
+			}
+		}
+		if unmet[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	for at := 0; at < len(ready); at++ {
+		for _, dependent := range reverse[ready[at]] {
+			unmet[dependent]--
+			if unmet[dependent] == 0 {
+				ready = append(ready, dependent)
+			}
+		}
+	}
+	var blocked []int
+	for index, count := range unmet {
+		if count != 0 {
+			blocked = append(blocked, index)
+		}
+	}
+	return ready, blocked
+}
+
+// Use the same prerequisite ordering as value settlement. Domain slots own
+// evaluation and publication; this traversal only establishes demand order.
+func (b *branch) materializeDomains(ctx context.Context, op *invocation, grammar grammarResult, demanded []int) {
 	if len(demanded) == 0 {
 		return
 	}
-	model := operation.analysis.effectiveModel
-	demandedSet := make(map[int]struct{}, len(demanded))
-	for _, index := range demanded {
-		demandedSet[index] = struct{}{}
+	model := b.model
+	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
+	for _, command := range grammar.Selection.Path {
+		selected[command] = struct{}{}
 	}
-	const (
-		dependencyDomainVisiting uint8 = iota + 1
-		dependencyDomainComplete
-	)
-	state := make(map[int]uint8, len(demanded))
-	var visit func(int)
-	visit = func(index int) {
-		switch state[index] {
-		case dependencyDomainVisiting:
-			panic("cli: accepted dynamic value-domain dependencies contain a cycle")
-		case dependencyDomainComplete:
+	indexes := make(map[int]int)
+	var domains []int
+	var requirements [][]int
+	add := func(index int) {
+		if _, ok := indexes[index]; ok {
 			return
 		}
-		state[index] = dependencyDomainVisiting
-		domain, ok := model.ValueDomain(index)
+		if _, ok := b.domains.settledOutcome(index); ok {
+			return
+		}
+		record, ok := model.ValueDomain(index)
 		if !ok {
 			panic("cli: demanded dependency value domain cannot resolve")
 		}
-		definition, dynamic := domain.DynamicDefinition()
+		definition, dynamic := record.DynamicDefinition()
 		if !dynamic {
-			panic("cli: demanded dependency value domain is not dynamic")
+			return
 		}
-		predecessors := make(map[int]struct{})
-		for _, dependency := range definition.Dependencies() {
-			for _, predecessor := range model.ValueDomainIndexesForDestination(dependency.Destination()) {
-				if predecessor == index {
-					continue
-				}
-				if _, needed := demandedSet[predecessor]; needed {
-					predecessors[predecessor] = struct{}{}
+		if _, active := selected[definition.owner]; !active {
+			return
+		}
+		indexes[index] = len(domains)
+		domains = append(domains, index)
+	}
+	for _, index := range demanded {
+		add(index)
+	}
+	// Discovered predecessors append to domains, so the bound is re-read.
+	for i := 0; ; i++ {
+		if i >= len(domains) {
+			break
+		}
+		record, _ := model.ValueDomain(domains[i])
+		definition, _ := record.DynamicDefinition()
+		suppliedFacts := b.suppliedFactDestinations()
+		_, predecessors := dependencyDemandClosure(model, grammar, definition.dependencies, suppliedFacts)
+		for _, predecessor := range predecessors {
+			add(predecessor)
+		}
+		requirements = append(requirements, predecessors)
+	}
+	prerequisites := make([][]int, len(domains))
+	for i, required := range requirements {
+		for _, predecessor := range required {
+			if local, ok := indexes[predecessor]; ok {
+				prerequisites[i] = append(prerequisites[i], local)
+			}
+		}
+	}
+	ready, blocked := prerequisiteOrder(prerequisites)
+	for _, local := range ready {
+		b.settleDomain(ctx, op, grammar, domains[local])
+	}
+	// A legal declaration graph is acyclic. If a runtime demand cannot be
+	// scheduled, retain blocked slot outcomes without starting cyclic work.
+	residual := make([]bool, len(domains))
+	for _, local := range blocked {
+		residual[local] = true
+	}
+	for _, local := range blocked {
+		index := domains[local]
+		record, _ := model.ValueDomain(index)
+		definition, _ := record.DynamicDefinition()
+		var blockedBy []ValueID
+		for _, requirement := range definition.dependencies {
+			suppliedFacts := b.suppliedFactDestinations()
+			_, predecessors := dependencyDemandClosure(model, grammar, []dependencyRequirement{requirement}, suppliedFacts)
+			for _, predecessor := range predecessors {
+				if prior, exists := indexes[predecessor]; exists && residual[prior] {
+					blockedBy = appendUniqueDestination(blockedBy, requirement.destination)
+					break
 				}
 			}
 		}
-		ordered := make([]int, 0, len(predecessors))
-		for predecessor := range predecessors {
-			ordered = append(ordered, predecessor)
-		}
-		slices.Sort(ordered)
-		for _, predecessor := range ordered {
-			visit(predecessor)
-		}
-		operation.materializeDynamicDomain(ctx, grammar, index)
-		state[index] = dependencyDomainComplete
+		b.domains.block(index, blockedBy)
 	}
-	for _, index := range demanded {
-		visit(index)
+}
+
+type requirementSet struct {
+	items   []dependencyRequirement
+	byIndex map[ValueID]int
+}
+
+func (s *requirementSet) add(dependency dependencyRequirement) {
+	if index, ok := s.byIndex[dependency.destination]; ok {
+		if s.items[index].optional && !dependency.optional {
+			s.items[index] = dependency
+		}
+		return
 	}
+	if s.byIndex == nil {
+		s.byIndex = make(map[ValueID]int)
+	}
+	s.byIndex[dependency.destination] = len(s.items)
+	s.items = append(s.items, dependency)
 }
 
 func blockedDependencyIDs(requirements []dependencyRequirement, values valueAnalysis) []ValueID {
 	blocked := make([]ValueID, 0, len(requirements))
 	for _, requirement := range requirements {
-		id := requirement.Destination()
+		id := requirement.destination
 		resolution, ok := values.Destinations[id]
 		if !dependencyRequirementReady(requirement, resolution, ok) {
-			blocked = appendUniqueDestinationID(blocked, id)
+			blocked = appendUniqueDestination(blocked, id)
 		}
 	}
 	return blocked
@@ -397,16 +505,9 @@ func blockedDependencyIDs(requirements []dependencyRequirement, values valueAnal
 func dependencyRequirementIDs(requirements []dependencyRequirement) []ValueID {
 	result := make([]ValueID, 0, len(requirements))
 	for _, requirement := range requirements {
-		result = appendUniqueDestinationID(result, requirement.Destination())
+		result = appendUniqueDestination(result, requirement.destination)
 	}
 	return result
-}
-
-func appendUniqueDestinationID(values []ValueID, value ValueID) []ValueID {
-	if slices.Contains(values, value) {
-		return values
-	}
-	return append(values, value)
 }
 
 // grammarProfileApplies reports whether a profile-scoped declaration is eligible
@@ -420,10 +521,10 @@ func grammarProfileApplies(selected map[CommandID]GrammarProfileID, command Comm
 	return selected[command] == profile
 }
 
-func activeInputProducerDestinations(state *analysisState, model grammarView, grammar grammarResult) map[ValueID]struct{} {
+func activeInputProducerDestinations(state *branch, model grammarView, grammar grammarResult) map[ValueID]struct{} {
 	var active map[ValueID]struct{}
 	for _, command := range grammar.Selection.Path {
-		for _, environment := range state.effectiveModel.EnvironmentInputsForCommand(command) {
+		for _, environment := range state.model.EnvironmentInputsForCommand(command) {
 			if !grammarProfileApplies(grammar.SelectedProfiles, environment.command, environment.meta.profile) {
 				continue
 			}
@@ -447,7 +548,7 @@ func activeInputProducerDestinations(state *analysisState, model grammarView, gr
 			if form.id != grammar.Arguments.Form {
 				continue
 			}
-			for _, term := range form.Terms() {
+			for _, term := range form.terms {
 				destination, ok := term.Destination()
 				if !ok {
 					continue
@@ -470,26 +571,15 @@ func destinationProducerActive(active map[ValueID]struct{}, record destinationRe
 	return ok
 }
 
-func (builder *valuePlanBuilder) appendValueSupplyPlans(ctx context.Context) {
-	profiles := builder.profiles
-	selected := builder.selected
-	include := builder.include
-	plans := builder.plans
-	analysis := builder.analysis
-	for _, contribution := range builder.state.valueSupplySnapshot() {
-		record, ok := builder.state.effectiveModel.Destination(contribution.Destination)
+func (b *valuePlanBuilder) addSupplies(ctx context.Context) {
+	for _, contribution := range b.state.valueSupplySnapshot() {
+		record, ok := b.state.model.Destination(contribution.Destination)
 		if !ok {
-			analysis.Unsupported = true
+			b.analysis.Unsupported = true
 			continue
 		}
-		if _, ok := selected[record.command]; !ok ||
-			!grammarProfileApplies(profiles, record.command, record.meta.profile) {
+		if !b.includesDestination(record) {
 			continue
-		}
-		if include != nil {
-			if _, wanted := include[record.meta.id]; !wanted {
-				continue
-			}
 		}
 		var producerKind ValueProducerKind
 		tier := ResolutionTierUnknown
@@ -499,35 +589,58 @@ func (builder *valuePlanBuilder) appendValueSupplyPlans(ctx context.Context) {
 		case valueSupplyFact:
 			producerKind = ValueProducerKindSuppliedFact
 		default:
-			analysis.Unsupported = true
+			b.analysis.Unsupported = true
 			continue
 		}
+		definition, ok := record.Definition()
+		if !ok {
+			b.analysis.Unsupported = true
+			continue
+		}
+		var tracker *producerTracker
+		if contribution.Deferred {
+			tracker = &producerTracker{}
+		}
 		evaluate := contribution.Evaluate
+		observe := func() (evaluatedWhole, error) {
+			if tracker != nil {
+				tracker.called = true
+			}
+			value, err := evaluate(ctx)
+			if err != nil {
+				if tracker != nil {
+					tracker.err = err
+				}
+				failure := valueProducerError{
+					err: err,
+				}
+				return evaluatedWhole{}, failure
+			}
+			return validateProducerContribution(b.state.model, record.meta.id, definition, value, tracker)
+		}
 		plan := valueCandidatePlan{
-			producerKind:  producerKind,
-			tier:          tier,
-			order:         contribution.Order,
-			sensitive:     contribution.Sensitive,
-			producerIndex: -1,
+			deferredProducer: contribution.Deferred,
+			supply:           contribution.suppliedValue,
+			producerKind:     producerKind,
+			tier:             tier,
+			order:            contribution.Order,
+			sensitive:        contribution.Sensitive,
+			producerIndex:    -1,
+			tracker:          tracker,
 			contribution: wholeValueContribution{
-				evaluate: func() (any, error) { return evaluate(ctx) },
+				evaluate: observe,
 			},
 		}
 		destination := record.meta.id
-		plans[destination] = append(plans[destination], plan)
+		b.plans[destination] = append(b.plans[destination], plan)
 	}
 }
 
-func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
-	profiles := builder.profiles
-	selected := builder.selected
-	include := builder.include
-	plans := builder.plans
-	analysis := builder.analysis
-	if !builder.state.shortcutDefaultsActive() {
+func (b *valuePlanBuilder) addShortcutDefaults(ctx context.Context, model grammarView) {
+	if !b.state.shortcutDefaultsActive() {
 		return
 	}
-	for _, contribution := range builder.state.shortcutDefaultSnapshot() {
+	for _, contribution := range b.state.shortcutDefaultSnapshot() {
 		value := contribution.Default
 		var destination ValueID
 		plan := valueCandidatePlan{
@@ -535,51 +648,41 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 			producerKind:  ValueProducerKindShortcutDefault,
 			tier:          ResolutionTierShortcutDefault,
 			order:         contribution.Order,
-			sensitive:     value.Source().Sensitive(),
+			authored:      contribution.occurrence,
+			sensitive:     value.sensitive,
 		}
-		switch value.Kind() {
-		case shortcutDefaultKindDestination:
-			destination = value.Destination()
-			record, ok := builder.state.effectiveModel.Destination(destination)
-			if !ok || !shortcutDefaultDestinationSelected(record, profiles, selected, include) {
+		switch payload := value.payload.(type) {
+		case shortcutDestinationDefault:
+			destination = payload.destination
+			record, ok := b.state.model.Destination(destination)
+			if !ok || !b.includesDestination(record) {
 				continue
 			}
 			definition, ok := record.Definition()
 			if !ok {
-				analysis.Unsupported = true
+				b.analysis.Unsupported = true
 				continue
 			}
-			var valid bool
-			plan, valid = typedFixedPlan(plan, definition, value.Value())
+			fixed, valid := b.state.fixedContribution(destination, definition, payload.value)
 			if !valid {
-				analysis.Unsupported = true
+				b.analysis.Unsupported = true
 				continue
 			}
-		case shortcutDefaultKindFlag:
-			path, ok := analysisCanonicalCommandPath(builder.state, contribution.Target)
+			plan.contribution = fixed
+		case shortcutFlagDefault:
+			match, ok := matchShortcutFlag(b.state, model, contribution.Target, payload.spelling)
 			if !ok {
-				analysis.Unsupported = true
-				continue
-			}
-			dialect, ok := model.Dialect(contribution.Target)
-			if !ok {
-				analysis.Unsupported = true
-				continue
-			}
-			match := matchSelectedPathFlag(model, path, dialect, value.Spelling())
-			if !match.found || match.ambiguous || match.match != nameMatchKindExact || !match.flag.id.present() ||
-				!match.spelling.id.present() {
-				analysis.Unsupported = true
+				b.analysis.Unsupported = true
 				continue
 			}
 			destination = match.flag.destination
-			record, ok := builder.state.effectiveModel.Destination(destination)
-			if !ok || !shortcutDefaultDestinationSelected(record, profiles, selected, include) {
+			record, ok := b.state.model.Destination(destination)
+			if !ok || !b.includesDestination(record) {
 				continue
 			}
 			definition, ok := record.Definition()
 			if !ok {
-				analysis.Unsupported = true
+				b.analysis.Unsupported = true
 				continue
 			}
 			plan.sensitive = plan.sensitive || match.spelling.sensitive
@@ -587,79 +690,66 @@ func (builder *valuePlanBuilder) appendShortcutDefaultPlans(model grammarView) {
 				flag:     match.flag.id,
 				spelling: match.spelling.id,
 			}
-			texts := value.Values()
-			plan.input, plan.hasInput = strings.Join(texts, "\x00"), true
-			switch definition.Kind() {
-			case destinationKindScalar:
-				if len(texts) != 1 {
-					analysis.Unsupported = true
-					continue
+			texts := payload.values
+			plan.shortcutTexts = slices.Clone(texts)
+			inputs := make([]valueCandidateComponentInput, len(texts))
+			coordinates := make([]conversionRangeCoordinate, len(texts))
+			for i, text := range texts {
+				inputs[i] = valueCandidateComponentInput{
+					text:          text,
+					present:       true,
+					authoredIndex: i,
 				}
-				language, ok := definition.Language()
-				if !ok {
-					analysis.Unsupported = true
-					continue
+				coordinates[i] = conversionRangeCoordinate{
+					text: text,
+					end:  len(text),
 				}
-				text := texts[0]
-				plan.contribution = wholeValueContribution{
-					evaluate: func() (any, error) { return language.Parse(text) },
-				}
-			case destinationKindSequence:
-				language, ok := definition.Language()
-				if !ok {
-					analysis.Unsupported = true
-					continue
-				}
-				copied := append([]string(nil), texts...)
-				plan.contribution = sequenceValueContribution{
-					evaluate: func() ([]any, error) { return parseSequence(language, copied) },
-				}
-			case destinationKindKeyed:
-				language, ok := definition.KeyedLanguage()
-				if !ok {
-					analysis.Unsupported = true
-					continue
-				}
-				inputs := make([]valueCandidateComponentInput, len(texts))
-				for i, text := range texts {
-					inputs[i] = valueCandidateComponentInput{
-						text:    text,
-						present: true,
-					}
-				}
-				entries, ok := keyedEntryPlans(language, inputs)
-				if !ok {
-					analysis.Unsupported = true
-					continue
-				}
-				plan.contribution = keyedEntryContribution{
-					entries: entries,
-				}
-			default:
-				analysis.Unsupported = true
+			}
+			plan.input = strings.Join(texts, "\x00")
+			plan.hasInput = true
+			if language, present := match.flag.TokenLanguage(); present {
+				convert := b.state.bindTokens(ctx, plan.authored, language, texts, coordinates)
+				plan.contribution = b.state.tokenContribution(destination, definition, match.flag.valuesPerOccurrence, convert)
+			} else if !b.planFlag(&plan, match.flag, definition, inputs) {
+				b.analysis.Unsupported = true
 				continue
 			}
 		default:
-			analysis.Unsupported = true
+			b.analysis.Unsupported = true
 			continue
 		}
-		plans[destination] = append(plans[destination], plan)
+		b.plans[destination] = append(b.plans[destination], plan)
 	}
 }
 
-func shortcutDefaultDestinationSelected(record destinationRecord, profiles map[CommandID]GrammarProfileID, selected map[CommandID]struct{}, include map[ValueID]struct{}) bool {
-	if _, ok := selected[record.command]; !ok ||
-		!grammarProfileApplies(profiles, record.command, record.meta.profile) {
+// matchShortcutFlag resolves the committed default against the same canonical
+// path and dialect for domain demand and contribution planning.
+func matchShortcutFlag(state *branch, model grammarView, target CommandID, spelling string) (flagMatch, bool) {
+	path, ok := analysisCanonicalCommandPath(state, target)
+	if !ok {
+		return flagMatch{}, false
+	}
+	dialect, ok := model.Dialect(target)
+	if !ok {
+		return flagMatch{}, false
+	}
+	match := matchSelectedPathFlag(model, path, dialect, spelling)
+	return match, match.found && !match.ambiguous && match.match == nameMatchKindExact && match.flag.id.present() && match.spelling.id.present()
+}
+
+func (b *valuePlanBuilder) includesDestination(record destinationRecord) bool {
+	if _, ok := b.selected[record.command]; !ok ||
+		!grammarProfileApplies(b.profiles, record.command, record.meta.profile) {
 		return false
 	}
-	if include != nil {
-		_, ok := include[record.meta.id]
+	if b.include != nil {
+		_, ok := b.include[record.meta.id]
 		return ok
 	}
 	return true
 }
 
-func analysisCanonicalCommandPath(state *analysisState, target CommandID) ([]CommandID, bool) {
+func analysisCanonicalCommandPath(state *branch, target CommandID) ([]CommandID, bool) {
 	if state == nil || !target.present() {
 		return nil, false
 	}
@@ -671,7 +761,7 @@ func analysisCanonicalCommandPath(state *analysisState, target CommandID) ([]Com
 			return nil, false
 		}
 		seen[current] = struct{}{}
-		record, ok := state.effectiveModel.Command(current)
+		record, ok := state.model.Command(current)
 		if !ok {
 			return nil, false
 		}
@@ -695,40 +785,43 @@ type Dependency interface {
 	dependencyTarget() (*destinationHandle, bool)
 }
 
-func (destination Destination[C, T]) dependencyTarget() (*destinationHandle, bool) {
-	return destination.destinationHandle(), false
+func (d Destination[C, T]) dependencyTarget() (*destinationHandle, bool) {
+	return d.destinationHandle(), false
 }
 
-func (declaration FlagDeclaration[C, T]) dependencyTarget() (*destinationHandle, bool) {
-	return declaration.destination.destinationHandle(), false
+func (d FlagDeclaration[C, T]) dependencyTarget() (*destinationHandle, bool) {
+	return d.destination.destinationHandle(), false
 }
 
-func (declaration ArgumentDeclaration[C, T]) dependencyTarget() (*destinationHandle, bool) {
-	return declaration.destination.destinationHandle(), false
+func (d ArgumentDeclaration[C, T]) dependencyTarget() (*destinationHandle, bool) {
+	return d.destination.destinationHandle(), false
 }
 
 // OptionalDependency returns a dependency that tolerates resolved absence of this destination.
-func (destination Destination[C, T]) OptionalDependency() Dependency {
+func (d Destination[C, T]) OptionalDependency() Dependency {
+	handle := d.destinationHandle()
 	dependency := destinationDependency{
-		handle:   destination.destinationHandle(),
+		handle:   handle,
 		optional: true,
 	}
 	return dependency
 }
 
 // OptionalDependency returns a dependency that tolerates resolved absence of the flag destination.
-func (declaration FlagDeclaration[C, T]) OptionalDependency() Dependency {
+func (d FlagDeclaration[C, T]) OptionalDependency() Dependency {
+	handle := d.destination.destinationHandle()
 	dependency := destinationDependency{
-		handle:   declaration.destination.destinationHandle(),
+		handle:   handle,
 		optional: true,
 	}
 	return dependency
 }
 
 // OptionalDependency returns a dependency that tolerates resolved absence of the argument destination.
-func (declaration ArgumentDeclaration[C, T]) OptionalDependency() Dependency {
+func (d ArgumentDeclaration[C, T]) OptionalDependency() Dependency {
+	handle := d.destination.destinationHandle()
 	dependency := destinationDependency{
-		handle:   declaration.destination.destinationHandle(),
+		handle:   handle,
 		optional: true,
 	}
 	return dependency
@@ -739,8 +832,8 @@ type destinationDependency struct {
 	optional bool
 }
 
-func (dependency destinationDependency) dependencyTarget() (*destinationHandle, bool) {
-	return dependency.handle, dependency.optional
+func (d destinationDependency) dependencyTarget() (*destinationHandle, bool) {
+	return d.handle, d.optional
 }
 
 // Dependencies is the immutable detached historical view authorized for one callback invocation.
@@ -749,18 +842,22 @@ type Dependencies struct {
 	values *dependencyValues
 }
 
+type dependencyValue struct {
+	value    any
+	snapshot func(any) (any, bool)
+}
+
 type dependencyValues struct {
 	scope         identityScope
-	byDestination map[ValueID]any            // resolved values authorized for Get
-	states        map[ValueID]ValueState     // independently authorized finalized observations
-	aliases       map[destinationRef]ValueID // exact accepted bindings for staged identities
+	byDestination map[destinationRef]dependencyValue // effective detached values and snapshot policies authorized for Get
+	states        map[destinationRef]ValueState      // independently authorized finalized observations
 }
 
 // Get returns a detached value only when destination belongs to this dependency view's identity
 // universe and was explicitly authorized for the callback.
-func (dependencies Dependencies) Get[C, T any](destination destinationLike[C, T]) (T, bool) {
+func (d Dependencies) Get[C, T any](destination destinationLike[C, T]) (T, bool) {
 	var zero T
-	if dependencies.values == nil || destination == nil {
+	if d.values == nil || destination == nil {
 		return zero, false
 	}
 	handle := destination.destinationHandle()
@@ -768,17 +865,26 @@ func (dependencies Dependencies) Get[C, T any](destination destinationLike[C, T]
 		return zero, false
 	}
 	identity, ok := handle.currentIdentity().(acceptedDestinationIdentity)
-	if !ok || !dependencies.values.scope.includes(identity.scope) {
-		return zero, false
-	}
-	value, ok := dependencies.values.byDestination[identity.id]
 	if !ok {
 		return zero, false
 	}
-	if handle.snapshot == nil {
-		panic("cli: accepted destination has no snapshot policy")
+	if !identity.id.present() {
+		return zero, false
 	}
-	detached, ok := handle.snapshotValue(value)
+	if !identity.birth.valid() {
+		return zero, false
+	}
+	if !d.values.scope.includes(identity.scope) {
+		return zero, false
+	}
+	entry, ok := d.values.byDestination[identity.birth]
+	if !ok {
+		return zero, false
+	}
+	if entry.snapshot == nil {
+		panic("cli: accepted destination has no effective snapshot policy")
+	}
+	detached, ok := entry.snapshot(entry.value)
 	if !ok {
 		panic("cli: accepted dependency value failed canonical snapshot")
 	}
@@ -792,57 +898,37 @@ func (dependencies Dependencies) Get[C, T any](destination destinationLike[C, T]
 // State observes finalized history without resolving a value or scheduling a producer.
 // Its authorization is independent of Get. A staged handle must be bound to a
 // callback-authorized accepted destination; a shared numeric ID is never enough.
-func (dependencies Dependencies) State[C, T any](destination destinationLike[C, T]) (ValueState, bool) {
-	if dependencies.values == nil || destination == nil {
+func (d Dependencies) State[C, T any](destination destinationLike[C, T]) (ValueState, bool) {
+	if d.values == nil || destination == nil {
 		return ValueState{}, false
 	}
 	handle := destination.destinationHandle()
-	if handle == nil || !dependencies.values.scope.valid() || dependencies.values.scope.operation == nil {
+	if handle == nil {
 		return ValueState{}, false
 	}
-	var id ValueID
+	if !d.values.scope.valid() {
+		return ValueState{}, false
+	}
+	if d.values.scope.operation == nil {
+		return ValueState{}, false
+	}
+	var birth destinationRef
 	switch identity := handle.currentIdentity().(type) {
 	case acceptedDestinationIdentity:
-		if !dependencies.values.scope.includes(identity.scope) || !identity.id.present() {
+		if !d.values.scope.includes(identity.scope) || !identity.id.present() {
 			return ValueState{}, false
 		}
-		id = identity.id
+		birth = identity.birth
 	case stagedDestinationIdentity:
-		if !identity.ref.valid() {
-			return ValueState{}, false
-		}
-		var ok bool
-		id, ok = dependencies.values.aliases[identity.ref]
-		if !ok || !id.present() {
-			return ValueState{}, false
-		}
+		birth = identity.ref
 	default:
 		return ValueState{}, false
 	}
-	state, ok := dependencies.values.states[id]
+	if !birth.valid() {
+		return ValueState{}, false
+	}
+	state, ok := d.values.states[birth]
 	return state, ok
-}
-
-// withStateAliases binds exact accepted staged references only inside an
-// already-authorized callback view. No alias creates State or Get membership.
-func (dependencies Dependencies) withStateAliases(aliases map[destinationRef]ValueID) Dependencies {
-	if dependencies.values == nil || len(aliases) == 0 {
-		return dependencies
-	}
-	values := *dependencies.values
-	values.aliases = make(map[destinationRef]ValueID)
-	for ref, id := range aliases {
-		if !ref.valid() || !id.present() {
-			continue
-		}
-		if _, authorized := values.states[id]; authorized {
-			values.aliases[ref] = id
-		}
-	}
-	bound := Dependencies{
-		values: &values,
-	}
-	return bound
 }
 
 func dependencyDescriptors(input []Dependency) ([]destinationDependency, bool) {
@@ -863,10 +949,10 @@ func dependencyDescriptors(input []Dependency) ([]destinationDependency, bool) {
 	return result, true
 }
 
-func freezeAuthoringDestinationDependencies(draft *declarationDraft, pending []destinationDependency) ([]authoringDestinationDependency, bool) {
+func (d *declarationDraft) freezeDependencies(pending []destinationDependency) ([]authoringDestinationDependency, bool) {
 	result := make([]authoringDestinationDependency, len(pending))
 	for index, dependency := range pending {
-		relation, ok := captureAuthoringDestinationIdentity(draft, dependency.handle)
+		relation, ok := d.captureDestination(dependency.handle)
 		if !ok {
 			return nil, false
 		}
@@ -882,65 +968,25 @@ type destinationAcceptanceResolver interface {
 	ValueID(identity destinationIdentity) (ValueID, bool)
 }
 
-type resolvedDestinationDependencies struct {
-	requirements []dependencyRequirement
-	keys         map[destinationRef]ValueID
-	ids          map[ValueID]struct{}
-}
-
-func resolveDestinationDependencies(dependencies []authoringDestinationDependency, resolver destinationAcceptanceResolver) (resolvedDestinationDependencies, bool) {
+func resolveDestinationDependencies(dependencies []authoringDestinationDependency, resolver destinationAcceptanceResolver) ([]dependencyRequirement, bool) {
 	if resolver == nil {
-		return resolvedDestinationDependencies{}, len(dependencies) == 0
+		return nil, len(dependencies) == 0
 	}
-	result := resolvedDestinationDependencies{
-		requirements: make([]dependencyRequirement, 0, len(dependencies)),
-		keys:         make(map[destinationRef]ValueID),
-		ids:          make(map[ValueID]struct{}),
-	}
+	result := make([]dependencyRequirement, 0, len(dependencies))
+	seen := make(map[ValueID]struct{}, len(dependencies))
 	for _, dependency := range dependencies {
 		id, ok := resolver.ValueID(dependency.destination)
 		if !ok || !id.present() {
-			return resolvedDestinationDependencies{}, false
+			return nil, false
 		}
-		if _, duplicate := result.ids[id]; duplicate {
-			return resolvedDestinationDependencies{}, false
+		if _, duplicate := seen[id]; duplicate {
+			return nil, false
 		}
-		result.ids[id] = struct{}{}
-		if staged, ok := dependency.destination.(stagedDestinationIdentity); ok {
-			result.keys[staged.ref] = id
-		}
-		result.requirements = append(result.requirements, acceptDependencyRequirement(id, dependency.optional))
+		seen[id] = struct{}{}
+		requirement := acceptDependencyRequirement(id, dependency.optional)
+		result = append(result, requirement)
 	}
 	return result, true
-}
-
-func addDestinationRelationLookup(resolved *resolvedDestinationDependencies, identity destinationIdentity, id ValueID) {
-	if resolved == nil || !id.present() {
-		return
-	}
-	if resolved.keys == nil {
-		resolved.keys = make(map[destinationRef]ValueID)
-	}
-	if resolved.ids == nil {
-		resolved.ids = make(map[ValueID]struct{})
-	}
-	resolved.ids[id] = struct{}{}
-	if staged, ok := identity.(stagedDestinationIdentity); ok {
-		resolved.keys[staged.ref] = id
-	}
-}
-
-func freezeResolvedDestinationDependencies(resolved resolvedDestinationDependencies) resolvedDestinationDependencies {
-	frozen := resolvedDestinationDependencies{
-		requirements: append([]dependencyRequirement(nil), resolved.requirements...),
-		keys:         make(map[destinationRef]ValueID, len(resolved.keys)),
-		ids:          make(map[ValueID]struct{}, len(resolved.ids)),
-	}
-	maps.Copy(frozen.keys, resolved.keys)
-	for id := range resolved.ids {
-		frozen.ids[id] = struct{}{}
-	}
-	return frozen
 }
 
 type authoringDestinationDependency struct {
@@ -955,32 +1001,68 @@ func dependencyOrdinal(index int) uint64 {
 	return uint64(index) + 1
 }
 
-// finalizedDependencyStates contains only complete, detached finalized history
-// for the caller's explicitly authorized set, regardless of Get readiness.
-func finalizedDependencyStates(model *effectiveModel, values valueAnalysis, authorized []ValueID) map[ValueID]ValueState {
-	states := make(map[ValueID]ValueState, len(authorized))
-	for _, id := range authorized {
-		if state, ok := prepareValueState(model, values, id); ok {
-			states[id] = state
-		}
+func requireDependencyScope(scope identityScope, m *model) {
+	if !scope.valid() {
+		panic("cli: invalid dependency view scope")
 	}
-	return states
+	if scope.operation == nil {
+		panic("cli: invalid dependency view scope")
+	}
+	if !m.Valid() {
+		panic("cli: invalid dependency view scope")
+	}
 }
 
-// stateOnlyDependencies builds a completion-phase view that deliberately has no
-// resolved-value Get authority, including for finalized From dependencies.
-func stateOnlyDependencies(scope identityScope, model *effectiveModel, requirements []dependencyRequirement, values valueAnalysis) Dependencies {
-	if !scope.valid() || scope.operation == nil || !model.Valid() {
-		panic("cli: invalid completion dependency scope")
-	}
-	ids := make([]ValueID, 0, len(requirements))
+func (v *valueAnalysis) requirementsReady(requirements []dependencyRequirement) bool {
 	for _, requirement := range requirements {
-		ids = append(ids, requirement.Destination())
+		resolution, ok := v.Destinations[requirement.destination]
+		if !dependencyRequirementReady(requirement, resolution, ok) {
+			return false
+		}
 	}
-	states := finalizedDependencyStates(model, values, ids)
+	return true
+}
+
+func (v *valueAnalysis) dependencyView(scope identityScope, m *model, authorized []ValueID) Dependencies {
 	snapshot := &dependencyValues{
-		scope:  scope,
-		states: states,
+		scope: scope,
+	}
+	records := make([]destinationRecord, 0, len(authorized))
+	for _, id := range authorized {
+		resolution, present := v.Destinations[id]
+		resolved := present && resolution.State == destinationStateResolved
+		record, exists := m.Destination(id)
+		if !exists {
+			if resolved {
+				panic("cli: resolved dependency destination is absent from effective model")
+			}
+			continue
+		}
+		records = append(records, record)
+		if !resolved {
+			continue
+		}
+		definition, exists := record.Definition()
+		if !exists {
+			panic("cli: resolved dependency destination has no definition")
+		}
+		detached, ok := definition.Snapshot(resolution.Value)
+		if !ok {
+			panic("cli: resolved dependency value failed canonical snapshot")
+		}
+		if !record.birth.valid() {
+			continue
+		}
+		if snapshot.byDestination == nil {
+			snapshot.byDestination = make(map[destinationRef]dependencyValue, len(authorized))
+		}
+		snapshot.byDestination[record.birth] = dependencyValue{
+			value:    detached,
+			snapshot: definition.Snapshot,
+		}
+	}
+	for _, record := range records {
+		snapshot.captureState(record, *v)
 	}
 	view := Dependencies{
 		values: snapshot,
@@ -988,83 +1070,33 @@ func stateOnlyDependencies(scope identityScope, model *effectiveModel, requireme
 	return view
 }
 
-// dependenciesFromValueAnalysis constructs the exact immutable callback view for one declared
-// dependency set. Producer-predecessor values resolved only to establish the requested
-// destinations remain unavailable unless they were themselves explicitly declared.
-func dependenciesFromValueAnalysis(scope identityScope, model *effectiveModel, requirements []dependencyRequirement, values valueAnalysis) (Dependencies, bool) {
-	if !scope.valid() || scope.operation == nil || !model.Valid() {
-		panic("cli: invalid dependency view scope")
+func (v *valueAnalysis) dependencyHistories(scope identityScope, m *model, requirements []dependencyRequirement) Dependencies {
+	snapshot := &dependencyValues{
+		scope: scope,
 	}
-	ready := !values.Unsupported
-	ids := make([]ValueID, 0, len(requirements))
-	byDestination := make(map[ValueID]any, len(requirements))
 	for _, requirement := range requirements {
-		id := requirement.Destination()
-		ids = append(ids, id)
-		resolution, ok := values.Destinations[id]
-		if !dependencyRequirementReady(requirement, resolution, ok) {
-			ready = false
-		}
-		if ok && resolution.State == destinationStateResolved {
-			record, exists := model.Destination(id)
-			if !exists {
-				panic("cli: resolved dependency destination is absent from effective model")
-			}
-			definition, exists := record.Definition()
-			if !exists {
-				panic("cli: resolved dependency destination has no definition")
-			}
-			detached, snapshotOK := definition.Snapshot(resolution.Value)
-			if !snapshotOK {
-				panic("cli: resolved dependency value failed canonical snapshot")
-			}
-			byDestination[id] = detached
-		}
-	}
-	view := Dependencies{
-		values: &dependencyValues{
-			scope:         scope,
-			byDestination: byDestination,
-			states:        finalizedDependencyStates(model, values, ids),
-		},
-	}
-	return view, ready
-}
-
-// dependenciesFromAuthorizedValueAnalysis constructs an immutable view for a callback whose
-// authorized read set is already established by its semantic owner. Only resolved values are
-// present; unresolved optional values remain unavailable through Dependencies.Get.
-func dependenciesFromAuthorizedValueAnalysis(scope identityScope, model *effectiveModel, authorized []ValueID, values valueAnalysis) Dependencies {
-	if !scope.valid() || scope.operation == nil || !model.Valid() {
-		panic("cli: invalid dependency view scope")
-	}
-	byDestination := make(map[ValueID]any, len(authorized))
-	for _, id := range authorized {
-		resolution, ok := values.Destinations[id]
-		if !ok || resolution.State != destinationStateResolved {
+		record, exists := m.Destination(requirement.destination)
+		if !exists {
 			continue
 		}
-		record, exists := model.Destination(id)
-		if !exists {
-			panic("cli: resolved dependency destination is absent from effective model")
-		}
-		definition, exists := record.Definition()
-		if !exists {
-			panic("cli: resolved dependency destination has no definition")
-		}
-		detached, snapshotOK := definition.Snapshot(resolution.Value)
-		if !snapshotOK {
-			panic("cli: resolved dependency value failed canonical snapshot")
-		}
-		byDestination[id] = detached
+		snapshot.captureState(record, *v)
 	}
-	snapshot := &dependencyValues{
-		scope:         scope,
-		byDestination: byDestination,
-		states:        finalizedDependencyStates(model, values, authorized),
-	}
-	dependencies := Dependencies{
+	view := Dependencies{
 		values: snapshot,
 	}
-	return dependencies
+	return view
+}
+
+func (d *dependencyValues) captureState(record destinationRecord, values valueAnalysis) {
+	state, ok := prepareValueState(record, values)
+	if !ok {
+		return
+	}
+	if !record.birth.valid() {
+		return
+	}
+	if d.states == nil {
+		d.states = make(map[destinationRef]ValueState)
+	}
+	d.states[record.birth] = state
 }

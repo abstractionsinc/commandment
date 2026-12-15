@@ -13,15 +13,16 @@ type AdvisoryDeclaration[C any] struct {
 
 // Subject declares that destination is a semantic subject of this Advisory, authorizing
 // presentation/provenance and declared-state observation for that destination.
-func (declaration AdvisoryDeclaration[C]) Subject[D, T any](destination destinationLike[D, T]) AdvisoryDeclaration[C] {
-	stageAdvisorySubjectDirective(declaration.state, declaration.advisory, destinationHandleOf(destination))
-	return declaration
+func (d AdvisoryDeclaration[C]) Subject[D, T any](destination destinationLike[D, T]) AdvisoryDeclaration[C] {
+	handle := destinationHandleOf(destination)
+	d.state.advisorySubject(d.advisory, handle)
+	return d
 }
 
 // DependsOn declares a detector dependency; it is valid only for an Advisory created by Detect.
-func (declaration AdvisoryDeclaration[C]) DependsOn(dependency Dependency) AdvisoryDeclaration[C] {
-	stageAdvisoryDirective(declaration.state, declaration.advisory, advisoryDirectiveDependency, dependency)
-	return declaration
+func (d AdvisoryDeclaration[C]) DependsOn(dependency Dependency) AdvisoryDeclaration[C] {
+	d.state.advisoryDependency(d.advisory, dependency)
+	return d
 }
 
 type advisoryCapability[C any] struct {
@@ -30,31 +31,28 @@ type advisoryCapability[C any] struct {
 }
 
 // Always declares an Advisory that applies whenever its owning command reaches Advisory evaluation.
-func (advisoryCapability advisoryCapability[C]) Always(advisory Advisory) AdvisoryDeclaration[C] {
+func (a advisoryCapability[C]) Always(advisory Advisory) AdvisoryDeclaration[C] {
 	value := advisoryDraft{
 		kind:     AdvisoryKindAlways,
 		advisory: advisory,
 		valid:    true,
 	}
-	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
+	return a.stage(value)
 }
 
 // When declares an Advisory controlled by the structural condition.
-func (advisoryCapability advisoryCapability[C]) When(condition Condition, advisory Advisory) AdvisoryDeclaration[C] {
-	valid := advisoryCapability.session != nil && condition.state != nil && condition.state.valid &&
-		condition.state.owner != nil
+func (a advisoryCapability[C]) When(condition Condition, advisory Advisory) AdvisoryDeclaration[C] {
 	value := advisoryDraft{
 		kind:      AdvisoryKindConditional,
 		advisory:  advisory,
 		condition: condition,
-		valid:     valid,
 	}
-	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
+	return a.stage(value)
 }
 
 // Detect declares an Advisory whose read-only analysis callback decides applicability; true, nil
 // matches and any non-nil error is Advisory evaluation failure.
-func (advisoryCapability advisoryCapability[C]) Detect(predicate AdvisoryPredicate[C], advisory Advisory) AdvisoryDeclaration[C] {
+func (a advisoryCapability[C]) Detect(predicate AdvisoryPredicate[C], advisory Advisory) AdvisoryDeclaration[C] {
 	callback := eraseAdvisoryPredicate(predicate)
 	value := advisoryDraft{
 		kind:     AdvisoryKindDetector,
@@ -62,35 +60,27 @@ func (advisoryCapability advisoryCapability[C]) Detect(predicate AdvisoryPredica
 		callback: callback,
 		valid:    callback != nil,
 	}
-	return stageAdvisory[C](advisoryCapability.session, advisoryCapability.profile, value)
+	return a.stage(value)
 }
 
-func stageAdvisory[C any](session *declarationSession, profile grammarProfileCaseRef, value advisoryDraft) AdvisoryDeclaration[C] {
-	if session == nil {
-		panicBuilderMisuse()
+func (a advisoryCapability[C]) stage(value advisoryDraft) AdvisoryDeclaration[C] {
+	draft, command, release := a.session.acquire()
+	defer release()
+
+	if value.kind == AdvisoryKindConditional {
+		value.valid = value.condition.state.validFor(draft.identity)
 	}
 
-	var ref advisoryDraftRef
-	session.use(func(draft *declarationDraft, command commandRef) {
-		if value.condition.state != nil {
-			value.valid = value.valid && value.condition.state.valid && value.condition.state.owner == draft.identity
-		}
-		record := advisoryDraft{
-			position:  draft.nextPosition(),
-			command:   command,
-			profile:   profile,
-			kind:      value.kind,
-			advisory:  value.advisory,
-			condition: value.condition,
-			callback:  value.callback,
-			valid:     value.valid,
-		}
-		ref = draft.advisories.append(draft, record)
-	})
+	value.position = draft.nextPosition()
+	value.command = command
+	value.profile = a.profile
+
+	ref := draft.advisories.append(draft, value)
 	declaration := AdvisoryDeclaration[C]{
-		state:    session,
+		state:    a.session,
 		advisory: ref,
 	}
+
 	return declaration
 }
 
@@ -100,77 +90,54 @@ func eraseAdvisoryPredicate[C any](predicate AdvisoryPredicate[C]) authoringAdvi
 	}
 	return func(ctx context.Context, raw any, dependencies Dependencies) (bool, error) {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
+			panic("cli: invalid advisory callback configuration")
+		}
+		if config == nil {
 			panic("cli: invalid advisory callback configuration")
 		}
 		return predicate(ctx, config, dependencies)
 	}
 }
 
-func stageAdvisorySubjectDirective(session *declarationSession, advisory advisoryDraftRef, destination *destinationHandle) {
-	if session == nil {
-		panicBuilderMisuse()
-	}
+func (s *declarationSession) advisorySubject(advisory advisoryDraftRef, destination *destinationHandle) {
+	draft, command, release := s.acquire()
+	defer release()
 
-	session.use(func(draft *declarationDraft, command commandRef) {
-		owner, ownerOK := draft.advisories.resolve(draft, advisory)
-		directive := advisoryDirectiveDraft{
-			advisory: advisory,
-			kind:     advisoryDirectiveSubject,
+	owner, found := draft.advisories.resolve(draft, advisory)
+	directive := advisoryDirectiveDraft{
+		command:  command,
+		advisory: advisory,
+		kind:     advisoryDirectiveSubject,
+	}
+	if found {
+		if destination != nil {
+			directive.destination, directive.valid = draft.captureDestination(destination)
 		}
-		if ownerOK && destination != nil {
-			directive.destination, directive.valid = captureAuthoringDestinationIdentity(draft, destination)
-		}
-		profile := grammarProfileCaseRef{}
-		if ownerOK {
-			profile = owner.profile
-		}
-		record := advisoryDirectiveDraft{
-			position:    draft.nextPosition(),
-			command:     command,
-			profile:     profile,
-			advisory:    advisory,
-			kind:        directive.kind,
-			destination: directive.destination,
-			optional:    directive.optional,
-			valid:       directive.valid,
-		}
-		draft.advisoryDirectives.append(draft, record)
-	})
+		directive.profile = owner.profile
+	}
+	directive.position = draft.nextPosition()
+	draft.advisoryDirectives.append(draft, directive)
 }
 
-func stageAdvisoryDirective(session *declarationSession, advisory advisoryDraftRef, kind advisoryDirectiveKind, dependency Dependency) {
-	if session == nil {
-		panicBuilderMisuse()
-	}
+func (s *declarationSession) advisoryDependency(advisory advisoryDraftRef, dependency Dependency) {
+	draft, command, release := s.acquire()
+	defer release()
 
-	session.use(func(draft *declarationDraft, command commandRef) {
-		owner, ownerOK := draft.advisories.resolve(draft, advisory)
-		directive := advisoryDirectiveDraft{
-			advisory: advisory,
-			kind:     kind,
-		}
-		if ownerOK {
-			destination, optional := dependencyTarget(dependency)
-			directive.optional = optional
-			directive.destination, directive.valid = captureAuthoringDestinationIdentity(draft, destination)
-		}
-		profile := grammarProfileCaseRef{}
-		if ownerOK {
-			profile = owner.profile
-		}
-		record := advisoryDirectiveDraft{
-			position:    draft.nextPosition(),
-			command:     command,
-			profile:     profile,
-			advisory:    advisory,
-			kind:        directive.kind,
-			destination: directive.destination,
-			optional:    directive.optional,
-			valid:       directive.valid,
-		}
-		draft.advisoryDirectives.append(draft, record)
-	})
+	owner, found := draft.advisories.resolve(draft, advisory)
+	directive := advisoryDirectiveDraft{
+		command:  command,
+		advisory: advisory,
+		kind:     advisoryDirectiveDependency,
+	}
+	if found {
+		destination, optional := dependencyTarget(dependency)
+		directive.optional = optional
+		directive.destination, directive.valid = draft.captureDestination(destination)
+		directive.profile = owner.profile
+	}
+	directive.position = draft.nextPosition()
+	draft.advisoryDirectives.append(draft, directive)
 }
 
 type authoringAdvisoryCallback func(context.Context, any, Dependencies) (bool, error)
@@ -187,7 +154,7 @@ type advisoryCallback func(context.Context, any, Dependencies) (bool, error)
 
 // The accepted Advisory owns one variant. Invalid-capable authoring drafts
 // remain separate from these immutable, mutually exclusive payloads.
-type advisoryPayload interface{ isAdvisoryPayload() }
+type advisoryPayload interface{ advisoryPayload() }
 
 type (
 	advisoryAlways      struct{}
@@ -198,9 +165,9 @@ type (
 	}
 )
 
-func (advisoryAlways) isAdvisoryPayload()      {}
-func (advisoryConditional) isAdvisoryPayload() {}
-func (advisoryDetector) isAdvisoryPayload()    {}
+func (advisoryAlways) advisoryPayload()      {}
+func (advisoryConditional) advisoryPayload() {}
+func (advisoryDetector) advisoryPayload()    {}
 
 type advisoryDefinition struct {
 	code     string
@@ -212,78 +179,51 @@ type advisoryDefinition struct {
 	payload  advisoryPayload
 }
 
-type advisoryContent struct {
-	Code     string
-	Severity uint8
-	Message  string
-	Reason   string
-	Hint     string
+func (d advisoryDefinition) snapshot() advisoryDefinition {
+	d.subjects = append([]ValueID(nil), d.subjects...)
+	switch payload := d.payload.(type) {
+	case advisoryConditional:
+		payload.activation = payload.activation.snapshot()
+		d.payload = payload
+	case advisoryDetector:
+		payload.dependencies = append([]dependencyRequirement(nil), payload.dependencies...)
+		d.payload = payload
+	}
+	return d
 }
 
-func acceptAlwaysAdvisoryDefinition(content advisoryContent, subjects []ValueID) advisoryDefinition {
+func acceptAdvisory(content Advisory, subjects []ValueID, payload advisoryPayload) advisoryDefinition {
 	definition := advisoryDefinition{
-		code:     content.Code,
-		severity: content.Severity,
-		message:  content.Message,
-		reason:   content.Reason,
-		hint:     content.Hint,
-		subjects: subjects,
-		payload:  advisoryAlways{},
-	}
-	return finalizeAdvisoryDefinition(definition)
-}
-
-func acceptConditionalAdvisoryDefinition(content advisoryContent, activation condition, subjects []ValueID) advisoryDefinition {
-	payload := advisoryConditional{
-		activation: activation,
-	}
-	definition := advisoryDefinition{
-		code:     content.Code,
-		severity: content.Severity,
+		code:     string(content.Code),
+		severity: uint8(content.Severity),
 		message:  content.Message,
 		reason:   content.Reason,
 		hint:     content.Hint,
 		subjects: subjects,
 		payload:  payload,
 	}
-	return finalizeAdvisoryDefinition(definition)
-}
-
-func acceptDetectorAdvisoryDefinition(content advisoryContent, subjects []ValueID, dependencies []dependencyRequirement, callback advisoryCallback) advisoryDefinition {
-	payload := advisoryDetector{
-		dependencies: append([]dependencyRequirement(nil), dependencies...),
-		callback:     callback,
-	}
-	definition := advisoryDefinition{
-		code:     content.Code,
-		severity: content.Severity,
-		message:  content.Message,
-		reason:   content.Reason,
-		hint:     content.Hint,
-		subjects: subjects,
-		payload:  payload,
-	}
-	return finalizeAdvisoryDefinition(definition)
-}
-
-func finalizeAdvisoryDefinition(definition advisoryDefinition) advisoryDefinition {
-	definition.subjects = append([]ValueID(nil), definition.subjects...)
 	if !definition.Valid() {
 		panic("semantic: invalid Advisory definition")
 	}
 	return definition
 }
 
-func (definition advisoryDefinition) Valid() bool {
-	if definition.code == "" || (definition.severity != 1 && definition.severity != 2) || definition.message == "" {
+func (d advisoryDefinition) Valid() bool {
+	if d.code == "" {
 		return false
 	}
-	for _, subject := range definition.subjects {
+	if !NoticeSeverity(d.severity).valid() {
+		return false
+	}
+	if d.message == "" {
+		return false
+	}
+	for _, subject := range d.subjects {
 		if !subject.present() {
 			return false
 		}
 	}
-	switch payload := definition.payload.(type) {
+	switch payload := d.payload.(type) {
 	case advisoryAlways:
 		return true
 	case advisoryConditional:
@@ -293,7 +233,7 @@ func (definition advisoryDefinition) Valid() bool {
 			return false
 		}
 		for _, dependency := range payload.dependencies {
-			if !dependency.Destination().present() {
+			if !dependency.destination.present() {
 				return false
 			}
 		}
@@ -303,8 +243,8 @@ func (definition advisoryDefinition) Valid() bool {
 	}
 }
 
-func (definition advisoryDefinition) Kind() AdvisoryKind {
-	switch definition.payload.(type) {
+func (d advisoryDefinition) Kind() AdvisoryKind {
+	switch d.payload.(type) {
 	case advisoryAlways:
 		return AdvisoryKindAlways
 	case advisoryConditional:
@@ -316,34 +256,26 @@ func (definition advisoryDefinition) Kind() AdvisoryKind {
 	}
 }
 
-func (definition advisoryDefinition) Code() string    { return definition.code }
-func (definition advisoryDefinition) Severity() uint8 { return definition.severity }
-func (definition advisoryDefinition) Message() string { return definition.message }
-func (definition advisoryDefinition) Reason() string  { return definition.reason }
-func (definition advisoryDefinition) Hint() string    { return definition.hint }
-
-func (definition advisoryDefinition) Activation() (condition, bool) {
-	payload, ok := definition.payload.(advisoryConditional)
+func (d advisoryDefinition) Activation() (condition, bool) {
+	payload, ok := d.payload.(advisoryConditional)
 	if !ok {
 		return condition{}, false
 	}
 	return payload.activation, true
 }
 
-func (definition advisoryDefinition) Subjects() []ValueID {
-	return append([]ValueID(nil), definition.subjects...)
-}
-
-func (definition advisoryDefinition) Dependencies() []dependencyRequirement {
-	payload, ok := definition.payload.(advisoryDetector)
+// dependencies returns the immutable requirements retained by a detector.
+// Other Advisory variants have no callback dependencies.
+func (d advisoryDefinition) dependencies() []dependencyRequirement {
+	payload, ok := d.payload.(advisoryDetector)
 	if !ok {
 		return nil
 	}
-	return append([]dependencyRequirement(nil), payload.dependencies...)
+	return payload.dependencies
 }
 
-func (definition advisoryDefinition) Evaluate(ctx context.Context, config any, dependencies Dependencies) (bool, error) {
-	payload, ok := definition.payload.(advisoryDetector)
+func (d advisoryDefinition) Evaluate(ctx context.Context, config any, dependencies Dependencies) (bool, error) {
+	payload, ok := d.payload.(advisoryDetector)
 	if !ok || payload.callback == nil {
 		panic("semantic: Advisory has no callback")
 	}
@@ -358,8 +290,9 @@ type advisoryRecord struct {
 
 func acceptAdvisoryRecord(id advisoryID, command CommandID, position declarationPosition) advisoryRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := advisoryRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record

@@ -10,8 +10,6 @@ import (
 	"github.com/abstractionsinc/commandment/clitest"
 )
 
-var _ = errors.Is
-
 type concurrencyModeRegionConfig struct {
 	Mode   string
 	Region string
@@ -45,6 +43,11 @@ func TestMultiUseDynamicDomainSnapshotIsDetachedAcrossOperations(t *testing.T) {
 			root.Flags.ValueFor(mode).Long("mode")
 			root.Flags.ValueFor(region).Long("region")
 		},
+	}
+	var runValues []config
+	definition.Run = func(_ context.Context, cfg *config) error {
+		runValues = append(runValues, *cfg)
+		return nil
 	}
 	app, err := cli.Compile(definition)
 	if err != nil {
@@ -86,9 +89,10 @@ func TestMultiUseDynamicDomainSnapshotIsDetachedAcrossOperations(t *testing.T) {
 	}
 
 	first, err := func() (cli.Inspection, error) {
-		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"--mode", "p", "--region", "prod"},
-		})
+		}
+		proof := clitest.Inspect(t.Context(), app, request)
 		proof.Require(t, clitest.DiagnosticsExactly())
 		return proof.Inspection()
 	}()
@@ -104,13 +108,23 @@ func TestMultiUseDynamicDomainSnapshotIsDetachedAcrossOperations(t *testing.T) {
 		break
 	}
 
-	second, err := app.Inspect(t.Context(), cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "prod", "--region", "p"},
-	})
+	}
+	second, err := app.Inspect(t.Context(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("second", second, 2)
+
+	// A Run after two independent Inspects must create a third domain
+	// snapshot, not reuse either operation's mutable domain or its entries.
+	if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"--mode", "p", "--region", "prod"}}); err != nil {
+		t.Fatalf("independent Run: %v", err)
+	}
+	if calls != 3 || len(runValues) != 1 || runValues[0].Mode != "production" || runValues[0].Region != "production" {
+		t.Fatalf("Run callback/domain snapshot = calls %d values %#v, want third operation with canonical typed entries", calls, runValues)
+	}
 }
 
 func TestDynamicDomainFailedAndReadyEmptyArtifactsDetachAcrossOperations(t *testing.T) {
@@ -142,9 +156,10 @@ func TestDynamicDomainFailedAndReadyEmptyArtifactsDetachAcrossOperations(t *test
 		t.Fatal(err)
 	}
 	firstFailed, err := func() (cli.Inspection, error) {
-		proof := clitest.Inspect(t.Context(), failed, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"--mode", "x"},
-		})
+		}
+		proof := clitest.Inspect(t.Context(), failed, request)
 		proof.Require(t, clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionFailure).Present()))
 		return proof.Inspection()
 	}()
@@ -153,9 +168,10 @@ func TestDynamicDomainFailedAndReadyEmptyArtifactsDetachAcrossOperations(t *test
 		t.Fatalf("first failed domain = %#v err=%v", firstFailed.ValueDomains, err)
 	}
 	firstFailed.ValueDomains[0].Outcome = cli.ValueDomainOutcomeReady
-	secondFailed, err := failed.Inspect(t.Context(), cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "x"},
-	})
+	}
+	secondFailed, err := failed.Inspect(t.Context(), request)
 	if err == nil || !errors.Is(err, failure) || failedCalls != 2 || len(secondFailed.ValueDomains) != 1 ||
 		secondFailed.ValueDomains[0].Outcome != cli.ValueDomainOutcomeFailed ||
 		len(secondFailed.ValueDomains[0].Entries) != 0 {
@@ -186,17 +202,19 @@ func TestDynamicDomainFailedAndReadyEmptyArtifactsDetachAcrossOperations(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstEmpty, _ := empty.Inspect(t.Context(), cli.InspectionRequest{
+	inspectionRequest := cli.InspectionRequest{
 		Args: []string{"--mode", "x"},
-	})
+	}
+	firstEmpty, _ := empty.Inspect(t.Context(), inspectionRequest)
 	if len(firstEmpty.ValueDomains) != 1 || firstEmpty.ValueDomains[0].Outcome != cli.ValueDomainOutcomeReady ||
 		len(firstEmpty.ValueDomains[0].Entries) != 0 {
 		t.Fatalf("first ready-empty domain = %#v", firstEmpty.ValueDomains)
 	}
 	firstEmpty.ValueDomains[0].Outcome = cli.ValueDomainOutcomeFailed
-	secondEmpty, _ := empty.Inspect(t.Context(), cli.InspectionRequest{
+	secondEmptyInspectionRequest := cli.InspectionRequest{
 		Args: []string{"--mode", "x"},
-	})
+	}
+	secondEmpty, _ := empty.Inspect(t.Context(), secondEmptyInspectionRequest)
 	if emptyCalls != 2 || len(secondEmpty.ValueDomains) != 1 ||
 		secondEmpty.ValueDomains[0].Outcome != cli.ValueDomainOutcomeReady ||
 		len(secondEmpty.ValueDomains[0].Entries) != 0 {
@@ -239,9 +257,10 @@ func TestDynamicDomainMaterializationReady(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	value := clitest.RootCommand().Flag("--mode").Value()
 	domain := value.Domain(cli.ValueDomainUseDestination)
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "p"},
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionReady(), clitest.DiagnosticsExactly(),
 		clitest.InspectionObservedValueDomainsExactly(domain),
@@ -279,9 +298,10 @@ func TestDynamicDomainMaterializationFailure(t *testing.T) {
 	}
 	app := clitest.Compile(t, definition)
 	domain := clitest.RootCommand().Flag("--mode").Value().Domain(cli.ValueDomainUseDestination)
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "missing"},
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionFailure).Present()),
@@ -308,6 +328,8 @@ func TestDynamicDomainMaterializationRejectsInvalidDynamicDeclaration(t *testing
 		Declare: func(root *cli.CommandBuilder[config]) {
 			domain := root.Values.Domain(
 				func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+					// A valid staged entry must not survive later invalid batch content.
+					builder.Value("staged", "must-not-publish")
 					builder.Value("", "invalid")
 					return nil
 				},
@@ -324,7 +346,9 @@ func TestDynamicDomainMaterializationRejectsInvalidDynamicDeclaration(t *testing
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidValueDomain).Present()),
 		clitest.InspectionObservedValueDomainsExactly(domain),
+		clitest.InspectionObservedValueDomainEntriesExactly(),
 		domain.Outcome(cli.ValueDomainOutcomeInvalid),
+		domain.EntriesExactly(),
 	)
 }
 
@@ -449,9 +473,10 @@ func TestNewDynamicValueDomainPreservesDynamicDomainAuthoringSemantics(t *testin
 		},
 	}
 	failed := clitest.Compile(t, definitionUnderTest)
-	_, err := failed.Inspect(t.Context(), cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "ready"},
-	})
+	}
+	_, err := failed.Inspect(t.Context(), request)
 	if !errors.Is(err, callbackErr) {
 		t.Fatalf("Inspect dynamic-domain failure = %v, want %v", err, callbackErr)
 	}
@@ -644,9 +669,10 @@ func TestDynamicDomainProviderBuilderExpiresAfterDemandedCallback(t *testing.T) 
 		t.Fatal(err)
 	}
 	if _, err := func() (cli.Inspection, error) {
-		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"--mode", "one"},
-		})
+		}
+		proof := clitest.Inspect(t.Context(), app, request)
 		proof.Require(t, clitest.DiagnosticsExactly())
 		return proof.Inspection()
 	}(); err != nil {
@@ -730,9 +756,10 @@ func TestDynamicDomainSettlementCanceledDemandDoesNotExecuteOrCommit(t *testing.
 	app := clitest.Compile(t, definition)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	proof := clitest.Inspect(ctx, app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "x"},
-	})
+	}
+	proof := clitest.Inspect(ctx, app, request)
 	proof.Require(t,
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionCancellation).Present()),
 		clitest.InspectionObservedValueDomainEntriesExactly(),
@@ -772,9 +799,10 @@ func TestDynamicDomainFailureAndSuccessfulEmptySnapshotRemainDistinct(t *testing
 	}
 	failed := clitest.Compile(t, definition)
 	failedDomain := clitest.RootCommand().Flag("--mode").Value().Domain(cli.ValueDomainUseDestination)
-	failedProof := clitest.Inspect(t.Context(), failed, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--mode", "x"},
-	})
+	}
+	failedProof := clitest.Inspect(t.Context(), failed, request)
 	failedProof.Require(t,
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionFailure).Present()),
 		failedDomain.Outcome(cli.ValueDomainOutcomeFailed),
@@ -1022,6 +1050,78 @@ func TestDynamicDomainCancellationAfterFinalValidationBeforeLinearizationLeavesN
 	}
 }
 
+// The test above cancels while still inside the domain callback and returns
+// its error, so it proves callback-cancellation rejection rather than the
+// post-callback publication boundary. This sibling test leaves the callback
+// successful while cancellation becomes pending, so the operation reaches the
+// final cancellation check after validation/preparation but before
+// linearized publication. It therefore proves that pending cancellation is
+// observed there and that no domain entry is accepted; it does not claim a
+// deterministic interleaving of an external cancel with the final linearized
+// commit, which has no public suspension point.
+func TestDynamicDomainPendingCancellationAfterSuccessfulCallbackPreventsPublication(t *testing.T) {
+	t.Parallel()
+	type config = dynamicDomainMaterializationModeConfig
+	calls := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	definition := cli.Definition[config]{
+		Name: dynamicDomainMaterializationToolName,
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			domain := root.Values.Domain(
+				func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+					calls++
+					builder.Value("prod", "production")
+					cancel()
+					return nil
+				},
+			)
+			mode := root.Values.Value(&root.Config.Mode, domain)
+			root.Flags.ValueFor(mode).Long("mode")
+		},
+	}
+	app := clitest.Compile(t, definition)
+	domain := clitest.RootCommand().Flag("--mode").Value().Domain(cli.ValueDomainUseDestination)
+	request := cli.InspectionRequest{
+		Args: []string{"--mode", "prod"},
+	}
+	proof := clitest.Inspect(ctx, app, request)
+	proof.Require(t,
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionCancellation).Present()),
+		domain.Outcome(cli.ValueDomainOutcomeCanceled),
+		domain.EntriesExactly(),
+		clitest.InspectionObservedValueDomainsExactly(domain),
+		clitest.InspectionObservedValueDomainEntriesExactly(),
+	)
+	_, err := proof.Inspection()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Inspect() error = %v, want cancellation", err)
+	}
+	if calls != 1 {
+		t.Fatalf("domain callback calls = %d, want 1", calls)
+	}
+
+	// The rejected materialization is operation-local: a fresh operation may
+	// publish the same declaration's next callback result normally.
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		Args: []string{"--mode", "prod"},
+	}).Require(t,
+		clitest.InspectionReady(),
+		domain.Outcome(cli.ValueDomainOutcomeReady),
+		domain.EntriesExactly(domain.Entry("prod")),
+		clitest.InspectionObservedValueDomainsExactly(domain),
+		clitest.InspectionObservedValueDomainEntriesExactly(domain.Entry("prod")),
+	)
+	if calls != 2 {
+		t.Fatalf("fresh operation callback calls = %d, want 2", calls)
+	}
+}
+
 func TestDynamicDomainCancellationDuringCallbackAndAfterLinearizedPublication(t *testing.T) {
 	t.Parallel()
 	type config = dynamicDomainMaterializationModeConfig
@@ -1098,9 +1198,10 @@ func TestDynamicDomainCancellationDuringCallbackAndAfterLinearizedPublication(t 
 		domain := clitest.RootCommand().Flag("--mode").Value().Domain(cli.ValueDomainUseDestination)
 		entry := domain.Entry("prod")
 		ctx, cancel := context.WithCancel(t.Context())
-		proof := clitest.Inspect(ctx, app, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"--mode", "prod"},
-		})
+		}
+		proof := clitest.Inspect(ctx, app, request)
 		cancel()
 		proof.Require(t,
 			clitest.InspectionReady(),
@@ -1138,9 +1239,10 @@ func TestRunAndInspectionDynamicDomainIncompleteRemainIncomplete(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	args := []string{"--mode", "x"}
 
-	runErr := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: args,
-	})
+	}
+	runErr := app.Run(t.Context(), request)
 	if runErr == nil {
 		t.Fatal("Run() error = nil, want incomplete invocation to fail closed")
 	}
@@ -1169,14 +1271,16 @@ func TestRunAndInspectionDynamicDomainFailureRemainRejected(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	args := []string{"--mode", "x"}
 
-	if err := app.Run(t.Context(), cli.RunRequest{
+	runRequest := cli.RunRequest{
 		Args: args,
-	}); !errors.Is(err, cause) {
+	}
+	if err := app.Run(t.Context(), runRequest); !errors.Is(err, cause) {
 		t.Fatalf("Run() error = %v, want %v", err, cause)
 	}
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: args,
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticValueDomainProvisionFailure).Present()),
@@ -1184,5 +1288,164 @@ func TestRunAndInspectionDynamicDomainFailureRemainRejected(t *testing.T) {
 	_, inspectErr := proof.Inspection()
 	if !errors.Is(inspectErr, cause) {
 		t.Fatalf("Inspect() error = %v, want %v", inspectErr, cause)
+	}
+}
+
+func TestDynamicValueDomainProducesExactOrderedEntriesAndIdentity(t *testing.T) {
+	t.Parallel()
+	type config = domainMaterializationModeConfig
+	var executed []string
+	calls := 0
+	definition := cli.Definition[config]{
+		Name: "tool", Help: cli.HelpConfig{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			domain := root.Values.Domain(func(_ context.Context, _ *config, _ cli.Dependencies, b *cli.ValueDomainBuilder[string]) error {
+				calls++
+				first := b.Value("prod", "production")
+				b.Alias("p", first)
+				b.Value("stage", "staging")
+				return nil
+			})
+			root.Flags.Value(&root.Config.Mode, domain).Long("mode")
+		},
+		Run: func(_ context.Context, c *config) error { executed = append(executed, c.Mode); return nil },
+	}
+	app := clitest.Compile(t, definition)
+	domain := clitest.RootCommand().Flag("--mode").Value().Domain(cli.ValueDomainUseDestination)
+	for i, tc := range []struct{ input, want string }{{"p", "production"}, {"stage", "staging"}} {
+		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"--mode", tc.input}})
+		proof.Require(t,
+			clitest.InspectionReady(), clitest.DiagnosticsExactly(),
+			domain.Outcome(cli.ValueDomainOutcomeReady),
+			domain.EntriesExactly(domain.Entry("prod"), domain.Entry("p"), domain.Entry("stage")),
+			domain.Entry("p").Canonical(domain.Entry("prod")),
+			clitest.RootCommand().Flag("--mode").Value().Text(""+map[string]string{"p": "prod", "stage": "stage"}[tc.input]),
+		)
+		if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"--mode", tc.input}}); err != nil {
+			t.Fatalf("Run(%s) = %v", tc.input, err)
+		}
+		if len(executed) != i+1 || executed[i] != tc.want {
+			t.Fatalf("typed values = %#v want last %q", executed, tc.want)
+		}
+	}
+	if calls != 4 {
+		t.Fatalf("domain calls across two Inspect and two Run operations=%d want 4", calls)
+	}
+}
+
+func TestValueDomainCrossMembershipAndReplacementAreRejectedAtomically(t *testing.T) {
+	t.Parallel()
+	type config struct{ A, B string }
+	clitest.CompileFails(t, cli.Definition[config]{Name: "foreign-domain", Declare: func(root *cli.CommandBuilder[config]) {
+		var external cli.DomainValueDeclaration[string]
+		first := cli.Value.Domain(cli.Value.Assign[string](), func(b *cli.ValueDomainBuilder[string]) { external = b.Value("shared", "typed") })
+		second := cli.Value.Domain(cli.Value.Assign[string](), func(b *cli.ValueDomainBuilder[string]) {
+			b.Value("local", "typed")
+			b.Alias("foreign", external)
+		})
+		root.Values.Value(&root.Config.A, first)
+		root.Values.Value(&root.Config.B, second)
+	}}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+
+	// Identical typed values in independent valid domains do not grant the
+	// authority to alias across blueprint boundaries.
+	definition := cli.Definition[config]{Name: "local-domain", Declare: func(root *cli.CommandBuilder[config]) {
+		first := cli.Value.Domain(cli.Value.Assign[string](), func(b *cli.ValueDomainBuilder[string]) { b.Value("shared", "typed") })
+		second := cli.Value.Domain(cli.Value.Assign[string](), func(b *cli.ValueDomainBuilder[string]) {
+			local := b.Value("local", "typed")
+			b.Alias("alias", local)
+		})
+		root.Values.Value(&root.Config.A, first)
+		root.Values.Value(&root.Config.B, second)
+	}}
+	app := clitest.Compile(t, definition)
+	clitest.Schema(app).Require(t,
+		clitest.RootCommand().ValueAt(1).Domain(cli.ValueDomainUseDestination).Entry("alias").Canonical(
+			clitest.RootCommand().ValueAt(1).Domain(cli.ValueDomainUseDestination).Entry("local"),
+		),
+	)
+}
+
+func TestDynamicDomainFailureRetainsIndependentPeerAndTypedCause(t *testing.T) {
+	t.Parallel()
+	type config struct{ Good, Bad string }
+	cause := errors.New("bad domain callback")
+	goodCalls, badCalls, runCalls := 0, 0, 0
+	definition := cli.Definition[config]{
+		Name: "domain-peer", Help: cli.HelpConfig{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			goodDomain := root.Values.Domain(func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+				goodCalls++
+				canonical := builder.Value("ready", "accepted")
+				builder.Alias("r", canonical)
+				return nil
+			})
+			root.Flags.Value(&root.Config.Good, goodDomain).Long("good")
+			badDomain := root.Values.Domain(func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+				badCalls++
+				builder.Value("staged", "forbidden")
+				return cause
+			})
+			root.Flags.Value(&root.Config.Bad, badDomain).Long("bad")
+		},
+		Run: func(_ context.Context, c *config) error {
+			runCalls++
+			if *c != (config{Good: "accepted"}) {
+				t.Fatalf("Run config=%#v", *c)
+			}
+			return nil
+		},
+	}
+	app := clitest.Compile(t, definition)
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"--good", "r", "--bad", "staged"}})
+	if !errors.Is(err, cause) || inspection.Status != cli.InspectionStatusRejected {
+		t.Fatalf("Inspect failed domain status=%v err=%v want original cause", inspection.Status, err)
+	}
+	selected := inspection.Commands[inspection.Selection.Command.Selected]
+	if len(selected.Values) != 2 {
+		t.Fatalf("authored values=%#v, want Good and Bad", selected.Values)
+	}
+	goodID, badID := selected.Values[0], selected.Values[1]
+	ready, failed := 0, 0
+	for _, domain := range inspection.ValueDomains {
+		isGood, isBad := false, false
+		for _, use := range domain.Uses {
+			isGood = isGood || use.Destination == goodID
+			isBad = isBad || use.Destination == badID
+		}
+		if !isGood && !isBad {
+			continue // Intrinsic static domains are not part of the two callback transactions.
+		}
+		switch domain.Outcome {
+		case cli.ValueDomainOutcomeReady:
+			if !isGood || isBad {
+				t.Fatalf("ready domain bound to wrong destination: %#v", domain)
+			}
+			ready++
+			if len(domain.Entries) != 2 || inspection.ValueDomainEntries[domain.Entries[0]].Name != "ready" ||
+				inspection.ValueDomainEntries[domain.Entries[1]].Name != "r" ||
+				inspection.ValueDomainEntries[domain.Entries[1]].Canonical != domain.Entries[0] {
+				t.Fatalf("independent accepted domain=%#v entries=%#v", domain, inspection.ValueDomainEntries)
+			}
+		case cli.ValueDomainOutcomeFailed:
+			if !isBad || isGood {
+				t.Fatalf("failed domain bound to wrong destination: %#v", domain)
+			}
+			failed++
+			if len(domain.Entries) != 0 {
+				t.Fatalf("failed staged domain published entries: %#v", domain)
+			}
+		default:
+			t.Fatalf("unexpected domain outcome %v: %#v", domain.Outcome, domain)
+		}
+	}
+	if ready != 1 || failed != 1 || goodCalls != 1 || badCalls != 1 || runCalls != 0 {
+		t.Fatalf("domain outcomes=%#v counts ready=%d failed=%d callbacks=(%d,%d) run=%d", inspection.ValueDomains, ready, failed, goodCalls, badCalls, runCalls)
+	}
+	if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"--good", "r"}}); err != nil {
+		t.Fatalf("independent valid Run: %v", err)
+	}
+	if goodCalls != 2 || badCalls != 1 || runCalls != 1 {
+		t.Fatalf("independent operation callbacks=(%d,%d) run=%d want (2,1,1)", goodCalls, badCalls, runCalls)
 	}
 }

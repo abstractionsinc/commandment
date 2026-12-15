@@ -2,8 +2,18 @@ package cli
 
 import (
 	"context"
+	"slices"
 	"strings"
 )
+
+// helpRenderError retains the failure of one help rendering operation.
+type helpRenderError struct{ cause error }
+
+func (e helpRenderError) Error() string {
+	return "render help: " + e.cause.Error()
+}
+
+func (e helpRenderError) Unwrap() error { return e.cause }
 
 const (
 	helpFlagDetailCapacity      = 4
@@ -32,9 +42,12 @@ func buildHelpUsage(page HelpPage) []string {
 		var line strings.Builder
 		line.WriteString(base)
 		for _, term := range form.Terms {
-			line.WriteString(" " + renderHelpUsageTerm(term))
+			usageTerm := renderHelpUsageTerm(term)
+			line.WriteByte(' ')
+			line.WriteString(usageTerm)
 		}
-		result = append(result, line.String())
+		lineText := line.String()
+		result = append(result, lineText)
 	}
 	if len(page.CommandGroups) != 0 && page.Runnable {
 		result = append(result, base+" [command]")
@@ -61,8 +74,9 @@ func renderHelpUsageTerm(term HelpArgumentTerm) string {
 
 func renderDefaultHelp(ctx context.Context, page HelpPage, format TextFormat, sections helpSectionSet) (string, error) {
 	if ctx.Err() != nil {
-		failure := &helpRenderingError{
-			cause: context.Cause(ctx),
+		cause := context.Cause(ctx)
+		failure := helpRenderError{
+			cause: cause,
 		}
 		return "", failure
 	}
@@ -78,36 +92,28 @@ func buildHelpPresentationDocument(page HelpPage, sections helpSectionSet) docum
 			description = page.Description.Short
 		}
 		if description != "" {
-			document.Blocks = append(document.Blocks, block{
-				payload: paragraphBlock{
-					Spans: []presentationSpan{{
-						Text: description,
-					}},
-				},
+			document.Blocks = append(document.Blocks, paragraphBlock{
+				Spans: []presentationSpan{{
+					Text: description,
+				}},
 			})
 		}
 		if lifecycle := helpLifecycleAnnotation(page.Labels, page.Release, page.LifecycleState); lifecycle != "" {
-			document.Blocks = append(document.Blocks, block{
-				payload: hintBlock{
-					Spans: []presentationSpan{{
-						Text: lifecycle,
-						Role: spanWarning,
-					}},
-				},
+			document.Blocks = append(document.Blocks, hintBlock{
+				Spans: []presentationSpan{{
+					Text: lifecycle,
+					Role: spanWarning,
+				}},
 			})
 		}
 	}
 	if sections.has(HelpSectionUsage) && len(page.Usage) != 0 {
 		document.Blocks = append(document.Blocks,
-			block{
-				payload: sectionBlock{
-					Title: page.Labels.Usage,
-				},
+			sectionBlock{
+				Title: page.Labels.Usage,
 			},
-			block{
-				payload: usageLinesBlock{
-					Lines: append([]string(nil), page.Usage...),
-				},
+			usageLinesBlock{
+				Lines: append([]string(nil), page.Usage...),
 			},
 		)
 	}
@@ -121,25 +127,19 @@ func buildHelpPresentationDocument(page HelpPage, sections helpSectionSet) docum
 		appendHelpFlagBlocks(&document, page)
 	}
 	if sections.has(HelpSectionExamples) && len(page.Examples) != 0 {
-		document.Blocks = append(document.Blocks, block{
-			payload: sectionBlock{
-				Title: page.Labels.Examples,
-			},
+		document.Blocks = append(document.Blocks, sectionBlock{
+			Title: page.Labels.Examples,
 		})
 		for _, example := range page.Examples {
 			if example.Description != "" {
-				document.Blocks = append(document.Blocks, block{
-					payload: paragraphBlock{
-						Spans: []presentationSpan{{
-							Text: example.Description,
-						}},
-					},
+				document.Blocks = append(document.Blocks, paragraphBlock{
+					Spans: []presentationSpan{{
+						Text: example.Description,
+					}},
 				})
 			}
-			document.Blocks = append(document.Blocks, block{
-				payload: literalLineBlock{
-					Lines: []string{"  " + example.CommandLine},
-				},
+			document.Blocks = append(document.Blocks, literalLineBlock{
+				Lines: []string{"  " + example.CommandLine},
 			})
 		}
 	}
@@ -175,21 +175,19 @@ func appendHelpCommandBlocks(document *document, page HelpPage) {
 			if lifecycle := helpLifecycleAnnotation(page.Labels, command.Release, command.LifecycleState); lifecycle != "" {
 				annotations = append(annotations, lifecycle)
 			}
+			annotation := helpAnnotation(annotations)
+			entryDescription := helpDescription(description, annotation)
 			entries = append(entries, presentationEntry{
 				Label:       command.Name,
-				Description: helpDescription(description, helpAnnotation(annotations)),
+				Description: entryDescription,
 			})
 		}
 		document.Blocks = append(document.Blocks,
-			block{
-				payload: sectionBlock{
-					Title: title,
-				},
+			sectionBlock{
+				Title: title,
 			},
-			block{
-				payload: entryListBlock{
-					Entries: entries,
-				},
+			entryListBlock{
+				Entries: entries,
 			},
 		)
 	}
@@ -225,13 +223,16 @@ func appendHelpFlagBlocks(document *document, page HelpPage) {
 				annotations = append(annotations, lifecycle)
 			}
 			details := make([]string, 0, helpFlagDetailCapacity)
-			details = append(details, flag.Description, helpAnnotation(annotations))
-			details = append(details, helpFlagStaticValueDetails(page, flag)...)
+			annotationsText := helpAnnotation(annotations)
+			details = append(details, flag.Description, annotationsText)
+			staticDetails := helpFlagStaticValueDetails(page, flag)
+			details = append(details, staticDetails...)
 			domain := buildHelpValueDomainPresentation(page, flag.ValueDomainUses, flag.ValueName, flag.Sensitive)
 			details = append(details, domain.descriptions...)
+			detailDescription := helpDescription(details...)
 			entries = append(entries, presentationEntry{
 				Label:       label,
-				Description: helpDescription(details...),
+				Description: detailDescription,
 				Lists:       domain.lists,
 			})
 		}
@@ -239,22 +240,18 @@ func appendHelpFlagBlocks(document *document, page HelpPage) {
 			continue
 		}
 		document.Blocks = append(document.Blocks,
-			block{
-				payload: sectionBlock{
-					Title: title,
-				},
+			sectionBlock{
+				Title: title,
 			},
-			block{
-				payload: entryListBlock{
-					Entries: entries,
-				},
+			entryListBlock{
+				Entries: entries,
 			},
 		)
 	}
 }
 
 func appendHelpArgumentBlocks(document *document, page HelpPage) {
-	nonemptyForms := 0
+	var nonemptyForms int
 	for _, form := range page.ArgumentForms {
 		if len(form.Terms) != 0 {
 			nonemptyForms++
@@ -263,22 +260,20 @@ func appendHelpArgumentBlocks(document *document, page HelpPage) {
 	if nonemptyForms == 0 {
 		return
 	}
-	document.Blocks = append(document.Blocks, block{
-		payload: sectionBlock{
-			Title: page.Labels.Arguments,
-		},
+	document.Blocks = append(document.Blocks, sectionBlock{
+		Title: page.Labels.Arguments,
 	})
-	formIndex := 0
+	var formIndex int
 	for _, form := range page.ArgumentForms {
 		if len(form.Terms) == 0 {
 			continue
 		}
 		if nonemptyForms > 1 && len(form.Terms) > 1 {
-			document.Blocks = append(document.Blocks, block{
-				payload: usageLinesBlock{
-					Lines: []string{helpArgumentFormUsage(form)},
-				},
-			})
+			usageLines := []string{helpArgumentFormUsage(form)}
+			usageBlock := usageLinesBlock{
+				Lines: usageLines,
+			}
+			document.Blocks = append(document.Blocks, usageBlock)
 		}
 		entries := make([]presentationEntry, 0, len(form.Terms))
 		for _, term := range form.Terms {
@@ -290,24 +285,23 @@ func appendHelpArgumentBlocks(document *document, page HelpPage) {
 			domain := buildHelpValueDomainPresentation(page, term.ValueDomainUses, term.Name, term.Sensitive)
 			details = append(details, domain.descriptions...)
 			if term.TokenLanguage != nil && len(term.TokenLanguage.Fragments) != 0 {
-				details = append(details, page.Labels.Syntax+": "+strings.Join(term.TokenLanguage.Fragments, " "))
+				syntax := strings.Join(term.TokenLanguage.Fragments, " ")
+				details = append(details, page.Labels.Syntax+": "+syntax)
 			}
+			termLabel := renderHelpUsageTerm(term)
+			termDescription := helpDescription(details...)
 			entries = append(entries, presentationEntry{
-				Label:       renderHelpUsageTerm(term),
-				Description: helpDescription(details...),
+				Label:       termLabel,
+				Description: termDescription,
 				Lists:       domain.lists,
 			})
 		}
-		document.Blocks = append(document.Blocks, block{
-			payload: entryListBlock{
-				Entries: entries,
-			},
+		document.Blocks = append(document.Blocks, entryListBlock{
+			Entries: entries,
 		})
 		formIndex++
 		if nonemptyForms > 1 && formIndex < nonemptyForms {
-			document.Blocks = append(document.Blocks, block{
-				payload: paragraphBlock{},
-			})
+			document.Blocks = append(document.Blocks, paragraphBlock{})
 		}
 	}
 }
@@ -318,14 +312,16 @@ func helpArgumentFormUsage(form HelpArgumentForm) string {
 		if index != 0 {
 			line.WriteByte(' ')
 		}
-		line.WriteString(renderHelpUsageTerm(term))
+		usageTerm := renderHelpUsageTerm(term)
+		line.WriteString(usageTerm)
 	}
 	return line.String()
 }
 
 func helpFlagLabel(page HelpPage, flag HelpFlag) string {
 	if flag.ActionEntry != 0 {
-		return strings.Join(helpFlagSpellingForms(flag.ActionSpelling, flag.ValueName), ", ")
+		forms := helpFlagSpellingForms(flag.ActionSpelling, flag.ValueName)
+		return strings.Join(forms, ", ")
 	}
 	visible := make(map[FlagSpellingID]struct{}, len(flag.FlagSpellings))
 	for _, id := range flag.FlagSpellings {
@@ -420,11 +416,11 @@ func helpFlagStaticValueDetails(page HelpPage, flag HelpFlag) []string {
 			continue
 		}
 		spelling := node.Spelling
-		if literal := spelling.ImplicitValue; literal != nil && !literal.Sensitive && !literal.Redacted &&
+		if literal := helpScalarSpellingValue(spelling.ImplicitValue); literal != nil && !literal.Sensitive && !literal.Redacted &&
 			literal.Text != "" {
 			details = append(details, page.Labels.ImplicitValue+" for "+spelling.Text+": "+literal.Text)
 		}
-		if literal := spelling.FixedValue; literal != nil && !literal.Sensitive && !literal.Redacted &&
+		if literal := helpScalarSpellingValue(spelling.FixedValue); literal != nil && !literal.Sensitive && !literal.Redacted &&
 			literal.Text != "" &&
 			literal.Type.Kind != ValueKindBool {
 			details = append(details, page.Labels.FixedValue+" for "+spelling.Text+": "+literal.Text)
@@ -453,7 +449,7 @@ func buildHelpValueDomainPresentation(page HelpPage, uses []HelpValueDomainUse, 
 		}
 		entries := make([]string, 0, len(use.Entries))
 		listItems := make([]string, 0, len(use.Entries))
-		hasMemberDetails := false
+		var hasMemberDetails bool
 		for _, id := range use.Entries {
 			entry, ok := page.ValueDomainEntries[id]
 			if !ok {
@@ -501,7 +497,9 @@ func buildHelpValueDomainPresentation(page HelpPage, uses []HelpValueDomainUse, 
 			continue
 		}
 		label := helpValueDomainLabel(use.Kind, valueName, page.Labels)
-		if len(entries) > helpCompactValueDomainLimit || len(entries) > 1 && hasMemberDetails {
+		crowdedList := len(entries) > helpCompactValueDomainLimit
+		detailedList := len(entries) > 1 && hasMemberDetails
+		if crowdedList || detailedList {
 			list := presentationList{
 				Label: label,
 				Items: listItems,
@@ -509,7 +507,8 @@ func buildHelpValueDomainPresentation(page HelpPage, uses []HelpValueDomainUse, 
 			result.lists = append(result.lists, list)
 			continue
 		}
-		result.descriptions = append(result.descriptions, label+": "+strings.Join(entries, ", "))
+		entryList := strings.Join(entries, ", ")
+		result.descriptions = append(result.descriptions, label+": "+entryList)
 	}
 	return result
 }
@@ -547,19 +546,32 @@ func helpAnnotation(values []string) string {
 	if len(values) == 0 {
 		return ""
 	}
-	return "[" + strings.Join(values, "; ") + "]"
+	joined := strings.Join(values, "; ")
+	return "[" + joined + "]"
 }
 
 func helpDescription(values ...string) string {
-	return strings.Join(compactHelpText(values), "\n")
+	text := compactHelpText(values)
+	return strings.Join(text, "\n")
 }
 
 func compactHelpText(values []string) []string {
-	result := values[:0]
-	for _, value := range values {
-		if value != "" {
-			result = append(result, value)
-		}
+	discard := func(value string) bool { return value == "" }
+	return slices.DeleteFunc(values, discard)
+}
+
+func helpScalarSpellingValue(value *ValueDefault) *ValueLiteral {
+	if value == nil {
+		return nil
 	}
-	return result
+	if !value.HasRepresentation {
+		return nil
+	}
+	if value.Sensitive {
+		return nil
+	}
+	if value.Redacted {
+		return nil
+	}
+	return value.Scalar
 }

@@ -58,27 +58,39 @@ func commandSameOrAncestor(commands map[CommandID]commandRecord, candidate, comm
 	return false
 }
 
-func (draft *publicationDraft) validateCandidate(decision acceptanceDecision) (grammarModel, error) {
-	if decision.Boundary() != acceptanceBoundaryProviderBatch {
+func (c *declarationCandidate) validate(decision acceptanceDecision) (grammarModel, error) {
+	return c.validateWithDeferredNamespace(decision, CommandID(0))
+}
+
+// The provider owner namespace is shared settlement authority. An isolated
+// batch validates the declaration structure before joining that namespace.
+// Provider settlement checks proof invariants separately at the isolated and
+// shared batch boundaries; final publication checks all proof invariants.
+func (c *declarationCandidate) validateWithDeferredNamespace(decision acceptanceDecision, deferredNamespace CommandID) (grammarModel, error) {
+	boundary := decision.boundary
+	if boundary != acceptanceBoundaryProviderBatch {
 		return grammarModel{}, errAcceptanceBoundary
 	}
-	rejections := append(decision.Rejections(), draft.preflight...)
-	rejections = append(rejections, draft.validateReferences(true)...)
-	if len(rejections) == 0 {
-		rejections = append(rejections, validateProofInvariants(draft.input)...)
+	rejections := append([]rejection(nil), decision.rejections...)
+	rejections = append(rejections, c.preflight...)
+	referenceRejections := c.validateReferences(boundary)
+	rejections = append(rejections, referenceRejections...)
+	if len(rejections) == 0 && !deferredNamespace.present() {
+		proofRejections := c.validateProofInvariants()
+		rejections = append(rejections, proofRejections...)
 	}
 	if len(rejections) != 0 {
 		combined := acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, rejections)
 		failure := rejectionError{
-			rejections: combined.Rejections(),
+			rejections: combined.rejections,
 		}
 		return grammarModel{}, failure
 	}
-	grammar, hasGrammar, grammarRejections := draft.buildGrammar()
+	grammar, hasGrammar, grammarRejections := c.buildGrammarNamespace(deferredNamespace)
 	if len(grammarRejections) != 0 {
 		combined := acceptAcceptanceDecision(acceptanceBoundaryProviderBatch, grammarRejections)
 		failure := rejectionError{
-			rejections: combined.Rejections(),
+			rejections: combined.rejections,
 		}
 		return grammarModel{}, failure
 	}
@@ -107,64 +119,74 @@ type referenceValidationIndex struct {
 	counters       map[SignalCounterID]signalCounterRecord
 }
 
-func (draft *declarationCandidate) validateReferences(provider bool) []rejection {
-	index := referenceValidationIndex{
-		commands:       make(map[CommandID]commandRecord, len(draft.input.Commands)),
-		destinations:   make(map[ValueID]destinationRecord, len(draft.input.Destinations)),
-		flags:          make(map[FlagID]flagRecord, len(draft.input.Flags)),
-		forms:          make(map[ArgumentFormID]argumentFormRecord, len(draft.input.ArgumentForms)),
-		entryGrammar:   make(map[CommandEntryID]commandEntryGrammar),
-		commandEntries: make(map[CommandEntryID]commandEntryRecord, len(draft.input.CommandEntries)),
-		profiles:       make(map[GrammarProfileID]grammarProfileRecord, len(draft.input.GrammarProfiles)),
-		policies:       make(map[SignalPolicyID]signalPolicyRecord, len(draft.input.SignalPolicies)),
-		endpoints:      make(map[SignalEndpointID]signalEndpointRecord, len(draft.input.SignalEndpoints)),
-		counters:       make(map[SignalCounterID]signalCounterRecord, len(draft.input.SignalCounters)),
+// destinationInScope admits an existing destination of the declaring command
+// or an ancestor. Independent strict-ancestor relationships use their own proof.
+func (i referenceValidationIndex) destinationInScope(owner CommandID, id ValueID) bool {
+	destination, ok := i.destinations[id]
+	if !ok {
+		return false
 	}
-	for _, record := range draft.input.Commands {
+	return commandSameOrAncestor(i.commands, destination.command, owner)
+}
+
+func (c *declarationCandidate) validateReferences(boundary acceptanceBoundary) []rejection {
+	index := referenceValidationIndex{
+		commands:       make(map[CommandID]commandRecord, len(c.input.Commands)),
+		destinations:   make(map[ValueID]destinationRecord, len(c.input.Destinations)),
+		flags:          make(map[FlagID]flagRecord, len(c.input.Flags)),
+		forms:          make(map[ArgumentFormID]argumentFormRecord, len(c.input.ArgumentForms)),
+		entryGrammar:   make(map[CommandEntryID]commandEntryGrammar),
+		commandEntries: make(map[CommandEntryID]commandEntryRecord, len(c.input.CommandEntries)),
+		profiles:       make(map[GrammarProfileID]grammarProfileRecord, len(c.input.GrammarProfiles)),
+		policies:       make(map[SignalPolicyID]signalPolicyRecord, len(c.input.SignalPolicies)),
+		endpoints:      make(map[SignalEndpointID]signalEndpointRecord, len(c.input.SignalEndpoints)),
+		counters:       make(map[SignalCounterID]signalCounterRecord, len(c.input.SignalCounters)),
+	}
+	for _, record := range c.input.Commands {
 		index.commands[record.meta.id] = record
 		if _, hasParent := record.Parent(); !hasParent {
 			index.roots++
 		}
 	}
-	for _, record := range draft.input.Destinations {
+	for _, record := range c.input.Destinations {
 		index.destinations[record.meta.id] = record
 	}
-	for _, record := range draft.input.Flags {
+	for _, record := range c.input.Flags {
 		index.flags[record.meta.id] = record
 	}
-	for _, record := range draft.input.ArgumentForms {
+	for _, record := range c.input.ArgumentForms {
 		index.forms[record.meta.id] = record
 	}
-	if draft.grammar != nil {
-		for _, entry := range draft.grammar.entries {
+	if c.grammar != nil {
+		for _, entry := range c.grammar.entries {
 			index.entryGrammar[entry.id] = entry
 		}
 	}
-	for _, record := range draft.input.CommandEntries {
+	for _, record := range c.input.CommandEntries {
 		index.commandEntries[record.meta.id] = record
 	}
-	for _, record := range draft.input.GrammarProfiles {
+	for _, record := range c.input.GrammarProfiles {
 		index.profiles[record.meta.id] = record
 	}
-	for _, record := range draft.input.SignalPolicies {
+	for _, record := range c.input.SignalPolicies {
 		index.policies[record.meta.id] = record
 	}
-	for _, record := range draft.input.SignalEndpoints {
+	for _, record := range c.input.SignalEndpoints {
 		index.endpoints[record.meta.id] = record
 	}
-	for _, record := range draft.input.SignalCounters {
+	for _, record := range c.input.SignalCounters {
 		index.counters[record.meta.id] = record
 	}
 
 	var rejections []rejection
-	rejections = draft.validateStructuralReferences(index, rejections)
-	rejections = draft.validateDeclarationRelationships(index, rejections)
-	rejections = draft.validatePolicyReferences(index, rejections)
-	rejections = draft.validateSignalReferences(index, rejections)
-	return draft.validateValueAndProfileReferences(index, rejections, provider)
+	rejections = c.validateStructuralReferences(index, rejections)
+	rejections = c.validateRelationships(index, rejections)
+	rejections = c.validatePolicyReferences(index, rejections)
+	rejections = c.validateSignalReferences(index, rejections)
+	return c.validateValueAndProfileReferences(index, rejections, boundary)
 }
 
-func (draft *declarationCandidate) validateStructuralReferences(index referenceValidationIndex, rejections []rejection) []rejection {
+func (c *declarationCandidate) validateStructuralReferences(index referenceValidationIndex, rejections []rejection) []rejection {
 	commands := index.commands
 	destinations := index.destinations
 	flags := index.flags
@@ -175,92 +197,103 @@ func (draft *declarationCandidate) validateStructuralReferences(index referenceV
 			Order: 0,
 		})
 	}
-	for _, record := range draft.input.Commands {
+	for _, record := range c.input.Commands {
 		if parent, ok := record.Parent(); ok {
 			if _, exists := commands[parent]; !exists {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				structuralRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, structuralRejection)
 			}
 		}
 	}
 
-	for _, record := range draft.input.Destinations {
+	for _, record := range c.input.Destinations {
 		if _, exists := commands[record.command]; !exists {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 	}
-	for _, record := range draft.input.Commands {
+	for _, record := range c.input.Commands {
 		access := record.access
 		if !access.Valid() {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
-		for _, binding := range access.Bindings() {
-			for _, destination := range draft.input.Destinations {
+		for binding := range access.bindings() {
+			for _, destination := range c.input.Destinations {
 				if destination.command == record.meta.id {
-					if destinationBinding, ok := destination.Binding(); ok &&
-						semanticConfigurationBindingsOverlap(binding, destinationBinding) {
-						rejections = append(rejections, semanticRejection(record.meta.position))
+					if destinationBinding, ok := destination.Binding(); ok && binding.overlaps(destinationBinding) {
+						structuralRejection := semanticRejection(record.meta.position)
+						rejections = append(rejections, structuralRejection)
 					}
 				}
 			}
 		}
-		for _, relationship := range append(access.Values(), access.OptionalValues()...) {
-			source, ok := destinations[relationship.Source()]
-			if !ok || source.command == record.meta.id ||
-				!commandSameOrAncestor(commands, source.command, record.meta.id) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, relationships := range [][]executionAccessValue{access.values, access.optionalValues} {
+			for _, relationship := range relationships {
+				source, ok := destinations[relationship.source]
+				if !ok || source.command == record.meta.id || !commandSameOrAncestor(commands, source.command, record.meta.id) {
+					structuralRejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, structuralRejection)
+				}
 			}
 		}
-		for _, relationship := range access.ValueStates() {
-			source, ok := destinations[relationship.Source()]
-			if !ok || !commandSameOrAncestor(commands, source.command, record.meta.id) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, relationship := range access.valueStates {
+			if !index.destinationInScope(record.meta.id, relationship.source) {
+				structuralRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, structuralRejection)
 			}
 		}
 	}
-	rejections = append(rejections, draft.validateDestinationProducers(commands, destinations, draft.input.Destinations)...)
-	for _, record := range draft.input.Flags {
+	destinationProducerRejections := c.validateDestinationProducers(commands, destinations, c.input.Destinations)
+	rejections = append(rejections, destinationProducerRejections...)
+	for _, record := range c.input.Flags {
 		destination, destinationOK := destinations[record.destination]
 		_, commandOK := commands[record.command]
 		if !destinationOK || !commandOK || destination.command != record.command {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 		if completion, present := record.Completion(); present {
-			for _, dependency := range completion.Dependencies() {
-				target, ok := destinations[dependency.Destination()]
-				if !ok || !commandSameOrAncestor(commands, target.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+			for _, dependency := range completion.dependencies {
+				if !index.destinationInScope(record.command, dependency.destination) {
+					structuralRejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, structuralRejection)
 				}
 			}
 		}
 	}
-	for _, record := range draft.input.FlagSpellings {
+	for _, record := range c.input.FlagSpellings {
 		if _, exists := flags[record.flag]; !exists {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 	}
 
-	for _, record := range draft.input.ArgumentForms {
+	for _, record := range c.input.ArgumentForms {
 		if _, exists := commands[record.command]; !exists {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 	}
-	for _, record := range draft.input.ArgumentTerms {
+	for _, record := range c.input.ArgumentTerms {
 		form, formOK := forms[record.form]
 		if !formOK {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 			continue
 		}
 		if ValueID, hasDestination := record.Destination(); hasDestination {
 			destination, destinationOK := destinations[ValueID]
 			if !destinationOK || destination.command != form.command {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				structuralRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, structuralRejection)
 			}
 		}
 		if completion, present := record.Completion(); present {
-			for _, dependency := range completion.Dependencies() {
-				target, ok := destinations[dependency.Destination()]
-				if !ok || !commandSameOrAncestor(commands, target.command, form.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+			for _, dependency := range completion.dependencies {
+				if !index.destinationInScope(form.command, dependency.destination) {
+					structuralRejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, structuralRejection)
 				}
 			}
 		}
@@ -269,56 +302,80 @@ func (draft *declarationCandidate) validateStructuralReferences(index referenceV
 	return rejections
 }
 
-func (draft *declarationCandidate) validateDeclarationRelationships(index referenceValidationIndex, rejections []rejection) []rejection {
+// validShortcutDefaultRelationships is shared by declaration acceptance and
+// provider settlement after the canonical target is known. A default may
+// refer only to a destination in the target's ancestor scope.
+func validShortcutDefaultRelationships(definition *shortcutDefinition, target CommandID, commands map[CommandID]commandRecord, destinations map[ValueID]destinationRecord) bool {
+	seenDestinations := make(map[ValueID]struct{})
+	seenSpellings := make(map[string]struct{})
+	for _, value := range definition.defaults {
+		switch payload := value.payload.(type) {
+		case shortcutDestinationDefault:
+			destination, ok := destinations[payload.destination]
+			if !ok {
+				return false
+			}
+			if !commandSameOrAncestor(commands, destination.command, target) {
+				return false
+			}
+			if _, duplicate := seenDestinations[payload.destination]; duplicate {
+				return false
+			}
+			seenDestinations[payload.destination] = struct{}{}
+		case shortcutFlagDefault:
+			if payload.spelling == "" {
+				return false
+			}
+			if len(payload.values) == 0 {
+				return false
+			}
+			if _, duplicate := seenSpellings[payload.spelling]; duplicate {
+				return false
+			}
+			seenSpellings[payload.spelling] = struct{}{}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (c *declarationCandidate) validateRelationships(index referenceValidationIndex, rejections []rejection) []rejection {
 	commands := index.commands
 	destinations := index.destinations
 	flags := index.flags
 	forms := index.forms
 	entryGrammar := index.entryGrammar
 	commandEntries := index.commandEntries
-	for _, record := range draft.input.CommandEntries {
+	for _, record := range c.input.CommandEntries {
 		if _, ok := commands[record.parent]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
 		if _, ok := commands[record.target]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
-		definition, hasShortcut := record.Shortcut()
+		hasShortcut := record.shortcut != nil
 		grammarEntry, hasGrammarEntry := entryGrammar[record.meta.id]
 		switch {
 		case hasShortcut:
 			if !hasGrammarEntry || grammarEntry.kind != CommandEntryShortcut ||
 				grammarEntry.parent != record.parent ||
 				grammarEntry.target != record.target {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				recordRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, recordRejection)
 			}
-			seenDestinations := make(map[ValueID]struct{})
-			seenSpellings := make(map[string]struct{})
-			for _, value := range definition.Defaults() {
-				switch value.Kind() {
-				case shortcutDefaultKindDestination:
-					destination, ok := destinations[value.Destination()]
-					if !ok || !commandSameOrAncestor(commands, destination.command, record.target) {
-						rejections = append(rejections, semanticRejection(record.meta.position))
-					}
-					if _, duplicate := seenDestinations[value.Destination()]; duplicate {
-						rejections = append(rejections, semanticRejection(record.meta.position))
-					}
-					seenDestinations[value.Destination()] = struct{}{}
-				case shortcutDefaultKindFlag:
-					if _, duplicate := seenSpellings[value.Spelling()]; duplicate {
-						rejections = append(rejections, semanticRejection(record.meta.position))
-					}
-					seenSpellings[value.Spelling()] = struct{}{}
-				default:
-					rejections = append(rejections, semanticRejection(record.meta.position))
-				}
+			if !validShortcutDefaultRelationships(record.shortcut, record.target, commands, destinations) {
+				recordRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, recordRejection)
 			}
 		case hasGrammarEntry && grammarEntry.kind == CommandEntryShortcut:
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
 	}
-	for _, record := range draft.input.CommandEntries {
+	for _, record := range c.input.CommandEntries {
 		replacement, hasReplacement := record.Replacement()
 		if !hasReplacement {
 			continue
@@ -330,10 +387,11 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 			grammarEntry.kind != CommandEntryShortcut ||
 			targetGrammar.kind != CommandEntryShortcut ||
 			target.parent != record.parent {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
 	}
-	for _, start := range draft.input.CommandEntries {
+	for _, start := range c.input.CommandEntries {
 		seen := make(map[CommandEntryID]struct{})
 		current := start
 		for {
@@ -342,7 +400,8 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				break
 			}
 			if _, duplicate := seen[current.meta.id]; duplicate {
-				rejections = append(rejections, semanticRejection(start.meta.position))
+				startRejection := semanticRejection(start.meta.position)
+				rejections = append(rejections, startRejection)
 				break
 			}
 			seen[current.meta.id] = struct{}{}
@@ -353,44 +412,31 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 			current = next
 		}
 	}
-	for _, record := range draft.input.ActionEntries {
+	for _, record := range c.input.ActionEntries {
 		if _, ok := commands[record.parent]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
 	}
-	defaultsByParent := make(map[CommandID][]defaultRecord)
-	for _, record := range draft.input.Defaults {
+	for _, record := range c.input.Defaults {
 		parent, parentOK := commands[record.parent]
 		target, targetOK := commands[record.target]
 		if !parentOK || !targetOK {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 			continue
 		}
 		targetParent, immediateChild := target.Parent()
 		if !immediateChild || targetParent != parent.meta.id {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			recordRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, recordRejection)
 		}
 		if condition, conditional := record.Condition(); conditional {
 			for _, dependency := range condition.Dependencies() {
 				destination, ok := destinations[dependency]
 				if !ok || !commandSameOrAncestor(commands, destination.command, parent.meta.id) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
-				}
-			}
-		}
-		defaultsByParent[parent.meta.id] = append(defaultsByParent[parent.meta.id], record)
-	}
-	for _, defaults := range defaultsByParent {
-		unconditional := 0
-		for _, record := range defaults {
-			if _, conditional := record.Condition(); !conditional {
-				unconditional++
-			}
-		}
-		if unconditional > 1 {
-			for _, record := range defaults {
-				if _, conditional := record.Condition(); !conditional {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+					recordRejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, recordRejection)
 				}
 			}
 		}
@@ -399,19 +445,19 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 	// Generic exact-declaration replacement relationships are validated as one
 	// bounded graph after every referenced declaration family exists. Domain,
 	// action-entry, and shortcut replacement keep their family-specific records.
-	if len(draft.input.Replacements) == 0 {
+	if len(c.input.Replacements) == 0 {
 		return rejections
 	}
-	spellingByID := make(map[FlagSpellingID]flagSpellingRecord, len(draft.input.FlagSpellings))
-	for _, record := range draft.input.FlagSpellings {
+	spellingByID := make(map[FlagSpellingID]flagSpellingRecord, len(c.input.FlagSpellings))
+	for _, record := range c.input.FlagSpellings {
 		spellingByID[record.meta.id] = record
 	}
-	termByID := make(map[ArgumentTermID]argumentTermRecord, len(draft.input.ArgumentTerms))
-	for _, record := range draft.input.ArgumentTerms {
+	termByID := make(map[ArgumentTermID]argumentTermRecord, len(c.input.ArgumentTerms))
+	for _, record := range c.input.ArgumentTerms {
 		termByID[record.meta.id] = record
 	}
-	environmentByID := make(map[EnvironmentInputID]environmentInputRecord, len(draft.input.EnvironmentInputs))
-	for _, record := range draft.input.EnvironmentInputs {
+	environmentByID := make(map[EnvironmentInputID]environmentInputRecord, len(c.input.EnvironmentInputs))
+	for _, record := range c.input.EnvironmentInputs {
 		environmentByID[record.meta.id] = record
 	}
 
@@ -423,10 +469,10 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 	}
 	termKind := func(id ArgumentTermID) ArgumentTermKind {
 		record, ok := termByID[id]
-		if !ok || draft.grammar == nil {
+		if !ok || c.grammar == nil {
 			return ArgumentTermUnknown
 		}
-		for _, grammar := range draft.grammar.terms[record.form] {
+		for _, grammar := range c.grammar.terms[record.form] {
 			if grammar.id == id {
 				return grammar.Kind()
 			}
@@ -497,10 +543,11 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 			if !ok {
 				return replacementSubject{}, false
 			}
+			recordTermKind := termKind(record.meta.id)
 			result := replacementSubject{
 				identity:  id,
 				command:   form.command,
-				termKind:  termKind(record.meta.id),
+				termKind:  recordTermKind,
 				profile:   form.meta.profile,
 				lifecycle: record.lifecycle,
 			}
@@ -523,8 +570,8 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 	}
 	seenSource := make(map[declarationReplacementIdentity]struct{})
 	edges := make(map[declarationReplacementIdentity]declarationReplacementIdentity)
-	scheme := draft.application.release
-	for _, relation := range draft.input.Replacements {
+	scheme := c.application.release
+	for _, relation := range c.input.Replacements {
 		source, sourceOK := subject(relation.source)
 		target, targetOK := subject(relation.target)
 		valid := sourceOK && targetOK && source.identity != target.identity &&
@@ -540,8 +587,20 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 				valid = target.identity.Kind() == declarationReplacementKindCommandEntry &&
 					source.command == target.command
 			case declarationReplacementKindFlag:
-				valid = source.command == target.command &&
-					(target.identity.Kind() == declarationReplacementKindFlag || (target.identity.Kind() == declarationReplacementKindArgumentTerm && termKind(target.identity.ArgumentTerm()) != ArgumentTermLiteral))
+				if source.command == target.command {
+					targetKind := target.identity.Kind()
+					switch targetKind {
+					case declarationReplacementKindFlag:
+						valid = true
+					case declarationReplacementKindArgumentTerm:
+						targetTermID := target.identity.ArgumentTerm()
+						valid = termKind(targetTermID) != ArgumentTermLiteral
+					default:
+						valid = false
+					}
+				} else {
+					valid = false
+				}
 			case declarationReplacementKindFlagSpelling:
 				valid = target.identity.Kind() == declarationReplacementKindFlagSpelling && source.flag.present() &&
 					source.flag == target.flag
@@ -565,7 +624,8 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 			}
 		}
 		if !valid {
-			rejections = append(rejections, semanticRejection(relation.position))
+			relationRejection := semanticRejection(relation.position)
+			rejections = append(rejections, relationRejection)
 			continue
 		}
 		edges[relation.source] = relation.target
@@ -574,10 +634,13 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 		seen := make(map[declarationReplacementIdentity]struct{})
 		for current := start; ; {
 			if _, duplicate := seen[current]; duplicate {
-				rejections = append(rejections, rejection{
+				position := subjectPosition(start, c.input.Replacements)
+				order := uint64(position)
+				structuralRejection := rejection{
 					Kind:  rejectionStructuralInvalidity,
-					Order: uint64(subjectPosition(start, draft.input.Replacements)),
-				})
+					Order: order,
+				}
+				rejections = append(rejections, structuralRejection)
 				break
 			}
 			seen[current] = struct{}{}
@@ -591,39 +654,45 @@ func (draft *declarationCandidate) validateDeclarationRelationships(index refere
 	return rejections
 }
 
-func (draft *declarationCandidate) validateValueAndProfileReferences(index referenceValidationIndex, rejections []rejection, provider bool) []rejection {
+func (c *declarationCandidate) validateValueAndProfileReferences(index referenceValidationIndex, rejections []rejection, boundary acceptanceBoundary) []rejection {
 	commands := index.commands
 	destinations := index.destinations
 	flags := index.flags
 	forms := index.forms
 	profiles := index.profiles
 	policies := index.policies
-	domainRejections := validateValueDomains(commands, destinations, flags, profiles, draft.input.DomainEntries, draft.input.ValueDomains)
+	domainRejections := validateValueDomains(commands, destinations, flags, profiles, c.input.DomainEntries, c.input.ValueDomains)
 	rejections = append(rejections, domainRejections...)
-	rejections = append(rejections, draft.validateLocaleSelector(destinations, flags, provider)...)
+	localeRejections := c.validateLocaleSelector(destinations, flags, boundary)
+	rejections = append(rejections, localeRejections...)
 	environmentByDestination := make(map[ValueID][]environmentInputRecord)
-	for _, record := range draft.input.EnvironmentInputs {
+	for _, record := range c.input.EnvironmentInputs {
 		destination, destinationOK := destinations[record.destination]
 		_, commandOK := commands[record.command]
 		if !destinationOK || !commandOK || destination.command != record.command {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 		if !validEnvironmentInputSyntax(record) {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 			continue
 		}
 		for _, prior := range environmentByDestination[record.destination] {
 			if grammarProfilesOverlap(prior.meta.profile, record.meta.profile) && environmentSelectorsOverlap(prior, record) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				structuralRejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, structuralRejection)
 				break
 			}
 		}
 		environmentByDestination[record.destination] = append(environmentByDestination[record.destination], record)
 	}
-	rejections = append(rejections, draft.validateGrammarProfiles(commands, destinations, flags, forms)...)
-	for _, record := range draft.input.SignalCounters {
+	grammarProfileRejections := c.validateGrammarProfiles(commands, destinations, flags, forms)
+	rejections = append(rejections, grammarProfileRejections...)
+	for _, record := range c.input.SignalCounters {
 		if _, ok := policies[record.policy]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			structuralRejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, structuralRejection)
 		}
 	}
 	return rejections
@@ -665,12 +734,22 @@ type rejection struct {
 	Order   uint64
 	Subject uint64
 	Related uint64
+	command CommandID // exact disposable lexical scope, when retained for provider attribution
 }
 
+// normalizeRejections consumes an owned rejection population.
 func normalizeRejections(rejections []rejection) []rejection {
-	result := append([]rejection(nil), rejections...)
-	slices.SortStableFunc(result, func(left, right rejection) int {
-		return cmp.Or(cmp.Compare(left.Order, right.Order), cmp.Compare(left.Kind, right.Kind), cmp.Compare(left.Subject, right.Subject), cmp.Compare(left.Related, right.Related))
-	})
-	return result
+	if len(rejections) == 0 {
+		return nil
+	}
+	compareResult := func(left, right rejection) int {
+		order := cmp.Compare(left.Order, right.Order)
+		kind := cmp.Compare(left.Kind, right.Kind)
+		subject := cmp.Compare(left.Subject, right.Subject)
+		related := cmp.Compare(left.Related, right.Related)
+		command := cmp.Compare(left.command, right.command)
+		return cmp.Or(order, kind, subject, related, command)
+	}
+	slices.SortStableFunc(rejections, compareResult)
+	return rejections
 }

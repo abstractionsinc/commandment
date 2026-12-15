@@ -10,14 +10,24 @@ import (
 // The incomplete cursor contribution never enters value analysis. Each target
 // is evaluated into an isolated local result and only then merged, preserving
 // target-local fallback/atomicity while retaining valid peer targets on failure.
-func (operation *completionOperation) completeArgumentCursor(ctx context.Context, model *effectiveModel, reference Reference, prefix grammarPrefixResult, result Completion, analysis argumentCompletionAnalysis) (Completion, error) {
+func (op *completionOperation) completeArgumentCursor(ctx context.Context, model *model, reference Reference, prefix grammarPrefixResult, result Completion, analysis argumentCompletionAnalysis) (Completion, error) {
 	if !analysis.Settled {
 		result.Partial = true
 		return result, nil
 	}
 	if analysis.Ambiguous {
 		result.Partial = true
-		return result, operationDiagnosticFailure(operation.invocation, DiagnosticAmbiguousCompletionTarget, "ambiguous completion target", nil)
+		presentation := op.invocation.FrameworkPresentation()
+		report := payload{
+			Presentation: presentation,
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticAmbiguousCompletionTarget),
+				Message:          "ambiguous completion target",
+				FrameworkMessage: true,
+			}},
+		}
+		failure := retainDiagnosticFailure(report, nil)
+		return result, failure
 	}
 	if len(analysis.Targets) == 0 {
 		return result, nil
@@ -47,9 +57,12 @@ func (operation *completionOperation) completeArgumentCursor(ctx context.Context
 			prefix:      targetPrefix,
 		})
 	}
-	slices.SortStableFunc(work, func(left, right targetWork) int {
-		return cmp.Or(cmp.Compare(left.projection.term.meta.position, right.projection.term.meta.position), cmp.Compare(left.targetIndex, right.targetIndex))
-	})
+	compareWork := func(left, right targetWork) int {
+		positionOrder := cmp.Compare(left.projection.term.meta.position, right.projection.term.meta.position)
+		targetOrder := cmp.Compare(left.targetIndex, right.targetIndex)
+		return cmp.Or(positionOrder, targetOrder)
+	}
+	slices.SortStableFunc(work, compareWork)
 
 	baseReplace := result.Replace
 	var failures []error
@@ -58,45 +71,95 @@ func (operation *completionOperation) completeArgumentCursor(ctx context.Context
 		projection := targetWork.projection
 		targetIndex := targetWork.targetIndex
 
-		local := Completion{
-			Locale:    result.Locale,
-			Targets:   []CompletionTarget{projection.public},
-			Selection: cloneCommandSelection(result.Selection),
-			Replace:   result.Replace,
+		local := completionProposal{
+			Replace: baseReplace,
 		}
 		targetPrefix := targetWork.prefix
 		var targetErr error
+		var ordinaryCount int
+		if semanticTarget.Kind == ArgumentTermValue {
+			local, targetErr = op.completeDomainCandidates(ctx, targetPrefix.Grammar, local, reference.Locale, semanticTarget.Destination)
+			result.Partial = result.Partial || local.Partial
+			if targetErr != nil {
+				result.Partial = true
+				failures = append(failures, targetErr)
+			}
+			mergeErr := admitContribution(&result, local, targetIndex, baseReplace)
+			if mergeErr != nil {
+				result.Partial = true
+				presentation := op.invocation.FrameworkPresentation()
+				domainReport := payload{
+					Presentation: presentation,
+					Diagnostics: []diagnostic{{
+						Code:             string(DiagnosticInvalidCompletionContribution),
+						Message:          "incompatible completion domain contribution",
+						FrameworkMessage: true,
+					}},
+				}
+				retainedFailure := retainDiagnosticFailure(domainReport, mergeErr)
+				failures = append(failures, retainedFailure)
+			} else {
+				// Only admitted domain items have target-local fallback authority.
+				ordinaryCount = len(local.Items)
+			}
+			// A failed target domain retains its own failure and committed
+			// entries. An independent callback producer still runs; only its
+			// declared prerequisite closure may block it.
+			local = completionProposal{
+				Replace: baseReplace,
+			}
+		}
 		switch semanticTarget.Kind {
 		case ArgumentTermLiteral:
-			local = completeLiteralArgumentTarget(local, operation, projection)
+			local = completeLiteralArgumentTarget(local, op, projection)
 		default:
-			local, targetErr = operation.completeSemanticArgumentTarget(ctx, model, reference, targetPrefix, local, projection, len(analysis.Targets) == 1)
+			local, targetErr = op.completeArgumentTarget(ctx, reference, targetPrefix, result.Selection, local, projection, ordinaryCount, len(analysis.Targets) == 1)
 		}
+		// The local result is a committed prefix, not the failed callback's
+		// draft. Merge the accepted portion through the normal transaction.
 		if targetErr != nil {
 			result.Partial = true
-			result.Diagnostics = append(result.Diagnostics, local.Diagnostics...)
-			result.DiagnosticsTruncated = result.DiagnosticsTruncated || local.DiagnosticsTruncated
 			failures = append(failures, targetErr)
-			continue
+			if local.Delegation != nil {
+				panic("cli: failed completion target returned delegation")
+			}
 		}
+		result.Partial = result.Partial || local.Partial
 		if local.Delegation != nil {
 			// Delegation is legal only after one authoritative transfer owner and
 			// is exclusive with every semantic/native result in this operation.
 			if len(analysis.Targets) != 1 || len(result.Items) != 0 || len(result.NativeRequests) != 0 ||
 				len(result.Targets) != 1 {
 				result.Partial = true
-				failure := operationDiagnosticFailure(operation.invocation, DiagnosticUnsupportedCompletionDelegation, "completion delegation is not exclusive", nil)
+				presentation := op.invocation.FrameworkPresentation()
+				delegationReport := payload{
+					Presentation: presentation,
+					Diagnostics: []diagnostic{{
+						Code:             string(DiagnosticUnsupportedCompletionDelegation),
+						Message:          "completion delegation is not exclusive",
+						FrameworkMessage: true,
+					}},
+				}
+				failure := retainDiagnosticFailure(delegationReport, nil)
 				failures = append(failures, failure)
 				continue
 			}
 			result.Delegation = cloneCompletionDelegation(local.Delegation)
 			return result, joinOrdered(failures...)
 		}
-		var mergeErr error
-		result, mergeErr = mergeArgumentTargetResult(result, local, targetIndex, baseReplace)
+		mergeErr := admitContribution(&result, local, targetIndex, baseReplace)
 		if mergeErr != nil {
 			result.Partial = true
-			failure := operationDiagnosticFailure(operation.invocation, DiagnosticInvalidCompletionContribution, "incompatible completion target contribution", mergeErr)
+			presentation := op.invocation.FrameworkPresentation()
+			targetReport := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticInvalidCompletionContribution),
+					Message:          "incompatible completion target contribution",
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(targetReport, mergeErr)
 			failures = append(failures, failure)
 		}
 	}
@@ -111,21 +174,30 @@ type projectedArgumentCompletionTarget struct {
 	publicTerm ArgumentTermReference
 }
 
-func projectArgumentCompletionTarget(model *effectiveModel, reference Reference, command CommandID, target argumentCompletionTarget) (projectedArgumentCompletionTarget, bool) {
+func projectArgumentCompletionTarget(model *model, reference Reference, command CommandID, target argumentCompletionTarget) (projectedArgumentCompletionTarget, bool) {
 	term, ok := model.ArgumentTerm(target.Term)
 	if !ok {
 		return projectedArgumentCompletionTarget{}, false
 	}
 	form, ok := model.ArgumentForm(target.Form)
-	if !ok || form.command != command {
+	if !ok {
+		return projectedArgumentCompletionTarget{}, false
+	}
+	if form.command != command {
 		return projectedArgumentCompletionTarget{}, false
 	}
 	publicTerm, ok := reference.ArgumentTerms[target.Term]
-	if !ok || !publicTerm.Available {
+	if !ok {
+		return projectedArgumentCompletionTarget{}, false
+	}
+	if !publicTerm.Available {
 		return projectedArgumentCompletionTarget{}, false
 	}
 	publicForm, ok := reference.ArgumentForms[target.Form]
-	if !ok || !publicForm.Available {
+	if !ok {
+		return projectedArgumentCompletionTarget{}, false
+	}
+	if !publicForm.Available {
 		return projectedArgumentCompletionTarget{}, false
 	}
 	publicCommand, ok := reference.Commands[command]
@@ -169,7 +241,7 @@ func projectArgumentCompletionTarget(model *effectiveModel, reference Reference,
 	return result, true
 }
 
-func completeLiteralArgumentTarget(local Completion, operation *completionOperation, projection projectedArgumentCompletionTarget) Completion {
+func completeLiteralArgumentTarget(local completionProposal, operation *completionOperation, projection projectedArgumentCompletionTarget) completionProposal {
 	term := projection.publicTerm
 	if term.Literal == "" {
 		return local
@@ -181,16 +253,14 @@ func completeLiteralArgumentTarget(local Completion, operation *completionOperat
 		Kind:           CompletionCandidateKeyword,
 		LifecycleState: term.LifecycleState,
 	}
-	matcher := prepareCompletionMatcher(operation.input, completionMatchQuery(operation))
-	scratch := completionMatchScratch{}
+	query := operation.query()
+	matcher := prepareMatcher(operation.input, query)
+	scratch := matchScratch{}
 	match, ok := matcher.matchCandidate(candidate, &scratch)
 	if !ok {
 		return local
 	}
-	item, ok := normalizeValueCompletionCandidate(candidate, operation.input.client, nil)
-	if !ok {
-		return local
-	}
+	item := projectCompletionCandidate(candidate, operation.input.client)
 	item.Declaration = DeclarationIdentity{
 		Kind:         DeclarationKindArgumentTerm,
 		ArgumentTerm: term.ID,
@@ -201,148 +271,156 @@ func completeLiteralArgumentTarget(local Completion, operation *completionOperat
 	return local
 }
 
-func (operation *completionOperation) completeSemanticArgumentTarget(ctx context.Context, model *effectiveModel, reference Reference, prefix grammarPrefixResult, local Completion, projection projectedArgumentCompletionTarget, authoritativeSingleTarget bool) (Completion, error) {
-	invocation := operation.invocation
+func (op *completionOperation) completeArgumentTarget(ctx context.Context, reference Reference, prefix grammarPrefixResult, selection CommandSelection, local completionProposal, projection projectedArgumentCompletionTarget, ordinaryCount int, authoritativeSingleTarget bool) (completionProposal, error) {
 	target := projection.semantic
 	publicTarget := projection.public
 	term := projection.term
 	form := projection.form
 	completion, hasCompletion := term.Completion()
-	needsSupplies := false
-	if target.Kind == ArgumentTermValue {
-		needsSupplies = completionDomainsNeedInvocationSupplies(model, target.Destination)
-	}
-	if hasCompletion {
-		switch completion.Kind() {
-		case completionDeclarationKindValue,
-			completionDeclarationKindTokenLanguage,
-			completionDeclarationKindDelegation:
-			needsSupplies = true
-		case completionDeclarationKindUnknown, completionDeclarationKindNative:
-		}
-	}
-	if needsSupplies {
-		if code, err := invocation.finalizeSupplies(ctx, prefix.Grammar.Selection); err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, code, "completion invocation value supply failed", err)
-		}
-	}
-
-	if target.Kind == ArgumentTermValue {
-		effectiveModel, domainReference, outcomes, err := operation.settleCompletionTargetDomains(ctx, prefix.Grammar, target.Destination, reference.Locale)
-		if err != nil {
-			diagnostics, _ := dynamicDomainMaterializationDiagnostics(outcomes)
-			local.Diagnostics = append(local.Diagnostics, diagnostics...)
-			local.Partial = true
-			return local, err
-		}
-		if domainReference.Commands != nil {
-			model = effectiveModel
-			reference = domainReference
-			local.Locale = reference.Locale
-			local = appendCompletionDomainCandidates(local, operation, reference, target.Destination)
-		}
-	}
 	if !hasCompletion {
 		return local, nil
 	}
 
-	if completion.Kind() == completionDeclarationKindNative {
+	if completion.kind == completionDeclarationKindNative {
 		nativeKind, nativeMode, ok := completion.Native()
-		if ok && completionNativeSupported(operation.input.client.Capabilities.Native, nativeKind) &&
-			nativeCompletionTierActive(nativeMode, len(local.Items), 0) {
-			request4 := CompletionNativeRequest{
+		if ok && completionNativeSupported(op.input.client.Capabilities.Native, nativeKind) &&
+			nativeCompletionTierActive(nativeMode, ordinaryCount+len(local.Items), 0) {
+			nativeRequest := CompletionNativeRequest{
 				Kind:        nativeKind,
 				Mode:        nativeMode,
 				TargetIndex: 0,
 			}
-			local.NativeRequests = append(local.NativeRequests, request4)
+			local.NativeRequests = append(local.NativeRequests, nativeRequest)
 		}
 		return local, nil
 	}
 
-	callback, _ := operation.invocation.argumentCompletionCallback(term.meta.id)
+	if err := op.invocation.finalizeSupplies(ctx, prefix.Grammar.Selection); err != nil {
+		// The invocation owner retains and publishes this failure once.
+		local.Partial = true
+		return local, nil //nolint:nilerr // Supply failure is retained and published once by the invocation owner.
+	}
+
+	callback, _ := op.invocation.analysis.callbacks.argumentCompletion(term.meta.id)
 	if !callback.present() {
 		panic("cli: accepted argument completion has no callback")
 	}
 
-	callbackDependencies, callbackValues, ok := operation.completionCallbackDependencies(ctx, model, prefix, completion.Dependencies())
-	if !ok {
+	requirements := completion.dependencies
+
+	callbackDependencies, callbackValues, ready, dependencyErr := op.dependencies(ctx, prefix, requirements)
+	if !ready {
 		local.Partial = true
-		return local, completionDependencyFailure(operation.invocation, model, callbackValues, completion.Dependencies())
+		return local, dependencyErr
 	}
-	configuration, ok := operation.invocation.analysisConfiguration(form.command, callbackValues.Destinations)
+	requirementIDs := dependencyRequirementIDs(requirements)
+	configuration, ok := op.invocation.analysis.configurationForDestinations(form.command, requirementIDs, callbackValues.Destinations)
 	if !ok {
 		panic("cli: accepted completion callback has no analysis configuration")
 	}
-	currentText := operation.invocation.Args()[operation.input.analysisCursorArgument]
+	currentText := op.invocation.analysis.args[op.input.analysisCursorArgument]
 	currentReplace := CompletionRange{
 		Start: 0,
 		End:   len(currentText),
 	}
 
-	switch completion.Kind() {
+	switch completion.kind {
 	case completionDeclarationKindValue:
+		ownedSelection := cloneCommandSelection(selection)
 		request := ValueCompletionRequest{
 			Locale:           reference.Locale,
 			Dependencies:     callbackDependencies,
 			Target:           publicTarget,
-			Selection:        cloneCommandSelection(local.Selection),
+			Selection:        ownedSelection,
 			Text:             currentText,
-			Cursor:           operation.input.cursor.Byte,
+			Cursor:           op.input.cursor.Byte,
 			Replace:          currentReplace,
-			WorkingDirectory: operation.invocation.input.workingDirectory,
-			Trigger:          operation.input.trigger,
-			Limit:            operation.input.limit,
+			WorkingDirectory: op.invocation.input.workingDirectory,
+			Trigger:          op.input.trigger,
+			Limit:            op.input.limit,
 		}
 		contribution, err := callback.Value(ctx, configuration, request)
 		if err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticCompletionFailure, "completion callback failed", err)
+			presentation := op.invocation.FrameworkPresentation()
+			report := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticCompletionFailure),
+					Message:          completionCallbackFailedMessage,
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(report, err)
+			return local, failure
 		}
-		applied, err := applyValueCompletionContribution(local, operation, contribution, completion)
+		applied, err := op.valueProposal(local, contribution, completion, ordinaryCount)
 		if err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticInvalidCompletionContribution, "invalid completion contribution", err)
+			failure := op.invalidContribution(err)
+			return local, failure
 		}
 		return applied, nil
 
 	case completionDeclarationKindTokenLanguage:
 		tokens := make([]string, 0, len(target.PriorIndices))
-		args := operation.invocation.Args()
+		args := op.invocation.Args()
 		for _, index := range target.PriorIndices {
 			if index < 0 || index >= len(args) {
 				panic("cli: accepted token-language completion target index is out of range")
 			}
 			tokens = append(tokens, args[index])
 		}
-		request2 := TokenLanguageCompletionRequest{
+		ownedSelection := cloneCommandSelection(selection)
+		nativeRequest := TokenLanguageCompletionRequest{
 			Locale:           reference.Locale,
 			Dependencies:     callbackDependencies,
 			Target:           publicTarget,
-			Selection:        cloneCommandSelection(local.Selection),
+			Selection:        ownedSelection,
 			Tokens:           tokens,
 			Text:             currentText,
-			Cursor:           operation.input.cursor.Byte,
+			Cursor:           op.input.cursor.Byte,
 			Replace:          currentReplace,
-			WorkingDirectory: operation.invocation.input.workingDirectory,
-			Trigger:          operation.input.trigger,
-			Limit:            operation.input.limit,
+			WorkingDirectory: op.invocation.input.workingDirectory,
+			Trigger:          op.input.trigger,
+			Limit:            op.input.limit,
 		}
-		contribution, err := callback.TokenLanguage(ctx, configuration, request2)
+		contribution, err := callback.TokenLanguage(ctx, configuration, nativeRequest)
 		if err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticCompletionFailure, "completion callback failed", err)
+			presentation := op.invocation.FrameworkPresentation()
+			report := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticCompletionFailure),
+					Message:          completionCallbackFailedMessage,
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(report, err)
+			return local, failure
 		}
-		applied, err := applyValueCompletionContribution(local, operation, contribution, completion)
+		applied, err := op.valueProposal(local, contribution, completion, ordinaryCount)
 		if err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticInvalidCompletionContribution, "invalid completion contribution", err)
+			failure := op.invalidContribution(err)
+			return local, failure
 		}
 		return applied, nil
 
 	case completionDeclarationKindDelegation:
 		if !authoritativeSingleTarget ||
 			(target.Kind != ArgumentTermRemainder && target.Kind != ArgumentTermPassThrough) {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticUnsupportedCompletionDelegation, "completion delegation lacks one authoritative transfer owner", nil)
+			presentation := op.invocation.FrameworkPresentation()
+			report := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticUnsupportedCompletionDelegation),
+					Message:          "completion delegation lacks one authoritative transfer owner",
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(report, nil)
+			return local, failure
 		}
 		args := make([]string, 0, len(target.PriorIndices)+1)
-		operationArgs := operation.invocation.Args()
+		operationArgs := op.invocation.Args()
 		for _, index := range target.PriorIndices {
 			if index < 0 || index >= len(operationArgs) {
 				panic("cli: accepted delegation completion target index is out of range")
@@ -350,75 +428,50 @@ func (operation *completionOperation) completeSemanticArgumentTarget(ctx context
 			args = append(args, operationArgs[index])
 		}
 		args = append(args, currentText)
-		request3 := CompletionDelegationRequest{
+		ownedSelection := cloneCommandSelection(selection)
+		delegationRequest := CompletionDelegationRequest{
 			Locale:       reference.Locale,
 			Dependencies: callbackDependencies,
 			Target:       publicTarget,
-			Selection:    cloneCommandSelection(local.Selection),
+			Selection:    ownedSelection,
 			Args:         append([]string(nil), args...),
 			Cursor: CompletionCursor{
 				Argument: len(args) - 1,
-				Byte:     operation.input.cursor.Byte,
+				Byte:     op.input.cursor.Byte,
 			},
 		}
-		delegation, err := callback.Delegation(ctx, configuration, request3)
+		delegation, err := callback.Delegation(ctx, configuration, delegationRequest)
 		if err != nil {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticCompletionFailure, "completion delegation failed", err)
+			presentation := op.invocation.FrameworkPresentation()
+			report := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticCompletionFailure),
+					Message:          "completion delegation failed",
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(report, err)
+			return local, failure
 		}
 		if !validCompletionDelegation(delegation) {
-			return local, operationDiagnosticFailure(operation.invocation, DiagnosticInvalidCompletionContribution, "invalid completion delegation", errInvalidCompletionContribution)
+			presentation := op.invocation.FrameworkPresentation()
+			report := payload{
+				Presentation: presentation,
+				Diagnostics: []diagnostic{{
+					Code:             string(DiagnosticInvalidCompletionContribution),
+					Message:          "invalid completion delegation",
+					FrameworkMessage: true,
+				}},
+			}
+			failure := retainDiagnosticFailure(report, errInvalidCompletionContribution)
+			return local, failure
 		}
 		local.Delegation = cloneCompletionDelegation(&delegation)
 		return local, nil
 	default:
 		panic("cli: accepted completion declaration has invalid kind")
 	}
-}
-
-func mergeArgumentTargetResult(result, local Completion, targetIndex int, baseReplace CompletionSpan) (Completion, error) {
-	staged := stageCompletion(result)
-	if local.Replace != baseReplace {
-		if result.Replace != baseReplace && result.Replace != local.Replace {
-			return result, errInvalidCompletionContribution
-		}
-		staged.Replace = local.Replace
-	}
-	for _, item := range local.Items {
-		item.TargetIndexes = []int{targetIndex}
-		staged.Items = append(staged.Items, item)
-	}
-	for _, request := range local.NativeRequests {
-		request.TargetIndex = targetIndex
-		staged.NativeRequests = append(staged.NativeRequests, request)
-	}
-	for _, group := range local.Groups {
-		found := false
-		for _, existing := range staged.Groups {
-			if existing.ID != group.ID {
-				continue
-			}
-			found = true
-			if existing != group {
-				return result, errInvalidCompletionContribution
-			}
-			break
-		}
-		if !found {
-			staged.Groups = append(staged.Groups, group)
-		}
-	}
-	staged.Messages = append(staged.Messages, local.Messages...)
-	if local.Spacing != CompletionSpacingDefault {
-		if staged.Spacing != CompletionSpacingDefault && staged.Spacing != local.Spacing {
-			return result, errInvalidCompletionContribution
-		}
-		staged.Spacing = local.Spacing
-	}
-	staged.Truncated = staged.Truncated || local.Truncated
-	staged.RefreshOnInput = staged.RefreshOnInput || local.RefreshOnInput
-	staged.Diagnostics = append(staged.Diagnostics, local.Diagnostics...)
-	staged.DiagnosticsTruncated = staged.DiagnosticsTruncated || local.DiagnosticsTruncated
-	return staged, nil
 }
 
 func validCompletionDelegation(delegation CompletionDelegation) bool {
@@ -437,68 +490,56 @@ func cloneCompletionDelegation(delegation *CompletionDelegation) *CompletionDele
 	return &clone
 }
 
-func (operation *completionOperation) settleCompletionTargetDomains(ctx context.Context, grammar grammarResult, destination ValueID, locale Locale) (*effectiveModel, Reference, map[int]dynamicDomainOutcome, error) {
-	if operation == nil || operation.invocation == nil || operation.invocation.analysis == nil {
-		panic("cli: invalid completion target domain demand")
+// completeDomainCandidates settles only the target's domain demand and
+// projects the entries that the authoritative model actually accepted. Static
+// entries do not require invocation supplies; failure of dynamic demand does
+// not erase another accepted domain source. Readiness remains separate from
+// the committed candidate prefix and the retained failure.
+func (op *completionOperation) completeDomainCandidates(ctx context.Context, grammar grammarResult, result completionProposal, locale Locale, destination ValueID) (completionProposal, error) {
+	invocation := op.invocation
+	model := invocation.analysis.model
+	if !model.hasValueDomain(destination) {
+		return result, nil
 	}
-
-	model := operation.invocation.analysis.effectiveModel
-	if len(dynamicDomainIndexesForDestination(model, destination)) == 0 {
-		return model, Reference{}, nil, nil
-	}
-
-	outcomes := operation.invocation.materializeDynamicDomainsForDestination(ctx, grammar, destination)
-	if len(outcomes) != 0 {
-		diagnostics, cause := dynamicDomainMaterializationDiagnostics(outcomes)
-		if len(diagnostics) != 0 || cause != nil {
-			return operation.invocation.analysis.effectiveModel, Reference{}, outcomes, dynamicDomainDiagnosticFailure(operation.invocation, outcomes, cause)
+	ready := true
+	var failure error
+	if model.hasDynamicDomain(destination) {
+		if err := invocation.finalizeSupplies(ctx, grammar.Selection); err != nil {
+			ready = false
+		} else {
+			outcomes := invocation.analysis.materializeTargetDomains(ctx, invocation, grammar, destination)
+			model = invocation.analysis.model
+			domainFailure := domainFailures(outcomes)
+			failure = domainFailure.failure()
+			if blocked := domainBlockers(outcomes); len(blocked) != 0 {
+				blockedFailure := op.blocked(model, blocked)
+				failure = joinOrdered(failure, blockedFailure)
+				ready = false
+			}
 		}
-		blocked := dynamicDomainBlockedDependencies(outcomes)
-		if len(blocked) != 0 {
-			model := operation.invocation.analysis.effectiveModel
-			values := analyzeValues(ctx, operation.invocation, grammar)
-			return model, Reference{}, outcomes, completionBlockedDependencyFailure(operation.invocation, model, values, blocked)
-		}
 	}
-
-	model = operation.invocation.analysis.effectiveModel
-	visibility := ReferenceVisibilityPublic
-	if operation.input.visibility == CompletionVisibilityAllInvocable {
-		visibility = ReferenceVisibilityAll
-	}
-	referenceOptionsValue := ReferenceOptions{
-		Locale:     locale,
-		Visibility: visibility,
-		Order:      ReferenceOrderDeclaration,
-	}
-	reference, err := projectOperationReference(operation.invocation, referenceOptionsValue)
-	if err != nil {
-		return model, Reference{}, outcomes, err
-	}
-
-	return model, reference, outcomes, nil
+	result, projectionErr := appendCompletionDomainCandidates(result, op, model, locale, destination)
+	ready = ready && failure == nil && projectionErr == nil
+	result.Partial = result.Partial || !ready
+	return result, joinOrdered(failure, projectionErr)
 }
 
-func completionDomainsNeedInvocationSupplies(model *effectiveModel, destination ValueID) bool {
+// appendCompletionDomainCandidates reads only the accepted domain sources used
+// by this destination. It does not allocate a full Reference or hold an
+// operation snapshot across a domain publication transition.
+func appendCompletionDomainCandidates(result completionProposal, operation *completionOperation, model *model, locale Locale, destination ValueID) (completionProposal, error) {
 	domains := model.ValueDomains()
-	for _, index := range dynamicDomainIndexesForDestination(model, destination) {
-		if index < 0 || index >= len(domains) {
-			continue
-		}
-		if _, dynamic := domains[index].DynamicDefinition(); dynamic {
-			return true
-		}
-	}
-	return false
-}
-
-func appendCompletionDomainCandidates(result Completion, operation *completionOperation, reference Reference, destination ValueID) Completion {
-	matcher := prepareCompletionMatcher(operation.input, completionMatchQuery(operation))
-	scratch := completionMatchScratch{}
-	for _, domain := range reference.ValueDomains {
-		used := false
-		for _, use := range domain.Uses {
-			if use.Destination == destination {
+	owners := domainEntryPresentationOwners(domains)
+	application := model.Application()
+	scheme := application.release
+	release := scheme.current()
+	query := operation.query()
+	matcher := prepareMatcher(operation.input, query)
+	scratch := matchScratch{}
+	for _, domain := range domains {
+		var used bool
+		for _, use := range domain.uses {
+			if use.destination == destination {
 				used = true
 				break
 			}
@@ -506,34 +547,47 @@ func appendCompletionDomainCandidates(result Completion, operation *completionOp
 		if !used {
 			continue
 		}
-		for _, entryID := range domain.Entries {
-			entry, ok := reference.ValueDomainEntries[entryID]
-			if !ok || !entry.Available || !entry.Visible {
+		for _, entryID := range domain.entries() {
+			entry, ok := model.DomainEntry(entryID)
+			if !ok {
 				continue
 			}
+			state, err := referenceLifecycleState(scheme, entry.lifecycle, release)
+			if err != nil {
+				return result, errInvalidStaticProjectionInput
+			}
+			if !referenceAvailable(state) {
+				continue
+			}
+			if operation.input.visibility != CompletionVisibilityAllInvocable && entry.hidden {
+				continue
+			}
+			localization := application.localization
+			if presentation, ok := owners[entryID]; ok {
+				localization = presentation.localizationOr(localization)
+			}
+			entryDescription := entry.Description()
+			description := referenceText(localization, string(locale), entryDescription)
 			candidate := CompletionCandidate{
-				Value:          entry.Name,
-				DisplayText:    entry.Name,
-				Description:    entry.Description.Short,
+				Value:          entry.name,
+				DisplayText:    entry.name,
+				Description:    description,
 				Kind:           CompletionCandidateValue,
-				LifecycleState: entry.LifecycleState,
+				LifecycleState: state,
 			}
 			match, ok := matcher.matchCandidate(candidate, &scratch)
 			if !ok {
 				continue
 			}
-			item, ok := normalizeValueCompletionCandidate(candidate, operation.input.client, nil)
-			if !ok {
-				continue
-			}
+			item := projectCompletionCandidate(candidate, operation.input.client)
 			item.Declaration = DeclarationIdentity{
 				Kind:             DeclarationKindValueDomainEntry,
-				ValueDomainEntry: entry.ID,
+				ValueDomainEntry: entryID,
 			}
 			item.TargetIndexes = []int{0}
 			item.Match = match
 			result.Items = append(result.Items, item)
 		}
 	}
-	return result
+	return result, nil
 }

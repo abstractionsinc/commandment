@@ -37,11 +37,11 @@ type inputRejectionRange struct {
 // Error returns source-oriented parser rejection text. Sensitive rejections return only a safe
 // generic message; locale-aware presentation is resolved later by the owning Commandment
 // operation.
-func (rejection InputRejection) Error() string {
-	if rejection.sensitive {
+func (r InputRejection) Error() string {
+	if r.sensitive {
 		return "cli: input rejected"
 	}
-	return rejection.message
+	return r.message
 }
 
 type rejectionOptionKind uint8
@@ -74,10 +74,11 @@ var Rejection rejectionConstructors
 // malformed code, duplicate/incompatible option, empty nonsensitive message, or
 // replacement without a range yields the zero/invalid rejection.
 func (rejectionConstructors) Message(code InputRejectionCode, message string, options ...rejectionOption) InputRejection {
+	valid := code.valid()
 	rejection := InputRejection{
 		code:    code,
 		message: message,
-		valid:   validInputRejectionCode(code),
+		valid:   valid,
 	}
 	if !rejection.valid {
 		return InputRejection{}
@@ -86,7 +87,10 @@ func (rejectionConstructors) Message(code InputRejectionCode, message string, op
 	for _, option := range options {
 		switch option.kind {
 		case rejectionOptionRange:
-			if rejection.rangePresent || !validInputRejectionRange(option.inputRange) {
+			if rejection.rangePresent {
+				return InputRejection{}
+			}
+			if !validInputRejectionRange(option.inputRange) {
 				return InputRejection{}
 			}
 			rejection.rangeValue = option.inputRange
@@ -118,7 +122,10 @@ func (rejectionConstructors) Message(code InputRejectionCode, message string, op
 			rejection.replacement = append([]string(nil), option.values...)
 			rejection.replaceSet = true
 		case rejectionOptionHint:
-			if rejection.hintSet || option.text == "" {
+			if rejection.hintSet {
+				return InputRejection{}
+			}
+			if option.text == "" {
 				return InputRejection{}
 			}
 			rejection.hint = option.text
@@ -220,7 +227,13 @@ func (rejectionConstructors) Sensitive() rejectionOption {
 }
 
 func validInputRejectionRange(value inputRejectionRange) bool {
-	if value.firstToken < 0 || value.lastToken < value.firstToken || value.firstByte < 0 || value.lastByte < 0 {
+	if value.firstToken < 0 || value.lastToken < value.firstToken {
+		return false
+	}
+	if value.firstByte < 0 {
+		return false
+	}
+	if value.lastByte < 0 {
 		return false
 	}
 	return value.firstToken != value.lastToken || value.firstByte <= value.lastByte
@@ -237,8 +250,8 @@ func hasExactDuplicate(values []string) bool {
 	return false
 }
 
-func validInputRejectionCode(code InputRejectionCode) bool {
-	text := string(code)
+func (k InputRejectionCode) valid() bool {
+	text := string(k)
 	if text == "" {
 		return false
 	}
@@ -266,59 +279,65 @@ func validInputRejectionForTokens(rejection InputRejection, tokens []string) boo
 	}
 	if rejection.rangePresent {
 		rangeValue := rejection.rangeValue
-		if rangeValue.firstToken >= len(tokens) || rangeValue.lastToken >= len(tokens) ||
-			rangeValue.firstByte > len(tokens[rangeValue.firstToken]) ||
-			rangeValue.lastByte > len(tokens[rangeValue.lastToken]) {
+		if rangeValue.firstToken >= len(tokens) || rangeValue.lastToken >= len(tokens) {
+			return false
+		}
+		if rangeValue.firstByte > len(tokens[rangeValue.firstToken]) {
+			return false
+		}
+		if rangeValue.lastByte > len(tokens[rangeValue.lastToken]) {
 			return false
 		}
 	}
 	return true
 }
 
-func collectInputRejections(err error, tokens []string) bool {
-	_, ok := inputRejectionLeaves(err, tokens)
-	return ok
-}
-
+// inputRejectionLeaves proves purity, not the presence of a rejection. Each
+// cursor borrows an aggregate's children and admits one occurrence at a time.
+// A nil or empty wrapper is malformed even at the allowance boundary.
 func inputRejectionLeaves(err error, tokens []string) ([]InputRejection, bool) {
+	const maximumRejectionOccurrences = 4096
 	if err == nil {
 		return nil, false
 	}
-	const maximumErrorGraphNodes = 4096
-	stack := []error{err}
-	visited := 0
+	type childCursor struct {
+		children []error
+		next     int
+	}
+	var pending []childCursor
 	var leaves []InputRejection
-	for len(stack) != 0 {
-		current := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if current == nil {
+	current := err
+	for visited := 0; ; visited++ {
+		if current == nil || visited == maximumRejectionOccurrences {
 			return nil, false
 		}
-		visited++
-		if visited > maximumErrorGraphNodes {
-			return nil, false
-		}
-		if many, ok := current.(interface{ Unwrap() []error }); ok {
-			children := many.Unwrap()
+		switch value := current.(type) { //nolint:errorlint // Exact structural proof, not matching.
+		case interface{ Unwrap() []error }:
+			if visited+1 == maximumRejectionOccurrences {
+				return nil, false
+			}
+			children := value.Unwrap()
 			if len(children) == 0 {
 				return nil, false
 			}
-			for _, child := range slices.Backward(children) {
-				stack = append(stack, child)
+			if len(children) > 1 {
+				pending = append(pending, childCursor{
+					children: children,
+					next:     1,
+				})
 			}
+			current = children[0]
 			continue
-		}
-		if one, ok := current.(interface{ Unwrap() error }); ok {
-			child := one.Unwrap()
-			if child == nil {
+		case interface{ Unwrap() error }:
+			if visited+1 == maximumRejectionOccurrences {
 				return nil, false
 			}
-			stack = append(stack, child)
+			current = value.Unwrap()
 			continue
 		}
 
 		var rejection InputRejection
-		switch value := current.(type) { //nolint:errorlint // The walker already descends wrappers; leaf classification must inspect the exact current error.
+		switch value := current.(type) { //nolint:errorlint // Only exact rejection leaves establish purity.
 		case InputRejection:
 			rejection = value
 		case *InputRejection:
@@ -336,8 +355,47 @@ func inputRejectionLeaves(err error, tokens []string) ([]InputRejection, bool) {
 		rejection.suggestions = slices.Clone(rejection.suggestions)
 		rejection.replacement = slices.Clone(rejection.replacement)
 		leaves = append(leaves, rejection)
+		if len(pending) == 0 {
+			return leaves, true
+		}
+		cursor := &pending[len(pending)-1]
+		current = cursor.children[cursor.next]
+		cursor.next++
+		if cursor.next == len(cursor.children) {
+			pending = pending[:len(pending)-1]
+		}
 	}
-	return leaves, len(leaves) != 0
+}
+
+// Parser-return classification retains its validated leaves. Later coordinate
+// projection must not repeat the proof against an application-owned graph.
+func parserFailure(err error, tokens []string) conversionOutcome {
+	leaves, ok := inputRejectionLeaves(err, tokens)
+	if !ok {
+		return failedParserConversion(err)
+	}
+	outcome := rejectedConversion(err)
+	outcome.rejections = leaves
+	return outcome
+}
+
+// inputParserFailureError preserves an operational callback result at the
+// conversion boundary, even if the application returns a previous framework
+// error as its cause. It is never evidence of a structured rejection.
+type inputParserFailureError struct {
+	cause      error
+	key        *conversionKey
+	evaluation *conversionReceipt
+}
+
+func (e inputParserFailureError) Error() string { return e.cause.Error() }
+func (e inputParserFailureError) Unwrap() error { return e.cause }
+
+func failedParserConversion(err error) conversionOutcome {
+	outcome := failedConversion(inputParserFailureError{
+		cause: err,
+	})
+	return outcome
 }
 
 type normalizedInputRejection struct {
@@ -357,26 +415,25 @@ type normalizedInputRejection struct {
 	replaceSet  bool
 }
 
-type normalizedInputRejectionError struct {
+type inputRejectionError struct {
+	key        *conversionKey
 	cause      error
 	rejections []normalizedInputRejection
+	domain     domainLifecycleRejection
 }
 
-func (err *normalizedInputRejectionError) Error() string { return err.cause.Error() }
-func (err *normalizedInputRejectionError) Unwrap() error { return err.cause }
+func (e *inputRejectionError) Error() string { return e.cause.Error() }
+func (e *inputRejectionError) Unwrap() error { return e.cause }
 
 func normalizedInputRejections(err error) ([]normalizedInputRejection, bool) {
-	for err != nil {
-		if normalized, ok := err.(*normalizedInputRejectionError); ok { //nolint:errorlint // Exact private phase-boundary carrier is intentional.
-			return cloneNormalizedInputRejections(normalized.rejections), len(normalized.rejections) != 0
-		}
-		one, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			break
-		}
-		err = one.Unwrap()
+	normalized, ok := err.(*inputRejectionError) //nolint:errorlint // The conversion owner supplies the exact normalized result.
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	if normalized == nil {
+		return nil, false
+	}
+	return cloneNormalizedInputRejections(normalized.rejections), len(normalized.rejections) != 0
 }
 
 func cloneNormalizedInputRejections(values []normalizedInputRejection) []normalizedInputRejection {
@@ -392,45 +449,79 @@ func cloneNormalizedInputRejections(values []normalizedInputRejection) []normali
 	return result
 }
 
-func normalizeRejectedConversion(analysis *analysisState, outcome conversionOutcome, tokens []string, coordinates []conversionRangeCoordinate) conversionOutcome {
-	if outcome.Kind() != conversionOutcomeRejected {
+func (b *branch) normalizeRejectedConversion(outcome conversionOutcome, tokens []string, coordinates []conversionRangeCoordinate) conversionOutcome {
+	if len(outcome.rejections) == 0 {
 		return outcome
 	}
-	leaves, ok := inputRejectionLeaves(outcome.Err(), tokens)
-	if !ok {
-		return outcome
-	}
+	leaves := outcome.rejections
 	if len(tokens) != len(coordinates) {
-		return failedConversion(outcome.Err())
+		return failedParserConversion(outcome.err)
 	}
 	normalized := make([]normalizedInputRejection, len(leaves))
 	for index, rejection := range leaves {
-		value, valid := normalizeInputRejection(analysis, rejection, tokens, coordinates)
+		value, valid := b.normalizeInputRejection(rejection, tokens, coordinates)
 		if !valid {
-			return failedConversion(outcome.Err())
+			return failedParserConversion(outcome.err)
 		}
 		normalized[index] = value
 	}
-	outcome.err = &normalizedInputRejectionError{
-		cause:      outcome.Err(),
+	return retainNormalizedRejections(outcome, normalized)
+}
+
+func retainNormalizedRejections(outcome conversionOutcome, normalized []normalizedInputRejection) conversionOutcome {
+	rejected := outcome.err.(*inputRejectionError) //nolint:errorlint,forcetypeassert // Exact conversion-owned carrier.
+	outcome.err = &inputRejectionError{
+		key:        rejected.key,
+		cause:      rejected.cause,
 		rejections: normalized,
+		domain:     rejected.domain,
 	}
+	outcome.rejections = nil
 	return outcome
 }
 
-func normalizeInputRejection(analysis *analysisState, rejection InputRejection, tokens []string, coordinates []conversionRangeCoordinate) (normalizedInputRejection, bool) {
+// attachPrimaryInputRejectionSpan projects the first token of a rejection when
+// its exact physical coordinate is available.
+func (b *branch) attachPrimaryInputRejectionSpan(tokens []string, coordinates []conversionRangeCoordinate, firstToken int, result *normalizedInputRejection) {
+	if firstToken < 0 || firstToken >= len(tokens) {
+		return
+	}
+	if firstToken >= len(coordinates) {
+		return
+	}
+	coordinate := coordinates[firstToken]
+	span, ok := b.normalizedInputRejectionSpan(tokens[firstToken], coordinate, 0, len(tokens[firstToken]))
+	if !ok {
+		if origin, present := b.originRecord(coordinate.origin); present && origin.occurrence == coordinate.occurrence {
+			span, ok = origin.span, true
+		}
+	}
+	if ok {
+		result.source = span.Source
+		result.primarySpan = span
+		result.primarySet = true
+	}
+	if !result.sensitive {
+		result.input = tokens[firstToken]
+	}
+}
+
+func (b *branch) normalizeInputRejection(rejection InputRejection, tokens []string, coordinates []conversionRangeCoordinate) (normalizedInputRejection, bool) {
+	expected := slices.Clone(rejection.expected)
+	suggestions := slices.Clone(rejection.suggestions)
+	replacement := slices.Clone(rejection.replacement)
 	result := normalizedInputRejection{
 		code:        rejection.code,
 		message:     rejection.message,
 		hint:        rejection.hint,
 		sensitive:   rejection.sensitive,
-		expected:    slices.Clone(rejection.expected),
-		suggestions: slices.Clone(rejection.suggestions),
-		replacement: slices.Clone(rejection.replacement),
+		expected:    expected,
+		suggestions: suggestions,
+		replacement: replacement,
 		replaceSet:  rejection.replaceSet,
 	}
 	for _, coordinate := range coordinates {
-		if coordinate.origin.present() && analysis.originSensitive(coordinate.origin) {
+		if coordinate.origin.present() && b.originSensitive(coordinate.origin) {
 			result.sensitive = true
 			break
 		}
@@ -442,7 +533,10 @@ func normalizeInputRejection(analysis *analysisState, rejection InputRejection, 
 		lastToken = rejection.rangeValue.lastToken
 	}
 	for tokenIndex := firstToken; tokenIndex <= lastToken; tokenIndex++ {
-		if tokenIndex < 0 || tokenIndex >= len(tokens) || tokenIndex >= len(coordinates) {
+		if tokenIndex < 0 || tokenIndex >= len(tokens) {
+			return normalizedInputRejection{}, false
+		}
+		if tokenIndex >= len(coordinates) {
 			return normalizedInputRejection{}, false
 		}
 		coordinate := coordinates[tokenIndex]
@@ -458,19 +552,7 @@ func normalizeInputRejection(analysis *analysisState, rejection InputRejection, 
 		result.replacement = nil
 		result.replaceSet = false
 	}
-	if firstToken >= 0 && firstToken < len(tokens) && firstToken < len(coordinates) {
-		coordinate := coordinates[firstToken]
-		span, ok := normalizedInputRejectionSpan(analysis, tokens[firstToken], coordinate, 0, len(tokens[firstToken]))
-		if !ok {
-			return normalizedInputRejection{}, false
-		}
-		result.source = span.Source
-		result.primarySpan = span
-		result.primarySet = true
-		if !result.sensitive {
-			result.input = tokens[firstToken]
-		}
-	}
+	b.attachPrimaryInputRejectionSpan(tokens, coordinates, firstToken, &result)
 	if !rejection.rangePresent {
 		return result, true
 	}
@@ -488,43 +570,71 @@ func normalizeInputRejection(analysis *analysisState, rejection InputRejection, 
 		if start < 0 || end < start || end > len(tokens[tokenIndex]) {
 			return normalizedInputRejection{}, false
 		}
-		span, ok := normalizedInputRejectionSpan(analysis, tokens[tokenIndex], coordinate, start, end)
+		span, ok := b.normalizedInputRejectionSpan(tokens[tokenIndex], coordinate, start, end)
 		if !ok {
-			return normalizedInputRejection{}, false
+			// The parser-local proof is already established. An unproved physical
+			// coordinate cannot revoke it or authorize a partial machine edit.
+			result.spans = nil
+			result.replaceSet = false
+			return result, true
 		}
 		result.spans = append(result.spans, span)
 	}
+	if result.replaceSet {
+		result.replaceSet = b.sourceClosedRejectionReplacement(result.spans, coordinates, rangeValue, result.replacement)
+	}
 	return result, true
 }
 
-func normalizedInputRejectionSpan(analysis *analysisState, token string, coordinate conversionRangeCoordinate, start, end int) (semanticInputSpan, bool) {
-	origin, ok := analysis.originRecord(coordinate.origin)
-	if !ok || coordinate.start < 0 || coordinate.end < coordinate.start || coordinate.end-coordinate.start != len(token) ||
-		start < 0 || end < start || end > len(token) {
+func (b *branch) normalizedInputRejectionSpan(token string, coordinate conversionRangeCoordinate, start, end int) (semanticInputSpan, bool) {
+	origin, ok := b.originRecord(coordinate.origin)
+	if !ok {
 		return semanticInputSpan{}, false
 	}
-	mappedStart := origin.span.Start + coordinate.start + start
-	mappedEnd := origin.span.Start + coordinate.start + end
-	if mappedStart < origin.span.Start || mappedEnd > origin.span.End {
+	if origin.occurrence != coordinate.occurrence {
 		return semanticInputSpan{}, false
 	}
-	result := semanticInputSpan{
-		Source: origin.span.Source,
-		Entry:  origin.span.Entry,
-		Start:  mappedStart,
-		End:    mappedEnd,
+	if coordinate.start < 0 || coordinate.end < coordinate.start {
+		return semanticInputSpan{}, false
 	}
-	return result, true
+	if coordinate.end-coordinate.start != len(token) {
+		return semanticInputSpan{}, false
+	}
+	if start < 0 || end < start || end > len(token) {
+		return semanticInputSpan{}, false
+	}
+	if origin.decoded != nil {
+		decoded := origin.decoded
+		if coordinate.end > len(decoded.text) {
+			return semanticInputSpan{}, false
+		}
+		if decoded.text[coordinate.start:coordinate.end] != token {
+			return semanticInputSpan{}, false
+		}
+	}
+	return physicalInputSpan(origin, coordinate.start+start, coordinate.start+end)
 }
 
 func attachNormalizedInputRejectionRepair(payload *payload, diagnostic *diagnostic, rejection normalizedInputRejection) {
-	if payload == nil || diagnostic == nil || diagnostic.Sensitive || !rejection.replaceSet || len(rejection.spans) == 0 {
+	if payload == nil {
+		return
+	}
+	if diagnostic == nil {
+		return
+	}
+	if diagnostic.Sensitive {
+		return
+	}
+	if !rejection.replaceSet {
+		return
+	}
+	if len(rejection.spans) == 0 {
 		return
 	}
 	spans := make([]span, len(rejection.spans))
 	for index, input := range rejection.spans {
 		spans[index] = span{
-			Source: sourceID(input.Source.uint32()),
+			Source: sourceID(input.Source.value),
 			Entry:  input.Entry,
 			Start: analysisPosition{
 				Offset: input.Start,
@@ -549,7 +659,10 @@ func normalizedInputRejectionRepair(payload payload, spans []span, tokens []stri
 	}
 	firstSource := spans[0].Source
 	inputSource, ok := payload.Sources[firstSource]
-	if !ok || inputSource.Revision == "" {
+	if !ok {
+		return repair{}, false
+	}
+	if inputSource.Revision == "" {
 		return repair{}, false
 	}
 	for _, item := range spans[1:] {
@@ -566,9 +679,10 @@ func normalizedInputRejectionRepair(payload payload, spans []span, tokens []stri
 		if len(tokens) > 1 {
 			return repair{}, false
 		}
+		replacementToken := singleInputReplacement(tokens)
 		sourceRepair.TextEdits = []textEdit{{
 			Span:        spans[0],
-			Replacement: singleInputReplacement(tokens),
+			Replacement: replacementToken,
 		}}
 	case len(spans) == 1:
 		item := spans[0]
@@ -577,15 +691,17 @@ func normalizedInputRejectionRepair(payload payload, spans []span, tokens []stri
 		}
 		switch {
 		case len(tokens) <= 1:
+			replacementToken := singleInputReplacement(tokens)
 			sourceRepair.TextEdits = []textEdit{{
 				Span:        item,
-				Replacement: singleInputReplacement(tokens),
+				Replacement: replacementToken,
 			}}
 		case item.Start.Offset == 0 && item.End.Offset == len(inputSource.Entries[item.Entry]):
+			replacementEntries := inputReplacementEntries(tokens)
 			sourceRepair.EntryEdits = []entryEdit{{
 				Start:   item.Entry,
 				End:     item.Entry + 1,
-				Entries: inputReplacementEntries(tokens),
+				Entries: replacementEntries,
 			}}
 		default:
 			return repair{}, false
@@ -595,10 +711,11 @@ func normalizedInputRejectionRepair(payload payload, spans []span, tokens []stri
 		if !ok {
 			return repair{}, false
 		}
+		replacementEntries := inputReplacementEntries(tokens)
 		sourceRepair.EntryEdits = []entryEdit{{
 			Start:   start,
 			End:     end,
-			Entries: inputReplacementEntries(tokens),
+			Entries: replacementEntries,
 		}}
 	}
 	result := repair{
@@ -609,7 +726,10 @@ func normalizedInputRejectionRepair(payload payload, spans []span, tokens []stri
 }
 
 func contiguousInputEntries(inputSource source, spans []span) (int, int, bool) {
-	if inputSource.FlatText != nil || len(spans) == 0 {
+	if inputSource.FlatText != nil {
+		return 0, 0, false
+	}
+	if len(spans) == 0 {
 		return 0, 0, false
 	}
 	start := spans[0].Entry
@@ -618,21 +738,26 @@ func contiguousInputEntries(inputSource source, spans []span) (int, int, bool) {
 	}
 	for index, item := range spans {
 		entry := start + index
-		if item.Entry != entry || entry >= len(inputSource.Entries) || item.Start.Offset != 0 ||
-			item.End.Offset != len(inputSource.Entries[entry]) {
+		if item.Entry != entry {
+			return 0, 0, false
+		}
+		if entry >= len(inputSource.Entries) {
+			return 0, 0, false
+		}
+		if item.Start.Offset != 0 || item.End.Offset != len(inputSource.Entries[entry]) {
 			return 0, 0, false
 		}
 	}
-	return start, start + len(spans), true
+	end := start + len(spans)
+	return start, end, true
 }
 
 func singleInputReplacement(tokens []string) replacement {
 	if len(tokens) == 0 {
 		return nil
 	}
-	literal := tokens[0]
 	part := replacementPart{
-		Literal: &literal,
+		Literal: new(tokens[0]),
 	}
 	return replacement{part}
 }
@@ -640,9 +765,8 @@ func singleInputReplacement(tokens []string) replacement {
 func inputReplacementEntries(tokens []string) []replacement {
 	result := make([]replacement, len(tokens))
 	for index, token := range tokens {
-		literal := token
 		result[index] = replacement{{
-			Literal: &literal,
+			Literal: new(token),
 		}}
 	}
 	return result

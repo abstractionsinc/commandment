@@ -11,6 +11,8 @@ import (
 
 const (
 	blockIndentWidth             = 2
+	c1ControlStart               = 0x80
+	c1ControlEnd                 = 0x9f
 	wideEntryWidth               = 96
 	mediumEntryWidth             = 60
 	wideEntryLabelCap            = 34
@@ -32,34 +34,44 @@ func render(ctx context.Context, document document, format TextFormat) (string, 
 	return out.String(), nil
 }
 
-func renderBlock(out *strings.Builder, rendered block, format TextFormat) {
-	switch content := rendered.payload.(type) {
+func renderBlock(out *strings.Builder, rendered blockPayload, format TextFormat) {
+	switch content := rendered.(type) {
 	case paragraphBlock:
-		writeWrapped(out, renderSpans(content.Spans, format), format.Width, "", "")
+		spans := renderSpans(content.Spans, format)
+		writeWrapped(out, spans, format.Width, "", "")
 	case sectionBlock:
 		ensureSectionBreak(out)
-		out.WriteString(styleText(escapeTerminalInlineControls(content.Title), spanHeading, format))
+		title := escapeTerminalInlineControls(content.Title)
+		styledTitle := styleText(title, spanHeading, format)
+		out.WriteString(styledTitle)
 		out.WriteString(":\n")
 	case usageLinesBlock:
 		for _, line := range content.Lines {
-			text := styleText(escapeTerminalInlineControls(line), spanLiteral, format)
+			escapedLine := escapeTerminalInlineControls(line)
+			text := styleText(escapedLine, spanLiteral, format)
 			writeWrapped(out, text, max(1, format.Width-blockIndentWidth), "  ", "  ")
 		}
 	case entryListBlock:
 		renderEntries(out, content.Entries, format)
 	case diagnosticGroupBlock:
 		if content.Title != "" {
-			out.WriteString(styleText(escapeTerminalInlineControls(content.Title), spanError, format))
+			title := escapeTerminalInlineControls(content.Title)
+			styledTitle := styleText(title, spanError, format)
+			out.WriteString(styledTitle)
 			out.WriteByte('\n')
 		}
 		for _, item := range content.Items {
-			writeWrapped(out, escapeTerminalControls(item), max(1, format.Width-blockIndentWidth), "  ", "  ")
+			itemText := escapeTerminalControls(item)
+			writeWrapped(out, itemText, max(1, format.Width-blockIndentWidth), "  ", "  ")
 		}
 	case hintBlock:
-		writeWrapped(out, renderSpans(content.Spans, format), format.Width, "", "")
+		spans := renderSpans(content.Spans, format)
+		writeWrapped(out, spans, format.Width, "", "")
 	case literalLineBlock:
 		for _, line := range content.Lines {
-			out.WriteString(styleText(escapeTerminalInlineControls(line), spanLiteral, format))
+			escapedLine := escapeTerminalInlineControls(line)
+			literalLine := styleText(escapedLine, spanLiteral, format)
+			out.WriteString(literalLine)
 			out.WriteByte('\n')
 		}
 	}
@@ -73,17 +85,20 @@ func ensureSectionBreak(out *strings.Builder) {
 	if !strings.HasSuffix(text, "\n") {
 		out.WriteByte('\n')
 	}
-	if !strings.HasSuffix(out.String(), "\n\n") {
+	current := out.String()
+	if !strings.HasSuffix(current, "\n\n") {
 		out.WriteByte('\n')
 	}
 }
 
 func renderEntries(out *strings.Builder, entries []presentationEntry, format TextFormat) {
-	maxLabel := 0
+	var maxLabel int
 	for _, entry := range entries {
-		maxLabel = max(maxLabel, displayWidth(escapeTerminalInlineControls(entry.Label)))
+		label := escapeTerminalInlineControls(entry.Label)
+		labelWidth := displayWidth(label)
+		maxLabel = max(maxLabel, labelWidth)
 	}
-	leftCap := 0
+	var leftCap int
 	switch {
 	case format.Width >= wideEntryWidth:
 		leftCap = wideEntryLabelCap
@@ -107,10 +122,10 @@ func renderEntries(out *strings.Builder, entries []presentationEntry, format Tex
 		padding := maxLabel - displayWidth(plainLabel)
 		prefix := "  " + label + strings.Repeat(" ", padding) + "  "
 		continuation := strings.Repeat(" ", maxLabel+entryDescriptionIndentWidth)
-		paragraphs := strings.Split(description, "\n")
-		writeWrapped(out, paragraphs[0], max(1, format.Width-maxLabel-entryDescriptionIndentWidth), prefix, continuation)
-		for _, paragraph := range paragraphs[1:] {
-			writeWrapped(out, paragraph, max(1, format.Width-maxLabel-entryDescriptionIndentWidth), continuation, continuation)
+		width := max(1, format.Width-maxLabel-entryDescriptionIndentWidth)
+		for paragraph := range strings.SplitSeq(description, "\n") {
+			writeWrapped(out, paragraph, width, prefix, continuation)
+			prefix = continuation
 		}
 		renderEntryLists(out, entry.Lists, format, continuation)
 	}
@@ -120,19 +135,29 @@ func renderEntryLists(out *strings.Builder, lists []presentationList, format Tex
 	if len(lists) == 0 {
 		return
 	}
-	width := max(1, format.Width-displayWidth(prefix))
+	prefixWidth := displayWidth(prefix)
+	width := max(1, format.Width-prefixWidth)
 	itemPrefix := prefix + strings.Repeat(" ", blockIndentWidth)
-	itemWidth := max(1, format.Width-displayWidth(itemPrefix))
+	itemPrefixWidth := displayWidth(itemPrefix)
+	itemWidth := max(1, format.Width-itemPrefixWidth)
 	for _, list := range lists {
 		if list.Label != "" {
-			writeWrapped(out, escapeTerminalControls(list.Label)+":", width, prefix, prefix)
+			labelText := escapeTerminalControls(list.Label) + ":"
+			writeWrapped(out, labelText, width, prefix, prefix)
 		}
 		for _, item := range list.Items {
-			paragraphs := strings.Split(escapeTerminalControls(item), "\n")
-			writeWrapped(out, paragraphs[0], itemWidth, itemPrefix, itemPrefix)
-			metadataPrefix := itemPrefix + strings.Repeat(" ", blockIndentWidth)
-			metadataWidth := max(1, format.Width-displayWidth(metadataPrefix))
-			for _, paragraph := range paragraphs[1:] {
+			itemText := escapeTerminalControls(item)
+			indent := strings.Repeat(" ", blockIndentWidth)
+			metadataPrefix := itemPrefix + indent
+			metadataPrefixWidth := displayWidth(metadataPrefix)
+			metadataWidth := max(1, format.Width-metadataPrefixWidth)
+			first := true
+			for paragraph := range strings.SplitSeq(itemText, "\n") {
+				if first {
+					writeWrapped(out, paragraph, itemWidth, itemPrefix, itemPrefix)
+					first = false
+					continue
+				}
 				writeWrapped(out, paragraph, metadataWidth, metadataPrefix, metadataPrefix)
 			}
 		}
@@ -142,7 +167,9 @@ func renderEntryLists(out *strings.Builder, lists []presentationList, format Tex
 func renderSpans(spans []presentationSpan, format TextFormat) string {
 	var out strings.Builder
 	for _, span := range spans {
-		out.WriteString(styleText(escapeTerminalControls(span.Text), span.Role, format))
+		text := escapeTerminalControls(span.Text)
+		styled := styleText(text, span.Role, format)
+		out.WriteString(styled)
 	}
 	return out.String()
 }
@@ -167,7 +194,8 @@ func displayWidth(text string) int {
 		plain.WriteByte(text[i])
 		i++
 	}
-	return runewidth.StringWidth(plain.String())
+	plainText := plain.String()
+	return runewidth.StringWidth(plainText)
 }
 
 func styleText(text string, role spanRole, format TextFormat) string {
@@ -195,7 +223,9 @@ func escapeTerminalControls(text string) string {
 	text = strings.ReplaceAll(text, "\r", "\n")
 	var out strings.Builder
 	for _, r := range text {
-		if r == '\n' || r == '\t' || !unicode.IsControl(r) && (r < 0x80 || r > 0x9f) {
+		outsideC1Range := r < c1ControlStart || r > c1ControlEnd
+		printable := !unicode.IsControl(r) && outsideC1Range
+		if r == '\n' || r == '\t' || printable {
 			out.WriteRune(r)
 			continue
 		}
@@ -211,7 +241,9 @@ func escapeTerminalControls(text string) string {
 func escapeTerminalInlineControls(text string) string {
 	var out strings.Builder
 	for _, r := range text {
-		if !unicode.IsControl(r) && (r < 0x80 || r > 0x9f) {
+		outsideC1Range := r < c1ControlStart || r > c1ControlEnd
+		printable := !unicode.IsControl(r) && outsideC1Range
+		if printable {
 			out.WriteRune(r)
 			continue
 		}
@@ -228,25 +260,19 @@ func writeWrapped(out *strings.Builder, text string, width int, firstPrefix, con
 	if width < 1 {
 		width = 1
 	}
-	paragraphs := strings.Split(text, "\n")
-	for paragraphIndex, paragraph := range paragraphs {
-		if paragraphIndex > 0 && paragraph == "" {
+	first := true
+	for paragraph := range strings.SplitSeq(text, "\n") {
+		if !first && paragraph == "" {
 			out.WriteByte('\n')
 			continue
 		}
-		words := strings.Fields(paragraph)
-		if len(words) == 0 {
-			out.WriteString(firstPrefix)
-			out.WriteByte('\n')
-			continue
-		}
-		prefix := firstPrefix
-		lineWidth := 0
-		out.WriteString(prefix)
-		for index, word := range words {
+		first = false
+		var lineWidth int
+		out.WriteString(firstPrefix)
+		for word := range strings.FieldsSeq(paragraph) {
 			wordWidth := displayWidth(word)
-			separator := 0
-			if index > 0 && lineWidth > 0 {
+			var separator int
+			if lineWidth > 0 {
 				separator = 1
 			}
 			if lineWidth > 0 && lineWidth+separator+wordWidth > width {

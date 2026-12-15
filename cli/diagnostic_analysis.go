@@ -4,8 +4,31 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 )
+
+// A diagnosticFieldError retains the exact rejected metadata coordinate.
+// Its closed caller vocabulary consists of the five diagnostic metadata fields.
+type diagnosticFieldError struct {
+	field string
+	value string
+}
+
+func (e diagnosticFieldError) Error() string {
+	quoted := strconv.Quote(e.value)
+	return "invocation: invalid diagnostic " + e.field + " " + quoted
+}
+
+// A diagnosticReplacementError links a rejected replacement to its invalid
+// declaration identity without discarding the underlying identity failure.
+type diagnosticReplacementError struct{ cause error }
+
+func (e diagnosticReplacementError) Error() string {
+	return "invocation: invalid diagnostic replacement target: " + e.cause.Error()
+}
+
+func (e diagnosticReplacementError) Unwrap() error { return e.cause }
 
 var (
 	errDiagnosticNegativeProviderOutputIndex           = errors.New("invocation: negative provider-output index")
@@ -20,38 +43,11 @@ var (
 	errDiagnosticInvalidRuleCount                      = errors.New("invocation: invalid Rule count")
 	errDiagnosticDeclarationIdentityValueWithoutKind   = errors.New("invocation: diagnostic declaration identity has value without kind")
 	errDiagnosticDeclarationIdentitySubjectCount       = errors.New("invocation: diagnostic declaration identity must name exactly one subject")
-	errDiagnosticCommandEntryIdentityMissingID         = errors.New("invocation: command-entry diagnostic identity lacks command-entry ID")
-	errDiagnosticActionEntryIdentityMissingID          = errors.New("invocation: action-entry diagnostic identity lacks action-entry ID")
-	errDiagnosticFlagIdentityMissingID                 = errors.New("invocation: flag diagnostic identity lacks flag ID")
-	errDiagnosticFlagSpellingIdentityMissingID         = errors.New("invocation: flag-spelling diagnostic identity lacks spelling ID")
-	errDiagnosticArgumentFormIdentityMissingID         = errors.New("invocation: argument-form diagnostic identity lacks form ID")
-	errDiagnosticArgumentTermIdentityMissingID         = errors.New("invocation: argument-term diagnostic identity lacks term ID")
-	errDiagnosticEnvironmentInputIdentityMissingID     = errors.New("invocation: environment-input diagnostic identity lacks environment ID")
-	errDiagnosticValueDomainEntryIdentityMissingID     = errors.New("invocation: value-domain-entry diagnostic identity lacks entry ID")
 )
 
-type diagnosticEnumError struct {
-	field string
-	value string
-}
-
-func (err diagnosticEnumError) Error() string {
-	return fmt.Sprintf("invocation: invalid diagnostic %s %q", err.field, err.value)
-}
-
-type diagnosticReplacementTargetError struct {
-	cause error
-}
-
-func (err diagnosticReplacementTargetError) Error() string {
-	return "invocation: invalid diagnostic replacement target: " + err.cause.Error()
-}
-
-func (err diagnosticReplacementTargetError) Unwrap() error { return err.cause }
-
-// SourceID and OriginID are report-local projection identities. Each input
-// Payload owns its own namespace; Extract rebases all payload namespaces into
-// one deterministic report-local namespace.
+// sourceID and originID name records in a payload or detached report. A
+// nonnil allocation scope qualifies the original input record's identity;
+// independent payload-local records have no scope.
 type (
 	sourceID uint32
 	originID uint32
@@ -71,6 +67,7 @@ type span struct {
 }
 
 type source struct {
+	scope           *inputCounters
 	ID              sourceID
 	Kind            InputKind
 	Revision        string
@@ -83,6 +80,7 @@ type source struct {
 }
 
 type origin struct {
+	scope     *inputCounters
 	ID        originID
 	Span      span
 	Parents   []originID
@@ -242,31 +240,12 @@ const (
 	diagnosticDispositionUnresolved  analysisDiagnosticDisposition = "unresolved"
 )
 
-type diagnosticDeclarationKind string
-
-const (
-	diagnosticDeclarationCommandEntry     diagnosticDeclarationKind = "command-entry"
-	diagnosticDeclarationActionEntry      diagnosticDeclarationKind = "action-entry"
-	diagnosticDeclarationFlag             diagnosticDeclarationKind = "flag"
-	diagnosticDeclarationFlagSpelling     diagnosticDeclarationKind = "flag-spelling"
-	diagnosticDeclarationArgumentForm     diagnosticDeclarationKind = "argument-form"
-	diagnosticDeclarationArgumentTerm     diagnosticDeclarationKind = "argument-term"
-	diagnosticDeclarationEnvironmentInput diagnosticDeclarationKind = "environment-input"
-	diagnosticDeclarationValueDomainEntry diagnosticDeclarationKind = "value-domain-entry"
-)
-
-type analysisDiagnosticDeclarationIdentity struct {
-	Kind diagnosticDeclarationKind
-
-	CommandEntry CommandEntryID
-	ActionEntry  ActionEntryID
-	Flag         FlagID
-	FlagSpelling FlagSpellingID
-	ArgumentForm ArgumentFormID
-	ArgumentTerm ArgumentTermID
-
-	EnvironmentInput EnvironmentInputID
-	ValueDomainEntry ValueDomainEntryID
+// A diagnostic owns one exact declaration tag and ID, not the many mutually
+// exclusive public projection fields. Validation rejects incomplete identities.
+// The public DeclarationIdentity is constructed only at the projection boundary.
+type diagnosticDeclaration struct {
+	kind DeclarationKind
+	id   uint32
 }
 
 type diagnosticProviderOutput struct {
@@ -279,7 +258,7 @@ type diagnosticProviderOutput struct {
 }
 
 type diagnosticReplacement struct {
-	Target analysisDiagnosticDeclarationIdentity
+	Target diagnosticDeclaration
 
 	Presentation string
 
@@ -396,7 +375,7 @@ type diagnostic struct {
 	CommandPath []string
 
 	Command     CommandID
-	Declaration analysisDiagnosticDeclarationIdentity
+	Declaration diagnosticDeclaration
 	Provider    CommandProviderID
 	Default     CommandDefaultID
 
@@ -456,28 +435,44 @@ type report struct {
 // ResolveFrameworkText resolves a Commandment-owned finite source phrase
 // through the operation-local framework presentation context carried by this
 // report. Reports without such context preserve source text.
-func (report report) ResolveFrameworkText(source string) string {
-	if report.presentation == nil {
+func (r report) ResolveFrameworkText(source string) string {
+	if r.presentation == nil {
 		return source
 	}
-	return report.presentation.Resolve(source)
+	return r.presentation.Resolve(source)
 }
 
-func (report report) ApplicationName() string {
-	if report.presentation == nil {
+func (r report) ApplicationName() string {
+	if r.presentation == nil {
 		return ""
 	}
-	return report.presentation.ApplicationName()
+	return r.presentation.ApplicationName()
 }
+
+// An evaluation identity names the originating callback, not its observing context.
+type diagnosticOccurrence interface{ diagnosticOccurrence() }
+
+func (*conversionReceipt) diagnosticOccurrence() {}
+func (*producerReceipt) diagnosticOccurrence()   {}
 
 type diagnosticFailureError struct {
-	payload payload
-	cause   error
+	payload    payload
+	cause      error
+	evaluation diagnosticOccurrence
 }
 
-func (failure *diagnosticFailureError) Error() string {
-	if len(failure.payload.Diagnostics) != 0 && failure.payload.Diagnostics[0].Code != "" {
-		return "commandment: " + failure.payload.Diagnostics[0].Code
+func (*diagnosticFailureError) diagnosticOccurrence() {}
+
+func (f *diagnosticFailureError) occurrence() diagnosticOccurrence {
+	if f.evaluation != nil {
+		return f.evaluation
+	}
+	return f
+}
+
+func (f *diagnosticFailureError) Error() string {
+	if len(f.payload.Diagnostics) != 0 && f.payload.Diagnostics[0].Code != "" {
+		return "commandment: " + f.payload.Diagnostics[0].Code
 	}
 	return "commandment: frontend failure"
 }
@@ -485,18 +480,20 @@ func (failure *diagnosticFailureError) Error() string {
 // Format preserves concise ordinary formatting while reserving %+v for the
 // bounded deterministic developer/debug Diagnostic projection. End-user
 // publication is owned exclusively by WriteError.
-func (failure *diagnosticFailureError) Format(state fmt.State, verb rune) {
-	if verb == 'v' && state.Flag('+') && writeDiagnosticDebug(state, failure) {
+func (f *diagnosticFailureError) Format(state fmt.State, verb rune) {
+	if verb == 'v' && state.Flag('+') && writeDiagnosticDebug(state, f) {
 		return
 	}
-	formatErrorString(state, verb, failure.Error())
+	text := f.Error()
+	formatErrorString(state, verb, text)
 }
 
 func formatErrorString(state fmt.State, verb rune, text string) {
-	_, _ = fmt.Fprintf(state, fmt.FormatString(state, verb), text)
+	format := fmt.FormatString(state, verb)
+	_, _ = fmt.Fprintf(state, format, text)
 }
 
-func (failure *diagnosticFailureError) Unwrap() error { return failure.cause }
+func (f *diagnosticFailureError) Unwrap() error { return f.cause }
 
 // ownsDiagnosticPresentation reports whether err itself is the private
 // Commandment Diagnostic error that owns canonical human publication. It
@@ -507,11 +504,12 @@ func ownsDiagnosticPresentation(err error) bool {
 }
 
 // retainDiagnosticFailure retains a frontend-owned diagnostic payload with an
-// optional underlying cause. The payload is detached so later caller mutation
-// cannot alter extraction.
-func retainDiagnosticFailure(payload payload, cause error) error {
+// optional underlying cause. Producers transfer their detached payload. Once
+// retained, its diagnostic and provenance records are immutable; the report
+// builder makes detached public projections.
+func retainDiagnosticFailure(payload payload, cause error) *diagnosticFailureError {
 	failure := &diagnosticFailureError{
-		payload: clonePayload(payload),
+		payload: payload,
 		cause:   cause,
 	}
 	return failure
@@ -524,63 +522,81 @@ func extract(err error) (report, error) {
 	if err == nil {
 		return report{}, nil
 	}
-	payloads, truncated := collectPayloads(err)
-	if len(payloads) == 0 && !truncated {
+	payloads, incomplete := collectPayloads(err)
+	result, err := buildDiagnosticReport(payloads)
+	result.Truncated = result.Truncated || incomplete
+	return result, err
+}
+
+// buildDiagnosticReport rebases already-known payloads. It does not discover
+// errors or infer analysis omission from the shape of a causal error tree.
+func buildDiagnosticReport(payloads []payload) (report, error) {
+	if len(payloads) == 0 {
 		return report{}, nil
 	}
-	builder := reportBuilder{
-		report: report{
-			Sources:   map[sourceID]source{},
-			Origins:   map[originID]origin{},
-			Truncated: truncated,
-		},
-		nextSource: 1,
-		nextOrigin: 1,
-	}
-	for _, payload := range payloads {
-		if err := builder.addPayload(payload); err != nil {
-			return report{}, err
-		}
-	}
-	return builder.report, nil
+	builder := newReportBuilder()
+	return builder.build(payloads)
 }
 
 func collectPayloads(err error) ([]payload, bool) {
-	const maximumErrorGraphNodes = 4096
-	const initialErrorGraphCapacity = 16
+	const maximumDiagnosticOccurrences = 4096
+	type occurrence struct {
+		failure     *diagnosticFailureError
+		firstChild  int
+		lastChild   int
+		nextSibling int
+		expansion   int
+	}
+	// Index zero is the virtual root. Child links retain canonical order
+	// independently of the discovery schedule.
+	nodes := []occurrence{{}}
+	expanded := make(map[*diagnosticFailureError]int)
+	visit := func(current error, parent int) errorVisit {
+		index := len(nodes)
+		node := occurrence{
+			expansion: index,
+		}
+		decision := errorVisitDescend
+		if failure, ok := current.(*diagnosticFailureError); ok { //nolint:errorlint // Exact diagnostic identity.
+			node.failure = failure
+			if prior, duplicate := expanded[failure]; duplicate {
+				node.expansion = prior
+				decision = errorVisitSkip
+			} else {
+				expanded[failure] = index
+			}
+		}
+		nodes = append(nodes, node)
+		if last := nodes[parent].lastChild; last != 0 {
+			nodes[last].nextSibling = index
+		} else {
+			nodes[parent].firstChild = index
+		}
+		nodes[parent].lastChild = index
+		return decision
+	}
+	truncated := walkErrorBranches(err, maximumDiagnosticOccurrences, errorTraversalDiscovery, visit)
 	var result []payload
-	seenFailures := make(map[*diagnosticFailureError]struct{}, initialErrorGraphCapacity)
-	stack := []error{err}
-	visited := 0
+	seen := make(map[*diagnosticFailureError]struct{})
+	stack := []int{nodes[0].firstChild}
 	for len(stack) != 0 {
-		current := stack[len(stack)-1]
+		index := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if current == nil {
+		if index == 0 {
 			continue
 		}
-		if visited == maximumErrorGraphNodes {
-			return result, true
-		}
-		visited++
-		if failure, ok := current.(*diagnosticFailureError); ok { //nolint:errorlint // The explicit walker records each exact diagnostic wrapper once before descending.
-			if _, duplicate := seenFailures[failure]; duplicate {
+		node := nodes[index]
+		stack = append(stack, node.nextSibling)
+		if node.failure != nil {
+			if _, duplicate := seen[node.failure]; duplicate {
 				continue
 			}
-			seenFailures[failure] = struct{}{}
-			result = append(result, clonePayload(failure.payload))
+			seen[node.failure] = struct{}{}
+			result = append(result, node.failure.payload)
 		}
-		if joined, ok := current.(interface{ Unwrap() []error }); ok {
-			children := joined.Unwrap()
-			for _, child := range slices.Backward(children) {
-				stack = append(stack, child)
-			}
-			continue
-		}
-		if wrapped, ok := current.(interface{ Unwrap() error }); ok {
-			stack = append(stack, wrapped.Unwrap())
-		}
+		stack = append(stack, nodes[node.expansion].firstChild)
 	}
-	return result, false
+	return result, truncated
 }
 
 func exactErrorIdentity(left, right error) bool {
@@ -591,7 +607,7 @@ func exactErrorIdentity(left, right error) bool {
 }
 
 func exactInterfaceIdentity(left, right any) bool {
-	equal := false
+	var equal bool
 	func() {
 		defer func() { _ = recover() }()
 		equal = left == right
@@ -605,22 +621,22 @@ func validateDiagnosticMetadata(diagnostic diagnostic) error {
 			return err
 		}
 	}
-	if diagnostic.ProducerKind != "" && !validDiagnosticProducerKind(diagnostic.ProducerKind) {
-		failure := diagnosticEnumError{
+	if diagnostic.ProducerKind != "" && !diagnostic.ProducerKind.valid() {
+		failure := diagnosticFieldError{
 			field: "producer kind",
 			value: string(diagnostic.ProducerKind),
 		}
 		return failure
 	}
-	if diagnostic.Tier != "" && !validDiagnosticResolutionTier(diagnostic.Tier) {
-		failure := diagnosticEnumError{
+	if diagnostic.Tier != "" && !diagnostic.Tier.valid() {
+		failure := diagnosticFieldError{
 			field: "resolution tier",
 			value: string(diagnostic.Tier),
 		}
 		return failure
 	}
-	if diagnostic.Disposition != "" && !validDiagnosticDisposition(diagnostic.Disposition) {
-		failure := diagnosticEnumError{
+	if diagnostic.Disposition != "" && !diagnostic.Disposition.valid() {
+		failure := diagnosticFieldError{
 			field: "candidate disposition",
 			value: string(diagnostic.Disposition),
 		}
@@ -631,7 +647,7 @@ func validateDiagnosticMetadata(diagnostic diagnostic) error {
 	}
 	if diagnostic.Replacement != nil {
 		if err := validateDiagnosticDeclarationIdentity(diagnostic.Replacement.Target); err != nil {
-			failure := diagnosticReplacementTargetError{
+			failure := diagnosticReplacementError{
 				cause: err,
 			}
 			return failure
@@ -650,19 +666,18 @@ func validateDiagnosticMetadata(diagnostic diagnostic) error {
 		}
 	}
 	if diagnostic.SignalAction != nil {
-		event := diagnostic.SignalAction.Event
-		action := diagnostic.SignalAction.Action
-		if !diagnostic.SignalAction.PolicyID.present() || diagnostic.SignalAction.Index < 0 ||
-			!diagnostic.SignalAction.Phase.valid() || !event.Phase.valid() || !event.Origin.valid() ||
-			!event.Signal.valid() ||
-			event.FirstOccurrence < 0 || event.LastOccurrence < 0 || event.BatchSize < 0 ||
-			!validDiagnosticSignalActionKind(action.Kind) {
-			return errDiagnosticInvalidSignalActionFailure
+		if err := validateDiagnosticSignalActionFailure(*diagnostic.SignalAction); err != nil {
+			return err
 		}
 	}
 	if diagnostic.SignalOverflow != nil {
-		if !validDiagnosticSignalOverflowBoundary(diagnostic.SignalOverflow.Boundary) ||
-			diagnostic.SignalOverflow.Capacity < 0 || diagnostic.SignalOverflow.Buffered < 0 {
+		if !diagnostic.SignalOverflow.Boundary.valid() {
+			return errDiagnosticInvalidSignalOverflowFailure
+		}
+		if diagnostic.SignalOverflow.Capacity < 0 {
+			return errDiagnosticInvalidSignalOverflowFailure
+		}
+		if diagnostic.SignalOverflow.Buffered < 0 {
 			return errDiagnosticInvalidSignalOverflowFailure
 		}
 		if diagnostic.SignalOverflow.Boundary == diagnosticSignalOverflowEndpoint &&
@@ -671,20 +686,64 @@ func validateDiagnosticMetadata(diagnostic diagnostic) error {
 		}
 	}
 	if diagnostic.NoticeDelivery != nil {
-		if diagnostic.NoticeDelivery.Index < 0 || !validDiagnosticNoticePhase(diagnostic.NoticeDelivery.Phase) ||
-			diagnostic.NoticeDelivery.Code == "" {
+		if diagnostic.NoticeDelivery.Index < 0 {
+			return errDiagnosticInvalidNoticeDeliveryFailure
+		}
+		if !diagnostic.NoticeDelivery.Phase.valid() {
+			return errDiagnosticInvalidNoticeDeliveryFailure
+		}
+		if diagnostic.NoticeDelivery.Code == "" {
 			return errDiagnosticInvalidNoticeDeliveryFailure
 		}
 	}
 	return nil
 }
 
+func validateDiagnosticSignalActionFailure(failure diagnosticSignalActionFailure) error {
+	event := failure.Event
+	action := failure.Action
+	if !failure.PolicyID.present() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if failure.Index < 0 {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if !failure.Phase.valid() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if !event.Phase.valid() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if !event.Origin.valid() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if !event.Signal.valid() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if event.FirstOccurrence < 0 {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if event.LastOccurrence < 0 {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if event.BatchSize < 0 {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	if !action.Kind.valid() {
+		return errDiagnosticInvalidSignalActionFailure
+	}
+	return nil
+}
+
 func validateDiagnosticRuleFailure(rule analysisDiagnosticRuleFailure) error {
-	if rule.ID == 0 || !validDiagnosticRuleKind(rule.Kind) {
+	if rule.ID == 0 {
 		return errDiagnosticInvalidRuleIdentityKind
 	}
-	if rule.ViolationKind != "" && !validDiagnosticViolationKind(rule.ViolationKind) {
-		failure := diagnosticEnumError{
+	if !rule.Kind.valid() {
+		return errDiagnosticInvalidRuleIdentityKind
+	}
+	if rule.ViolationKind != "" && !rule.ViolationKind.valid() {
+		failure := diagnosticFieldError{
 			field: "violation kind",
 			value: string(rule.ViolationKind),
 		}
@@ -698,22 +757,28 @@ func validateDiagnosticRuleFailure(rule analysisDiagnosticRuleFailure) error {
 			continue
 		}
 		literal := operand.Literal
-		if !validDiagnosticValueType(literal.Type) || (literal.Redacted && literal.Text != "") {
+		if !literal.Type.valid() {
+			return errDiagnosticInvalidRuleOperandLiteral
+		}
+		if literal.Redacted && literal.Text != "" {
 			return errDiagnosticInvalidRuleOperandLiteral
 		}
 	}
 	if rule.CountValid {
-		if rule.CountMinimum < 0 || (!rule.CountUnbounded && rule.CountMaximum < rule.CountMinimum) {
+		if rule.CountMinimum < 0 {
+			return errDiagnosticInvalidRuleCount
+		}
+		if !rule.CountUnbounded && rule.CountMaximum < rule.CountMinimum {
 			return errDiagnosticInvalidRuleCount
 		}
 	}
 	return nil
 }
 
-func validDiagnosticValueType(value analysisDiagnosticValueType) bool {
-	switch value.Kind {
+func (v analysisDiagnosticValueType) valid() bool {
+	switch v.Kind {
 	case "bool", "count", "int", "uint", "string", "sequence", "keyed":
-		return value.Name == ""
+		return v.Name == ""
 	case "custom":
 		return true
 	default:
@@ -721,8 +786,8 @@ func validDiagnosticValueType(value analysisDiagnosticValueType) bool {
 	}
 }
 
-func validDiagnosticSignalActionKind(kind diagnosticSignalActionKind) bool {
-	switch kind {
+func (k diagnosticSignalActionKind) valid() bool {
+	switch k {
 	case diagnosticSignalActionIgnore,
 		diagnosticSignalActionCancel,
 		diagnosticSignalActionHandle,
@@ -737,8 +802,8 @@ func validDiagnosticSignalActionKind(kind diagnosticSignalActionKind) bool {
 	}
 }
 
-func validDiagnosticSignalOverflowBoundary(boundary diagnosticSignalOverflowBoundary) bool {
-	switch boundary {
+func (b diagnosticSignalOverflowBoundary) valid() bool {
+	switch b {
 	case diagnosticSignalOverflowSource, diagnosticSignalOverflowRouting, diagnosticSignalOverflowEndpoint:
 		return true
 	default:
@@ -746,8 +811,8 @@ func validDiagnosticSignalOverflowBoundary(boundary diagnosticSignalOverflowBoun
 	}
 }
 
-func validDiagnosticNoticePhase(phase analysisDiagnosticNoticePhase) bool {
-	switch phase {
+func (p analysisDiagnosticNoticePhase) valid() bool {
+	switch p {
 	case diagnosticNoticePhaseAnalysis, diagnosticNoticePhaseExecution, diagnosticNoticePhaseCleanup:
 		return true
 	default:
@@ -755,8 +820,8 @@ func validDiagnosticNoticePhase(phase analysisDiagnosticNoticePhase) bool {
 	}
 }
 
-func validDiagnosticRuleKind(kind analysisDiagnosticRuleKind) bool {
-	switch kind {
+func (k analysisDiagnosticRuleKind) valid() bool {
+	switch k {
 	case diagnosticRuleCustom,
 		diagnosticRuleRequire,
 		diagnosticRuleForbid,
@@ -792,8 +857,8 @@ func validDiagnosticRuleKind(kind analysisDiagnosticRuleKind) bool {
 	}
 }
 
-func validDiagnosticViolationKind(kind analysisDiagnosticViolationKind) bool {
-	switch kind {
+func (k analysisDiagnosticViolationKind) valid() bool {
+	switch k {
 	case diagnosticViolationInvalid, diagnosticViolationConflict, diagnosticViolationDuplicate:
 		return true
 	default:
@@ -801,8 +866,8 @@ func validDiagnosticViolationKind(kind analysisDiagnosticViolationKind) bool {
 	}
 }
 
-func validDiagnosticProducerKind(source analysisDiagnosticProducerKind) bool {
-	switch source {
+func (k analysisDiagnosticProducerKind) valid() bool {
+	switch k {
 	case diagnosticProducerKindFlag,
 		diagnosticProducerKindArgument,
 		diagnosticProducerKindRemainder,
@@ -822,8 +887,8 @@ func validDiagnosticProducerKind(source analysisDiagnosticProducerKind) bool {
 	}
 }
 
-func validDiagnosticResolutionTier(tier analysisDiagnosticResolutionTier) bool {
-	switch tier {
+func (t analysisDiagnosticResolutionTier) valid() bool {
+	switch t {
 	case diagnosticResolutionTierExplicit,
 		diagnosticResolutionTierShortcutDefault,
 		diagnosticResolutionTierEnvironment,
@@ -837,8 +902,8 @@ func validDiagnosticResolutionTier(tier analysisDiagnosticResolutionTier) bool {
 	}
 }
 
-func validDiagnosticDisposition(disposition analysisDiagnosticDisposition) bool {
-	switch disposition {
+func (d analysisDiagnosticDisposition) valid() bool {
+	switch d {
 	case diagnosticDispositionEffective,
 		diagnosticDispositionNoEffect,
 		diagnosticDispositionSuppressed,
@@ -851,81 +916,27 @@ func validDiagnosticDisposition(disposition analysisDiagnosticDisposition) bool 
 	}
 }
 
-func validateDiagnosticDeclarationIdentity(identity analysisDiagnosticDeclarationIdentity) error {
-	count := 0
-	if identity.CommandEntry.present() {
-		count++
-	}
-	if identity.ActionEntry.present() {
-		count++
-	}
-	if identity.Flag.present() {
-		count++
-	}
-	if identity.FlagSpelling.present() {
-		count++
-	}
-	if identity.ArgumentForm.present() {
-		count++
-	}
-	if identity.ArgumentTerm.present() {
-		count++
-	}
-	if identity.EnvironmentInput.present() {
-		count++
-	}
-	if identity.ValueDomainEntry.present() {
-		count++
-	}
-
-	if identity.Kind == "" {
-		if count != 0 {
+func validateDiagnosticDeclarationIdentity(identity diagnosticDeclaration) error {
+	if identity.kind == DeclarationKindUnknown {
+		if identity.id != 0 {
 			return errDiagnosticDeclarationIdentityValueWithoutKind
 		}
 		return nil
 	}
-	if count != 1 {
+	if identity.id == 0 {
 		return errDiagnosticDeclarationIdentitySubjectCount
 	}
-	switch identity.Kind {
-	case diagnosticDeclarationCommandEntry:
-		if !identity.CommandEntry.present() {
-			return errDiagnosticCommandEntryIdentityMissingID
-		}
-	case diagnosticDeclarationActionEntry:
-		if !identity.ActionEntry.present() {
-			return errDiagnosticActionEntryIdentityMissingID
-		}
-	case diagnosticDeclarationFlag:
-		if !identity.Flag.present() {
-			return errDiagnosticFlagIdentityMissingID
-		}
-	case diagnosticDeclarationFlagSpelling:
-		if !identity.FlagSpelling.present() {
-			return errDiagnosticFlagSpellingIdentityMissingID
-		}
-	case diagnosticDeclarationArgumentForm:
-		if !identity.ArgumentForm.present() {
-			return errDiagnosticArgumentFormIdentityMissingID
-		}
-	case diagnosticDeclarationArgumentTerm:
-		if !identity.ArgumentTerm.present() {
-			return errDiagnosticArgumentTermIdentityMissingID
-		}
-	case diagnosticDeclarationEnvironmentInput:
-		if !identity.EnvironmentInput.present() {
-			return errDiagnosticEnvironmentInputIdentityMissingID
-		}
-	case diagnosticDeclarationValueDomainEntry:
-		if !identity.ValueDomainEntry.present() {
-			return errDiagnosticValueDomainEntryIdentityMissingID
-		}
+	switch identity.kind {
+	case DeclarationKindCommandEntry, DeclarationKindActionEntry, DeclarationKindFlag,
+		DeclarationKindFlagSpelling, DeclarationKindArgumentForm, DeclarationKindArgumentTerm,
+		DeclarationKindEnvironmentInput, DeclarationKindValueDomainEntry:
+		return nil
 	default:
-		failure := diagnosticEnumError{
+		kindText := fmt.Sprint(identity.kind)
+		failure := diagnosticFieldError{
 			field: "declaration kind",
-			value: string(identity.Kind),
+			value: kindText,
 		}
 		return failure
 	}
-	return nil
 }

@@ -595,7 +595,7 @@ const (
 )
 
 // FlagSpelling describes the lexical syntax of one flag spelling. FixedValue and ImplicitValue are
-// detached typed literals; Sensitive marks the spelling/value relationship for safe presentation
+// detached structural typed contributions; Sensitive marks the spelling/value relationship for safe presentation
 // and redaction.
 type FlagSpelling struct {
 	Kind FlagSpellingKind
@@ -607,8 +607,8 @@ type FlagSpelling struct {
 
 	Sensitive bool
 
-	FixedValue    *ValueLiteral
-	ImplicitValue *ValueLiteral
+	FixedValue    *ValueDefault
+	ImplicitValue *ValueDefault
 }
 
 // FlagSchema describes one exact semantic flag declaration. Spellings is the ordered relationship
@@ -946,9 +946,9 @@ type ValueLiteral struct {
 	Redacted  bool
 }
 
-// ValueDefault is the detached structural representation of one present concrete typed default.
+// ValueDefault is the detached structural representation of one present concrete typed contribution (a default, fixed value, or implicit value).
 // Presence is owned by the containing semantic record. HasRepresentation distinguishes a
-// representable default from an intentionally unavailable representation; Scalar, Sequence, and
+// representable contribution from an intentionally unavailable representation; Scalar, Sequence, and
 // Keyed are mutually shaped by destination type. Sensitive and Redacted preserve safe-display state.
 type ValueDefault struct {
 	Sensitive         bool
@@ -1011,7 +1011,7 @@ type ConditionSchema struct {
 // is the unknown/unset classification.
 type RuleKind uint8
 
-func (kind RuleKind) valid() bool { return kind >= RuleCustom && kind <= RuleAtLeastOne }
+func (k RuleKind) valid() bool { return k >= RuleCustom && k <= RuleAtLeastOne }
 
 const (
 	// RuleUnknown means no rule semantics are specified.
@@ -1112,8 +1112,8 @@ type RuleSchema struct {
 // unknown/unset classification.
 type AdvisoryKind uint8
 
-func (kind AdvisoryKind) valid() bool {
-	return kind >= AdvisoryKindAlways && kind <= AdvisoryKindDetector
+func (k AdvisoryKind) valid() bool {
+	return k >= AdvisoryKindAlways && k <= AdvisoryKindDetector
 }
 
 const (

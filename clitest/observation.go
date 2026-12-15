@@ -768,10 +768,12 @@ func snapshotFlagSpelling(value cli.FlagSpelling) cli.FlagSpelling {
 	result := value
 	result.ValueForms = slices.Clone(value.ValueForms)
 	if value.FixedValue != nil {
-		result.FixedValue = new(*value.FixedValue)
+		item := snapshotValueDefault(*value.FixedValue)
+		result.FixedValue = &item
 	}
 	if value.ImplicitValue != nil {
-		result.ImplicitValue = new(*value.ImplicitValue)
+		item := snapshotValueDefault(*value.ImplicitValue)
+		result.ImplicitValue = &item
 	}
 	return result
 }

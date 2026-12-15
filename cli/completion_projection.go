@@ -2,24 +2,26 @@ package cli
 
 const completionReferenceScopeCapacityFactor = 2
 
-// completionStaticProjector projects only the detached presentation facts that
+// syntaxProjection projects only the detached presentation facts that
 // can become static Completion output. It is operation-local and derives every
 // answer from the canonical semantic view, effective grammar, release law, and
 // localization owner; it retains no projected state across operations.
-type completionStaticProjector struct {
+type syntaxProjection struct {
 	operation               *invocation
-	model                   *effectiveModel
+	model                   *model
 	grammar                 grammarView
 	visibility              ReferenceVisibility
 	scheme                  ReleaseScheme
 	release                 string
 	locale                  string
 	applicationLocalization localizationSnapshot
-	commands                map[CommandID]completionStaticCommand
-	grammarScopes           map[CommandID]*completionStaticGrammarScope
+	commands                map[CommandID]syntaxCommand
+	grammarScopes           map[CommandID]*syntaxScope
+	blockedCommands         map[CommandID]struct{}
+	blockedFlags            map[FlagID]struct{}
 }
 
-type completionStaticGrammarScope struct {
+type syntaxScope struct {
 	commandEntriesResolved bool
 	commandEntries         map[CommandEntryID]commandEntryGrammar
 	canonicalEntries       map[CommandID]commandEntryGrammar
@@ -31,32 +33,36 @@ type completionStaticGrammarScope struct {
 	flagSpellings          map[FlagSpellingID]string
 }
 
-type completionStaticCommand struct {
-	resolved  bool
+type syntaxCommand struct {
 	available bool
 	visible   bool
 	parent    CommandID
 	name      string
 }
 
-func completionResultLocale(model *effectiveModel, requested, selector Locale) (Locale, error) {
+func completionResultLocale(model *model, requested, selector Locale) (Locale, error) {
 	if !model.Valid() {
 		return "", errInvalidStaticProjectionInput
 	}
-	localization := model.Application().localization
-	locale, err := selectEffectiveLocale(string(requested), string(selector), localization.SourceLocale())
+	application := model.Application()
+	localization := application.localization
+	locale, err := selectEffectiveLocale(string(requested), string(selector), localization.source)
 	if err != nil {
 		return "", errInvalidStaticProjectionInput
 	}
 	return Locale(locale), nil
 }
 
-func prepareCompletionStaticProjector(operation *invocation, visibility ReferenceVisibility, requested Locale) (*completionStaticProjector, error) {
-	if operation == nil || (visibility != ReferenceVisibilityPublic && visibility != ReferenceVisibilityAll) {
+func newSyntaxProjection(operation *invocation, visibility ReferenceVisibility, requested Locale) (*syntaxProjection, error) {
+	invalidVisibility := visibility != ReferenceVisibilityPublic && visibility != ReferenceVisibilityAll
+	if operation == nil {
 		return nil, errInvalidStaticProjectionInput
 	}
-	model := operation.analysis.effectiveModel
-	grammar, ok := operation.analysis.effectiveModel.EffectiveGrammar()
+	if invalidVisibility {
+		return nil, errInvalidStaticProjectionInput
+	}
+	model := operation.analysis.model
+	grammar, ok := model.EffectiveGrammar()
 	if !ok {
 		panic("cli: accepted completion operation has no effective grammar")
 	}
@@ -64,12 +70,10 @@ func prepareCompletionStaticProjector(operation *invocation, visibility Referenc
 	if err != nil {
 		return nil, err
 	}
-	scheme := model.Application().release
-	release := ""
-	if scheme.valid() {
-		release = scheme.current()
-	}
-	projector := &completionStaticProjector{
+	application := model.Application()
+	scheme := application.release
+	release := scheme.current()
+	projector := &syntaxProjection{
 		operation:               operation,
 		model:                   model,
 		grammar:                 grammar,
@@ -77,47 +81,69 @@ func prepareCompletionStaticProjector(operation *invocation, visibility Referenc
 		scheme:                  scheme,
 		release:                 release,
 		locale:                  string(locale),
-		applicationLocalization: model.Application().localization,
-		commands:                make(map[CommandID]completionStaticCommand),
-		grammarScopes:           make(map[CommandID]*completionStaticGrammarScope),
+		applicationLocalization: application.localization,
+		commands:                make(map[CommandID]syntaxCommand),
+		grammarScopes:           make(map[CommandID]*syntaxScope),
 	}
 	return projector, nil
 }
 
-func (projector *completionStaticProjector) localizationForCommand(command CommandID) localizationSnapshot {
-	if localization := projector.operation.LocalizationForCommand(command); localization.Enabled() {
+// applySuppressions retains only the structural facts relevant to syntax
+// candidates; form/term suppression is consumed by the argument path instead.
+func (p *syntaxProjection) applySuppressions(blocked []structuralSuppression) {
+	for _, item := range blocked {
+		switch item.target.Kind() {
+		case conditionTargetCommand:
+			if p.blockedCommands == nil {
+				p.blockedCommands = make(map[CommandID]struct{})
+			}
+			command := item.target.Command()
+			p.blockedCommands[command] = struct{}{}
+		case conditionTargetFlag:
+			if p.blockedFlags == nil {
+				p.blockedFlags = make(map[FlagID]struct{})
+			}
+			flag := item.target.Flag()
+			p.blockedFlags[flag] = struct{}{}
+		case conditionTargetArgumentForm, conditionTargetArgumentTerm, conditionTargetUnknown:
+		}
+	}
+}
+
+func (p *syntaxProjection) commandLocale(command CommandID) localizationSnapshot {
+	if localization := p.operation.LocalizationForCommand(command); localization.enabled {
 		return localization
 	}
-	return projector.applicationLocalization
+	return p.applicationLocalization
 }
 
-func (projector *completionStaticProjector) localizationForEntry(entry CommandEntryID, parent CommandID) localizationSnapshot {
-	if localization := projector.operation.LocalizationForCommandEntry(entry); localization.Enabled() {
+func (p *syntaxProjection) entryLocale(entry CommandEntryID, parent CommandID) localizationSnapshot {
+	if localization := p.operation.LocalizationForCommandEntry(entry); localization.enabled {
 		return localization
 	}
-	return projector.localizationForCommand(parent)
+	return p.commandLocale(parent)
 }
 
-func (projector *completionStaticProjector) lifecycle(lifecycle ReleaseLifecycle) (LifecycleState, error) {
-	return referenceLifecycleState(projector.scheme, lifecycle, projector.release)
+func (p *syntaxProjection) lifecycle(lifecycle ReleaseLifecycle) (LifecycleState, error) {
+	return referenceLifecycleState(p.scheme, lifecycle, p.release)
 }
 
-func (projector *completionStaticProjector) grammarScope(command CommandID) *completionStaticGrammarScope {
-	scope := projector.grammarScopes[command]
+func (p *syntaxProjection) grammarScope(command CommandID) *syntaxScope {
+	scope := p.grammarScopes[command]
 	if scope == nil {
-		scope = &completionStaticGrammarScope{}
-		projector.grammarScopes[command] = scope
+		scope = &syntaxScope{}
+		p.grammarScopes[command] = scope
 	}
 	return scope
 }
 
-func (projector *completionStaticProjector) resolveCommandEntries(command CommandID) *completionStaticGrammarScope {
-	scope := projector.grammarScope(command)
+func (p *syntaxProjection) entries(command CommandID) *syntaxScope {
+	scope := p.grammarScope(command)
 	if scope.commandEntriesResolved {
 		return scope
 	}
 	scope.commandEntriesResolved = true
-	entries := projector.grammar.CommandEntries(command)
+	entries := p.grammar.CommandEntries(command)
 	for _, entry := range entries {
 		if scope.commandEntries == nil {
 			scope.commandEntries = make(map[CommandEntryID]commandEntryGrammar, len(entries))
@@ -133,13 +159,13 @@ func (projector *completionStaticProjector) resolveCommandEntries(command Comman
 	return scope
 }
 
-func (projector *completionStaticProjector) resolveActionCommands(command CommandID) *completionStaticGrammarScope {
-	scope := projector.grammarScope(command)
+func (p *syntaxProjection) actions(command CommandID) *syntaxScope {
+	scope := p.grammarScope(command)
 	if scope.actionCommandsResolved {
 		return scope
 	}
 	scope.actionCommandsResolved = true
-	actions := projector.grammar.ActionCommands(command)
+	actions := p.grammar.ActionCommands(command)
 	for _, action := range actions {
 		if scope.actionCommands == nil {
 			scope.actionCommands = make(map[ActionEntryID]actionCommandGrammar, len(actions))
@@ -149,13 +175,13 @@ func (projector *completionStaticProjector) resolveActionCommands(command Comman
 	return scope
 }
 
-func (projector *completionStaticProjector) resolveActionFlags(command CommandID) *completionStaticGrammarScope {
-	scope := projector.grammarScope(command)
+func (p *syntaxProjection) actionFlags(command CommandID) *syntaxScope {
+	scope := p.grammarScope(command)
 	if scope.actionFlagsResolved {
 		return scope
 	}
 	scope.actionFlagsResolved = true
-	actions := projector.grammar.ActionFlags(command)
+	actions := p.grammar.ActionFlags(command)
 	for _, action := range actions {
 		if scope.actionFlags == nil {
 			scope.actionFlags = make(map[ActionEntryID]semanticActionFlagGrammar, len(actions))
@@ -165,15 +191,15 @@ func (projector *completionStaticProjector) resolveActionFlags(command CommandID
 	return scope
 }
 
-func (projector *completionStaticProjector) resolveFlagSpellings(command CommandID) *completionStaticGrammarScope {
-	scope := projector.grammarScope(command)
+func (p *syntaxProjection) spellings(command CommandID) *syntaxScope {
+	scope := p.grammarScope(command)
 	if scope.flagsResolved {
 		return scope
 	}
 	scope.flagsResolved = true
-	flags := projector.grammar.Flags(command)
+	flags := p.grammar.Flags(command)
 	for _, flag := range flags {
-		for _, spelling := range flag.Spellings() {
+		for _, spelling := range flag.spellings {
 			if scope.flagSpellings == nil {
 				scope.flagSpellings = make(map[FlagSpellingID]string)
 			}
@@ -183,8 +209,8 @@ func (projector *completionStaticProjector) resolveFlagSpellings(command Command
 	return scope
 }
 
-func (projector *completionStaticProjector) canonicalEntry(command CommandID) (commandEntryGrammar, bool) {
-	record, ok := projector.model.Command(command)
+func (p *syntaxProjection) canonicalEntry(command CommandID) (commandEntryGrammar, bool) {
+	record, ok := p.model.Command(command)
 	if !ok {
 		return commandEntryGrammar{}, false
 	}
@@ -192,62 +218,62 @@ func (projector *completionStaticProjector) canonicalEntry(command CommandID) (c
 	if !ok {
 		return commandEntryGrammar{}, false
 	}
-	entry, ok := projector.resolveCommandEntries(parent).canonicalEntries[command]
+	scope := p.entries(parent)
+	entry, ok := scope.canonicalEntries[command]
 	return entry, ok
 }
 
-func (projector *completionStaticProjector) command(command CommandID) (completionStaticCommand, bool) {
-	if cached, ok := projector.commands[command]; ok && cached.resolved {
+func (p *syntaxProjection) command(command CommandID) (syntaxCommand, bool) {
+	if cached, ok := p.commands[command]; ok {
 		return cached, true
 	}
-	record, ok := projector.model.Command(command)
+	record, ok := p.model.Command(command)
 	if !ok {
-		return completionStaticCommand{}, false
+		return syntaxCommand{}, false
 	}
-	state := completionStaticCommand{
-		resolved:  true,
+	state := syntaxCommand{
 		available: true,
 		visible:   true,
 	}
 	parent, hasParent := record.Parent()
 	if !hasParent {
-		state.visible = projector.visibility == ReferenceVisibilityAll || !record.presentation.hidden
-		projector.commands[command] = state
+		state.visible = p.visibility == ReferenceVisibilityAll || !record.presentation.hidden
+		p.commands[command] = state
 		return state, true
 	}
-	parentState, ok := projector.command(parent)
+	parentState, ok := p.command(parent)
 	if !ok {
-		return completionStaticCommand{}, false
+		return syntaxCommand{}, false
 	}
-	entry, ok := projector.canonicalEntry(command)
+	entry, ok := p.canonicalEntry(command)
 	if !ok {
-		return completionStaticCommand{}, false
+		return syntaxCommand{}, false
 	}
-	entryRecord, ok := projector.model.CommandEntry(entry.id)
+	entryRecord, ok := p.model.CommandEntry(entry.id)
 	if !ok {
-		return completionStaticCommand{}, false
+		return syntaxCommand{}, false
 	}
-	lifecycle, err := projector.lifecycle(entryRecord.lifecycle)
+	lifecycle, err := p.lifecycle(entryRecord.lifecycle)
 	if err != nil {
-		return completionStaticCommand{}, false
+		return syntaxCommand{}, false
 	}
 	state.available = parentState.available && referenceAvailable(lifecycle)
-	state.visible = state.available && parentState.visible &&
-		(projector.visibility == ReferenceVisibilityAll || !record.presentation.hidden)
+	visibleToCaller := p.visibility == ReferenceVisibilityAll || !record.presentation.hidden
+	state.visible = state.available && parentState.visible && visibleToCaller
 	state.parent = parent
 	state.name = entry.name
-	projector.commands[command] = state
+	p.commands[command] = state
 	return state, true
 }
 
-func (projector *completionStaticProjector) commandPath(command CommandID) ([]string, bool) {
-	if _, ok := projector.command(command); !ok {
+func (p *syntaxProjection) commandPath(command CommandID) ([]string, bool) {
+	if _, ok := p.command(command); !ok {
 		return nil, false
 	}
-	depth := 0
+	var depth int
 	for current := command; current.present(); {
-		state, ok := projector.commands[current]
-		if !ok || !state.resolved {
+		state, ok := p.commands[current]
+		if !ok {
 			return nil, false
 		}
 		if state.name != "" {
@@ -255,10 +281,13 @@ func (projector *completionStaticProjector) commandPath(command CommandID) ([]st
 		}
 		current = state.parent
 	}
+	if depth == 0 {
+		return nil, true
+	}
 	path := make([]string, depth)
 	index := depth - 1
 	for current := command; current.present(); {
-		state := projector.commands[current]
+		state := p.commands[current]
 		if state.name != "" {
 			path[index] = state.name
 			index--
@@ -268,28 +297,33 @@ func (projector *completionStaticProjector) commandPath(command CommandID) ([]st
 	return path, true
 }
 
-func (projector *completionStaticProjector) commandEntryGrammar(record commandEntryRecord) (commandEntryGrammar, bool) {
-	entry, ok := projector.resolveCommandEntries(record.parent).commandEntries[record.meta.id]
+func (p *syntaxProjection) commandEntryGrammar(record commandEntryRecord) (commandEntryGrammar, bool) {
+	scope := p.entries(record.parent)
+	entry, ok := scope.commandEntries[record.meta.id]
 	return entry, ok
 }
 
-func (projector *completionStaticProjector) commandItem(client CompletionClient, candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
-	if candidate.Kind() == completionSyntaxCandidateCommandEntry {
-		return projector.commandEntryItem(client, candidate, targetIndex)
+func (p *syntaxProjection) commandItem(candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
+	if candidate.kind == completionSyntaxCandidateCommandEntry {
+		return p.commandEntryItem(candidate, targetIndex)
 	}
-	return projector.actionSyntaxItem(client, candidate, targetIndex)
+	return p.actionSyntaxItem(candidate, targetIndex)
 }
 
-func (projector *completionStaticProjector) commandEntryItem(client CompletionClient, candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
-	record, ok := projector.model.CommandEntry(candidate.CommandEntry())
+func (p *syntaxProjection) commandEntryItem(candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
+	candidateEntry := candidate.CommandEntry()
+	record, ok := p.model.CommandEntry(candidateEntry)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	entry, ok := projector.commandEntryGrammar(record)
+	entry, ok := p.commandEntryGrammar(record)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	projection, err := effectiveCommandEntryProjection(projector.model, projector.grammar, projector.scheme, projector.release, projector.visibility, record.meta.id)
+	if _, blocked := p.blockedCommands[entry.target]; blocked {
+		return CompletionItem{}, false
+	}
+	projection, err := p.model.projectCommandEntry(p.grammar, p.scheme, p.release, p.visibility, record, entry)
 	if err != nil || !projection.visible {
 		return CompletionItem{}, false
 	}
@@ -315,58 +349,67 @@ func (projector *completionStaticProjector) commandEntryItem(client CompletionCl
 			CommandEntry: record.meta.id,
 		},
 	}
-	if client.Capabilities.Descriptions {
-		description := record.presentation.description
-		localization := projector.localizationForEntry(record.meta.id, record.parent)
-		if (entry.kind == CommandEntryAlias || entry.kind == CommandEntryShortcut) &&
-			description.Short == "" &&
-			description.Long == "" {
-			if target, ok := projector.model.Command(record.target); ok {
-				description = target.presentation.description
-				localization = projector.localizationForCommand(record.target)
-			}
+	description := record.presentation.description
+	localization := p.entryLocale(record.meta.id, record.parent)
+	if (entry.kind == CommandEntryAlias || entry.kind == CommandEntryShortcut) &&
+		description.Short == "" &&
+		description.Long == "" {
+		if target, ok := p.model.Command(record.target); ok {
+			description = target.presentation.description
+			localization = p.commandLocale(record.target)
 		}
-		item.Description = referenceText(localization, projector.locale, description.Short)
 	}
-	if !client.Capabilities.CandidateKinds {
-		item.Kind = CompletionCandidateUnknown
-	}
+	item.Description = referenceText(localization, p.locale, description.Short)
 	item.TargetIndexes = []int{targetIndex}
 	item.Match = CompletionMatch{}
 	return item, true
 }
 
-func (projector *completionStaticProjector) flagItem(client CompletionClient, candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
-	if candidate.Kind() == completionSyntaxCandidateFlagSpelling {
-		return projector.flagSpellingItem(client, candidate, targetIndex)
+func (p *syntaxProjection) flagItem(candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
+	if candidate.kind == completionSyntaxCandidateFlagSpelling {
+		return p.flagSpellingItem(candidate, targetIndex)
 	}
-	return projector.actionSyntaxItem(client, candidate, targetIndex)
+	return p.actionSyntaxItem(candidate, targetIndex)
 }
 
-func (projector *completionStaticProjector) actionSyntaxItem(client CompletionClient, candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
-	record, ok := projector.model.ActionEntry(candidate.ActionEntry())
+func (p *syntaxProjection) actionSyntaxItem(candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
+	candidateAction := candidate.ActionEntry()
+	record, ok := p.model.ActionEntry(candidateAction)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	parent, ok := projector.command(record.parent)
+	parent, ok := p.command(record.parent)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	state, err := projector.lifecycle(record.lifecycle)
-	if err != nil || !referenceAvailable(state) || !parent.available || !parent.visible ||
-		(projector.visibility == ReferenceVisibilityPublic && record.presentation.hidden) {
+	state, err := p.lifecycle(record.lifecycle)
+	if err != nil {
+		return CompletionItem{}, false
+	}
+	if !referenceAvailable(state) {
+		return CompletionItem{}, false
+	}
+	if !parent.available {
+		return CompletionItem{}, false
+	}
+	if !parent.visible {
+		return CompletionItem{}, false
+	}
+	if p.visibility == ReferenceVisibilityPublic && record.presentation.hidden {
 		return CompletionItem{}, false
 	}
 	var value string
-	switch candidate.Kind() {
+	switch candidate.kind {
 	case completionSyntaxCandidateCommandAction:
-		action, exists := projector.resolveActionCommands(record.parent).actionCommands[record.meta.id]
+		scope := p.actions(record.parent)
+		action, exists := scope.actionCommands[record.meta.id]
 		if !exists {
 			return CompletionItem{}, false
 		}
 		value = action.name
 	case completionSyntaxCandidateFlagAction:
-		action, exists := projector.resolveActionFlags(record.parent).actionFlags[record.meta.id]
+		scope := p.actionFlags(record.parent)
+		action, exists := scope.actionFlags[record.meta.id]
 		if !exists {
 			return CompletionItem{}, false
 		}
@@ -374,16 +417,19 @@ func (projector *completionStaticProjector) actionSyntaxItem(client CompletionCl
 	default:
 		return CompletionItem{}, false
 	}
-	return projector.actionEntryItem(client, record, state, value, targetIndex)
+	return p.actionEntryItem(record, state, value, targetIndex)
 }
 
-func (projector *completionStaticProjector) actionEntryItem(client CompletionClient, record actionEntryRecord, state LifecycleState, value string, targetIndex int) (CompletionItem, bool) {
+func (p *syntaxProjection) actionEntryItem(record actionEntryRecord, state LifecycleState, value string, targetIndex int) (CompletionItem, bool) {
 	if value == "" {
 		return CompletionItem{}, false
 	}
+	localization := p.commandLocale(record.parent)
+	description := referenceText(localization, p.locale, record.presentation.description.Short)
 	item := CompletionItem{
 		Value:          value,
 		DisplayText:    value,
+		Description:    description,
 		Kind:           CompletionCandidateAction,
 		SortText:       value,
 		LifecycleState: state,
@@ -391,48 +437,66 @@ func (projector *completionStaticProjector) actionEntryItem(client CompletionCli
 			Kind:        DeclarationKindActionEntry,
 			ActionEntry: record.meta.id,
 		},
+		TargetIndexes: []int{targetIndex},
+		Match:         CompletionMatch{},
 	}
-	if client.Capabilities.Descriptions {
-		item.Description = referenceText(projector.localizationForCommand(record.parent), projector.locale, record.presentation.description.Short)
-	}
-	if !client.Capabilities.CandidateKinds {
-		item.Kind = CompletionCandidateUnknown
-	}
-	item.TargetIndexes = []int{targetIndex}
-	item.Match = CompletionMatch{}
 	return item, true
 }
 
-func (projector *completionStaticProjector) flagSpellingItem(client CompletionClient, candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
-	spellingRecord, ok := projector.model.FlagSpelling(candidate.FlagSpelling())
+func (p *syntaxProjection) flagSpellingItem(candidate completionSyntaxCandidate, targetIndex int) (CompletionItem, bool) {
+	candidateSpelling := candidate.FlagSpelling()
+	spellingRecord, ok := p.model.FlagSpelling(candidateSpelling)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	flagRecord, ok := projector.model.Flag(spellingRecord.flag)
+	flagRecord, ok := p.model.Flag(spellingRecord.flag)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	parent, ok := projector.command(flagRecord.command)
+	if _, blocked := p.blockedFlags[flagRecord.meta.id]; blocked {
+		return CompletionItem{}, false
+	}
+	parent, ok := p.command(flagRecord.command)
 	if !ok {
 		return CompletionItem{}, false
 	}
-	flagState, err := projector.lifecycle(flagRecord.lifecycle)
+	flagState, err := p.lifecycle(flagRecord.lifecycle)
 	if err != nil {
 		return CompletionItem{}, false
 	}
-	spellingState, err := projector.lifecycle(spellingRecord.lifecycle)
-	if err != nil || !referenceAvailable(flagState) || !referenceAvailable(spellingState) || !parent.available ||
-		!parent.visible ||
-		(projector.visibility == ReferenceVisibilityPublic && (flagRecord.presentation.hidden || spellingRecord.hidden)) {
+	spellingState, err := p.lifecycle(spellingRecord.lifecycle)
+	if err != nil {
 		return CompletionItem{}, false
 	}
-	text, ok := projector.resolveFlagSpellings(flagRecord.command).flagSpellings[spellingRecord.meta.id]
-	if !ok || text == "" {
+	if !referenceAvailable(flagState) {
 		return CompletionItem{}, false
 	}
+	if !referenceAvailable(spellingState) {
+		return CompletionItem{}, false
+	}
+	if !parent.available {
+		return CompletionItem{}, false
+	}
+	if !parent.visible {
+		return CompletionItem{}, false
+	}
+	if p.visibility == ReferenceVisibilityPublic && (flagRecord.presentation.hidden || spellingRecord.hidden) {
+		return CompletionItem{}, false
+	}
+	scope := p.spellings(flagRecord.command)
+	text, ok := scope.flagSpellings[spellingRecord.meta.id]
+	if !ok {
+		return CompletionItem{}, false
+	}
+	if text == "" {
+		return CompletionItem{}, false
+	}
+	localization := p.commandLocale(flagRecord.command)
+	description := referenceText(localization, p.locale, flagRecord.presentation.description.Short)
 	item := CompletionItem{
 		Value:          text,
 		DisplayText:    text,
+		Description:    description,
 		Kind:           CompletionCandidateFlag,
 		SortText:       text,
 		LifecycleState: spellingState,
@@ -440,19 +504,14 @@ func (projector *completionStaticProjector) flagSpellingItem(client CompletionCl
 			Kind:         DeclarationKindFlagSpelling,
 			FlagSpelling: spellingRecord.meta.id,
 		},
+		TargetIndexes: []int{targetIndex},
+		Match:         CompletionMatch{},
 	}
-	if client.Capabilities.Descriptions {
-		item.Description = referenceText(projector.localizationForCommand(flagRecord.command), projector.locale, flagRecord.presentation.description.Short)
-	}
-	if !client.Capabilities.CandidateKinds {
-		item.Kind = CompletionCandidateUnknown
-	}
-	item.TargetIndexes = []int{targetIndex}
-	item.Match = CompletionMatch{}
 	return item, true
 }
 
-func completionStaticProjectionNeedsReference(effectiveModel *effectiveModel, grammar grammarResult) bool {
+func (op *completionOperation) needsReference(grammar grammarResult) bool {
+	effectiveModel := op.invocation.analysis.model
 	if !effectiveModel.Valid() {
 		return true
 	}

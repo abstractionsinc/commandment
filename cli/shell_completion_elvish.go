@@ -1,6 +1,9 @@
 package cli
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 const (
 	shellVersionComponentMinimum = 2
@@ -22,16 +25,18 @@ func elvishGenerationCapabilityForTarget(target string) (elvishGenerationCapabil
 	}
 	major, minor, ok := parseShellCompletionVersion(target)
 	if !ok {
+		quotedTarget := strconv.Quote(target)
 		failure := &shellCompletionError{
 			kind:   errInvalidShellCompletionGeneration,
-			detail: "invalid Elvish completion generation target version " + strconv.Quote(target),
+			detail: "invalid Elvish completion generation target version " + quotedTarget,
 		}
 		return 0, failure
 	}
 	if major == 0 && minor < elvishLegacyMinor011 {
+		quotedTarget := strconv.Quote(target)
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
-			detail: "Elvish completion generation target version " + strconv.Quote(target),
+			detail: "Elvish completion generation target version " + quotedTarget,
 		}
 		return 0, failure
 	}
@@ -56,18 +61,44 @@ func generateElvishCompletionScript(request shellCompletionScriptRequest) (strin
 	case elvishGenerationCurrent:
 	case elvishGeneration011:
 		template = elvish011CompletionScript
-		shellVersion = elvishSingleQuoted(request.TargetVersion)
+		shellVersion = "''"
 	case elvishGeneration012:
 		template = elvish012CompletionScript
-		shellVersion = elvishSingleQuoted(request.TargetVersion)
+		shellVersion = "''"
 	}
+	application := elvishSingleQuoted(request.ApplicationName)
+	activation := elvishSingleQuoted(request.ActivationEnvironment)
+	probe := elvishPresenceProbe(request.ActivationEnvironment)
+	quotedProbe := elvishSingleQuoted(probe)
+	value := elvishSingleQuoted(request.ActivationValue)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, elvishSingleQuoted(request.ApplicationName),
-		shellTemplateActivationMarker, elvishSingleQuoted(request.ActivationEnvironment),
+		shellTemplateAppMarker, application,
+		shellTemplateActivationMarker, activation,
 		"@@ACTIVATION_IDENT@@", request.ActivationEnvironment,
-		shellTemplateActivationValueMarker, elvishSingleQuoted(request.ActivationValue),
+		"@@ACTIVATION_PROBE@@", quotedProbe,
+		shellTemplateActivationValueMarker, value,
 		"@@SHELL_VERSION@@", shellVersion,
 	}
-	return renderShellCompletionScript(template, replacements), nil
+	script := renderShellCompletionScript(template, replacements)
+	return script, nil
+}
+
+// The legacy probe can interpolate only a POSIX variable identifier. Other
+// names cannot establish presence with this probe, so decline activation.
+func elvishPresenceProbe(name string) string {
+	const decline = "exit 2"
+	if name == "" {
+		return decline
+	}
+	if name[0] >= '0' && name[0] <= '9' {
+		return decline
+	}
+	invalid := func(r rune) bool {
+		return r != '_' && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}
+	if strings.ContainsFunc(name, invalid) {
+		return decline
+	}
+	return `if [ "${` + name + `+x}" = x ]; then printf present; else printf absent; fi`
 }

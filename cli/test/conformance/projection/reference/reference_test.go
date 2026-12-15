@@ -10,8 +10,6 @@ import (
 	"github.com/abstractionsinc/commandment/clitest"
 )
 
-var _ = errors.Is
-
 type referenceNameVerboseConfig struct {
 	Name    string
 	Verbose bool
@@ -144,12 +142,13 @@ func TestRunLoadsTransactionalResponseReferenceThroughCanonicalGrammar(t *testin
 			},
 		},
 	}
-	responseProof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	inspectionRequest := cli.InspectionRequest{
 		Args:          []string{"@args"},
 		ResponseFiles: semanticFiles.Access(),
-	})
+	}
+	responseProof := clitest.Inspect(t.Context(), app, inspectionRequest)
 	responseProof.Require(t, clitest.InspectionReady())
-	err = app.Run(t.Context(), cli.RunRequest{
+	runRequest := cli.RunRequest{
 		Args: []string{"@args"},
 		ResponseFiles: cli.ResponseFileAccess{
 			Load: func(_ context.Context, request cli.ResponseFileRequest) (cli.ResponseFile, error) {
@@ -165,7 +164,8 @@ func TestRunLoadsTransactionalResponseReferenceThroughCanonicalGrammar(t *testin
 				return file, nil
 			},
 		},
-	})
+	}
+	err = app.Run(t.Context(), runRequest)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -287,9 +287,10 @@ func TestCompiledApplicationPublishesLocalizedReleaseFilteredReference(t *testin
 	}
 	clitest.Reference(app, referenceOptionsUnderTest2).Require(t, secondReferenceExpectations...)
 
-	if _, err := app.Reference(cli.ReferenceOptions{
+	options := cli.ReferenceOptions{
 		Release: "missing",
-	}); err == nil {
+	}
+	if _, err := app.Reference(options); err == nil {
 		t.Fatal("Reference(invalid release) error = nil")
 	}
 }
@@ -351,9 +352,10 @@ func TestPositionalFormSelectionClassifiesFixedAllocationsWithoutDeclarationOrde
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				fixture := referenceNewFormSelectionFixture(t, tc.a, tc.b, reverse)
-				inspectProof := clitest.Inspect(t.Context(), fixture.app, cli.InspectionRequest{
+				request := cli.InspectionRequest{
 					Args: []string{"x"},
-				})
+				}
+				inspectProof := clitest.Inspect(t.Context(), fixture.app, request)
 				expectations := []clitest.InspectionExpectation{
 					clitest.RootCommand().ArgumentFormSelectionOutcome(tc.wantStatus),
 					clitest.SelectionPathExactly(clitest.RootCommand()),
@@ -429,236 +431,12 @@ func TestProjectOperationReferencePreservesReferenceProjectionSemantics(t *testi
 	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
 }
 
-func TestProjectReferencePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceCommandIsAvailablePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceVisibleCommandPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestProjectReferenceCommandsPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestProjectReferenceDeclarationsPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestProjectReferenceValuesAndSignalsPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceLifecycleStatePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceHelpForCommandPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceCommandOrderPreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceCommandEntryVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceActionEntryVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceFlagVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceFlagSpellingVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceFormVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
-func TestReferenceArgumentTermVisiblePreservesReferenceProjectionSemantics(t *testing.T) {
-	t.Parallel()
-	type config = referenceNameSecretItemsEventsConfig
-	definition := cli.Definition[config]{
-		Name:    "tool",
-		Release: cli.Release.Ordered("2", "1", "2"),
-		Declare: declareReferenceProjectionFixture,
-	}
-	app := clitest.Compile(t, definition)
-	clitest.Schema(app).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-	clitest.Reference(app, cli.ReferenceOptions{
-		Visibility: cli.ReferenceVisibilityAll,
-	}).Require(t, clitest.RootCommand().Exists(), clitest.Command("child").Exists())
-}
-
 func TestProjectReference(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	if _, err := clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibility(255),
 		Order:      cli.ReferenceOrderDeclaration,
@@ -676,7 +454,7 @@ func TestProjectReference(t *testing.T) {
 func TestProjectReferenceDeclarations(t *testing.T) {
 	t.Parallel()
 	type config = referenceNameVerboseConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -686,7 +464,8 @@ func TestProjectReferenceDeclarations(t *testing.T) {
 				Name: "child",
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	clitest.Reference(app, cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
@@ -697,7 +476,7 @@ func TestProjectReferenceDeclarations(t *testing.T) {
 func TestProjectReferenceValuesAndSignals(t *testing.T) {
 	t.Parallel()
 	type config = referenceNameEventsConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			domain := cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) {
@@ -707,12 +486,91 @@ func TestProjectReferenceValuesAndSignals(t *testing.T) {
 			events := root.Signals.Endpoint(&root.Config.Events)
 			root.Signals.Policy(root.Signals.Match.Interrupt().Each(), root.Signals.Action.Emit(events))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
-	clitest.Reference(app, cli.ReferenceOptions{
+	options := cli.ReferenceOptions{
 		Visibility: cli.ReferenceVisibilityAll,
 		Order:      cli.ReferenceOrderDeclaration,
-	}).Require(t, clitest.RootCommand().ValueAt(0).Exists(), clitest.RootCommand().SignalPoliciesExactly(clitest.RootCommand().SignalPolicyAt(0)))
+	}
+	clitest.Reference(app, options).Require(t,
+		clitest.RootCommand().ValueAt(0).Domain(cli.ValueDomainUseDestination).Entry("one").Exists(),
+		clitest.RootCommand().SignalPolicyAt(0).ActionAt(0).Kind(cli.SignalActionEmit),
+		clitest.RootCommand().SignalPolicyAt(0).ActionAt(0).SignalEndpoint().Capacity(cli.SignalBacklogCapacity),
+	)
+
+	// Independent fixture expectations are necessary here: comparing a relationship
+	// with a locator selected from the same artifact cannot detect a wrong edge.
+	schema := app.Schema()
+	reference, err := app.Reference(options)
+	if err != nil {
+		t.Fatalf("Reference() error = %v", err)
+	}
+	if reference.Root == 0 || schema.Root != reference.Root {
+		t.Fatalf("static root identity differs: schema=%d reference=%d", schema.Root, reference.Root)
+	}
+	rootSchema := schema.Commands[schema.Root]
+	rootReference := reference.Commands[reference.Root]
+	if len(rootSchema.Values) != 1 || len(rootReference.Values) != 1 ||
+		rootSchema.Values[0] == 0 || rootSchema.Values[0] != rootReference.Values[0] {
+		t.Fatalf("static value identity: schema=%v reference=%v", rootSchema.Values, rootReference.Values)
+	}
+	valueID := rootReference.Values[0]
+	wantUse := cli.ValueDomainUse{Destination: valueID, Kind: cli.ValueDomainUseDestination}
+	var referenceEntryID cli.ValueDomainEntryID
+	matchedReferenceDomains := 0
+	for _, domain := range reference.ValueDomains {
+		if len(domain.Uses) != 1 || domain.Uses[0] != wantUse {
+			continue // Intrinsic domains are independent of the authored value.
+		}
+		matchedReferenceDomains++
+		if len(domain.Entries) != 1 {
+			t.Fatalf("authored Reference domain entries = %#v, want one", domain.Entries)
+		}
+		referenceEntryID = domain.Entries[0]
+	}
+	if matchedReferenceDomains != 1 || referenceEntryID == 0 {
+		t.Fatalf("authored Reference domain use missing or duplicated: %#v", reference.ValueDomains)
+	}
+	entry, entryExists := reference.ValueDomainEntries[referenceEntryID]
+	if !entryExists || entry.Name != "one" || entry.Kind != cli.ValueDomainEntryCanonical {
+		t.Fatalf("authored domain entry = %#v, present=%t", entry, entryExists)
+	}
+	matchedSchemaDomains := 0
+	for _, domain := range schema.ValueDomains {
+		if len(domain.Uses) != 1 || domain.Uses[0] != wantUse {
+			continue
+		}
+		matchedSchemaDomains++
+		if len(domain.Entries) != 1 || domain.Entries[0] != referenceEntryID {
+			t.Fatalf("Schema domain-entry closure differs from Reference: schema=%#v entry=%d", domain, referenceEntryID)
+		}
+	}
+	if matchedSchemaDomains != 1 {
+		t.Fatalf("authored Schema domain use missing or duplicated: %#v", schema.ValueDomains)
+	}
+	if len(rootSchema.SignalPolicies) != 1 || len(rootReference.SignalPolicies) != 1 ||
+		rootSchema.SignalPolicies[0] == 0 || rootSchema.SignalPolicies[0] != rootReference.SignalPolicies[0] {
+		t.Fatalf("static signal policy identity: schema=%v reference=%v", rootSchema.SignalPolicies, rootReference.SignalPolicies)
+	}
+	policyID := rootReference.SignalPolicies[0]
+	policy, policyExists := reference.SignalPolicies[policyID]
+	if !policyExists || policy.Selector.Kind != cli.SignalSelectorInterrupt ||
+		len(policy.Actions) != 1 || policy.Actions[0].Kind != cli.SignalActionEmit {
+		t.Fatalf("Reference signal policy = %#v, exists=%t", policy, policyExists)
+	}
+	endpointID := policy.Actions[0].EndpointID
+	endpoint, endpointExists := reference.SignalEndpoints[endpointID]
+	if endpointID == 0 || !endpointExists || endpoint.Command != reference.Root ||
+		endpoint.Capacity != cli.SignalBacklogCapacity || len(endpoint.Policies) != 1 || endpoint.Policies[0] != policyID {
+		t.Fatalf("Reference signal endpoint closure: id=%d endpoint=%#v exists=%t", endpointID, endpoint, endpointExists)
+	}
+	schemaPolicy, schemaPolicyExists := schema.SignalPolicies[policyID]
+	schemaEndpoint, schemaEndpointExists := schema.SignalEndpoints[endpointID]
+	if !schemaPolicyExists || len(schemaPolicy.Actions) != 1 || schemaPolicy.Actions[0].EndpointID != endpointID ||
+		!schemaEndpointExists || schemaEndpoint.Capacity != cli.SignalBacklogCapacity {
+		t.Fatalf("Schema signal relationship differs: policy=%#v endpoint=%#v", schemaPolicy, schemaEndpoint)
+	}
 }
 
 type referenceTokenLanguageRuntimeABConfig struct {
@@ -767,7 +625,7 @@ func referenceNewFormSelectionFixture(t *testing.T, a, b referencePositionalForm
 	failure := errors.New("form-b operational failure")
 	var valueA cli.Destination[config, string]
 	var valueB cli.Destination[config, string]
-	app, err := cli.Compile(cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			valueA = root.Values.Value(&root.Config.A, referenceFormSelectionCodec("A", a, failure, callsA))
@@ -786,7 +644,8 @@ func referenceNewFormSelectionFixture(t *testing.T, a, b referencePositionalForm
 				declareB()
 			}
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatal(err)
 	}

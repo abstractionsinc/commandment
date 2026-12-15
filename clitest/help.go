@@ -1900,8 +1900,8 @@ func equalHelpFlagSpelling(got, expected cli.FlagSpelling) bool {
 		got.ValueMode == expected.ValueMode &&
 		slices.Equal(got.ValueForms, expected.ValueForms) &&
 		got.Sensitive == expected.Sensitive &&
-		equalHelpValueLiteralPointer(got.FixedValue, expected.FixedValue) &&
-		equalHelpValueLiteralPointer(got.ImplicitValue, expected.ImplicitValue)
+		equalHelpSpellingValue(got.FixedValue, expected.FixedValue) &&
+		equalHelpSpellingValue(got.ImplicitValue, expected.ImplicitValue)
 }
 
 func evaluateHelpExistence(subject evaluationField, expected bool, status locatorResolutionStatus) evaluationResult {
@@ -2101,4 +2101,27 @@ func (e helpExamplesExpectation) evaluateHelp(page cli.HelpPage) evaluationResul
 		return provedResult()
 	}
 	return orderedCollectionMismatch(evaluationText("help examples"), semanticNameExamples, e.expected, page.Examples)
+}
+
+func equalHelpSpellingValue(left, right *cli.ValueDefault) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	if left.Sensitive != right.Sensitive || left.Redacted != right.Redacted || left.HasRepresentation != right.HasRepresentation {
+		return false
+	}
+	if !equalHelpValueLiteralPointer(left.Scalar, right.Scalar) {
+		return false
+	}
+	if left.Sequence == nil || right.Sequence == nil {
+		if left.Sequence != nil || right.Sequence != nil {
+			return false
+		}
+	} else if left.Sequence.ElementType != right.Sequence.ElementType || !slices.Equal(left.Sequence.Elements, right.Sequence.Elements) {
+		return false
+	}
+	if left.Keyed == nil || right.Keyed == nil {
+		return left.Keyed == nil && right.Keyed == nil
+	}
+	return left.Keyed.KeyType == right.Keyed.KeyType && left.Keyed.ValueType == right.Keyed.ValueType && slices.Equal(left.Keyed.Entries, right.Keyed.Entries)
 }

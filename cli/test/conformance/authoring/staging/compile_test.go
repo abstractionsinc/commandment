@@ -2,14 +2,11 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
 	"github.com/abstractionsinc/commandment/clitest"
 )
-
-var _ = errors.Is
 
 type authoringStorageNameNestConfig struct {
 	Name string
@@ -40,9 +37,10 @@ func TestBindConfigurationStorageReplaysTypedFieldRelationship(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--count", "7"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if got.Nest.Count != 7 {
@@ -77,9 +75,10 @@ func TestBindConfigurationStoragePreservesAuthoringSemantics(t *testing.T) {
 		},
 	}
 	app := clitest.Compile(t, definition)
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--count", "9"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	if got.Nested.Count != 9 {
@@ -227,13 +226,14 @@ func TestAuthoringTransactionRejectsCrossTransactionReplacement(t *testing.T) {
 	t.Parallel()
 	type config = authoringTransactionValueConfig
 	var foreign cli.FlagDeclaration[config, string]
-	clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "foreign",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			foreign = root.Flags.String(&root.Config.Value)
 			foreign.Long("foreign")
 		},
-	})
+	}
+	clitest.Compile(t, definition)
 	proof := clitest.CompileFails(t, cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
@@ -249,14 +249,15 @@ func TestCommandDeclarationRejectsForeignParentStream(t *testing.T) {
 	t.Parallel()
 	type config struct{}
 	var foreign cli.CommandDeclaration[config]
-	clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "foreign",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			foreign = root.Subcommands.Command(cli.Command[struct{}]{
 				Name: "foreign-child",
 			})
 		},
-	})
+	}
+	clitest.Compile(t, definition)
 	clitest.CompileFails(t, cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
@@ -320,6 +321,21 @@ func TestAuthoringTransactionRejectsInvalidAccessTopology(t *testing.T) {
 	t.Parallel()
 	type rootConfig = authoringTransactionProfileRootConfig
 	type childConfig = authoringTransactionProfileLocaleChildConfig
+	t.Run("valid ancestor access", func(t *testing.T) {
+		t.Parallel()
+		seen, calls := "", 0
+		definition := cli.Definition[rootConfig]{Name: "tool", Declare: func(root *cli.CommandBuilder[rootConfig]) {
+			profile := root.Values.String(&root.Config.Profile)
+			root.Flags.ValueFor(profile).Long("profile")
+			root.Subcommands.Command(cli.Command[childConfig]{Name: "child", Declare: func(child *cli.CommandBuilder[childConfig]) {
+				child.Access.Value(profile, &child.Config.Profile)
+			}, Run: func(_ context.Context, cfg *childConfig) error { calls++; seen = cfg.Profile; return nil }})
+		}}
+		app := clitest.Compile(t, definition)
+		if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"--profile", "alice", "child"}}); err != nil || calls != 1 || seen != "alice" {
+			t.Fatalf("ancestor Access: err=%v calls=%d value=%q, want one alice", err, calls, seen)
+		}
+	})
 	t.Run("local value", func(t *testing.T) {
 		t.Parallel()
 		proof := clitest.CompileFails(t, cli.Definition[rootConfig]{
@@ -369,7 +385,7 @@ func TestAuthoringTransactionRejectsInvalidAccessTopology(t *testing.T) {
 func TestAuthoringTransactionStagesOrderedRecordsForPublicProjection(t *testing.T) {
 	t.Parallel()
 	type config = authoringTransactionNameConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -379,7 +395,8 @@ func TestAuthoringTransactionStagesOrderedRecordsForPublicProjection(t *testing.
 				form.ValueFor(name, "name").Optional()
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	flag := root.Flag("--name")
 	form := root.ArgumentFormAt(0)
@@ -420,14 +437,16 @@ func TestDefinitionAuthoringLowersRootAndChildConfigurationFactories(t *testing.
 		Run: func(_ context.Context, c *rootConfig) error { rootSeen = c.Name == "root"; return nil },
 	}
 	app := compileMustCompilePublic(t, definition)
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--name", "root"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("root Run: %v", err)
 	}
-	if err := app.Run(t.Context(), cli.RunRequest{
+	runRequest := cli.RunRequest{
 		Args: []string{"child", "--count", "3"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), runRequest); err != nil {
 		t.Fatalf("child Run: %v", err)
 	}
 	if !rootSeen || !childSeen {
@@ -458,9 +477,10 @@ func TestCaptureDefinitionAuthoringPreservesDefinitionAuthoringSemantics(t *test
 		},
 	}
 	app := clitest.Compile(t, definition)
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--name", "value"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	if ran != "value" {
@@ -517,7 +537,7 @@ func TestArgumentFormChildExpiresAfterNestedCallback(t *testing.T) {
 	t.Parallel()
 	type config = selectionValueConfig
 	var retained *cli.ArgumentFormBuilder[config]
-	_, err := cli.Compile(cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "argument-child-expiry",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
@@ -525,7 +545,8 @@ func TestArgumentFormChildExpiresAfterNestedCallback(t *testing.T) {
 				form.String(&form.Config.Value, "value")
 			})
 		},
-	})
+	}
+	_, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -543,12 +564,13 @@ func TestArgumentFormsAcceptExplicitEmptyAndRejectNilOrNonterminalTail(t *testin
 	t.Parallel()
 	t.Run("explicit empty", func(t *testing.T) {
 		t.Parallel()
-		app := clitest.Compile(t, cli.Definition[struct{}]{
+		definition := cli.Definition[struct{}]{
 			Name: "empty-form",
 			Declare: func(root *cli.CommandBuilder[struct{}]) {
 				root.Arguments.Form(func(*cli.ArgumentFormBuilder[struct{}]) {})
 			},
-		})
+		}
+		app := clitest.Compile(t, definition)
 		form := clitest.RootCommand().ArgumentFormAt(0)
 		clitest.Schema(app).Require(
 			t,
@@ -673,7 +695,7 @@ func TestDefinitionAuthoringLowersStaticCommandShortcut(t *testing.T) {
 	t.Parallel()
 	type rootConfig = selectionRegionRootConfig
 	type childConfig = selectionModeChildConfig
-	app := clitest.Compile(t, cli.Definition[rootConfig]{
+	definition := cli.Definition[rootConfig]{
 		Name: "commandment",
 		Declare: func(root *cli.CommandBuilder[rootConfig]) {
 			region := root.Values.String(&root.Config.Region)
@@ -704,7 +726,8 @@ func TestDefinitionAuthoringLowersStaticCommandShortcut(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	serve := root.Command("serve")
 	quick := root.Shortcut("quick")
@@ -786,11 +809,11 @@ type cutoverGrammarConfig struct {
 	Profile string
 }
 
-type cutoverDefaultConfig struct{ Selector string }
+type cutoverDefaultConfig struct{ Selector, Gate string }
 
 func TestCompileAllowsVisibilityDependingOnFormOutput(t *testing.T) {
 	t.Parallel()
-	clitest.Compile(t, cli.Definition[cutoverAvailabilityConfig]{
+	definition := cli.Definition[cutoverAvailabilityConfig]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[cutoverAvailabilityConfig]) {
 			value := root.Values.String(&root.Config.Value)
@@ -799,11 +822,31 @@ func TestCompileAllowsVisibilityDependingOnFormOutput(t *testing.T) {
 			})
 			form.VisibleWhen(root.When.Resolved(value))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
+	schema := app.Schema()
+	root := schema.Commands[schema.Root]
+	if len(root.ArgumentForms) != 1 || len(root.Values) != 1 || len(root.Conditions) != 1 {
+		t.Fatalf("form visibility declaration not retained: forms=%v values=%v conditions=%#v", root.ArgumentForms, root.Values, root.Conditions)
+	}
+	condition := root.Conditions[0]
+	if condition.Target.Kind != cli.DeclarationKindArgumentForm ||
+		condition.Target.ArgumentForm != root.ArgumentForms[0] ||
+		condition.Effect != cli.ConditionEffectVisibility ||
+		condition.Expression.Kind != cli.ConditionExpressionResolved ||
+		condition.Expression.Destination != root.Values[0] {
+		t.Fatalf("form visibility relation = %#v, want exact form, Visible and Resolved(form value)", condition)
+	}
 }
 
 func TestCompileRejectsChildAvailabilityDependingOnChildLocalValue(t *testing.T) {
 	t.Parallel()
+	definition := cli.Definition[cutoverAvailabilityConfig]{Name: "tool", Declare: func(root *cli.CommandBuilder[cutoverAvailabilityConfig]) {
+		gate := root.Values.String(&root.Config.Value)
+		root.Flags.ValueFor(gate).Long("gate")
+		root.Subcommands.Command(cli.Command[struct{}]{Name: "child"}).AvailableWhen(root.When.Resolved(gate))
+	}}
+	clitest.Compile(t, definition)
 	var condition cli.Condition
 	clitest.CompileFails(t, cli.Definition[struct{}]{
 		Name: "tool",
@@ -822,13 +865,25 @@ func TestCompileRejectsChildAvailabilityDependingOnChildLocalValue(t *testing.T)
 
 func TestCompileRejectsDuplicateConditionEffectForExactTarget(t *testing.T) {
 	t.Parallel()
+	definition := cli.Definition[cutoverDefaultConfig]{Name: "tool", Declare: func(root *cli.CommandBuilder[cutoverDefaultConfig]) {
+		selector := root.Values.String(&root.Config.Selector)
+		flag := root.Flags.ValueFor(selector)
+		flag.Long("selector")
+		gate := root.Values.String(&root.Config.Gate)
+		root.Values.Default(gate, "on")
+		when := root.When.Resolved(gate)
+		flag.AvailableWhen(when).VisibleWhen(when)
+	}}
+	clitest.Compile(t, definition)
 	clitest.CompileFails(t, cli.Definition[cutoverDefaultConfig]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[cutoverDefaultConfig]) {
 			selector := root.Values.String(&root.Config.Selector)
 			flag := root.Flags.ValueFor(selector)
 			flag.Long("selector")
-			condition := root.When.Resolved(selector)
+			gate := root.Values.String(&root.Config.Gate)
+			root.Values.Default(gate, "on")
+			condition := root.When.Resolved(gate)
 			flag.AvailableWhen(condition).AvailableWhen(condition)
 		},
 	}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
@@ -868,6 +923,40 @@ func TestCompileRejectsFlagTerminatorCollidingWithEndOfOptions(t *testing.T) {
 				ValuesPerOccurrence(cli.Count.Between(1, 2)).
 				TerminatedBy("--").
 				Long("item")
+		},
+	}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+}
+
+func TestConfigurationStorageBindsNestedFieldsAndRejectsExternalPointers(t *testing.T) {
+	t.Parallel()
+	type config = authoringStorageNestedConfig
+	var got config
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.Int(&root.Config.Nested.Count).Long("count")
+		},
+		Run: func(_ context.Context, cfg *config) error {
+			got = *cfg
+			return nil
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.RunRequest{
+		Args: []string{"--count", "9"},
+	}
+	if err := app.Run(t.Context(), request); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got.Nested.Count != 9 {
+		t.Fatalf("configuration = %#v, want nested count 9", got)
+	}
+
+	external := new(int)
+	clitest.CompileFails(t, cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.Int(external).Long("count")
 		},
 	}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
 }

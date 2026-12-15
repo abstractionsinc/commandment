@@ -2,15 +2,12 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
 	"github.com/abstractionsinc/commandment/clitest"
 )
-
-var _ = errors.Is
 
 type authoringReplacementNameLegacyModeConfig struct{ Name, Legacy, Mode, Gate, OldFlag, NewFlag string }
 
@@ -451,9 +448,10 @@ func TestProviderCommandEntryProjectionNarrowsCompleteCanonicalTargetPath(t *tes
 	t.Run("intermediate unavailable", func(t *testing.T) {
 		t.Parallel()
 		app := newProviderDeepShortcutAvailabilityFixture(t)
-		if _, err := app.Inspect(t.Context(), cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"provider-shortcut"},
-		}); err == nil {
+		}
+		if _, err := app.Inspect(t.Context(), request); err == nil {
 			t.Fatal("Inspect(provider-shortcut) error = nil for unavailable intermediate target")
 		}
 	})
@@ -615,7 +613,7 @@ func commandEntryProjectionHelpCommand(page cli.HelpPage, name string) (cli.Help
 func newProviderDeepShortcutAvailabilityFixture(t *testing.T) cli.Application {
 	t.Helper()
 	type config = commandEntryProjectionGateConfig
-	app, err := cli.Compile(cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			gate := root.Values.String(&root.Config.Gate)
@@ -638,7 +636,8 @@ func newProviderDeepShortcutAvailabilityFixture(t *testing.T) cli.Application {
 				return nil
 			})
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatalf("Compile(): %v", err)
 	}
@@ -812,19 +811,21 @@ func TestReleaseSchemeConstructorsSnapshotAndReuseCanonicalSemanticAuthority(t *
 	order := []string{"2026.01", "2026.04", "2026.08"}
 	scheme := cli.Release.Ordered("2026.04", order...)
 	order[1] = "mutated"
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name:    "tool",
 		Release: scheme,
-	})
+	}
+	app := clitest.Compile(t, definition)
 	for _, release := range []string{"2026.01", "2026.04", "2026.08"} {
 		clitest.Reference(app, cli.ReferenceOptions{
 			Release: release,
 		}).Require(t, clitest.EvaluatedRelease(release))
 	}
-	semverApp := clitest.Compile(t, cli.Definition[struct{}]{
+	appDefinition := cli.Definition[struct{}]{
 		Name:    "tool",
 		Release: cli.Release.SemVer("1.2.3-alpha.1+build.7"),
-	})
+	}
+	semverApp := clitest.Compile(t, appDefinition)
 	clitest.Reference(semverApp, cli.ReferenceOptions{
 		Release: "1.2.3",
 	}).Require(t, clitest.EvaluatedRelease("1.2.3"))
@@ -844,10 +845,11 @@ func TestReleaseSchemeDefersInvalidAuthoringDataToValidationBoundary(t *testing.
 			clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present(),
 		)
 	}
-	_ = clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name:    "tool",
 		Release: cli.ReleaseScheme{},
-	})
+	}
+	_ = clitest.Compile(t, definition)
 }
 
 func TestReleaseSchemeOrderedSnapshotIsIsolatedFromCallerMutation(t *testing.T) {
@@ -855,10 +857,11 @@ func TestReleaseSchemeOrderedSnapshotIsIsolatedFromCallerMutation(t *testing.T) 
 	order := []string{"one", "two", "three"}
 	scheme := cli.Release.Ordered("two", order...)
 	order[0] = "changed"
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name:    "tool",
 		Release: scheme,
-	})
+	}
+	app := clitest.Compile(t, definition)
 	for _, release := range []string{"one", "two", "three"} {
 		clitest.Reference(app, cli.ReferenceOptions{
 			Release: release,
@@ -961,15 +964,259 @@ func TestDomainAliasDeclarationReleasePreservesReleaseSemantics(t *testing.T) {
 
 func TestReleaseSchemeSemanticReleaseSchemePreservesReleaseSemantics(t *testing.T) {
 	t.Parallel()
-	_ = clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name:    "semver",
 		Release: cli.Release.SemVer("1.2.3"),
-	})
-	_ = clitest.Compile(t, cli.Definition[struct{}]{
+	}
+	_ = clitest.Compile(t, definition)
+	appDefinition := cli.Definition[struct{}]{
 		Name:    "ordered",
 		Release: cli.Release.Ordered("beta", "alpha", "beta", "stable"),
-	})
+	}
+	_ = clitest.Compile(t, appDefinition)
 	_ = clitest.Compile(t, cli.Definition[struct{}]{
 		Name: "none",
 	})
+}
+
+func TestLifecycleInactiveDomainReferencesAreRejected(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Value  string
+		Region string
+	}
+
+	domain := func() cli.ValueDomain[string] {
+		return cli.Value.Domain(cli.Value.Assign[string](), func(builder *cli.ValueDomainBuilder[string]) {
+			builder.Value("current", "current")
+			builder.Value("removed", "removed").Release(cli.ReleaseLifecycle{
+				RemovedIn: "2.0.0",
+			})
+		})
+	}
+	tests := []struct {
+		name     string
+		declare  func(*cli.CommandBuilder[config])
+		wantFail bool
+	}{
+		{
+			name: "active declared default",
+			declare: func(root *cli.CommandBuilder[config]) {
+				value := root.Values.Value(&root.Config.Value, domain())
+				root.Values.Default(value, "current")
+			},
+		},
+		{
+			name: "removed declared default",
+			declare: func(root *cli.CommandBuilder[config]) {
+				value := root.Values.Value(&root.Config.Value, domain())
+				root.Values.Default(value, "removed")
+			},
+			wantFail: true,
+		},
+		{
+			name: "removed shortcut default",
+			declare: func(root *cli.CommandBuilder[config]) {
+				region := root.Values.Value(&root.Config.Region, domain())
+				root.Subcommands.Command(cli.Command[struct{}]{
+					Name: "serve",
+					Declare: func(child *cli.CommandBuilder[struct{}]) {
+						shortcut := child.Shortcut(cli.CommandShortcut{
+							Name: "quick",
+							Args: []string{"serve"},
+						})
+						shortcut.Default(region, "removed")
+					},
+				})
+			},
+			wantFail: true,
+		},
+		{
+			name: "active alias to removed canonical entry",
+			declare: func(root *cli.CommandBuilder[config]) {
+				aliased := cli.Value.Domain(cli.Value.Assign[string](), func(builder *cli.ValueDomainBuilder[string]) {
+					removed := builder.Value("removed", "removed").Release(cli.ReleaseLifecycle{
+						RemovedIn: "2.0.0",
+					})
+					builder.Alias("still-active", removed)
+				})
+				root.Values.Value(&root.Config.Value, aliased)
+			},
+			wantFail: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[config]{
+				Name:    "domain-lifecycle",
+				Release: cli.Release.SemVer("2.0.0"),
+				Declare: test.declare,
+			}
+			if !test.wantFail {
+				clitest.Compile(t, definition)
+				return
+			}
+			clitest.CompileFails(t, definition).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+		})
+	}
+}
+
+// Each expected lifecycle state is fixed by SemVer precedence, not by a
+// comparator invoked from the implementation under test.
+func TestReleaseSemVerPrereleaseComparisonsAffectReference(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, current, introduced string
+		want                      cli.LifecycleState
+	}{
+		{"numeric suffix below", "1.0.0-rc.2", "1.0.0-rc.10", cli.LifecycleStateNotIntroduced},
+		{"numeric suffix above", "1.0.0-rc.10", "1.0.0-rc.2", cli.LifecycleStateCurrent},
+		{"numeric below alphanumeric", "1.0.0-beta.2", "1.0.0-beta.x", cli.LifecycleStateNotIntroduced},
+		{"alphanumeric above numeric", "1.0.0-beta.x", "1.0.0-beta.2", cli.LifecycleStateCurrent},
+		{"short prerelease below extension", "1.0.0-rc", "1.0.0-rc.1", cli.LifecycleStateNotIntroduced},
+		{"long prerelease above prefix", "1.0.0-rc.1", "1.0.0-rc", cli.LifecycleStateCurrent},
+		{"release above prerelease", "1.0.0", "1.0.0-rc.20", cli.LifecycleStateCurrent},
+		{"prerelease below release", "1.0.0-rc.20", "1.0.0", cli.LifecycleStateNotIntroduced},
+		{"build metadata ignored", "1.0.0+build.99", "1.0.0+build.1", cli.LifecycleStateCurrent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[struct{}]{
+				Name:    "tool",
+				Release: cli.Release.SemVer(tc.current),
+				Declare: func(root *cli.CommandBuilder[struct{}]) {
+					root.Subcommands.Command(cli.Command[struct{}]{
+						Name: "serve", Release: cli.ReleaseLifecycle{IntroducedIn: tc.introduced},
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+			reference, err := app.Reference(cli.ReferenceOptions{Visibility: cli.ReferenceVisibilityAll})
+			if err != nil {
+				t.Fatalf("Reference() error = %v", err)
+			}
+			var seen int
+			for _, entry := range reference.CommandEntries {
+				if entry.Kind != cli.CommandEntryCanonical || entry.Name != "serve" {
+					continue
+				}
+				seen++
+				if entry.LifecycleState != tc.want {
+					t.Errorf("current=%q introduced=%q: lifecycle=%v, want %v", tc.current, tc.introduced, entry.LifecycleState, tc.want)
+				}
+				wantAvailable := tc.want == cli.LifecycleStateCurrent
+				if entry.Available != wantAvailable {
+					t.Errorf("current=%q introduced=%q: available=%t, want %t", tc.current, tc.introduced, entry.Available, wantAvailable)
+				}
+			}
+			if seen != 1 {
+				t.Fatalf("canonical serve entries = %d, want one", seen)
+			}
+		})
+	}
+}
+
+// Introduction and deprecation may coincide, but removal must leave the
+// preceding lifecycle state observable for at least one release interval.
+func TestLifecycleEqualReleaseBoundariesPreserveObservableStates(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name:    "tool",
+		Release: cli.Release.SemVer("2.0.0"),
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[struct{}]{
+				Name:    "child",
+				Release: cli.ReleaseLifecycle{IntroducedIn: "2.0.0", DeprecatedIn: "2.0.0"},
+			})
+		},
+	}
+	valid := clitest.Compile(t, definition)
+	ref, err := valid.Reference(cli.ReferenceOptions{Visibility: cli.ReferenceVisibilityAll})
+	if err != nil {
+		t.Fatalf("Reference() error = %v", err)
+	}
+	seen := 0
+	for _, entry := range ref.CommandEntries {
+		if entry.Kind != cli.CommandEntryCanonical || entry.Name != "child" {
+			continue
+		}
+		seen++
+		if entry.LifecycleState != cli.LifecycleStateDeprecated || !entry.Available {
+			t.Fatalf("equal introduction/deprecation: entry=%#v, want available deprecated child", entry)
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("canonical child entries = %d, want 1", seen)
+	}
+	for _, tc := range []struct {
+		name      string
+		lifecycle cli.ReleaseLifecycle
+	}{
+		{name: "deprecated and removed together", lifecycle: cli.ReleaseLifecycle{DeprecatedIn: "2.0.0", RemovedIn: "2.0.0"}},
+		{name: "introduced and removed together", lifecycle: cli.ReleaseLifecycle{IntroducedIn: "2.0.0", RemovedIn: "2.0.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clitest.CompileFails(t, cli.Definition[struct{}]{
+				Name:    "tool",
+				Release: cli.Release.SemVer("2.0.0"),
+				Declare: func(root *cli.CommandBuilder[struct{}]) {
+					root.Subcommands.Command(cli.Command[struct{}]{Name: "child", Release: tc.lifecycle})
+				},
+			}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+		})
+	}
+}
+
+func TestExplicitLifecycleInvalidCommandCannotFallBackToDefaultChild(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		lifecycle cli.ReleaseLifecycle
+		code      cli.DiagnosticCode
+	}{
+		{name: "future", lifecycle: cli.ReleaseLifecycle{IntroducedIn: "3.0.0"}, code: cli.DiagnosticNotIntroducedCommand},
+		{name: "removed", lifecycle: cli.ReleaseLifecycle{RemovedIn: "2.0.0"}, code: cli.DiagnosticRemovedCommand},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fallbackCalls := 0
+			explicitCalls := 0
+			definition := cli.Definition[struct{}]{
+				Name:    "tool",
+				Release: cli.Release.SemVer("2.0.0"),
+				Declare: func(root *cli.CommandBuilder[struct{}]) {
+					root.Subcommands.Command(cli.Command[struct{}]{
+						Name: "fallback",
+						Run: func(context.Context, *struct{}) error {
+							fallbackCalls++
+							return nil
+						},
+					}).Default()
+					root.Subcommands.Command(cli.Command[struct{}]{
+						Name: tc.name, Release: tc.lifecycle,
+						Run: func(context.Context, *struct{}) error {
+							explicitCalls++
+							return nil
+						},
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+			clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{tc.name}}).Require(t,
+				clitest.InspectionRejected(),
+				clitest.FailsWith(clitest.Diagnostic(tc.code).Present()),
+			)
+			err := app.Run(t.Context(), cli.RunRequest{Args: []string{tc.name}})
+			if err == nil {
+				t.Fatal("explicit lifecycle-invalid Run succeeded")
+			}
+			clitest.Diagnostics(err).Require(t, clitest.Diagnostic(tc.code).Present())
+			if fallbackCalls != 0 || explicitCalls != 0 {
+				t.Fatalf("invalid explicit command executed: fallback=%d explicit=%d", fallbackCalls, explicitCalls)
+			}
+		})
+	}
 }

@@ -51,16 +51,16 @@ type draftRef[T any] struct {
 	generation uint64
 }
 
-func (ref draftRef[T]) valid() bool {
-	return ref.draft != nil && ref.index >= 0 && ref.generation != 0
+func (r draftRef[T]) valid() bool {
+	return r.draft != nil && r.index >= 0 && r.generation != 0
 }
 
-func (ref draftRef[T]) issued() bool {
-	return ref.valid()
+func (r draftRef[T]) issued() bool {
+	return r.valid()
 }
 
-func (ref draftRef[T]) ownedBy(owner *draftIdentity) bool {
-	return owner != nil && ref.valid() && ref.draft == owner
+func (r draftRef[T]) ownedBy(owner *draftIdentity) bool {
+	return owner != nil && r.valid() && r.draft == owner
 }
 
 type draftEntry[T any] struct {
@@ -72,7 +72,7 @@ type declarationFamily[T any] struct {
 	entries []draftEntry[T]
 }
 
-func (family *declarationFamily[T]) append(draft *declarationDraft, value T) draftRef[T] {
+func (f *declarationFamily[T]) append(draft *declarationDraft, value T) draftRef[T] {
 	if draft == nil {
 		panic("cli: nil declaration draft")
 	}
@@ -85,29 +85,38 @@ func (family *declarationFamily[T]) append(draft *declarationDraft, value T) dra
 	}
 	ref := draftRef[T]{
 		draft:      draft.identity,
-		index:      len(family.entries),
+		index:      len(f.entries),
 		generation: draft.generation,
 	}
-	family.entries = append(family.entries, draftEntry[T]{
+	f.entries = append(f.entries, draftEntry[T]{
 		generation: ref.generation,
 		value:      value,
 	})
 	return ref
 }
 
-func (family *declarationFamily[T]) resolve(draft *declarationDraft, ref draftRef[T]) (*T, bool) {
-	if draft == nil || !ref.valid() || ref.draft != draft.identity || ref.index >= len(family.entries) {
+func (f *declarationFamily[T]) resolve(draft *declarationDraft, ref draftRef[T]) (*T, bool) {
+	if draft == nil {
 		return nil, false
 	}
-	entry := &family.entries[ref.index]
+	if !ref.valid() {
+		return nil, false
+	}
+	if ref.draft != draft.identity {
+		return nil, false
+	}
+	if ref.index >= len(f.entries) {
+		return nil, false
+	}
+	entry := &f.entries[ref.index]
 	if entry.generation != ref.generation {
 		return nil, false
 	}
 	return &entry.value, true
 }
 
-func (family *declarationFamily[T]) mustResolve(draft *declarationDraft, ref draftRef[T]) *T {
-	value, ok := family.resolve(draft, ref)
+func (f *declarationFamily[T]) mustResolve(draft *declarationDraft, ref draftRef[T]) *T {
+	value, ok := f.resolve(draft, ref)
 	if !ok {
 		panic("cli: issued declaration reference cannot resolve")
 	}
@@ -122,10 +131,11 @@ type (
 )
 
 type declarationDraft struct {
-	identity   *draftIdentity
-	scope      identityScope
-	position   declarationPosition
-	generation uint64
+	localBindings *destinationMembership
+	identity      *draftIdentity
+	scope         identityScope
+	position      declarationPosition
+	generation    uint64
 
 	root commandRef
 
@@ -174,46 +184,47 @@ type declarationRejectionError struct {
 	rejections []declarationRejection
 }
 
-func (err declarationRejectionError) Error() string { return "cli: declarations rejected" }
+func (e declarationRejectionError) Error() string { return "cli: declarations rejected" }
 
-func (err declarationRejectionError) Unwrap() []error {
-	causes := make([]error, len(err.rejections))
-	for index, rejection := range err.rejections {
+func (e declarationRejectionError) Unwrap() []error {
+	causes := make([]error, len(e.rejections))
+	for index, rejection := range e.rejections {
 		causes[index] = rejection.cause
 	}
 	return causes
 }
 
-func (draft *declarationDraft) nextPosition() declarationPosition {
-	if draft == nil {
+func (d *declarationDraft) nextPosition() declarationPosition {
+	if d == nil {
 		panic("cli: nil declaration draft")
 	}
-	draft.position++
-	if draft.position == 0 {
+	d.position++
+	if d.position == 0 {
 		panic("cli: declaration position exhausted")
 	}
-	return draft.position
+	return d.position
 }
 
-func (draft *declarationDraft) reject(position declarationPosition, cause error) {
-	if draft == nil {
+func (d *declarationDraft) reject(position declarationPosition, cause error) {
+	if d == nil {
 		panic("cli: nil declaration draft")
 	}
 	if cause == nil {
 		panic("cli: nil declaration rejection")
 	}
-	draft.rejections = append(draft.rejections, declarationRejection{
+	d.rejections = append(d.rejections, declarationRejection{
 		position: position,
 		cause:    cause,
 	})
 }
 
-func (draft *declarationDraft) rejectionError() error {
-	if draft == nil || len(draft.rejections) == 0 {
+func (d *declarationDraft) rejectionError() error {
+	if d == nil || len(d.rejections) == 0 {
 		return nil
 	}
+	retainedRejections := slices.Clone(d.rejections)
 	failure := declarationRejectionError{
-		rejections: slices.Clone(draft.rejections),
+		rejections: retainedRejections,
 	}
 	return failure
 }
@@ -222,66 +233,86 @@ type declarationContribution struct {
 	draft          *declarationDraft
 	snapshot       declarationDraft
 	rejectionCount int
+	application    *applicationDraft
+	signalSources  []compiledSignalSource
+	signalInvalid  bool
 	closed         bool
 }
 
-func (draft *declarationDraft) beginContribution() declarationContribution {
-	if draft == nil {
+func (d *declarationDraft) beginContribution(application *applicationDraft) declarationContribution {
+	if d == nil {
 		panic("cli: nil declaration draft")
 	}
 	result := declarationContribution{
-		draft:          draft,
-		snapshot:       *draft,
-		rejectionCount: len(draft.rejections),
+		draft:          d,
+		snapshot:       *d,
+		rejectionCount: len(d.rejections),
+		application:    application,
 	}
-
+	if application != nil {
+		result.signalSources = application.signalSources
+		result.signalInvalid = application.invalidSignalDeclaration
+	}
 	return result
 }
 
-func (contribution *declarationContribution) rejected() bool {
-	return contribution == nil || contribution.draft == nil || len(contribution.draft.rejections) != contribution.rejectionCount
+func (c *declarationContribution) rejected() bool {
+	return c == nil || c.draft == nil || len(c.draft.rejections) != c.rejectionCount
 }
 
-func (contribution *declarationContribution) commit() {
-	if contribution == nil {
+func (c *declarationContribution) commit() {
+	if c == nil {
 		panic("cli: nil declaration contribution")
 	}
-	if contribution.closed {
+	if c.closed {
 		panic("cli: declaration contribution already closed")
 	}
-	contribution.closed = true
+	c.closed = true
 }
 
-func (contribution *declarationContribution) rollback() {
-	if contribution == nil || contribution.closed || contribution.draft == nil {
+func (c *declarationContribution) rollback() {
+	if c == nil {
 		return
 	}
-	draft := contribution.draft
+	if c.closed {
+		return
+	}
+	if c.draft == nil {
+		return
+	}
+	draft := c.draft
 	position := draft.position
 	generation := draft.generation
 	rejections := draft.rejections
-	*draft = contribution.snapshot
+	*draft = c.snapshot
 	draft.position = position
 	draft.generation = generation
 	draft.rejections = rejections
-	contribution.closed = true
+	if c.application != nil {
+		if len(c.application.signalSources) > len(c.signalSources) {
+			clear(c.application.signalSources[len(c.signalSources):])
+		}
+		c.application.signalSources = c.signalSources
+		c.application.invalidSignalDeclaration = c.signalInvalid
+		// Do not reuse exported Signal identities from a rejected callback.
+		// application.nextSignalID remains monotonic across rollbacks.
+	}
+	c.closed = true
 }
 
-type commandParent interface {
-	commandParent()
+// commandParent holds exactly one staged or accepted parent identity.
+// The two forms exist because static and provider declarations resolve
+// their parent against different identity authorities.
+type commandParent struct {
+	staged   commandRef
+	accepted CommandID
 }
 
-type stagedCommandParent struct {
-	command commandRef
+func (p commandParent) valid() bool {
+	stagedValid := p.staged.valid()
+	acceptedPresent := p.accepted.present()
+	return stagedValid != acceptedPresent
 }
-
-func (stagedCommandParent) commandParent() {}
-
-type acceptedCommandParent struct {
-	command CommandID
-}
-
-func (acceptedCommandParent) commandParent() {}
 
 type commandDraft struct {
 	position  declarationPosition
@@ -312,7 +343,7 @@ type destinationDraft struct {
 
 	kind               destinationDeclarationKind
 	storage            any
-	language           any
+	languageValid      bool
 	sensitive          bool
 	computation        authoringValueComputation
 	binding            configurationBinding
@@ -330,9 +361,9 @@ type flagDraft struct {
 	helpGroup   helpGroupRef
 	destination destinationRef
 
-	producer            flagProducerKind
-	completion          authoringCompletion
-	completionSet       bool
+	producer   flagProducerKind
+	completion authoringCompletion
+
 	tokenLanguage       any
 	keyedEntriesParser  KeyedEntriesParser
 	tokenCount          CountRange
@@ -349,15 +380,12 @@ type flagDraft struct {
 	placement           FlagPlacement
 	placementSet        bool
 	required            bool
-	requiredSet         bool
 	valueName           string
 	valueNameSet        bool
 	description         string
 	descriptionSet      bool
 	hidden              bool
-	hiddenSet           bool
 	localeSelector      bool
-	localeSelectorSet   bool
 	release             ReleaseLifecycle
 	releaseSet          bool
 	valid               bool
@@ -410,6 +438,7 @@ func stageRoot[C any](draft *applicationDraft, requireSubcommand bool, run Handl
 	}
 	handler := compileHandler(run)
 	position := draft.declarations.nextPosition()
+	retainedMiddleware := slices.Clone(draft.middleware)
 	root := commandDraft{
 		position:          position,
 		name:              draft.name,
@@ -417,7 +446,7 @@ func stageRoot[C any](draft *applicationDraft, requireSubcommand bool, run Handl
 		makeConfig: func() any {
 			return new(C)
 		},
-		middleware: slices.Clone(draft.middleware),
+		middleware: retainedMiddleware,
 		handler:    handler,
 	}
 	ref := draft.declarations.commands.append(&draft.declarations, root)
@@ -438,13 +467,15 @@ func stageCommand[C any](draft *declarationDraft, parent commandParent, command 
 		draft.reject(position, err)
 	}
 	handler := compileHandler(command.Run)
+	retainedAliases := slices.Clone(command.Aliases)
+	retainedExamples := slices.Clone(command.Examples)
 	staged := commandDraft{
 		position:          position,
 		parent:            parent,
 		name:              command.Name,
-		aliases:           slices.Clone(command.Aliases),
+		aliases:           retainedAliases,
 		description:       command.Description,
-		examples:          slices.Clone(command.Examples),
+		examples:          retainedExamples,
 		hidden:            command.Hidden,
 		release:           command.Release,
 		requireSubcommand: command.RequireSubcommand,
@@ -530,30 +561,25 @@ type argumentTermDraft struct {
 	form        argumentFormDraftRef
 	destination destinationRef
 
-	kind               argumentTermKind
-	name               string
-	count              CountRange
-	tokenLanguage      any
-	literal            string
-	completion         authoringCompletion
-	completionSet      bool
-	optional           bool
-	optionalSet        bool
-	allocation         argumentAllocationPreference
-	allocationSet      bool
-	hyphenValues       HyphenValueMode
-	hyphenValuesSet    bool
-	description        string
-	descriptionSet     bool
-	hidden             bool
-	hiddenSet          bool
-	release            ReleaseLifecycle
-	releaseSet         bool
-	sourceSensitive    bool
-	sourceSensitiveSet bool
-	endOfOptions       bool
-	endOfOptionsSet    bool
-	valid              bool
+	kind          argumentTermKind
+	name          string
+	count         CountRange
+	tokenLanguage any
+	literal       string
+	completion    authoringCompletion
+
+	optional        bool
+	allocation      argumentAllocationPreference
+	hyphenValues    HyphenValueMode
+	hyphenValuesSet bool
+	description     string
+	descriptionSet  bool
+	hidden          bool
+	release         ReleaseLifecycle
+	releaseSet      bool
+	sourceSensitive bool
+	endOfOptions    bool
+	valid           bool
 }
 
 type argumentFormSelectionDraft struct {

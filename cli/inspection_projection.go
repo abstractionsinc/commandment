@@ -6,404 +6,453 @@ import (
 	"slices"
 )
 
-func projectInspectionDynamicDomainEntry(result *Inspection, operation *invocation, model *effectiveModel, owner CommandID, locale Locale, entry domainEntryRecord) (ValueDomainEntryInspection, bool) {
-	state, err := projectEffectiveLifecycleState(model, entry.lifecycle)
+// takeReferenceSlice transfers an exclusively owned projection slice. The
+// source is temporary, and the historical nil representation is preserved.
+func takeReferenceSlice[T any](source []T) []T {
+	if len(source) == 0 {
+		return nil
+	}
+	return source
+}
+
+// inspectionCatalog selects from accepted identities and projects each
+// retained record into its operation-owned detached Inspection.
+func (op *invocation) inspectionCatalog(locale Locale, grammar *grammarResult) (Inspection, bool, error) {
+	options := ReferenceOptions{
+		Locale:     locale,
+		Visibility: ReferenceVisibilityAll,
+		Order:      ReferenceOrderDeclaration,
+	}
+	state, err := op.referenceProjection(options)
 	if err != nil {
-		panic("cli: accepted dynamic domain entry has invalid lifecycle")
+		return Inspection{}, false, err
 	}
-	available := referenceAvailable(state)
-	origin := DeclarationOriginApplication
-	if command, ok := result.Commands[CommandID(owner.uint32())]; ok && command.Origin == DeclarationOriginProvider {
-		origin = DeclarationOriginProvider
+	// Catalog relationship membership is inclusive, but record visibility uses
+	// the same ordinary presentation policy as public Reference.
+	state.records = commandVisibility{
+		policy: ReferenceVisibilityPublic,
+		known:  make(map[CommandID]bool, len(state.source.records.commands)),
 	}
-	projected := ValueDomainEntryInspection{
-		ID:        ValueDomainEntryID(entry.meta.id.uint32()),
-		Kind:      valueDomainEntryKind(entry.Kind()),
-		Origin:    origin,
-		Name:      entry.name,
-		Canonical: ValueDomainEntryID(entry.Canonical().uint32()),
-		Description: Description{
-			Short: referenceText(operation.LocalizationForCommand(owner), string(locale), entry.Description()),
-		},
-		Hidden:         entry.hidden,
-		Available:      available,
-		Visible:        available && !entry.hidden,
-		Release:        entry.lifecycle,
-		LifecycleState: state,
-	}
-	if replacement, ok := entry.Replacement(); ok {
-		projected.Replacement = inspectionDynamicDomainReplacement(model, entry, replacement)
-	}
-	return projected, available
+	// This catalog is private to Inspection, which has no Help groups.
+	state.includeHelp = false
+	outcomes := op.analysis.domains.outcomes()
+	return selectInspectionModel(&state, op.analysis.model, grammar, outcomes)
 }
 
-func inspectionDynamicDomainReplacement(model *effectiveModel, source domainEntryRecord, replacement ValueDomainEntryID) *DeclarationReplacement {
-	target, ok := model.DomainEntry(replacement)
-	if !ok {
-		panic("cli: accepted dynamic domain replacement target is absent")
-	}
-	presentation := target.name
-	if target.Kind() == domainEntryKindAlias {
-		canonical, ok := model.DomainEntry(target.Canonical())
-		if !ok || canonical.Kind() != domainEntryKindCanonical {
-			panic("cli: accepted dynamic domain replacement canonical target is absent")
+func inspectCommandRecord(value CommandReference, profile GrammarProfileID, available, visible bool) CommandInspection {
+	conditions := make([]ConditionInspection, len(value.Conditions))
+	for i, condition := range value.Conditions {
+		expression := cloneConditionExpressionValue(condition.Expression)
+		conditions[i] = ConditionInspection{
+			Outcome:      EvaluationOutcomeUnknown,
+			Target:       condition.Target,
+			Effect:       condition.Effect,
+			Expression:   expression,
+			Reachability: condition.Reachability,
+			Sensitive:    condition.Expression.Sensitive,
+			Profile:      condition.Profile,
 		}
-		presentation = canonical.name
 	}
-	identity := DeclarationIdentity{
-		Kind:             DeclarationKindValueDomainEntry,
-		ValueDomainEntry: ValueDomainEntryID(replacement.uint32()),
+	rules := make([]RuleInspection, len(value.Rules))
+	for i, rule := range value.Rules {
+		operands := cloneValueOperands(rule.Operands)
+		activation := cloneConditionExpression(rule.Activation)
+		rules[i] = RuleInspection{
+			ID:                rule.ID,
+			DeclarationIndex:  rule.DeclarationIndex,
+			Profile:           rule.Profile,
+			Kind:              rule.Kind,
+			Code:              rule.Code,
+			Outcome:           EvaluationOutcomeUnknown,
+			Subjects:          append([]ValueID(nil), rule.Subjects...),
+			Dependencies:      append([]ValueID(nil), rule.Dependencies...),
+			Operands:          operands,
+			Pattern:           rule.Pattern,
+			Count:             rule.Count,
+			Activation:        activation,
+			ActivationOutcome: EvaluationOutcomeUnknown,
+			Reachability:      rule.Reachability,
+			Sensitive:         rule.Sensitive,
+		}
 	}
-	declarationReplacement := &DeclarationReplacement{
-		Target:                          identity,
-		Presentation:                    presentation,
-		TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(model.Application().release, source.lifecycle, target.lifecycle),
+	advisories := make([]AdvisoryInspection, len(value.Advisories))
+	for i, advisory := range value.Advisories {
+		activation := cloneConditionExpression(advisory.Activation)
+		advisories[i] = AdvisoryInspection{
+			Advisory:          advisory.Advisory,
+			Command:           advisory.Command,
+			Origin:            advisory.Origin,
+			DeclarationIndex:  advisory.DeclarationIndex,
+			Profile:           advisory.Profile,
+			Kind:              advisory.Kind,
+			Outcome:           AdvisoryOutcomeNotEvaluated,
+			Activation:        activation,
+			ActivationOutcome: EvaluationOutcomeUnknown,
+			Reachability:      advisory.Reachability,
+			Subjects:          append([]ValueID(nil), advisory.Subjects...),
+			Dependencies:      append([]ValueID(nil), advisory.Dependencies...),
+		}
 	}
-	return declarationReplacement
+	suppressions := make([]NoticeSuppressionInspection, len(value.NoticeSuppressions))
+	for i, suppression := range value.NoticeSuppressions {
+		condition := cloneConditionExpressionValue(suppression.Condition)
+		suppressions[i] = NoticeSuppressionInspection{
+			Command:          suppression.Command,
+			Origin:           suppression.Origin,
+			DeclarationIndex: suppression.DeclarationIndex,
+			Profile:          suppression.Profile,
+			Match:            suppression.Match,
+			Condition:        condition,
+			ConditionOutcome: EvaluationOutcomeUnknown,
+			Reachability:     suppression.Reachability,
+		}
+	}
+	children := takeReferenceSlice(value.Children)
+	namespaceCompleteness := namespaceStateForReference(value)
+	path := takeReferenceSlice(value.Path)
+	examples := takeReferenceSlice(value.Examples)
+	commandAccess := cloneExecutionAccess(value.Access)
+	commandDialect := cloneCommandDialect(value.Dialect)
+	commandEntries := takeReferenceSlice(value.CommandEntries)
+	actionEntries := takeReferenceSlice(value.ActionEntries)
+	commandDefaults := takeReferenceSlice(value.CommandDefaults)
+	commandProviders := takeReferenceSlice(value.CommandProviders)
+	flags := takeReferenceSlice(value.Flags)
+	facts := takeReferenceSlice(value.Facts)
+	argumentForms := takeReferenceSlice(value.ArgumentForms)
+	values := takeReferenceSlice(value.Values)
+	signalPolicies := takeReferenceSlice(value.SignalPolicies)
+	command := CommandInspection{
+		ID:                    value.ID,
+		Profile:               profile,
+		CanonicalEntry:        value.CanonicalEntry,
+		Parent:                value.Parent,
+		Children:              children,
+		NamespaceCompleteness: namespaceCompleteness,
+		Origin:                value.Origin,
+		Name:                  value.Name,
+		Path:                  path,
+		Description:           value.Description,
+		Examples:              examples,
+		Hidden:                value.Hidden,
+		Available:             available,
+		Visible:               available && visible,
+		Runnable:              value.Runnable,
+		RequiresSubcommand:    value.RequiresSubcommand,
+		Access:                commandAccess,
+		LifecycleState:        value.LifecycleState,
+		Dialect:               commandDialect,
+		CommandEntries:        commandEntries,
+		ActionEntries:         actionEntries,
+		CommandDefaults:       commandDefaults,
+		CommandProviders:      commandProviders,
+		Flags:                 flags,
+		Facts:                 facts,
+		ArgumentForms:         argumentForms,
+		Values:                values,
+		Conditions:            conditions,
+		Rules:                 rules,
+		Advisories:            advisories,
+		NoticeSuppressions:    suppressions,
+		SignalPolicies:        signalPolicies,
+	}
+	if value.Profiles != nil {
+		command.ProfileSelector = value.Profiles.Selector
+	}
+	return command
 }
 
-func inspectionFromReference(reference Reference) Inspection {
+func inspectCommandEntryRecord(value CommandEntryReference) CommandEntryInspection {
+	defaults := make([]CommandShortcutDefaultInspection, len(value.Defaults))
+	for i, item := range value.Defaults {
+		defaultValue := cloneValueDefault(item.Value)
+		defaultValues := takeReferenceSlice(item.Values)
+		defaults[i] = CommandShortcutDefaultInspection{
+			Destination: item.Destination,
+			Value:       defaultValue,
+			Spelling:    item.Spelling,
+			Values:      defaultValues,
+			Active:      value.Available,
+		}
+	}
+	targetPath := takeReferenceSlice(value.TargetPath)
+	examples := takeReferenceSlice(value.Examples)
+	args := takeReferenceSlice(value.Args)
+	appendArgs := takeReferenceSlice(value.AppendArgs)
+	replacement := cloneReplacement(value.Replacement)
+	entry := CommandEntryInspection{
+		ID:               value.ID,
+		Parent:           value.Parent,
+		Kind:             value.Kind,
+		Origin:           value.Origin,
+		DeclarationIndex: value.DeclarationIndex,
+		Profile:          value.Profile,
+		Name:             value.Name,
+		TargetPath:       targetPath,
+		Description:      value.Description,
+		Examples:         examples,
+		Args:             args,
+		AppendArgs:       appendArgs,
+		Defaults:         defaults,
+		Hidden:           value.Hidden,
+		Available:        value.Available,
+		Visible:          value.Visible,
+		Release:          value.Release,
+		LifecycleState:   value.LifecycleState,
+		Replacement:      replacement,
+	}
+	return entry
+}
+
+func inspectActionEntryRecord(value ActionEntryReference) ActionEntryInspection {
+	replacement := cloneReplacement(value.Replacement)
+	entry := ActionEntryInspection{
+		ID:               value.ID,
+		Parent:           value.Parent,
+		Kind:             value.Kind,
+		Action:           value.Action,
+		Origin:           value.Origin,
+		DeclarationIndex: value.DeclarationIndex,
+		Long:             value.Long,
+		Short:            value.Short,
+		Literal:          value.Literal,
+		Name:             value.Name,
+		Placement:        value.Placement,
+		Description:      value.Description,
+		Hidden:           value.Hidden,
+		Available:        value.Available,
+		Visible:          value.Visible,
+		Release:          value.Release,
+		LifecycleState:   value.LifecycleState,
+		Replacement:      replacement,
+	}
+	return entry
+}
+
+func inspectDefaultRecord(value CommandDefaultReference) CommandDefaultInspection {
+	condition := cloneConditionExpression(value.Condition)
+	selection := CommandDefaultInspection{
+		ID:               value.ID,
+		Parent:           value.Parent,
+		Target:           value.Target,
+		Origin:           value.Origin,
+		DeclarationIndex: value.DeclarationIndex,
+		Profile:          value.Profile,
+		Condition:        condition,
+		ConditionOutcome: EvaluationOutcomeUnknown,
+		Reachability:     value.Reachability,
+	}
+	return selection
+}
+
+func inspectProviderRecord(value CommandProviderReference) CommandProviderInspection {
+	dependencies := takeReferenceSlice(value.Dependencies)
+	provider := CommandProviderInspection{
+		ID:               value.ID,
+		Parent:           value.Parent,
+		DeclarationIndex: value.DeclarationIndex,
+		Profile:          value.Profile,
+		Dependencies:     dependencies,
+		Outcome:          CommandProviderOutcomeNotNeeded,
+	}
+	return provider
+}
+
+func inspectFlagRecord(value FlagReference) FlagInspection {
+	spellings := takeReferenceSlice(value.Spellings)
+	replacement := cloneReplacement(value.Replacement)
+	flag := FlagInspection{
+		ID:                  value.ID,
+		Command:             value.Command,
+		Origin:              value.Origin,
+		Profile:             value.Profile,
+		Destination:         value.Destination,
+		Spellings:           spellings,
+		ValueName:           value.ValueName,
+		Description:         value.Description,
+		Type:                value.Type,
+		Occurrences:         value.Occurrences,
+		ValuesPerOccurrence: value.ValuesPerOccurrence,
+		Placement:           value.Placement,
+		Required:            value.Required,
+		Hidden:              value.Hidden,
+		Sensitive:           value.Sensitive,
+		LocaleSelector:      value.LocaleSelector,
+		Completion:          value.Completion,
+		Available:           value.Available,
+		Visible:             value.Visible,
+		Release:             value.Release,
+		LifecycleState:      value.LifecycleState,
+		Replacement:         replacement,
+	}
+	return flag
+}
+
+func inspectSpellingRecord(value FlagSpellingReference, flagHidden bool) FlagSpellingInspection {
+	replacement := cloneReplacement(value.Replacement)
+	spelling := FlagSpellingInspection{
+		ID:             value.ID,
+		Flag:           value.Flag,
+		Origin:         value.Origin,
+		Spelling:       value.Spelling,
+		Hidden:         value.Hidden,
+		Available:      value.Available,
+		Visible:        value.Visible && !flagHidden && !value.Hidden,
+		Release:        value.Release,
+		LifecycleState: value.LifecycleState,
+		Replacement:    replacement,
+	}
+	return spelling
+}
+
+func inspectFormRecord(value ArgumentFormReference) ArgumentFormInspection {
+	terms := takeReferenceSlice(value.Terms)
+	replacement := cloneReplacement(value.Replacement)
+	form := ArgumentFormInspection{
+		ID:             value.ID,
+		Command:        value.Command,
+		Origin:         value.Origin,
+		Profile:        value.Profile,
+		Terms:          terms,
+		Outcome:        ArgumentFormOutcomeNoMatch,
+		Available:      value.Available,
+		Visible:        value.Visible,
+		Release:        value.Release,
+		LifecycleState: value.LifecycleState,
+		Replacement:    replacement,
+		Reachability:   value.Reachability,
+	}
+	return form
+}
+
+func inspectTermRecord(value ArgumentTermReference) ArgumentTermInspection {
+	tokenLanguage := cloneTokenLanguageSyntax(value.TokenLanguage)
+	replacement := cloneReplacement(value.Replacement)
+	term := ArgumentTermInspection{
+		ID:              value.ID,
+		Form:            value.Form,
+		Origin:          value.Origin,
+		Kind:            value.Kind,
+		Destination:     value.Destination,
+		Name:            value.Name,
+		Literal:         value.Literal,
+		Description:     value.Description,
+		Type:            value.Type,
+		Count:           value.Count,
+		Optional:        value.Optional,
+		Greedy:          value.Greedy,
+		Minimal:         value.Minimal,
+		EndOfOptions:    value.EndOfOptions,
+		Hidden:          value.Hidden,
+		Sensitive:       value.Sensitive,
+		SourceSensitive: value.SourceSensitive,
+		HyphenValues:    value.HyphenValues,
+		TokenLanguage:   tokenLanguage,
+		Completion:      value.Completion,
+		Available:       value.Available,
+		Visible:         value.Visible,
+		Release:         value.Release,
+		LifecycleState:  value.LifecycleState,
+		Replacement:     replacement,
+	}
+	return term
+}
+
+func inspectFactRecord(value FactReference) FactInspection {
+	dependencies := takeReferenceSlice(value.Dependencies)
+	fact := FactInspection{
+		ID:                value.ID,
+		HasResolver:       value.HasResolver,
+		ResolverSensitive: value.ResolverSensitive,
+		Dependencies:      dependencies,
+	}
+	return fact
+}
+
+func inspectEnvironmentRecord(value EnvironmentInputReference) EnvironmentInputInspection {
+	return EnvironmentInputInspection(value)
+}
+
+func inspectDomainEntryRecord(value ValueDomainEntryReference) ValueDomainEntryInspection {
+	replacement := cloneReplacement(value.Replacement)
+	entry := ValueDomainEntryInspection{
+		ID:             value.ID,
+		Kind:           value.Kind,
+		Origin:         value.Origin,
+		Name:           value.Name,
+		Canonical:      value.Canonical,
+		Description:    value.Description,
+		Hidden:         value.Hidden,
+		Available:      value.Available,
+		Visible:        value.Visible && !value.Hidden,
+		Release:        value.Release,
+		LifecycleState: value.LifecycleState,
+		Replacement:    replacement,
+	}
+	return entry
+}
+
+func inspectSignalPolicyRecord(value SignalPolicyReference) SignalPolicyInspection {
+	return signalPolicyInspectionFromReference(value)
+}
+
+func inspectSignalEndpointRecord(value SignalEndpoint) SignalEndpointInspection {
+	endpoint := SignalEndpointInspection{
+		SignalEndpoint: value,
+		Status:         SignalEndpointStatusUnknown,
+	}
+	return endpoint
+}
+
+func inspectValueRecord(id ValueID, declared ValueReference, supporting bool) ValueInspection {
+	state := ResolutionStateUnknown
+	if supporting {
+		state = ResolutionStateInactive
+	}
+	value := ValueInspection{
+		ID:        id,
+		Kind:      declared.Kind,
+		HasType:   declared.HasType,
+		Type:      declared.Type,
+		Sensitive: declared.Sensitive,
+		State:     state,
+	}
+	return value
+}
+
+func newInspectionCatalog(release string, domainCount int) Inspection {
 	result := Inspection{
-		CommandOrder:       append([]CommandID(nil), reference.CommandOrder...),
-		Commands:           make(map[CommandID]CommandInspection, len(reference.Commands)),
-		CommandEntries:     make(map[CommandEntryID]CommandEntryInspection, len(reference.CommandEntries)),
-		ActionEntries:      make(map[ActionEntryID]ActionEntryInspection, len(reference.ActionEntries)),
-		CommandDefaults:    make(map[CommandDefaultID]CommandDefaultInspection, len(reference.CommandDefaults)),
-		CommandProviders:   make(map[CommandProviderID]CommandProviderInspection, len(reference.CommandProviders)),
-		Flags:              make(map[FlagID]FlagInspection, len(reference.Flags)),
-		FlagSpellings:      make(map[FlagSpellingID]FlagSpellingInspection, len(reference.FlagSpellings)),
-		ArgumentForms:      make(map[ArgumentFormID]ArgumentFormInspection, len(reference.ArgumentForms)),
-		ArgumentTerms:      make(map[ArgumentTermID]ArgumentTermInspection, len(reference.ArgumentTerms)),
-		Facts:              make(map[ValueID]FactInspection, len(reference.Facts)),
-		EnvironmentInputs:  make(map[EnvironmentInputID]EnvironmentInputInspection, len(reference.EnvironmentInputs)),
-		ValueDomains:       make([]ValueDomainInspection, len(reference.ValueDomains)),
-		ValueDomainEntries: make(map[ValueDomainEntryID]ValueDomainEntryInspection, len(reference.ValueDomainEntries)),
+		EvaluatedRelease:   release,
+		Commands:           make(map[CommandID]CommandInspection),
+		CommandEntries:     make(map[CommandEntryID]CommandEntryInspection),
+		ActionEntries:      make(map[ActionEntryID]ActionEntryInspection),
+		CommandDefaults:    make(map[CommandDefaultID]CommandDefaultInspection),
+		CommandProviders:   make(map[CommandProviderID]CommandProviderInspection),
+		Flags:              make(map[FlagID]FlagInspection),
+		FlagSpellings:      make(map[FlagSpellingID]FlagSpellingInspection),
+		ArgumentForms:      make(map[ArgumentFormID]ArgumentFormInspection),
+		ArgumentTerms:      make(map[ArgumentTermID]ArgumentTermInspection),
+		Facts:              make(map[ValueID]FactInspection),
+		EnvironmentInputs:  make(map[EnvironmentInputID]EnvironmentInputInspection),
+		ValueDomains:       make([]ValueDomainInspection, domainCount),
+		ValueDomainEntries: make(map[ValueDomainEntryID]ValueDomainEntryInspection),
 		Values:             make(map[ValueID]ValueInspection),
 		ValueCandidates:    make(map[ValueCandidateID]ValueCandidateInspection),
 		SignalPolicies:     make(map[SignalPolicyID]SignalPolicyInspection),
 		SignalEndpoints:    make(map[SignalEndpointID]SignalEndpointInspection),
 	}
-	for id, value := range reference.Commands {
-		available := id == reference.Root || referenceAvailable(value.LifecycleState)
-		conditions := make([]ConditionInspection, len(value.Conditions))
-		for i, condition := range value.Conditions {
-			conditions[i] = ConditionInspection{
-				Outcome:      EvaluationOutcomeUnknown,
-				Target:       condition.Target,
-				Effect:       condition.Effect,
-				Expression:   cloneConditionExpressionValue(condition.Expression),
-				Reachability: condition.Reachability,
-				Sensitive:    condition.Expression.Sensitive,
-				Profile:      condition.Profile,
-			}
-		}
-		rules := make([]RuleInspection, len(value.Rules))
-		for i, rule := range value.Rules {
-			rules[i] = RuleInspection{
-				ID:                rule.ID,
-				DeclarationIndex:  rule.DeclarationIndex,
-				Profile:           rule.Profile,
-				Kind:              rule.Kind,
-				Code:              rule.Code,
-				Outcome:           EvaluationOutcomeUnknown,
-				Subjects:          append([]ValueID(nil), rule.Subjects...),
-				Dependencies:      append([]ValueID(nil), rule.Dependencies...),
-				Operands:          cloneValueOperands(rule.Operands),
-				Pattern:           rule.Pattern,
-				Count:             rule.Count,
-				Activation:        cloneConditionExpression(rule.Activation),
-				ActivationOutcome: EvaluationOutcomeUnknown,
-				Reachability:      rule.Reachability,
-				Sensitive:         rule.Sensitive,
-			}
-		}
-		advisories := make([]AdvisoryInspection, len(value.Advisories))
-		for i, advisory := range value.Advisories {
-			advisories[i] = AdvisoryInspection{
-				Advisory:          advisory.Advisory,
-				Command:           advisory.Command,
-				Origin:            advisory.Origin,
-				DeclarationIndex:  advisory.DeclarationIndex,
-				Profile:           advisory.Profile,
-				Kind:              advisory.Kind,
-				Outcome:           AdvisoryOutcomeNotEvaluated,
-				Activation:        cloneConditionExpression(advisory.Activation),
-				ActivationOutcome: EvaluationOutcomeUnknown,
-				Reachability:      advisory.Reachability,
-				Subjects:          append([]ValueID(nil), advisory.Subjects...),
-				Dependencies:      append([]ValueID(nil), advisory.Dependencies...),
-			}
-		}
-		suppressions := make([]NoticeSuppressionInspection, len(value.NoticeSuppressions))
-		for i, suppression := range value.NoticeSuppressions {
-			suppressions[i] = NoticeSuppressionInspection{
-				Command:          suppression.Command,
-				Origin:           suppression.Origin,
-				DeclarationIndex: suppression.DeclarationIndex,
-				Profile:          suppression.Profile,
-				Match:            suppression.Match,
-				Condition:        cloneConditionExpressionValue(suppression.Condition),
-				ConditionOutcome: EvaluationOutcomeUnknown,
-				Reachability:     suppression.Reachability,
-			}
-		}
-		result.Commands[id] = CommandInspection{
-			ID:                    value.ID,
-			CanonicalEntry:        value.CanonicalEntry,
-			Parent:                value.Parent,
-			Children:              append([]CommandID(nil), value.Children...),
-			NamespaceCompleteness: namespaceStateForReference(value),
-			Origin:                value.Origin,
-			Name:                  value.Name,
-			Path:                  append([]string(nil), value.Path...),
-			Description:           value.Description,
-			Examples:              append([]Example(nil), value.Examples...),
-			Hidden:                value.Hidden,
-			Available:             available,
-			Visible:               available && !value.Hidden,
-			Runnable:              value.Runnable,
-			RequiresSubcommand:    value.RequiresSubcommand,
-			Access:                cloneExecutionAccess(value.Access),
-			LifecycleState:        value.LifecycleState,
-			Dialect:               cloneCommandDialect(value.Dialect),
-			CommandEntries:        append([]CommandEntryID(nil), value.CommandEntries...),
-			ActionEntries:         append([]ActionEntryID(nil), value.ActionEntries...),
-			CommandDefaults:       append([]CommandDefaultID(nil), value.CommandDefaults...),
-			CommandProviders:      append([]CommandProviderID(nil), value.CommandProviders...),
-			Flags:                 append([]FlagID(nil), value.Flags...),
-			Facts:                 append([]ValueID(nil), value.Facts...),
-			ArgumentForms:         append([]ArgumentFormID(nil), value.ArgumentForms...),
-			Values:                append([]ValueID(nil), value.Values...),
-			Conditions:            conditions,
-			Rules:                 rules,
-			Advisories:            advisories,
-			NoticeSuppressions:    suppressions,
-			SignalPolicies:        append([]SignalPolicyID(nil), value.SignalPolicies...),
-		}
-		if value.Profiles != nil {
-			command := result.Commands[id]
-			command.ProfileSelector = value.Profiles.Selector
-			result.Commands[id] = command
-		}
-	}
-	for id, value := range reference.CommandEntries {
-		defaults := make([]CommandShortcutDefaultInspection, len(value.Defaults))
-		for i, item := range value.Defaults {
-			defaults[i] = CommandShortcutDefaultInspection{
-				Destination: item.Destination,
-				Value:       cloneValueDefault(item.Value),
-				Spelling:    item.Spelling,
-				Values:      append([]ValueLiteral(nil), item.Values...),
-				Active:      value.Available,
-			}
-		}
-		result.CommandEntries[id] = CommandEntryInspection{
-			ID:               value.ID,
-			Parent:           value.Parent,
-			Kind:             value.Kind,
-			Origin:           value.Origin,
-			DeclarationIndex: value.DeclarationIndex,
-			Profile:          value.Profile,
-			Name:             value.Name,
-			TargetPath:       append([]CommandID(nil), value.TargetPath...),
-			Description:      value.Description,
-			Examples:         append([]Example(nil), value.Examples...),
-			Args:             append([]string(nil), value.Args...),
-			AppendArgs:       append([]string(nil), value.AppendArgs...),
-			Defaults:         defaults,
-			Hidden:           value.Hidden,
-			Available:        value.Available,
-			Visible:          value.Visible,
-			Release:          value.Release,
-			LifecycleState:   value.LifecycleState,
-			Replacement:      cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.ActionEntries {
-		result.ActionEntries[id] = ActionEntryInspection{
-			ID:               value.ID,
-			Parent:           value.Parent,
-			Kind:             value.Kind,
-			Action:           value.Action,
-			Origin:           value.Origin,
-			DeclarationIndex: value.DeclarationIndex,
-			Long:             value.Long,
-			Short:            value.Short,
-			Literal:          value.Literal,
-			Name:             value.Name,
-			Placement:        value.Placement,
-			Description:      value.Description,
-			Hidden:           value.Hidden,
-			Available:        value.Available,
-			Visible:          value.Visible,
-			Release:          value.Release,
-			LifecycleState:   value.LifecycleState,
-			Replacement:      cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.CommandDefaults {
-		result.CommandDefaults[id] = CommandDefaultInspection{
-			ID:               value.ID,
-			Parent:           value.Parent,
-			Target:           value.Target,
-			Origin:           value.Origin,
-			DeclarationIndex: value.DeclarationIndex,
-			Profile:          value.Profile,
-			Condition:        cloneConditionExpression(value.Condition),
-			ConditionOutcome: EvaluationOutcomeUnknown,
-			Reachability:     value.Reachability,
-		}
-	}
-	for id, value := range reference.CommandProviders {
-		result.CommandProviders[id] = CommandProviderInspection{
-			ID:               value.ID,
-			Parent:           value.Parent,
-			DeclarationIndex: value.DeclarationIndex,
-			Profile:          value.Profile,
-			Dependencies:     append([]ValueID(nil), value.Dependencies...),
-			Outcome:          CommandProviderOutcomeNotNeeded,
-		}
-	}
-	for id, value := range reference.Flags {
-		result.Flags[id] = FlagInspection{
-			ID:                  value.ID,
-			Command:             value.Command,
-			Origin:              value.Origin,
-			Profile:             value.Profile,
-			Destination:         value.Destination,
-			Spellings:           append([]FlagSpellingID(nil), value.Spellings...),
-			ValueName:           value.ValueName,
-			Description:         value.Description,
-			Type:                value.Type,
-			Occurrences:         value.Occurrences,
-			ValuesPerOccurrence: value.ValuesPerOccurrence,
-			Placement:           value.Placement,
-			Required:            value.Required,
-			Hidden:              value.Hidden,
-			Sensitive:           value.Sensitive,
-			LocaleSelector:      value.LocaleSelector,
-			Completion:          value.Completion,
-			Available:           value.Available,
-			Visible:             value.Visible,
-			Release:             value.Release,
-			LifecycleState:      value.LifecycleState,
-			Replacement:         cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.FlagSpellings {
-		flag := reference.Flags[value.Flag]
-		result.FlagSpellings[id] = FlagSpellingInspection{
-			ID:             value.ID,
-			Flag:           value.Flag,
-			Origin:         value.Origin,
-			Spelling:       value.Spelling,
-			Hidden:         value.Hidden,
-			Available:      value.Available,
-			Visible:        value.Visible && !flag.Hidden && !value.Hidden,
-			Release:        value.Release,
-			LifecycleState: value.LifecycleState,
-			Replacement:    cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.ArgumentForms {
-		result.ArgumentForms[id] = ArgumentFormInspection{
-			ID:             value.ID,
-			Command:        value.Command,
-			Origin:         value.Origin,
-			Profile:        value.Profile,
-			Terms:          append([]ArgumentTermID(nil), value.Terms...),
-			Outcome:        ArgumentFormOutcomeNoMatch,
-			Available:      value.Available,
-			Visible:        value.Visible,
-			Release:        value.Release,
-			LifecycleState: value.LifecycleState,
-			Replacement:    cloneReplacement(value.Replacement),
-			Reachability:   value.Reachability,
-		}
-	}
-	for id, value := range reference.ArgumentTerms {
-		result.ArgumentTerms[id] = ArgumentTermInspection{
-			ID:              value.ID,
-			Form:            value.Form,
-			Origin:          value.Origin,
-			Kind:            value.Kind,
-			Destination:     value.Destination,
-			Name:            value.Name,
-			Literal:         value.Literal,
-			Description:     value.Description,
-			Type:            value.Type,
-			Count:           value.Count,
-			Optional:        value.Optional,
-			Greedy:          value.Greedy,
-			Minimal:         value.Minimal,
-			EndOfOptions:    value.EndOfOptions,
-			Hidden:          value.Hidden,
-			Sensitive:       value.Sensitive,
-			SourceSensitive: value.SourceSensitive,
-			HyphenValues:    value.HyphenValues,
-			TokenLanguage:   cloneTokenLanguageSyntax(value.TokenLanguage),
-			Completion:      value.Completion,
-			Available:       value.Available,
-			Visible:         value.Visible,
-			Release:         value.Release,
-			LifecycleState:  value.LifecycleState,
-			Replacement:     cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.Facts {
-		result.Facts[id] = FactInspection{
-			ID:                value.ID,
-			HasResolver:       value.HasResolver,
-			ResolverSensitive: value.ResolverSensitive,
-			Dependencies:      append([]ValueID(nil), value.Dependencies...),
-		}
-	}
-	for id, value := range reference.EnvironmentInputs {
-		result.EnvironmentInputs[id] = EnvironmentInputInspection(value)
-	}
-	for index, value := range reference.ValueDomains {
-		result.ValueDomains[index] = ValueDomainInspection{
-			Uses:    append([]ValueDomainUse(nil), value.Uses...),
-			Entries: append([]ValueDomainEntryID(nil), value.Entries...),
-			Outcome: ValueDomainOutcomeReady,
-		}
-	}
-	for id, value := range reference.ValueDomainEntries {
-		result.ValueDomainEntries[id] = ValueDomainEntryInspection{
-			ID:             value.ID,
-			Kind:           value.Kind,
-			Origin:         value.Origin,
-			Name:           value.Name,
-			Canonical:      value.Canonical,
-			Description:    value.Description,
-			Hidden:         value.Hidden,
-			Available:      value.Available,
-			Visible:        value.Visible && !value.Hidden,
-			Release:        value.Release,
-			LifecycleState: value.LifecycleState,
-			Replacement:    cloneReplacement(value.Replacement),
-		}
-	}
-	for id, value := range reference.SignalPolicies {
-		result.SignalPolicies[id] = signalPolicyInspectionFromReference(value)
-	}
-	for id, value := range reference.SignalEndpoints {
-		result.SignalEndpoints[id] = SignalEndpointInspection{
-			SignalEndpoint: value,
-			Status:         SignalEndpointStatusInactive,
-		}
-	}
 	return result
 }
 
-func projectGrammarSelection(selection commandSelection) CommandSelection {
+func (s commandSelection) public() CommandSelection {
+	path := slices.Clone(s.Path)
 	result := CommandSelection{
-		Root:     selection.Root,
-		Selected: selection.Selected,
-		Path:     slices.Clone(selection.Path),
-		Steps:    make([]CommandSelectionStep, len(selection.Steps)),
+		Root:     s.Root,
+		Selected: s.Selected,
+		Path:     path,
+		Steps:    make([]CommandSelectionStep, len(s.Steps)),
 	}
-	for i, step := range selection.Steps {
+	for i, step := range s.Steps {
 		commands := slices.Clone(step.Commands)
 		projected := CommandSelectionStep{
 			Input:    step.Input,
@@ -430,11 +479,17 @@ func grammarHasActionConflict(grammar grammarResult) bool {
 	return false
 }
 
-func projectGrammarActionSelection(grammar grammarResult, reference Reference) InvocationActionSelection {
+func projectGrammarActionSelection(grammar grammarResult, catalog *Inspection) InvocationActionSelection {
 	if grammarHasActionConflict(grammar) {
 		return InvocationActionSelection{}
 	}
 	if !grammar.Selection.ActionSelected() {
+		if !grammar.ActionRecognitionClosed {
+			return InvocationActionSelection{}
+		}
+		if len(grammar.IncompleteNamespaces) != 0 {
+			return InvocationActionSelection{}
+		}
 		selection := InvocationActionSelection{
 			Selected: InvocationActionRun,
 		}
@@ -456,7 +511,7 @@ func projectGrammarActionSelection(grammar grammarResult, reference Reference) I
 		return selection
 	}
 	entryID := grammar.Selection.Action
-	entry, ok := reference.ActionEntries[entryID]
+	entry, ok := catalog.ActionEntries[entryID]
 	if !ok {
 		return InvocationActionSelection{}
 	}
@@ -471,45 +526,49 @@ func projectGrammarActionSelection(grammar grammarResult, reference Reference) I
 			break
 		}
 	}
-	invocationActionSelection := InvocationActionSelection{
+	selection := InvocationActionSelection{
 		Selected: entry.Action,
 		Trigger:  trigger,
 		Entry:    entryID,
 		Input:    input,
 	}
 
-	return invocationActionSelection
+	return selection
 }
 
-func projectOperationSources(operation *invocation) map[InputSourceID]InputSource {
-	records := operation.Sources()
+func (op *invocation) sources() map[InputSourceID]InputSource {
+	records := op.Sources()
 	result := make(map[InputSourceID]InputSource, len(records))
 	for _, source := range records {
 		id := source.id
+		kind := source.Kind()
+		revision := source.Revision()
+		key := source.Key()
+		location := source.Location()
+		commandShortcut := source.CommandShortcut()
 		result[id] = InputSource{
 			ID:   id,
-			Kind: source.Kind(),
+			Kind: kind,
 			Revision: InputRevision{
-				value: source.Revision(),
+				value: revision,
 			},
-			Key:             source.Key(),
-			Location:        source.Location(),
+			Key:             key,
+			Location:        location,
 			Sensitive:       source.sensitive,
-			CommandShortcut: source.CommandShortcut(),
+			CommandShortcut: commandShortcut,
 		}
 	}
 	return result
 }
 
-func projectOperationOrigins(operation *invocation) map[InputOriginID]InputOrigin {
-	records := operation.Origins()
+func (op *invocation) origins() map[InputOriginID]InputOrigin {
+	records := op.Origins()
 	result := make(map[InputOriginID]InputOrigin, len(records))
 	for _, origin := range records {
 		span := origin.span
-		parents := make([]InputOriginID, len(origin.Parents()))
-		for i, parent := range origin.Parents() {
-			parents[i] = parent
-		}
+		parentIDs := origin.parents
+		parents := make([]InputOriginID, len(parentIDs))
+		copy(parents, parentIDs)
 		id := origin.id
 		result[id] = InputOrigin{
 			ID: id,
@@ -530,43 +589,135 @@ func projectOperationOrigins(operation *invocation) map[InputOriginID]InputOrigi
 	return result
 }
 
-func projectGrammarTokens(operation *invocation, grammar grammarResult, reference Reference) []TokenInspection {
+func projectGrammarTokens(operation *invocation, grammar grammarResult, catalog *Inspection) []TokenInspection {
 	includes := operation.ResponseIncludes()
-	slices.SortStableFunc(includes, func(left, right responseIncludeObservation) int {
+	compareIncludes := func(left, right responseIncludeObservation) int {
 		return cmp.Compare(left.BeforeArgument, right.BeforeArgument)
-	})
+	}
+	slices.SortStableFunc(includes, compareIncludes)
 	result := make([]TokenInspection, 0, len(grammar.Tokens)+len(includes))
-	includeIndex := 0
-	for argument := 0; argument <= len(grammar.Tokens); argument++ {
-		for includeIndex < len(includes) && includes[includeIndex].BeforeArgument == argument {
+	var includeIndex int
+	grammarModel, _ := operation.analysis.model.EffectiveGrammar()
+	appendIncludes := func(before int) {
+		for includeIndex < len(includes) && includes[includeIndex].BeforeArgument <= before {
 			include := includes[includeIndex]
-			tokenInspectionValue := TokenInspection{
+			token := TokenInspection{
 				Text:           include.Spelling,
-				Origin:         include.Origin.ID(),
+				Origin:         include.Origin.id,
 				Role:           TokenRoleResponseFile,
 				DelegatedIndex: -1,
 			}
-			result = append(result, tokenInspectionValue)
+			if operation.originSensitive(token.Origin) {
+				token.Text = ""
+				token.Redacted = true
+			}
+			result = append(result, token)
 			includeIndex++
 		}
-		if argument == len(grammar.Tokens) {
-			break
-		}
-		result = append(result, projectGrammarToken(grammar.Tokens[argument], reference))
 	}
+	// Rejection belongs to the established token observation, not to a
+	// diagnostic that may be omitted by the publication allowance.
+	rejections := make(map[int]DiagnosticCode)
+	for _, issue := range grammar.Issues {
+		index, present := issue.TokenIndex.value()
+		if present && grammarIssueOwnsDiagnostic(issue) {
+			if _, exists := rejections[index]; !exists {
+				rejections[index] = grammarIssueDiagnosticCode(issue)
+			}
+		}
+	}
+	for _, token := range grammar.Tokens {
+		appendIncludes(token.PhysicalIndex)
+		sensitive := operation.originSensitive(token.Origin) || grammarTokenSensitive(token, grammar.Issues, operation.analysis.model, grammarModel)
+		projected := projectGrammarToken(token, catalog, sensitive)
+		if projected.Role == TokenRoleUnknown {
+			projected.RejectionCode = rejections[token.PhysicalIndex]
+		}
+		result = append(result, projected)
+	}
+	appendIncludes(len(grammar.Ownership))
 	return result
 }
 
-func projectGrammarToken(token tokenObservation, reference Reference) TokenInspection {
+// grammarTokenSensitive uses the accepted lexical owner, not the effective
+// resolved value: suppression and rejection do not declassify input.
+func grammarTokenSensitive(token tokenObservation, issues []grammarIssue, model *model, grammar grammarView) bool {
+	owner := token.Ownership
+	destinationSensitive := func(id ValueID) bool {
+		destination, ok := model.Destination(id)
+		return ok && destination.sensitive
+	}
+	spellingSensitive := func(id FlagSpellingID) bool {
+		spelling, ok := model.FlagSpelling(id)
+		if !ok {
+			return false
+		}
+		flag, ok := model.Flag(spelling.flag)
+		if !ok {
+			return false
+		}
+		if destinationSensitive(flag.destination) {
+			return true
+		}
+		for _, accepted := range grammar.Flags(flag.command) {
+			if accepted.id == spelling.flag {
+				for _, syntax := range accepted.spellings {
+					if syntax.id == id {
+						return syntax.sensitive
+					}
+				}
+			}
+		}
+		return false
+	}
+	termSensitive := func(id ArgumentTermID) bool {
+		term, ok := model.ArgumentTerm(id)
+		return ok && (term.sourceSensitive || destinationSensitive(term.destination))
+	}
+	if owner.ArgumentTerm.present() && termSensitive(owner.ArgumentTerm) {
+		return true
+	}
+	if owner.Role == tokenRoleFlagValue || (owner.Role == tokenRoleFlag && (owner.Form == flagValueFormAssigned || owner.Form == flagValueFormJoined)) {
+		if destinationSensitive(owner.Destination) || spellingSensitive(owner.FlagSpelling) {
+			return true
+		}
+	}
+	if owner.Role == tokenRoleUnowned {
+		for _, issue := range issues {
+			index, present := issue.TokenIndex.value()
+			if !present || index != token.PhysicalIndex {
+				continue
+			}
+			if issue.ArgumentTerm.present() && termSensitive(issue.ArgumentTerm) {
+				return true
+			}
+			if slices.ContainsFunc(issue.Flags, spellingSensitive) ||
+				slices.ContainsFunc(issue.Members, spellingSensitive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func projectGrammarToken(token tokenObservation, catalog *Inspection, sensitive bool) TokenInspection {
 	ownership := token.Ownership
+	text := token.Text
+	if sensitive {
+		text = ""
+	}
+	role := publicTokenRole(ownership.Role)
+	nameMatch := publicNameMatch(ownership.Match)
+	valueForm := publicFlagValueForm(ownership.Form)
 	item := TokenInspection{
-		Text:            token.Text,
+		Text:            text,
+		Redacted:        sensitive,
 		Origin:          token.Origin,
-		Role:            publicTokenRole(ownership.Role),
+		Role:            role,
 		Command:         ownership.Command,
 		Destination:     ownership.Destination,
-		Match:           publicNameMatch(ownership.Match),
-		FlagValueForm:   publicFlagValueForm(ownership.Form),
+		Match:           nameMatch,
+		FlagValueForm:   valueForm,
 		OccurrenceIndex: ownership.Occurrence,
 		ElementIndex:    ownership.Element,
 		DelegatedIndex:  -1,
@@ -583,7 +734,7 @@ func projectGrammarToken(token tokenObservation, reference Reference) TokenInspe
 			Kind:         DeclarationKindFlagSpelling,
 			FlagSpelling: spellingID,
 		}
-		if spelling, ok := reference.FlagSpellings[spellingID]; ok {
+		if spelling, ok := catalog.FlagSpellings[spellingID]; ok {
 			item.MatchedSpelling = spelling.Spelling.Text
 		}
 	}
@@ -606,6 +757,84 @@ func projectGrammarToken(token tokenObservation, reference Reference) TokenInspe
 		}
 	}
 	return item
+}
+
+// finishInspectionDomainCatalog selects the catalog closure after dynamic
+// materialization and observed candidates are known. Domain slots retain their
+// model coordinates until this final projection, never during materialization.
+func finishInspectionDomainCatalog(result *Inspection) {
+	entries := make(map[ValueDomainEntryID]struct{})
+	for _, candidate := range result.ValueCandidates {
+		if candidate.DomainEntry.present() {
+			entries[candidate.DomainEntry] = struct{}{}
+		}
+		for _, component := range candidate.Elements {
+			if component.DomainEntry.present() {
+				entries[component.DomainEntry] = struct{}{}
+			}
+		}
+		for _, item := range candidate.Entries {
+			if item.Key.DomainEntry.present() {
+				entries[item.Key.DomainEntry] = struct{}{}
+			}
+			if item.Value.DomainEntry.present() {
+				entries[item.Value.DomainEntry] = struct{}{}
+			}
+		}
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if id := diagnostic.Declaration.ValueDomainEntry; id.present() {
+			entries[id] = struct{}{}
+		}
+		if diagnostic.Replacement != nil && diagnostic.Replacement.Target.ValueDomainEntry.present() {
+			entries[diagnostic.Replacement.Target.ValueDomainEntry] = struct{}{}
+		}
+	}
+	for _, notice := range result.Notices {
+		if id := notice.Declaration.ValueDomainEntry; id.present() {
+			entries[id] = struct{}{}
+		}
+		if notice.Replacement != nil && notice.Replacement.Target.ValueDomainEntry.present() {
+			entries[notice.Replacement.Target.ValueDomainEntry] = struct{}{}
+		}
+	}
+	for index := range result.ValueDomains {
+		domain := &result.ValueDomains[index]
+		if len(domain.Uses) != 0 {
+			for _, id := range domain.Entries {
+				entries[id] = struct{}{}
+			}
+		}
+	}
+	unused := func(domain ValueDomainInspection) bool { return len(domain.Uses) == 0 }
+	result.ValueDomains = slices.DeleteFunc(result.ValueDomains, unused)
+	// Entry replacements and alias canonical links are support relationships,
+	// not additional effective domain uses.
+	pending := make([]ValueDomainEntryID, 0, len(entries))
+	for id := range entries {
+		pending = append(pending, id)
+	}
+	for index := 0; index < len(pending); index++ {
+		entry := result.ValueDomainEntries[pending[index]]
+		targets := []ValueDomainEntryID{entry.Canonical}
+		if entry.Replacement != nil {
+			targets = append(targets, entry.Replacement.Target.ValueDomainEntry)
+		}
+		for _, target := range targets {
+			if !target.present() {
+				continue
+			}
+			if _, present := entries[target]; !present {
+				entries[target] = struct{}{}
+				pending = append(pending, target)
+			}
+		}
+	}
+	for id := range result.ValueDomainEntries {
+		if _, present := entries[id]; !present {
+			delete(result.ValueDomainEntries, id)
+		}
+	}
 }
 
 func applyGrammarPresence(result *Inspection, grammar grammarResult) {
@@ -634,6 +863,27 @@ func applyGrammarPresence(result *Inspection, grammar grammarResult) {
 	}
 }
 
+// applySelectedGrammarProfiles publishes the authoritative selected grammar-profile
+// identity on each selected command. Unselected or unprofiled commands keep the zero
+// GrammarProfileID; the value is never inferred from static Schema alternatives.
+func applySelectedGrammarProfiles(result *Inspection, grammar grammarResult) {
+	if len(grammar.SelectedProfiles) == 0 {
+		return
+	}
+	for _, commandID := range grammar.Selection.Path {
+		profile := grammar.SelectedProfiles[commandID]
+		if !profile.present() {
+			continue
+		}
+		command, ok := result.Commands[commandID]
+		if !ok {
+			continue
+		}
+		command.Profile = profile
+		result.Commands[commandID] = command
+	}
+}
+
 func applyDefaultCommandSelections(result *Inspection, grammar grammarResult) {
 	for commandIDPrivate, selection := range grammar.DefaultSelections {
 		id := commandIDPrivate
@@ -641,11 +891,15 @@ func applyDefaultCommandSelections(result *Inspection, grammar grammarResult) {
 		if !ok {
 			continue
 		}
+		outcome := publicDefaultSelectionOutcome(selection.Status)
+		candidates := slices.Clone(selection.Candidates)
+		applicable := slices.Clone(selection.Applicable)
+		blocked := slices.Clone(selection.Blocked)
 		command.DefaultSelection = DefaultCommandSelection{
-			Outcome:    publicDefaultSelectionOutcome(selection.Status),
-			Candidates: slices.Clone(selection.Candidates),
-			Applicable: slices.Clone(selection.Applicable),
-			Blocked:    slices.Clone(selection.Blocked),
+			Outcome:    outcome,
+			Candidates: candidates,
+			Applicable: applicable,
+			Blocked:    blocked,
 			Selected:   selection.Selected,
 		}
 		result.Commands[id] = command
@@ -696,6 +950,13 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 	selectedID := selected
 	selectedCommandID := grammar.Selection.Selected
 	command := result.Commands[selectedCommandID]
+	if !grammar.ArgumentFormAllocationReached {
+		command.ArgumentFormSelection = ArgumentFormSelection{
+			Outcome: ArgumentFormSelectionNotEvaluated,
+		}
+		result.Commands[selectedCommandID] = command
+		return
+	}
 	if len(command.ArgumentForms) == 0 {
 		command.ArgumentFormSelection = ArgumentFormSelection{
 			Outcome: ArgumentFormSelectionNoForms,
@@ -704,7 +965,7 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 		return
 	}
 
-	var accepted, rejected, failed []ArgumentFormID
+	var accepted, rejected, failed, blocked []ArgumentFormID
 	for _, evaluation := range grammar.ArgumentForms {
 		id := evaluation.Form
 		observation, ok := result.ArgumentForms[id]
@@ -712,18 +973,21 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 			continue
 		}
 		switch evaluation.Status {
-		case argumentFormEvaluationNoMatch:
+		case formNoMatch:
 			observation.Outcome = ArgumentFormOutcomeNoMatch
-		case argumentFormEvaluationRejected, argumentFormEvaluationAmbiguousAllocation:
+		case formRejected, formAmbiguousAllocation:
 			observation.Outcome = ArgumentFormOutcomeRejected
 			rejected = append(rejected, evaluation.Form)
-		case argumentFormEvaluationAccepted:
+		case formAccepted:
 			observation.Outcome = ArgumentFormOutcomeMatched
 			accepted = append(accepted, evaluation.Form)
-		case argumentFormEvaluationFailed:
+		case formBlocked:
+			observation.Outcome = ArgumentFormOutcomeBlocked
+			blocked = append(blocked, evaluation.Form)
+		case formFailed:
 			observation.Outcome = ArgumentFormOutcomeFailed
 			failed = append(failed, evaluation.Form)
-		case argumentFormEvaluationUnknown:
+		case formUnknown:
 		}
 		result.ArgumentForms[id] = observation
 	}
@@ -744,13 +1008,22 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 		}
 		switch issue.Kind {
 		case grammarIssueArgumentFormFailure:
+			outcome := ArgumentFormSelectionFailed
 			if len(failed) == 0 {
-				failed = append(failed, issue.Forms...)
+				if len(blocked) != 0 {
+					outcome = ArgumentFormSelectionBlocked
+				} else {
+					failed = append(failed, issue.Forms...)
+				}
 			}
+			blockedForms := slices.Clone(blocked)
+			acceptedForms := slices.Clone(accepted)
+			failedForms := slices.Clone(failed)
 			command.ArgumentFormSelection = ArgumentFormSelection{
-				Outcome: ArgumentFormSelectionFailed,
-				Matches: slices.Clone(accepted),
-				Failed:  slices.Clone(failed),
+				Outcome: outcome,
+				Blocked: blockedForms,
+				Matches: acceptedForms,
+				Failed:  failedForms,
 			}
 			result.Commands[selectedCommandID] = command
 			return
@@ -759,9 +1032,10 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 				accepted = append(accepted, issue.Forms...)
 				setArgumentFormOutcomes(result, issue.Forms, ArgumentFormOutcomeMatched)
 			}
+			acceptedForms := slices.Clone(accepted)
 			command.ArgumentFormSelection = ArgumentFormSelection{
 				Outcome: ArgumentFormSelectionAmbiguous,
-				Matches: slices.Clone(accepted),
+				Matches: acceptedForms,
 			}
 			result.Commands[selectedCommandID] = command
 			return
@@ -769,9 +1043,10 @@ func applyArgumentFormSelection(result *Inspection, grammar grammarResult) {
 			if len(rejected) == 0 {
 				rejected = append(rejected, issue.Forms...)
 			}
+			rejectedForms := slices.Clone(rejected)
 			command.ArgumentFormSelection = ArgumentFormSelection{
 				Outcome: ArgumentFormSelectionRejected,
-				Matches: slices.Clone(rejected),
+				Matches: rejectedForms,
 			}
 			result.Commands[selectedCommandID] = command
 			return
@@ -828,7 +1103,7 @@ func setArgumentFormOutcomes(result *Inspection, forms []ArgumentFormID, status 
 	}
 }
 
-func inspectionPostValueComplete(model *effectiveModel, grammar grammarResult) bool {
+func inspectionPostValueComplete(model *model, grammar grammarResult) bool {
 	if len(grammar.Issues) != 0 {
 		return true
 	}
@@ -840,7 +1115,7 @@ func inspectionPostValueComplete(model *effectiveModel, grammar grammarResult) b
 	return true
 }
 
-func projectStaticExecution(result *Inspection, model *effectiveModel, selection commandSelection) {
+func projectStaticExecution(result *Inspection, model *model, selection commandSelection) {
 	if selection.Action.present() {
 		result.ExecutionAdmission.Status = ExecutionAdmissionNotApplicable
 		return
@@ -862,17 +1137,17 @@ func projectStaticExecution(result *Inspection, model *effectiveModel, selection
 			continue
 		}
 		plan := current.execution
-		for index := range plan.Middleware() {
+		for index := range plan.middleware {
 			scope := MiddlewareScopeCommand
 			if _, hasParent := current.Parent(); !hasParent {
 				scope = MiddlewareScopeApplication
 			}
-			middlewareInspectionValue := MiddlewareInspection{
+			middleware := MiddlewareInspection{
 				Scope:            scope,
 				Command:          command,
 				DeclarationIndex: index,
 			}
-			result.ExecutionAdmission.Middleware = append(result.ExecutionAdmission.Middleware, middlewareInspectionValue)
+			result.ExecutionAdmission.Middleware = append(result.ExecutionAdmission.Middleware, middleware)
 		}
 	}
 }
@@ -886,7 +1161,8 @@ func namespaceStateForReference(command CommandReference) CommandNamespaceComple
 
 func signalPolicyInspectionFromReference(reference SignalPolicyReference) SignalPolicyInspection {
 	schema := reference.SignalPolicySchema
-	signalPolicyInspection := SignalPolicyInspection{
+	activation := cloneConditionExpression(schema.Activation)
+	inspection := SignalPolicyInspection{
 		ID:                         schema.ID,
 		CounterID:                  schema.CounterID,
 		Command:                    schema.Command,
@@ -902,13 +1178,13 @@ func signalPolicyInspectionFromReference(reference SignalPolicyReference) Signal
 		RequiredSourceCapabilities: schema.RequiredSourceCapabilities,
 		RequiredHostCapabilities:   schema.RequiredHostCapabilities,
 		Sensitive:                  schema.Sensitive,
-		Activation:                 cloneConditionExpression(schema.Activation),
+		Activation:                 activation,
 		ActivationOutcome:          EvaluationOutcomeUnknown,
 		Reachability:               schema.Reachability,
-		Status:                     SignalPolicyStatusInactive,
+		Status:                     SignalPolicyStatusUnknown,
 	}
 
-	return signalPolicyInspection
+	return inspection
 }
 
 func publicTokenRole(role tokenRole) TokenRole {
@@ -1010,12 +1286,12 @@ func cloneTokenLanguageSyntax(input *TokenLanguageSyntax) *TokenLanguageSyntax {
 }
 
 func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Locale, values valueAnalysis, analysis policyAnalysis) ([]Diagnostic, error) {
-	model := operation.analysis.effectiveModel
+	model := operation.analysis.model
 	if result == nil {
 		return nil, nil
 	}
-	diagnostics := make([]Diagnostic, 0)
-	causes := make([]error, 0)
+	var diagnostics []Diagnostic
+	var causes []error
 
 	for _, id := range analysis.RuleOrder {
 		record, ok := model.Rule(id)
@@ -1039,46 +1315,13 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 		rule.ActivationOutcome = policyEvaluationOutcome(evaluation.Activation)
 		rule.Outcome = ruleEvaluationOutcome(evaluation)
 		start := len(diagnostics)
-		definition := record.definition
 		committed := analysis.RuleDiagnosticCounts[record.meta.id]
-		switch evaluation.Outcome.Kind {
-		case ruleOutcomeViolated:
-			for i, violation := range evaluation.Outcome.Violations {
-				if i >= committed {
-					break
-				}
-				diagnostic, err := policyRuleDiagnostic(model, record.meta.id, definition, violation)
-				if err != nil {
-					return nil, err
-				}
-				diagnostics = append(diagnostics, diagnostic)
-			}
-		case ruleOutcomeEvaluationFailed:
-			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticRuleEvaluationFailure, definition)
-				if err != nil {
-					return nil, err
-				}
-				diagnostics = append(diagnostics, diagnostic)
-			}
-			if evaluation.Outcome.Err != nil {
-				causes = append(causes, evaluation.Outcome.Err)
-			}
-		case ruleOutcomeInvalidResult:
-			if committed != 0 {
-				diagnostic, err := policyRuleFailureDiagnostic(model, record.meta.id, DiagnosticInvalidRuleResult, definition)
-				if err != nil {
-					return nil, err
-				}
-				diagnostics = append(diagnostics, diagnostic)
-			}
-			if evaluation.Outcome.Err != nil {
-				causes = append(causes, evaluation.Outcome.Err)
-			}
-		case ruleOutcomeInvalid, ruleOutcomeSatisfied, ruleOutcomeUpstreamBlocked:
+		var err error
+		diagnostics, causes, err = appendRuleOutcomeDiagnostics(model, record, evaluation.Outcome, committed, diagnostics, causes)
+		if err != nil {
+			return nil, err
 		}
 		for i := start; i < len(diagnostics); i++ {
-			diagnostics[i].Command = commandID
 			rule.DiagnosticIndexes = append(rule.DiagnosticIndexes, len(result.Diagnostics)+i)
 		}
 		command.Rules[index] = rule
@@ -1099,7 +1342,8 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 		if !ok {
 			continue
 		}
-		index := advisoryInspectionIndex(command.Advisories, AdvisoryCode(record.definition.Code()))
+		code := AdvisoryCode(record.definition.code)
+		index := advisoryInspectionIndex(command.Advisories, code)
 		if index < 0 {
 			continue
 		}
@@ -1108,12 +1352,14 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 		advisory.Outcome = advisoryEvaluationOutcome(evaluation.Status)
 		if evaluation.Status == advisoryEvaluationFailed {
 			if _, ok := analysis.AdvisoryDiagnostics[record.meta.id]; ok {
-				diagnosticValue := Diagnostic{
+				path := model.pathNames(commandID)
+				item := Diagnostic{
 					Code:         DiagnosticAdvisoryEvaluationFailure,
-					AdvisoryCode: AdvisoryCode(record.definition.Code()),
+					AdvisoryCode: code,
 					Command:      commandID,
+					CommandPath:  path,
 				}
-				diagnostics = append(diagnostics, diagnosticValue)
+				diagnostics = append(diagnostics, item)
 			}
 			if evaluation.Err != nil {
 				causes = append(causes, evaluation.Err)
@@ -1146,19 +1392,20 @@ func applyPolicyAnalysis(result *Inspection, operation *invocation, locale Local
 		if !ok {
 			continue
 		}
-		command := record.command
-		path := append([]string(nil), result.Commands[command].Path...)
+		path := append([]string(nil), result.Commands[record.command].Path...)
+		projectedNotice := projectAdvisoryNotice(operation, locale, values, record, notice, path)
 		public := NoticeInspection{
-			Notice: projectAdvisoryNotice(operation, locale, values, record, notice, path),
+			Notice: projectedNotice,
 		}
-		if len(notice.SuppressedBy) == 0 {
-			public.Suppression = NoticeSuppressionNotSuppressed
-		} else {
+		if len(notice.SuppressedBy) != 0 {
 			public.Suppression = NoticeSuppressionSuppressed
 			public.SuppressedBy = make([]NoticeSuppressionLocator, len(notice.SuppressedBy))
 			for j, item := range notice.SuppressedBy {
 				public.SuppressedBy[j] = NoticeSuppressionLocator(item)
 			}
+		}
+		if len(public.SuppressedBy) == 0 && analysis.SuppressionComplete {
+			public.Suppression = NoticeSuppressionNotSuppressed
 		}
 		result.Notices[i] = public
 	}
@@ -1237,12 +1484,20 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 	if result == nil {
 		return nil, false, nil
 	}
-	model := operation.invocation.analysis.effectiveModel
+	model := operation.invocation.analysis.model
 	plan, ok := buildSignalPlan(model, selection, selectedProfiles, values)
 	if !ok {
 		return nil, false, nil
 	}
 	activePolicies := plan.activePolicyIDs()
+	for id, observation := range result.SignalPolicies {
+		observation.Status = SignalPolicyStatusInactive
+		result.SignalPolicies[id] = observation
+	}
+	for id, observation := range result.SignalEndpoints {
+		observation.Status = SignalEndpointStatusInactive
+		result.SignalEndpoints[id] = observation
+	}
 	for _, policy := range plan.policies {
 		publicID := policy.record.meta.id
 		observation := result.SignalPolicies[publicID]
@@ -1271,6 +1526,7 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 		result.SignalSource.MissingSourceCapabilities = plan.requiredSource
 		result.SignalSource.MissingHostCapabilities = plan.requiredHost &^ availableHost
 		markActiveSignalPoliciesBlocked(result, activePolicies)
+		projectSignalEndpointPolicies(result, plan.policies, false)
 		diagnostic := Diagnostic{
 			Code: DiagnosticIncompatibleSignalSource,
 		}
@@ -1280,10 +1536,11 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 	result.SignalSource.Supplied = true
 	description := operation.invocation.signalDescription
 	result.SignalSource.Described = true
-	resolved, err := resolveSignalPlan(description, plan, availableHost)
+	resolved, err := description.resolvePlan(plan, availableHost)
 	if err != nil {
 		result.SignalSource.Status = SignalIntegrationStatusFailed
 		markActiveSignalPoliciesBlocked(result, activePolicies)
+		projectSignalEndpointPolicies(result, plan.policies, false)
 		diagnostic := Diagnostic{
 			Code: DiagnosticSignalSourceFailure,
 		}
@@ -1294,7 +1551,9 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 	result.SignalSource.MissingSourceCapabilities = resolved.compatibility.missingSourceCapabilities
 	result.SignalSource.AvailableHostCapabilities = resolved.compatibility.availableHostCapabilities
 	result.SignalSource.MissingHostCapabilities = resolved.compatibility.missingHostCapabilities
-	projectResolvedSignalEndpoints(result, resolved, resolved.compatibility.compatible())
+	result.ExecutionAdmission.SignalEndpoints = slices.Clone(resolved.endpoints)
+	compatible := resolved.compatibility.compatible()
+	projectSignalEndpointPolicies(result, plan.policies, compatible)
 	if !resolved.compatibility.compatible() {
 		result.SignalSource.Status = SignalIntegrationStatusIncompatible
 		markActiveSignalPoliciesBlocked(result, activePolicies)
@@ -1307,54 +1566,35 @@ func applySignalInspection(result *Inspection, operation *inspectionOperation, s
 	return nil, true, nil
 }
 
-func projectResolvedSignalEndpoints(result *Inspection, plan resolvedSignalPlan, ready bool) {
-	if result == nil {
-		return
-	}
-	result.ExecutionAdmission.SignalEndpoints = make([]SignalEndpointID, 0, len(plan.endpoints))
-	for _, endpointID := range plan.endpoints {
-		publicID := endpointID
-		result.ExecutionAdmission.SignalEndpoints = append(result.ExecutionAdmission.SignalEndpoints, publicID)
-		observation := result.SignalEndpoints[publicID]
-		if ready {
-			observation.Status = SignalEndpointStatusReady
-		} else {
-			observation.Status = SignalEndpointStatusBlocked
-		}
-		for _, policy := range plan.policies {
-			if !policy.active {
-				continue
-			}
-			for _, action := range policy.definition.Actions() {
-				endpoint, present := action.Endpoint()
-				if !present || endpoint != endpointID {
-					continue
-				}
-				policyID := policy.record.meta.id
-				if ready {
-					observation.EffectivePolicies = append(observation.EffectivePolicies, policyID)
-				} else {
-					observation.BlockedPolicies = append(observation.BlockedPolicies, policyID)
-				}
-			}
-		}
-		result.SignalEndpoints[publicID] = observation
-	}
-}
-
-func effectiveListedSignals(selector signalSelectorDefinition) []Signal {
-	excluded := make(map[Signal]struct{}, len(selector.ExcludedSignals()))
-	for _, signal := range selector.ExcludedSignals() {
-		excluded[signal] = struct{}{}
-	}
-	result := make([]Signal, 0, len(selector.Signals()))
-	for _, signal := range selector.Signals() {
-		if _, skip := excluded[signal]; skip {
+// Endpoint policy relationships are established by the active action plan.
+// Source resolution establishes readiness, not whether an active policy targets
+// an endpoint. Execution admission retains its separate resolved endpoint order.
+func projectSignalEndpointPolicies(result *Inspection, policies []signalPlanPolicy, ready bool) {
+	for _, policy := range policies {
+		if !policy.active {
 			continue
 		}
-		result = append(result, signal)
+		id := policy.record.meta.id
+		for _, action := range policy.definition.actions {
+			endpoint, present := action.Endpoint()
+			if !present {
+				continue
+			}
+			observation := result.SignalEndpoints[endpoint]
+			var ids *[]SignalPolicyID
+			if ready {
+				observation.Status = SignalEndpointStatusReady
+				ids = &observation.EffectivePolicies
+			} else {
+				observation.Status = SignalEndpointStatusBlocked
+				ids = &observation.BlockedPolicies
+			}
+			if len(*ids) == 0 || (*ids)[len(*ids)-1] != id {
+				*ids = append(*ids, id)
+			}
+			result.SignalEndpoints[endpoint] = observation
+		}
 	}
-	return result
 }
 
 func availableSignalHostCapabilities(snapshot *runState) SignalHostCapabilities {
@@ -1365,7 +1605,7 @@ func availableSignalHostCapabilities(snapshot *runState) SignalHostCapabilities 
 	return result
 }
 
-func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID) []signalPolicyRecord {
+func effectiveSignalPolicies(model *model, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID) []signalPolicyRecord {
 	var effective []signalPolicyRecord
 	for _, command := range selection.Path {
 		type event struct {
@@ -1378,23 +1618,28 @@ func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, 
 			if policy.meta.profile.present() && selectedProfiles[policy.command] != policy.meta.profile {
 				continue
 			}
-			events = append(events, event{
+			item := event{
 				position: policy.meta.position,
 				policy:   policy,
-			})
+			}
+			events = append(events, item)
 		}
 		for _, scope := range model.SignalPolicyScopesForCommand(command) {
-			if scope.Profile().present() && selectedProfiles[scope.Command()] != scope.Profile() {
-				continue
+			if scope.profile.present() {
+				if selectedProfiles[scope.command] != scope.profile {
+					continue
+				}
 			}
-			if scope.ClearInherited() {
-				events = append(events, event{
-					position: scope.Position(),
+			if scope.clearInherited {
+				item := event{
+					position: scope.position,
 					clear:    true,
-				})
+				}
+				events = append(events, item)
 			}
 		}
-		slices.SortStableFunc(events, func(left, right event) int { return cmp.Compare(left.position, right.position) })
+		compareEvents := func(left, right event) int { return cmp.Compare(left.position, right.position) }
+		slices.SortStableFunc(events, compareEvents)
 		for _, item := range events {
 			if item.clear {
 				kept := effective[:0]
@@ -1403,6 +1648,7 @@ func effectiveSignalPolicies(model *effectiveModel, selection commandSelection, 
 						kept = append(kept, policy)
 					}
 				}
+				clear(effective[len(kept):])
 				effective = kept
 				continue
 			}
@@ -1422,7 +1668,7 @@ func markActiveSignalPoliciesBlocked(result *Inspection, policies []SignalPolicy
 }
 
 func signalInspectionDiagnosticFailure(operation *invocation, diagnostics []Diagnostic, cause error) error {
-	payload := operationDiagnosticPayload(operation, false)
+	payload := operation.analysis.diagnosticPayload(operation, false)
 	payload.Diagnostics = make([]diagnostic, len(diagnostics))
 	for i, item := range diagnostics {
 		payload.Diagnostics[i] = diagnostic{
@@ -1435,7 +1681,7 @@ func signalInspectionDiagnosticFailure(operation *invocation, diagnostics []Diag
 // applyStructuralConditionInspection projects the already-authoritative
 // availability decisions made by grammar and evaluates visibility only after
 // value resolution. Visibility never changes token ownership.
-func applyStructuralConditionInspection(result *Inspection, model *effectiveModel, grammar grammarResult, values valueAnalysis, valuesReady bool) bool {
+func applyStructuralConditionInspection(result *Inspection, model *model, grammar grammarResult, values valueAnalysis, valuesReady bool) bool {
 	if result == nil {
 		return false
 	}
@@ -1487,7 +1733,8 @@ func applyStructuralConditionInspection(result *Inspection, model *effectiveMode
 			complete = false
 			continue
 		}
-		setConditionInspectionOutcome(result, model, record, policyEvaluationOutcome(outcome))
+		evaluationOutcome := policyEvaluationOutcome(outcome)
+		setConditionInspectionOutcome(result, model, record, evaluationOutcome)
 		switch outcome {
 		case conditionOutcomeSatisfied:
 			// Static lifecycle/presentation state remains authoritative.
@@ -1502,7 +1749,7 @@ func applyStructuralConditionInspection(result *Inspection, model *effectiveMode
 	return complete
 }
 
-func structuralConditionActive(model *effectiveModel, selected map[CommandID]struct{}, target conditionTarget) bool {
+func structuralConditionActive(model *model, selected map[CommandID]struct{}, target conditionTarget) bool {
 	owner := structuralConditionOwner(model, target)
 	if target.Kind() != conditionTargetCommand {
 		_, ok := selected[owner]
@@ -1523,22 +1770,25 @@ func structuralConditionActive(model *effectiveModel, selected map[CommandID]str
 	return ok
 }
 
-func structuralConditionOwner(model *effectiveModel, target conditionTarget) CommandID {
+func structuralConditionOwner(model *model, target conditionTarget) CommandID {
 	switch target.Kind() {
 	case conditionTargetCommand:
 		return target.Command()
 	case conditionTargetFlag:
-		record, ok := model.Flag(target.Flag())
+		flagID := target.Flag()
+		record, ok := model.Flag(flagID)
 		if ok {
 			return record.command
 		}
 	case conditionTargetArgumentForm:
-		record, ok := model.ArgumentForm(target.ArgumentForm())
+		formID := target.ArgumentForm()
+		record, ok := model.ArgumentForm(formID)
 		if ok {
 			return record.command
 		}
 	case conditionTargetArgumentTerm:
-		term, ok := model.ArgumentTerm(target.ArgumentTerm())
+		termID := target.ArgumentTerm()
+		term, ok := model.ArgumentTerm(termID)
 		if !ok {
 			break
 		}
@@ -1551,7 +1801,7 @@ func structuralConditionOwner(model *effectiveModel, target conditionTarget) Com
 	return CommandID(0)
 }
 
-func setConditionInspectionOutcome(result *Inspection, model *effectiveModel, record conditionPolicyRecord, outcome EvaluationOutcome) {
+func setConditionInspectionOutcome(result *Inspection, model *model, record conditionPolicyRecord, outcome EvaluationOutcome) {
 	owner := structuralConditionOwner(model, record.target)
 	command, ok := result.Commands[owner]
 	if !ok {
@@ -1580,27 +1830,31 @@ func setConditionInspectionOutcome(result *Inspection, model *effectiveModel, re
 func publicStructuralConditionTarget(target conditionTarget) DeclarationIdentity {
 	switch target.Kind() {
 	case conditionTargetCommand:
+		commandID := target.Command()
 		identity := DeclarationIdentity{
 			Kind:    DeclarationKindCommand,
-			Command: target.Command(),
+			Command: commandID,
 		}
 		return identity
 	case conditionTargetFlag:
+		flagID := target.Flag()
 		identity := DeclarationIdentity{
 			Kind: DeclarationKindFlag,
-			Flag: target.Flag(),
+			Flag: flagID,
 		}
 		return identity
 	case conditionTargetArgumentForm:
+		formID := target.ArgumentForm()
 		identity := DeclarationIdentity{
 			Kind:         DeclarationKindArgumentForm,
-			ArgumentForm: target.ArgumentForm(),
+			ArgumentForm: formID,
 		}
 		return identity
 	case conditionTargetArgumentTerm:
+		termID := target.ArgumentTerm()
 		identity := DeclarationIdentity{
 			Kind:         DeclarationKindArgumentTerm,
-			ArgumentTerm: target.ArgumentTerm(),
+			ArgumentTerm: termID,
 		}
 		return identity
 	default:
@@ -1639,18 +1893,6 @@ func applyStructuralTargetState(result *Inspection, target conditionTarget, effe
 		}
 		apply(&value.Available, &value.Visible)
 		result.Flags[id] = value
-		if !value.Available || !value.Visible {
-			for _, spellingID := range value.Spellings {
-				spelling := result.FlagSpellings[spellingID]
-				if !value.Available {
-					spelling.Available = false
-				}
-				if !value.Visible {
-					spelling.Visible = false
-				}
-				result.FlagSpellings[spellingID] = spelling
-			}
-		}
 	case conditionTargetArgumentForm:
 		id := target.ArgumentForm()
 		value, ok := result.ArgumentForms[id]
@@ -1669,4 +1911,73 @@ func applyStructuralTargetState(result *Inspection, target conditionTarget, effe
 		result.ArgumentTerms[id] = value
 	case conditionTargetUnknown:
 	}
+}
+
+// completeInspectionEligibility closes the local presentation and availability
+// facts over the accepted ownership relationships. No condition is evaluated
+// here, and supporting records cannot acquire eligibility from their owners.
+func completeInspectionEligibility(result *Inspection) {
+	inherit := func(available, visible *bool, ownerAvailable, ownerVisible bool) {
+		*available = *available && ownerAvailable
+		*visible = *visible && *available && ownerVisible
+	}
+	settled := make(map[CommandID]struct{}, len(result.Commands))
+	var commandState func(CommandID) CommandInspection
+	commandState = func(id CommandID) CommandInspection {
+		command, exists := result.Commands[id]
+		if !exists {
+			return CommandInspection{}
+		}
+		if _, ok := settled[id]; ok {
+			return command
+		}
+		if command.Parent.present() {
+			parent := commandState(command.Parent)
+			inherit(&command.Available, &command.Visible, parent.Available, parent.Visible)
+		}
+		command.Visible = command.Visible && command.Available
+		result.Commands[id] = command
+		settled[id] = struct{}{}
+		return command
+	}
+	for id := range result.Commands {
+		commandState(id)
+	}
+	for id, entry := range result.CommandEntries {
+		parent := result.Commands[entry.Parent]
+		inherit(&entry.Available, &entry.Visible, parent.Available, parent.Visible)
+		for _, target := range entry.TargetPath {
+			command := result.Commands[target]
+			inherit(&entry.Available, &entry.Visible, command.Available, command.Visible)
+		}
+		result.CommandEntries[id] = entry
+	}
+	for id, action := range result.ActionEntries {
+		owner := result.Commands[action.Parent]
+		inherit(&action.Available, &action.Visible, owner.Available, owner.Visible)
+		result.ActionEntries[id] = action
+	}
+	for id, flag := range result.Flags {
+		owner := result.Commands[flag.Command]
+		inherit(&flag.Available, &flag.Visible, owner.Available, owner.Visible)
+		result.Flags[id] = flag
+	}
+	for id, spelling := range result.FlagSpellings {
+		owner := result.Flags[spelling.Flag]
+		inherit(&spelling.Available, &spelling.Visible, owner.Available, owner.Visible)
+		result.FlagSpellings[id] = spelling
+	}
+	for id, form := range result.ArgumentForms {
+		owner := result.Commands[form.Command]
+		inherit(&form.Available, &form.Visible, owner.Available, owner.Visible)
+		result.ArgumentForms[id] = form
+	}
+	for id, term := range result.ArgumentTerms {
+		owner := result.ArgumentForms[term.Form]
+		inherit(&term.Available, &term.Visible, owner.Available, owner.Visible)
+		result.ArgumentTerms[id] = term
+	}
+	// Domain entries can be shared by several unrelated uses. They retain
+	// their own accepted lifecycle and presentation facts, not the visibility
+	// of an arbitrary consuming flag or argument.
 }

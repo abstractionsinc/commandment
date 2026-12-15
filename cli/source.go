@@ -4,21 +4,7 @@ package cli
 // precedence or destination identity.
 type SourceOption interface{ sourceOption() }
 
-type sourceOptionKind uint8
-
-const (
-	sourceOptionUnknown sourceOptionKind = iota
-	sourceOptionKey
-	sourceOptionLocation
-	sourceOptionText
-)
-
-type sourceOption struct {
-	kind  sourceOptionKind
-	value string
-}
-
-func (sourceOption) sourceOption() {}
+func (sourceAnnotation) sourceOption() {}
 
 type sourceSensitiveOption struct{}
 
@@ -32,8 +18,8 @@ var Source sourceConstructors
 
 // Key attaches a stable source key annotation to the producer.
 func (sourceConstructors) Key(key string) SourceOption {
-	option := sourceOption{
-		kind:  sourceOptionKey,
+	option := sourceAnnotation{
+		kind:  sourceAnnotationKindKey,
 		value: key,
 	}
 	return option
@@ -41,8 +27,8 @@ func (sourceConstructors) Key(key string) SourceOption {
 
 // Location attaches source-location text to the producer.
 func (sourceConstructors) Location(location string) SourceOption {
-	option := sourceOption{
-		kind:  sourceOptionLocation,
+	option := sourceAnnotation{
+		kind:  sourceAnnotationKindLocation,
 		value: location,
 	}
 	return option
@@ -50,8 +36,8 @@ func (sourceConstructors) Location(location string) SourceOption {
 
 // Text attaches descriptive source text to the producer.
 func (sourceConstructors) Text(text string) SourceOption {
-	option := sourceOption{
-		kind:  sourceOptionText,
+	option := sourceAnnotation{
+		kind:  sourceAnnotationKindText,
 		value: text,
 	}
 	return option
@@ -61,33 +47,51 @@ func (sourceConstructors) Text(text string) SourceOption {
 // preserve sensitivity while redacting representable protected value text where required.
 func (sourceConstructors) Sensitive() sourceSensitiveOption { return sourceSensitiveOption{} }
 
-func producerSource(sourceOptions []SourceOption) (semanticProducerSource, bool) {
-	annotations := make([]sourceAnnotation, 0, len(sourceOptions))
-	sensitive := false
+func sourceOptionsSensitive(sourceOptions []SourceOption) bool {
+	for _, option := range sourceOptions {
+		if _, ok := option.(sourceSensitiveOption); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func producerSensitivity(sourceOptions []SourceOption) (bool, bool) {
+	var sensitive bool
 	for _, option := range sourceOptions {
 		switch option := option.(type) {
-		case sourceOption:
-			var kind sourceAnnotationKind
-			switch option.kind {
-			case sourceOptionKey:
-				kind = sourceAnnotationKindKey
-			case sourceOptionLocation:
-				kind = sourceAnnotationKindLocation
-			case sourceOptionText:
-				kind = sourceAnnotationKindText
-			default:
+		case sourceAnnotation:
+			if !option.kind.valid() {
+				return false, false
+			}
+		case sourceSensitiveOption:
+			sensitive = true
+		default:
+			return false, false
+		}
+	}
+	return sensitive, true
+}
+
+func producerSource(sourceOptions []SourceOption) (semanticProducerSource, bool) {
+	var annotations []sourceAnnotation
+	var sensitive bool
+	for _, option := range sourceOptions {
+		switch option := option.(type) {
+		case sourceAnnotation:
+			if !option.kind.valid() {
 				return semanticProducerSource{}, false
 			}
-			annotations = append(annotations, acceptSourceAnnotation(kind, option.value))
+			annotations = append(annotations, option)
 		case sourceSensitiveOption:
 			sensitive = true
 		default:
 			return semanticProducerSource{}, false
 		}
 	}
-	return snapshotProducerSource(annotations, sensitive), true
-}
-
-func producerSourceWithSensitive(base semanticProducerSource, sensitive bool) semanticProducerSource {
-	return snapshotProducerSource(base.Annotations(), base.Sensitive() || sensitive)
+	source := semanticProducerSource{
+		annotations: annotations,
+		sensitive:   sensitive,
+	}
+	return source, true
 }

@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 )
 
@@ -35,13 +37,7 @@ func acceptSignalAcceptanceSnapshot(phase SignalPhase, policies []SignalPolicyID
 	return snapshot, nil
 }
 
-func (snapshot signalAcceptanceSnapshot) Valid() bool { return snapshot.phase.valid() }
-
-func (snapshot signalAcceptanceSnapshot) Phase() SignalPhase { return snapshot.phase }
-
-func (snapshot signalAcceptanceSnapshot) Policies() []SignalPolicyID {
-	return append([]SignalPolicyID(nil), snapshot.policies...)
-}
+func (s signalAcceptanceSnapshot) Valid() bool { return s.phase.valid() }
 
 type signalWatchEventKind uint8
 
@@ -51,31 +47,28 @@ const (
 	signalWatchEventFailure
 )
 
-// A watch event is either one revision-bound notification or one failure;
-// no accepted event carries an inactive error or notification payload.
-type (
-	signalWatchEventPayload        interface{ isSignalWatchEventPayload() }
-	signalWatchNotificationPayload struct {
-		revision     SignalWatchRevision
-		notification signalNotification
-	}
-)
-type signalWatchFailurePayload struct{ err error }
-
-func (signalWatchNotificationPayload) isSignalWatchEventPayload() {}
-func (signalWatchFailurePayload) isSignalWatchEventPayload()      {}
-
-type signalWatchEvent struct{ payload signalWatchEventPayload }
+// A watch event is a validated, disjoint notification or source failure.
+// The tag is private and only the accepting constructors create live events;
+// inactive fields are checked so malformed package-local values cannot pass
+// an acceptance boundary.
+type signalWatchEvent struct {
+	kind         signalWatchEventKind
+	revision     SignalWatchRevision
+	notification signalNotification
+	err          error
+}
 
 func acceptSignalWatchNotification(revision SignalWatchRevision, notification signalNotification) (signalWatchEvent, error) {
-	if !revision.valid() || !notification.Valid() {
+	if !revision.valid() {
+		return signalWatchEvent{}, errInvalidSignalWatchEvent
+	}
+	if !notification.Valid() {
 		return signalWatchEvent{}, errInvalidSignalWatchEvent
 	}
 	event := signalWatchEvent{
-		payload: signalWatchNotificationPayload{
-			revision:     revision,
-			notification: notification,
-		},
+		kind:         signalWatchEventNotification,
+		revision:     revision,
+		notification: notification,
 	}
 	return event, nil
 }
@@ -85,55 +78,40 @@ func acceptSignalWatchFailure(err error) (signalWatchEvent, error) {
 		return signalWatchEvent{}, errInvalidSignalWatchEvent
 	}
 	event := signalWatchEvent{
-		payload: signalWatchFailurePayload{
-			err: err,
-		},
+		kind: signalWatchEventFailure,
+		err:  err,
 	}
 	return event, nil
 }
 
-func (event signalWatchEvent) Valid() bool {
-	switch value := event.payload.(type) {
-	case signalWatchNotificationPayload:
-		return value.revision.valid() && value.notification.Valid()
-	case signalWatchFailurePayload:
-		return value.err != nil
+func (e signalWatchEvent) Valid() bool {
+	switch e.kind {
+	case signalWatchEventNotification:
+		return e.revision.valid() && e.notification.Valid() && e.err == nil
+	case signalWatchEventFailure:
+		return !e.revision.valid() && e.notification == (signalNotification{}) && e.err != nil
 	default:
 		return false
 	}
 }
 
-func (event signalWatchEvent) Kind() signalWatchEventKind {
-	switch event.payload.(type) {
-	case signalWatchNotificationPayload:
-		return signalWatchEventNotification
-	case signalWatchFailurePayload:
-		return signalWatchEventFailure
-	default:
-		return signalWatchEventInvalid
-	}
-}
-
-func (event signalWatchEvent) Revision() SignalWatchRevision {
-	value, ok := event.payload.(signalWatchNotificationPayload)
-	if ok {
-		return value.revision
+func (e signalWatchEvent) Revision() SignalWatchRevision {
+	if e.kind == signalWatchEventNotification {
+		return e.revision
 	}
 	return 0
 }
 
-func (event signalWatchEvent) Notification() signalNotification {
-	value, ok := event.payload.(signalWatchNotificationPayload)
-	if ok {
-		return value.notification
+func (e signalWatchEvent) Notification() signalNotification {
+	if e.kind == signalWatchEventNotification {
+		return e.notification
 	}
 	return signalNotification{}
 }
 
-func (event signalWatchEvent) Err() error {
-	value, ok := event.payload.(signalWatchFailurePayload)
-	if ok {
-		return value.err
+func (e signalWatchEvent) Err() error {
+	if e.kind == signalWatchEventFailure {
+		return e.err
 	}
 	return nil
 }
@@ -152,17 +130,17 @@ type runSignalWatchSourceError struct {
 	Revision SignalWatchRevision
 }
 
-func (err *runSignalWatchSourceError) Error() string {
-	if err == nil {
+func (e *runSignalWatchSourceError) Error() string {
+	if e == nil {
 		return errSignalWatchSource.Error()
 	}
-	if err.Revision.valid() {
-		return fmt.Sprintf("%s: %s (revision %d)", errSignalWatchSource, err.Reason, err.Revision)
+	if e.Revision.valid() {
+		return fmt.Sprintf("%s: %s (revision %d)", errSignalWatchSource, e.Reason, e.Revision)
 	}
-	return fmt.Sprintf("%s: %s", errSignalWatchSource, err.Reason)
+	return fmt.Sprintf("%s: %s", errSignalWatchSource, e.Reason)
 }
 
-func (err *runSignalWatchSourceError) Unwrap() error { return errSignalWatchSource }
+func (e *runSignalWatchSourceError) Unwrap() error { return errSignalWatchSource }
 
 // signalRoutingOverflowError reports exhaustion of the frontend-owned intake
 // boundary. It does not describe source-owned or application-endpoint pressure.
@@ -171,11 +149,11 @@ type signalRoutingOverflowError struct {
 	Buffered int
 }
 
-func (err *signalRoutingOverflowError) Error() string {
-	if err == nil {
+func (e *signalRoutingOverflowError) Error() string {
+	if e == nil {
 		return "signal routing overflow"
 	}
-	return fmt.Sprintf("signal routing overflow: capacity %d, buffered %d", err.Capacity, err.Buffered)
+	return fmt.Sprintf("signal routing overflow: capacity %d, buffered %d", e.Capacity, e.Buffered)
 }
 
 // signalRoutingSnapshot is the exact action-admission routing state observed
@@ -203,38 +181,15 @@ type signalIntakeEntry struct {
 	transitionSettled <-chan struct{}
 }
 
-func (accepted signalAcceptedNotification) Sequence() uint64 {
-	return accepted.sequence
-}
-
-func (accepted signalAcceptedNotification) Notification() signalNotification {
-	return accepted.notification
-}
-
-func (accepted signalAcceptedNotification) Phase() SignalPhase {
-	if !accepted.watch.Valid() {
+func (a signalAcceptedNotification) Phase() SignalPhase {
+	if !a.watch.Valid() {
 		return SignalPhaseUnknown
 	}
-	return accepted.watch.Acceptance().Phase()
+	return a.watch.acceptance.phase
 }
 
-func (accepted signalAcceptedNotification) DispatchBlocked() (bool, uint64) {
-	return accepted.routing.Blocked, accepted.routing.Generation
-}
-
-func (accepted signalAcceptedNotification) DispatchDeferred() bool {
-	return accepted.routing.Deferred
-}
-
-func (accepted signalAcceptedNotification) TransitionDeferred() bool {
-	return accepted.routing.TransitionDeferred
-}
-
-func (accepted signalAcceptedNotification) Watch() signalWatchState {
-	if !accepted.watch.Valid() {
-		return signalWatchState{}
-	}
-	return snapshotSignalWatchState(accepted.watch.revision, accepted.watch.signals, accepted.watch.acceptance)
+func (a signalAcceptedNotification) DispatchBlocked() (bool, uint64) {
+	return a.routing.Blocked, a.routing.Generation
 }
 
 // signalIntake owns the bounded frontend acceptance queue between the source
@@ -269,225 +224,198 @@ func prepareSignalIntake(watch *signalWatch, capacity int) (*signalIntake, error
 	return result, nil
 }
 
-// Accept admits one canonical watch event. Notifications are either queued in
-// source order or turn the intake terminal on protocol/pressure failure. A
-// terminal source failure is recorded even when the notification queue is full.
-func (intake *signalIntake) Accept(event signalWatchEvent) error {
-	return intake.AcceptWithRoutingSnapshot(event, signalRoutingSnapshot{})
-}
-
-// AcceptWithDispatchState admits one watch event together with the exact
-// global action-admission state observed at the source/frontend acceptance
-// boundary. The generation changes for each admitted action sequence and lets
-// routing distinguish notifications that became pending behind one
-// sequence from notifications accepted after the dispatcher was eligible again.
-func (intake *signalIntake) AcceptWithDispatchState(event signalWatchEvent, blocked bool, generation uint64) error {
-	snapshot := signalRoutingSnapshot{
-		Blocked:    blocked,
-		Generation: generation,
-	}
-	return intake.AcceptWithRoutingSnapshot(event, snapshot)
-}
-
-// AcceptWithRoutingSnapshot admits one watch event with the exact acceptance-time
+// accept admits one watch event with the exact acceptance-time
 // routing snapshot, including whether dispatch-only dynamic deferral was active.
-func (intake *signalIntake) AcceptWithRoutingSnapshot(event signalWatchEvent, routing signalRoutingSnapshot) error {
-	if intake == nil {
+func (i *signalIntake) accept(event signalWatchEvent, routing signalRoutingSnapshot) error {
+	if i == nil {
 		return errSignalIntakeTerminal
 	}
 
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
+	i.mu.Lock()
+	defer i.mu.Unlock()
 
 	if !event.Valid() {
 		failure := &runSignalWatchSourceError{
 			Reason: "invalid source event",
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
 
-	if event.Kind() == signalWatchEventFailure {
-		if intake.sourceTerminal {
-			failure := &runSignalWatchSourceError{
-				Reason: "watch event followed terminal source failure",
-			}
-			return intake.failLocked(failure)
-		}
-		intake.sourceTerminal = true
-		return intake.sourceFailureLocked(event.Err())
+	if event.kind == signalWatchEventFailure {
+		// Independent live sources can settle terminal failures concurrently.
+		// The first failure closes notification admission, not failure custody.
+		i.sourceTerminal = true
+		cause := event.Err()
+		return i.sourceFailureLocked(cause)
 	}
-	if intake.sourceTerminal {
+	if i.sourceTerminal {
 		failure := &runSignalWatchSourceError{
 			Reason: "watch event followed terminal source failure",
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
-	if intake.terminal != nil {
-		return errors.Join(errSignalIntakeTerminal, intake.terminal)
+	if i.terminal != nil {
+		return errors.Join(errSignalIntakeTerminal, i.terminal)
 	}
 
-	switch event.Kind() {
+	switch event.kind {
 	case signalWatchEventNotification:
-		return intake.acceptNotificationLocked(event, routing)
+		return i.acceptNotificationLocked(event, routing)
 	default:
 		failure := &runSignalWatchSourceError{
 			Reason: "unknown watch event kind",
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
 }
 
-func (intake *signalIntake) acceptNotificationLocked(event signalWatchEvent, routing signalRoutingSnapshot) error {
+func (i *signalIntake) acceptNotificationLocked(event signalWatchEvent, routing signalRoutingSnapshot) error {
 	revision := event.Revision()
-	if intake.lastRevision.valid() && revision < intake.lastRevision {
+	if i.lastRevision.valid() && revision < i.lastRevision {
 		failure := &runSignalWatchSourceError{
 			Reason:   "notification revision decreased",
 			Revision: revision,
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
 
-	watch, published, transitionSettled := intake.watch.lookupRevision(revision)
+	watch, published, transitionSettled := i.watch.lookupRevision(revision)
 	if !published && transitionSettled == nil {
 		failure := &runSignalWatchSourceError{
 			Reason:   "notification references an unestablished watch revision",
 			Revision: revision,
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
 
-	if len(intake.queue) >= intake.capacity {
+	if len(i.queue) >= i.capacity {
 		failure := &signalRoutingOverflowError{
-			Capacity: intake.capacity,
-			Buffered: len(intake.queue),
+			Capacity: i.capacity,
+			Buffered: len(i.queue),
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
-	if intake.nextSequence == 0 {
+	if i.nextSequence == 0 {
 		failure := &runSignalWatchSourceError{
 			Reason: "accepted notification sequence exhausted",
 		}
-		return intake.failLocked(failure)
+		return i.failLocked(failure)
 	}
 
+	notification := event.Notification()
 	entry := signalIntakeEntry{
 		accepted: signalAcceptedNotification{
-			sequence:     intake.nextSequence,
-			notification: event.Notification(),
+			sequence:     i.nextSequence,
+			notification: notification,
 			watch:        watch,
 			routing:      routing,
 		},
 		revision:          revision,
 		transitionSettled: transitionSettled,
 	}
-	intake.queue = append(intake.queue, entry)
-	intake.nextSequence++
-	intake.lastRevision = revision
+	i.queue = append(i.queue, entry)
+	i.nextSequence++
+	i.lastRevision = revision
 	return nil
 }
 
-func (intake *signalIntake) failLocked(err error) error {
+func (i *signalIntake) failLocked(err error) error {
 	if err == nil {
 		err = errSignalWatchSource
 	}
-	if intake.terminal == nil {
-		intake.terminal = err
+	if i.terminal == nil {
+		i.terminal = err
 	}
-	intake.failures = append(intake.failures, err)
+	i.failures = append(i.failures, err)
 	return err
 }
 
-func (intake *signalIntake) sourceFailureLocked(err error) error {
+func (i *signalIntake) sourceFailureLocked(err error) error {
 	if err == nil {
 		err = errSignalWatchSource
 	}
-	establishedTerminal := intake.terminal == nil
+	establishedTerminal := i.terminal == nil
 	if establishedTerminal {
-		intake.terminal = err
+		i.terminal = err
 	}
-	intake.failures = append(intake.failures, err)
+	i.failures = append(i.failures, err)
 	if establishedTerminal {
 		return err
 	}
-	return errors.Join(intake.terminal, err)
+	return errors.Join(i.terminal, err)
 }
 
 // Next removes the oldest accepted notification. A notification from the exact
 // transition currently being established waits here, after source intake, until
 // that transition either publishes its watch state or is rejected.
-func (intake *signalIntake) Next() (signalAcceptedNotification, bool) {
-	if intake == nil {
+func (i *signalIntake) Next() (signalAcceptedNotification, bool) {
+	if i == nil {
 		return signalAcceptedNotification{}, false
 	}
 
 	for {
-		intake.mu.Lock()
-		if len(intake.queue) == 0 {
-			intake.mu.Unlock()
+		i.mu.Lock()
+		if len(i.queue) == 0 {
+			i.mu.Unlock()
 			return signalAcceptedNotification{}, false
 		}
 
-		entry := intake.queue[0]
+		entry := i.queue[0]
 		if entry.transitionSettled == nil {
-			intake.removeFirstLocked()
-			intake.mu.Unlock()
+			i.queue = slices.Delete(i.queue, 0, 1)
+			i.mu.Unlock()
 			return entry.accepted, true
 		}
 
 		sequence := entry.accepted.sequence
 		revision := entry.revision
 		transitionSettled := entry.transitionSettled
-		intake.mu.Unlock()
+		i.mu.Unlock()
 
 		<-transitionSettled
 
-		intake.mu.Lock()
-		if len(intake.queue) == 0 || intake.queue[0].accepted.sequence != sequence {
-			intake.mu.Unlock()
+		i.mu.Lock()
+		if len(i.queue) == 0 || i.queue[0].accepted.sequence != sequence {
+			i.mu.Unlock()
 			continue
 		}
-		watch, ok := intake.watch.StateAt(revision)
+		watch, ok := i.watch.StateAt(revision)
 		if !ok {
-			_ = intake.failLocked(&runSignalWatchSourceError{
+			failure := &runSignalWatchSourceError{
 				Reason:   "notification references an unestablished watch revision",
 				Revision: revision,
-			})
-			intake.queue = nil
-			intake.mu.Unlock()
+			}
+			_ = i.failLocked(failure)
+			i.queue = nil
+			i.mu.Unlock()
 			return signalAcceptedNotification{}, false
 		}
-		intake.queue[0].accepted.watch = watch
-		intake.queue[0].transitionSettled = nil
-		intake.mu.Unlock()
+		i.queue[0].accepted.watch = watch
+		i.queue[0].transitionSettled = nil
+		i.mu.Unlock()
 	}
 }
 
-func (intake *signalIntake) removeFirstLocked() {
-	copy(intake.queue, intake.queue[1:])
-	intake.queue[len(intake.queue)-1] = signalIntakeEntry{}
-	intake.queue = intake.queue[:len(intake.queue)-1]
-}
-
-func (intake *signalIntake) acceptedThrough() uint64 {
-	if intake == nil {
+func (i *signalIntake) acceptedThrough() uint64 {
+	if i == nil {
 		return 0
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	if intake.nextSequence == 0 {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.nextSequence == 0 {
 		return ^uint64(0)
 	}
-	return intake.nextSequence - 1
+	return i.nextSequence - 1
 }
 
-func (intake *signalIntake) pendingThrough(sequence uint64) int {
-	if intake == nil || sequence == 0 {
+func (i *signalIntake) pendingThrough(sequence uint64) int {
+	if i == nil || sequence == 0 {
 		return 0
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	pending := 0
-	for _, entry := range intake.queue {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var pending int
+	for _, entry := range i.queue {
 		if entry.accepted.sequence <= sequence {
 			pending++
 		}
@@ -495,17 +423,17 @@ func (intake *signalIntake) pendingThrough(sequence uint64) int {
 	return pending
 }
 
-func (intake *signalIntake) pendingPhase(phase SignalPhase) int {
-	if intake == nil || !phase.valid() {
+func (i *signalIntake) pendingPhase(phase SignalPhase) int {
+	if i == nil || !phase.valid() {
 		return 0
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	pending := 0
-	for _, entry := range intake.queue {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var pending int
+	for _, entry := range i.queue {
 		watch := entry.accepted.watch
 		if !watch.Valid() {
-			resolved, ok := intake.watch.StateAt(entry.revision)
+			resolved, ok := i.watch.StateAt(entry.revision)
 			if !ok {
 				// An in-flight transition has not published this revision yet. Keep
 				// the drain conservative until the transition settles.
@@ -514,40 +442,40 @@ func (intake *signalIntake) pendingPhase(phase SignalPhase) int {
 			}
 			watch = resolved
 		}
-		if watch.Acceptance().Phase() == phase {
+		if watch.acceptance.phase == phase {
 			pending++
 		}
 	}
 	return pending
 }
 
-func (intake *signalIntake) Pending() int {
-	if intake == nil {
+func (i *signalIntake) Pending() int {
+	if i == nil {
 		return 0
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	return len(intake.queue)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return len(i.queue)
 }
 
-func (intake *signalIntake) Terminal() error {
-	if intake == nil {
+func (i *signalIntake) Terminal() error {
+	if i == nil {
 		return errSignalIntakeTerminal
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	return intake.terminal
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.terminal
 }
 
 // Failures returns the ordered independent intake/source failures observed so
 // far. The first entry that established terminal state remains Terminal().
-func (intake *signalIntake) Failures() []error {
-	if intake == nil {
+func (i *signalIntake) Failures() []error {
+	if i == nil {
 		return nil
 	}
-	intake.mu.Lock()
-	defer intake.mu.Unlock()
-	return append([]error(nil), intake.failures...)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]error(nil), i.failures...)
 }
 
 var (
@@ -565,42 +493,24 @@ type signalWatchState struct {
 }
 
 func snapshotSignalWatchState(revision SignalWatchRevision, signals []Signal, acceptance signalAcceptanceSnapshot) signalWatchState {
+	clonedSignals := cloneSignals(signals)
 	state := signalWatchState{
 		revision:   revision,
-		signals:    cloneSignals(signals),
+		signals:    clonedSignals,
 		acceptance: acceptance,
 	}
 
 	return state
 }
 
-func (state signalWatchState) Valid() bool {
-	return state.revision.valid() && state.acceptance.Valid()
+func (s signalWatchState) Valid() bool {
+	return s.revision.valid() && s.acceptance.Valid()
 }
 
-func (state signalWatchState) Revision() SignalWatchRevision {
-	return state.revision
-}
-
-// Signals returns the semantic signals watched by this state.
-func (state signalWatchState) Signals() []Signal {
-	return cloneSignals(state.signals)
-}
-
-func (state signalWatchState) Acceptance() signalAcceptanceSnapshot {
-	return state.acceptance
-}
-
-// signalWatchSubscription is the execution package's narrow adapter over the
-// frozen public signal-subscription transition and shutdown protocol.
-type signalWatchSubscription interface {
-	SetWatch(ctx context.Context, revision SignalWatchRevision, signals []Signal) error
-	ReadEvents(consume func(signalWatchEvent))
-	Close() error
-}
-
-// signalWatchSubscribe establishes the single invocation-scoped subscription.
-type signalWatchSubscribe func(context.Context, SignalWatchRevision, []Signal) (signalWatchSubscription, error)
+// signalWatchSubscribe establishes the one invocation-scoped subscription.
+// The concrete subscription already owns source adaptation and shutdown;
+// a second protocol interface would have no independent implementation.
+type signalWatchSubscribe func(context.Context, SignalWatchRevision, []Signal) (*signalWatchSourceSubscription, error)
 
 // signalWatchTransition tracks one in-flight watched-set transition for the
 // invocation-scoped signal watch.
@@ -619,7 +529,7 @@ type signalWatch struct {
 	// to state/close progress. At most one transition can be in the host at once.
 	transitionMu sync.Mutex
 
-	subscription     signalWatchSubscription
+	subscription     *signalWatchSourceSubscription
 	state            signalWatchState
 	states           map[SignalWatchRevision]signalWatchState
 	nextRevision     SignalWatchRevision
@@ -645,7 +555,8 @@ func prepareSignalWatch(ctx context.Context, initial []Signal, acceptance signal
 
 	const initialRevision SignalWatchRevision = 1
 	watched := cloneSignals(initial)
-	subscription, err := subscribe(ctx, initialRevision, cloneSignals(watched))
+	subscriptionWatch := cloneSignals(watched)
+	subscription, err := subscribe(ctx, initialRevision, subscriptionWatch)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +564,11 @@ func prepareSignalWatch(ctx context.Context, initial []Signal, acceptance signal
 		return nil, errSignalWatchNilSubscription
 	}
 
-	initialState := snapshotSignalWatchState(initialRevision, watched, acceptance)
+	initialState := signalWatchState{
+		revision:   initialRevision,
+		signals:    watched,
+		acceptance: acceptance,
+	}
 	result := &signalWatch{
 		subscription: subscription,
 		state:        initialState,
@@ -666,46 +581,46 @@ func prepareSignalWatch(ctx context.Context, initial []Signal, acceptance signal
 }
 
 // State returns a detached snapshot of the last successfully established watch.
-func (watch *signalWatch) State() signalWatchState {
-	if watch == nil {
+func (w *signalWatch) State() signalWatchState {
+	if w == nil {
 		return signalWatchState{}
 	}
 
-	watch.mu.Lock()
-	defer watch.mu.Unlock()
-	return snapshotSignalWatchState(watch.state.revision, watch.state.signals, watch.state.acceptance)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return snapshotSignalWatchState(w.state.revision, w.state.signals, w.state.acceptance)
 }
 
 // StateAt returns the detached watch state for one successfully established
 // revision. Failed proposal revisions are absent. Established revisions remain
 // available through shutdown so delayed accepted notifications can retain their
 // original source-acceptance identity.
-func (watch *signalWatch) StateAt(revision SignalWatchRevision) (signalWatchState, bool) {
-	state, ok, _ := watch.lookupRevision(revision)
+func (w *signalWatch) StateAt(revision SignalWatchRevision) (signalWatchState, bool) {
+	state, ok, _ := w.lookupRevision(revision)
 	return state, ok
 }
 
-func (watch *signalWatch) lookupRevision(revision SignalWatchRevision) (signalWatchState, bool, <-chan struct{}) {
-	if watch == nil || !revision.valid() {
+func (w *signalWatch) lookupRevision(revision SignalWatchRevision) (signalWatchState, bool, <-chan struct{}) {
+	if w == nil || !revision.valid() {
 		return signalWatchState{}, false, nil
 	}
 
-	watch.mu.Lock()
-	defer watch.mu.Unlock()
-	state, ok := watch.states[revision]
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	state, ok := w.states[revision]
 	if ok {
 		return snapshotSignalWatchState(state.revision, state.signals, state.acceptance), true, nil
 	}
-	if watch.activeTransition != nil && watch.activeTransition.revision == revision {
-		return signalWatchState{}, false, watch.activeTransition.settled
+	if w.activeTransition != nil && w.activeTransition.revision == revision {
+		return signalWatchState{}, false, w.activeTransition.settled
 	}
 	return signalWatchState{}, false, nil
 }
 
 // Transition requests one new watch revision. A failed transition does not
 // change the authoritative state. Proposal revisions are never reused.
-func (watch *signalWatch) Transition(ctx context.Context, watched []Signal, acceptance signalAcceptanceSnapshot) (signalWatchState, error) {
-	if watch == nil {
+func (w *signalWatch) Transition(ctx context.Context, watched []Signal, acceptance signalAcceptanceSnapshot) (signalWatchState, error) {
+	if w == nil {
 		return signalWatchState{}, errSignalWatchClosed
 	}
 
@@ -713,59 +628,69 @@ func (watch *signalWatch) Transition(ctx context.Context, watched []Signal, acce
 		return signalWatchState{}, errInvalidSignalAcceptanceSnapshot
 	}
 
-	watch.transitionMu.Lock()
-	defer watch.transitionMu.Unlock()
+	w.transitionMu.Lock()
+	defer w.transitionMu.Unlock()
 
-	watch.mu.Lock()
-	if watch.closed {
-		watch.mu.Unlock()
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
 		return signalWatchState{}, errSignalWatchClosed
 	}
-	if watch.nextRevision == 0 {
-		watch.mu.Unlock()
+	if w.nextRevision == 0 {
+		w.mu.Unlock()
 		return signalWatchState{}, errSignalWatchRevisionExhausted
 	}
 
-	proposalRevision := watch.nextRevision
+	proposalRevision := w.nextRevision
 	if proposalRevision == SignalWatchRevision(math.MaxUint64) {
-		watch.nextRevision = 0
+		w.nextRevision = 0
 	} else {
-		watch.nextRevision++
+		w.nextRevision++
 	}
 	proposal := cloneSignals(watched)
-	subscription := watch.subscription
+	subscription := w.subscription
 	transitionCtx, transitionCancel := context.WithCancel(ctx)
 	activeTransition := &signalWatchTransition{
 		revision: proposalRevision,
 		settled:  make(chan struct{}),
 	}
-	watch.activeTransition = activeTransition
-	watch.activeTransitionCancel = transitionCancel
-	watch.mu.Unlock()
+	w.activeTransition = activeTransition
+	w.activeTransitionCancel = transitionCancel
+	w.mu.Unlock()
 
 	// SetWatch is host-owned and may block until its context is canceled. Never
 	// hold watch.mu here: Close must be able to cancel this exact call.
-	err := subscription.SetWatch(transitionCtx, proposalRevision, cloneSignals(proposal))
+	setWatchSignals := cloneSignals(proposal)
+	err := subscription.SetWatch(transitionCtx, proposalRevision, setWatchSignals)
 	transitionCancel()
 
-	watch.mu.Lock()
-	watch.activeTransitionCancel = nil
-	authoritative := snapshotSignalWatchState(watch.state.revision, watch.state.signals, watch.state.acceptance)
-	if !watch.closed && err == nil {
-		watch.state = snapshotSignalWatchState(proposalRevision, proposal, acceptance)
-		watch.states[proposalRevision] = watch.state
-		authoritative = snapshotSignalWatchState(watch.state.revision, watch.state.signals, watch.state.acceptance)
+	w.mu.Lock()
+	w.activeTransitionCancel = nil
+	authoritative := snapshotSignalWatchState(w.state.revision, w.state.signals, w.state.acceptance)
+	if !w.closed && err == nil {
+		w.state = signalWatchState{
+			revision:   proposalRevision,
+			signals:    proposal,
+			acceptance: acceptance,
+		}
+		w.states[proposalRevision] = w.state
+		authoritative = snapshotSignalWatchState(w.state.revision, w.state.signals, w.state.acceptance)
 	}
-	watch.activeTransition = nil
+	w.activeTransition = nil
 	close(activeTransition.settled)
-	closed := watch.closed
-	watch.mu.Unlock()
+	closed := w.closed
+	w.mu.Unlock()
 
 	if closed {
+		// Close prevents publication, not observation of an independent
+		// failure already returned by the host transition.
+		if err != nil && !redundantCancellationValue(transitionCtx, err) && !exactErrorIdentity(err, errSignalWatchClosed) {
+			return authoritative, err
+		}
 		return authoritative, errSignalWatchClosed
 	}
 	if err != nil {
-		return authoritative, err //nolint:wrapcheck // The source transition error must pass through unchanged.
+		return authoritative, err
 	}
 	return authoritative, nil
 }
@@ -774,48 +699,54 @@ func (watch *signalWatch) Transition(ctx context.Context, watched []Signal, acce
 // closes. The callback must return promptly; it is invoked in source order.
 // Runtime shutdown may call Close concurrently, which closes the underlying
 // source before this method returns.
-func (watch *signalWatch) ReadEvents(accept func(signalWatchEvent)) {
-	if watch == nil || accept == nil {
+func (w *signalWatch) ReadEvents(accept func(signalWatchEvent)) {
+	if w == nil || accept == nil {
 		return
 	}
 
-	watch.mu.Lock()
-	subscription := watch.subscription
-	watch.mu.Unlock()
+	w.mu.Lock()
+	subscription := w.subscription
+	w.mu.Unlock()
 	if subscription == nil {
 		return
 	}
 	subscription.ReadEvents(accept)
 }
 
+// settledSourceFailures is available after Close joins all source readers.
+// These failures belong to source settlement, not lifecycle cleanup.
+func (w *signalWatch) settledSourceFailures() []error {
+	return append([]error(nil), w.subscription.lateFailures...)
+}
+
 // Close shuts down the owned subscription exactly once. Concurrent or repeated
 // calls observe the same underlying close result.
-func (watch *signalWatch) Close() error {
-	if watch == nil {
+func (w *signalWatch) Close() error {
+	if w == nil {
 		return nil
 	}
 
-	watch.mu.Lock()
-	watch.closed = true
-	transitionCancel := watch.activeTransitionCancel
-	subscription := watch.subscription
-	watch.mu.Unlock()
+	w.mu.Lock()
+	w.closed = true
+	transitionCancel := w.activeTransitionCancel
+	subscription := w.subscription
+	w.mu.Unlock()
 
 	// Cancellation is deliberately reachable without transitionMu. A pending
 	// host SetWatch must never prevent shutdown from delivering its cancellation.
 	if transitionCancel != nil {
 		transitionCancel()
 	}
-	watch.closeOnce.Do(func() {
+	w.closeOnce.Do(func() {
 		err := subscription.Close()
-		watch.mu.Lock()
-		watch.closeErr = err
-		watch.mu.Unlock()
+		w.mu.Lock()
+		w.closeErr = err
+		w.mu.Unlock()
 	})
 
-	watch.mu.Lock()
-	defer watch.mu.Unlock()
-	return watch.closeErr
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closeErr
 }
 
 func cloneSignals(signals []Signal) []Signal {
@@ -826,22 +757,26 @@ type signalWatchSourceSubscription struct {
 	afterDone func(func()) func() bool
 	cancel    context.CancelFunc
 
-	mu        sync.Mutex
-	sources   []compiledSignalSource
-	watch     map[Signal]struct{}
-	revision  SignalWatchRevision
-	active    map[uint64]*signalSourceActivation
-	events    chan signalWatchEvent
-	wg        sync.WaitGroup
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
+	mu           sync.Mutex
+	transitionMu sync.Mutex     // Host transitions are serialized, never run under mu.
+	inflight     sync.WaitGroup // Every admitted transition, including external establishment.
+	lateFailures []error        // Terminal reader results not published before cancellation.
+	sources      []compiledSignalSource
+	watch        map[Signal]struct{}
+	revision     SignalWatchRevision
+	active       map[uint64]*signalSourceActivation
+	closing      []*signalSourceActivation // Rollback-owned releases joined but not republished by Close.
+	events       chan signalWatchEvent
+	wg           sync.WaitGroup
+	closed       bool
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 // Accepted activations own one mutually exclusive stream protocol and its
 // cancellation/drain lifetime; a source cannot be both ordinary and advanced.
 type signalSourceActivationPayload interface {
-	read(ctx context.Context, subscription *signalWatchSourceSubscription)
+	read(ctx context.Context, subscription *signalWatchSourceSubscription, closed <-chan struct{}) error
 	close() error
 }
 
@@ -852,44 +787,49 @@ type (
 	}
 )
 
-func (value ordinarySignalSourceActivation) read(ctx context.Context, subscription *signalWatchSourceSubscription) {
-	subscription.readOrdinary(ctx, value.stream.receive)
+func (v ordinarySignalSourceActivation) read(ctx context.Context, subscription *signalWatchSourceSubscription, _ <-chan struct{}) error {
+	return subscription.readOrdinary(ctx, v.stream.receive)
 }
 
-func (value advancedSignalSourceActivation) read(ctx context.Context, subscription *signalWatchSourceSubscription) {
-	subscription.readAdvanced(ctx, value.subscription.events)
+func (v advancedSignalSourceActivation) read(ctx context.Context, subscription *signalWatchSourceSubscription, closed <-chan struct{}) error {
+	return subscription.readAdvanced(ctx, v.subscription.next, closed)
 }
 
-func (value ordinarySignalSourceActivation) close() error {
-	if value.stream.close != nil {
-		return value.stream.close()
+func (v ordinarySignalSourceActivation) close() error {
+	if v.stream.close != nil {
+		return v.stream.close()
 	}
 	return nil
 }
 
-func (value advancedSignalSourceActivation) close() error {
-	if value.subscription.close != nil {
-		return value.subscription.close()
+func (v advancedSignalSourceActivation) close() error {
+	if v.subscription.close != nil {
+		return v.subscription.close()
 	}
 	return nil
 }
 
 type signalSourceActivation struct {
-	payload signalSourceActivationPayload
-	ctx     context.Context //nolint:containedctx // An accepted activation owns exactly this receive lifetime and cancels it on release.
-	cancel  context.CancelFunc
+	payload   signalSourceActivationPayload
+	ctx       context.Context //nolint:containedctx // An accepted activation owns exactly this receive lifetime and cancels it on release.
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
+	readErr   error // Reader-owned until the subscription joins its goroutine.
 }
 
-func (activation *signalSourceActivation) read(subscription *signalWatchSourceSubscription) {
-	activation.payload.read(activation.ctx, subscription)
+func (a *signalSourceActivation) read(subscription *signalWatchSourceSubscription) {
+	a.readErr = a.payload.read(a.ctx, subscription, a.closeDone)
 }
 
 func adaptSignalSources(sources []compiledSignalSource) signalWatchSubscribe {
 	copied := append([]compiledSignalSource(nil), sources...)
-	return func(ctx context.Context, revision SignalWatchRevision, watched []Signal) (signalWatchSubscription, error) {
+	return func(ctx context.Context, revision SignalWatchRevision, watched []Signal) (*signalWatchSourceSubscription, error) {
 		subscriptionCtx, cancel := context.WithCancel(ctx)
+		afterDone := func(f func()) func() bool { return context.AfterFunc(subscriptionCtx, f) }
 		subscription := &signalWatchSourceSubscription{
-			afterDone: func(f func()) func() bool { return context.AfterFunc(subscriptionCtx, f) },
+			afterDone: afterDone,
 			cancel:    cancel,
 			sources:   copied,
 			watch:     make(map[Signal]struct{}),
@@ -899,27 +839,45 @@ func adaptSignalSources(sources []compiledSignalSource) signalWatchSubscribe {
 		}
 		if err := subscription.applyWatch(ctx, revision, watched, true); err != nil {
 			cancel()
-			_ = subscription.Close()
-			return nil, err
+			closeErr := subscription.Close()
+			return nil, joinOrdered(err, closeErr)
 		}
 		return subscription, nil
 	}
 }
 
-func (subscription *signalWatchSourceSubscription) SetWatch(ctx context.Context, revision SignalWatchRevision, watched []Signal) error {
-	if subscription == nil {
+func (s *signalWatchSourceSubscription) SetWatch(ctx context.Context, revision SignalWatchRevision, watched []Signal) error {
+	if s == nil {
 		return errSignalWatchClosed
 	}
-	return subscription.applyWatch(ctx, revision, watched, false)
+	return s.applyWatch(ctx, revision, watched, false)
 }
 
-func (subscription *signalWatchSourceSubscription) applyWatch(ctx context.Context, revision SignalWatchRevision, watched []Signal, initial bool) error {
-	subscription.mu.Lock()
-	if subscription.closed {
-		subscription.mu.Unlock()
+// applyWatch establishes external source state without holding mu across host
+// callbacks. Admission of the resulting readers is atomic with publishing the
+// watch state and with Close's admission barrier.
+func (s *signalWatchSourceSubscription) applyWatch(ctx context.Context, revision SignalWatchRevision, watched []Signal, initial bool) error {
+	// Admission is atomic with Close's terminal barrier. Close waits for the
+	// whole transition, not only readers already registered in active.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return errSignalWatchClosed
 	}
-	subscription.mu.Unlock()
+	s.inflight.Add(1)
+	s.mu.Unlock()
+	defer s.inflight.Done()
+
+	// Serializing host transitions never holds the state mutex or blocks Close's
+	// cancellation; a queued call rechecks closed after this lock is acquired.
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errSignalWatchClosed
+	}
+	s.mu.Unlock()
 
 	desired := make(map[Signal]struct{}, len(watched))
 	for _, signal := range watched {
@@ -929,64 +887,117 @@ func (subscription *signalWatchSourceSubscription) applyWatch(ctx context.Contex
 		desired[signal] = struct{}{}
 	}
 
-	// Establish newly required sources before publishing the frontend watch.
+	// A failed transition must release the new sources which were never
+	// admitted as readers. If Close won the barrier, it owns their cleanup.
 	newlyActivated := make(map[uint64]struct{})
 	var readersToStart []*signalSourceActivation
-	for i := range subscription.sources {
-		source := subscription.sources[i]
+	for i := range s.sources {
+		source := s.sources[i]
 		subset := sourceWatch(source, desired)
 		if len(subset) == 0 {
 			continue
 		}
-		subscription.mu.Lock()
-		activation := subscription.active[source.id]
-		subscription.mu.Unlock()
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			abandonErr := s.abandonActivations(newlyActivated)
+			return joinOrdered(errSignalWatchClosed, abandonErr)
+		}
+		activation := s.active[source.id]
+		s.mu.Unlock()
 		if activation == nil {
 			var err error
-			activation, err = subscription.activate(ctx, source, revision, subset)
+			activation, err = s.activate(ctx, source, revision, subset)
 			if err != nil {
-				return err
+				abandonErr := s.abandonActivations(newlyActivated)
+				return joinOrdered(err, abandonErr)
 			}
-			subscription.mu.Lock()
-			if subscription.closed {
-				subscription.mu.Unlock()
-				_ = activation.close()
+			s.mu.Lock()
+			// Close joins inflight before taking its final resource inventory.
+			// Keep even a late-created activation registered for Close to own.
+			s.active[source.id] = activation
+			closed := s.closed
+			s.mu.Unlock()
+			newlyActivated[source.id] = struct{}{}
+			if closed {
 				return errSignalWatchClosed
 			}
-			subscription.active[source.id] = activation
-			subscription.mu.Unlock()
-			newlyActivated[source.id] = struct{}{}
 			readersToStart = append(readersToStart, activation)
 		}
 	}
 
-	// Advanced sources own fallible watched-state transitions. Subscribe already
-	// established the requested revision for sources activated by this transition.
+	// Host transitions may block or call application code. Do not hold mu.
 	if !initial {
-		if err := subscription.updateAdvancedSignalWatches(ctx, revision, desired, newlyActivated); err != nil {
-			return err
+		if err := s.updateAdvancedWatches(ctx, revision, desired, newlyActivated); err != nil {
+			abandonErr := s.abandonActivations(newlyActivated)
+			return joinOrdered(err, abandonErr)
 		}
 	}
 
-	subscription.mu.Lock()
-	subscription.watch = desired
-	subscription.revision = revision
-	subscription.mu.Unlock()
-	for _, activation := range readersToStart {
-		subscription.startReader(activation)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		abandonErr := s.abandonActivations(newlyActivated)
+		return joinOrdered(errSignalWatchClosed, abandonErr)
 	}
+	s.watch = desired
+	s.revision = revision
+	// These registrations must happen before Close can observe closed and
+	// enter Wait. wg.Go launches the reader; no host callback runs inline.
+	for _, activation := range readersToStart {
+		s.startReader(activation)
+	}
+	s.mu.Unlock()
 	return nil
 }
 
-func (subscription *signalWatchSourceSubscription) updateAdvancedSignalWatches(ctx context.Context, revision SignalWatchRevision, desired map[Signal]struct{}, newlyActivated map[uint64]struct{}) error {
-	for i := range subscription.sources {
-		source := subscription.sources[i]
+// abandonActivations claims uncommitted sources when an attempted watch
+// transition fails. Once Close has set closed, it is the sole cleanup owner.
+// Rollback removes the claimed activations from the admitted inventory under
+// the same lock and retains them for teardown to join without republishing.
+func (s *signalWatchSourceSubscription) abandonActivations(fresh map[uint64]struct{}) error {
+	if len(fresh) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil // Close owns the admitted resource inventory.
+	}
+	activations := make(map[uint64]*signalSourceActivation, len(fresh))
+	for id := range fresh {
+		activation := s.active[id]
+		if activation == nil {
+			continue
+		}
+		activations[id] = activation
+		delete(s.active, id)
+		s.closing = append(s.closing, activation)
+	}
+	s.mu.Unlock()
+	ids := make([]uint64, 0, len(activations))
+	for id := range activations {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var errs []error
+	for _, id := range ids {
+		if err := activations[id].close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinOrdered(errs...)
+}
+
+func (s *signalWatchSourceSubscription) updateAdvancedWatches(ctx context.Context, revision SignalWatchRevision, desired map[Signal]struct{}, newlyActivated map[uint64]struct{}) error {
+	for i := range s.sources {
+		source := s.sources[i]
 		if _, fresh := newlyActivated[source.id]; fresh {
 			continue
 		}
-		subscription.mu.Lock()
-		activation := subscription.active[source.id]
-		subscription.mu.Unlock()
+		s.mu.Lock()
+		activation := s.active[source.id]
+		s.mu.Unlock()
 		if activation == nil {
 			continue
 		}
@@ -1002,7 +1013,10 @@ func (subscription *signalWatchSourceSubscription) updateAdvancedSignalWatches(c
 			continue
 		}
 		if err := advanced.subscription.setWatch(ctx, revision, subset); err != nil {
-			return err
+			if ctx.Err() != nil && redundantCancellationValue(ctx, err) {
+				return err
+			}
+			return ownSignalSourceFailure(err)
 		}
 	}
 	return nil
@@ -1011,35 +1025,49 @@ func (subscription *signalWatchSourceSubscription) updateAdvancedSignalWatches(c
 func sourceWatch(source compiledSignalSource, desired map[Signal]struct{}) []Signal {
 	result := make([]Signal, 0, len(source.descriptors))
 	for _, descriptor := range source.descriptors {
-		if _, ok := desired[descriptor.Signal()]; ok {
-			result = append(result, descriptor.Signal())
+		if _, ok := desired[descriptor.signal]; ok {
+			result = append(result, descriptor.signal)
 		}
 	}
 	return result
 }
 
-func (subscription *signalWatchSourceSubscription) activate(ctx context.Context, source compiledSignalSource, revision SignalWatchRevision, watched []Signal) (*signalSourceActivation, error) {
-	lifecycleCtx, lifecycleCancel := subscription.activationContext(ctx)
+func (s *signalWatchSourceSubscription) activate(ctx context.Context, source compiledSignalSource, revision SignalWatchRevision, watched []Signal) (*signalSourceActivation, error) {
+	// Closing the subscription cancels an in-flight host establishment request,
+	// while its eventual successful resource is still joined by Close.
+	establishCtx, cancelEstablish := context.WithCancel(ctx)
+	stop := s.afterDone(cancelEstablish)
+	defer func() { stop(); cancelEstablish() }()
+	lifecycleCtx, lifecycleCancel := s.activationContext(establishCtx)
 	activation := &signalSourceActivation{
-		ctx:    lifecycleCtx,
-		cancel: lifecycleCancel,
+		ctx:       lifecycleCtx,
+		cancel:    lifecycleCancel,
+		closeDone: make(chan struct{}),
 	}
 	switch sourceProtocol := source.payload.(type) {
 	case ordinaryCompiledSignalSource:
-		stream, err := sourceProtocol.open(ctx)
+		stream, err := sourceProtocol.open(establishCtx)
 		if err != nil {
 			lifecycleCancel()
-			return nil, err
+			if establishCtx.Err() != nil && redundantCancellationValue(establishCtx, err) {
+				return nil, err
+			}
+			failure := ownSignalSourceFailure(err)
+			return nil, failure
 		}
 		activation.payload = ordinarySignalSourceActivation{
 			stream: stream,
 		}
 		return activation, nil
 	case advancedCompiledSignalSource:
-		advanced, err := sourceProtocol.subscribe(lifecycleCtx, ctx, revision, watched)
+		advanced, err := sourceProtocol.subscribe(establishCtx, revision, watched)
 		if err != nil {
 			lifecycleCancel()
-			return nil, err
+			if establishCtx.Err() != nil && redundantCancellationValue(establishCtx, err) {
+				return nil, err
+			}
+			failure := ownSignalSourceFailure(err)
+			return nil, failure
 		}
 		activation.payload = advancedSignalSourceActivation{
 			subscription: advanced,
@@ -1051,194 +1079,227 @@ func (subscription *signalWatchSourceSubscription) activate(ctx context.Context,
 	}
 }
 
-func (subscription *signalWatchSourceSubscription) activationContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	lifecycleCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stop := subscription.afterDone(cancel)
+func (s *signalWatchSourceSubscription) activationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	detachedCtx := context.WithoutCancel(ctx)
+	lifecycleCtx, cancel := context.WithCancel(detachedCtx)
+	stop := s.afterDone(cancel)
 	return lifecycleCtx, func() {
 		stop()
 		cancel()
 	}
 }
 
-func (subscription *signalWatchSourceSubscription) startReader(activation *signalSourceActivation) {
-	subscription.wg.Go(func() { activation.read(subscription) })
+func (s *signalWatchSourceSubscription) startReader(activation *signalSourceActivation) {
+	s.wg.Go(func() { activation.read(s) })
 }
 
-func (subscription *signalWatchSourceSubscription) readOrdinary(ctx context.Context, receive func(context.Context) (SignalNotification[Signal], error)) {
+func (s *signalWatchSourceSubscription) readOrdinary(ctx context.Context, receive func(context.Context) (SignalNotification[Signal], error)) error {
 	for {
 		notification, err := receive(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
-				subscription.publishFailure(ctx, err)
-			}
-			return
+			return s.publishFailure(ctx, err)
 		}
-		subscription.mu.Lock()
-		_, watched := subscription.watch[notification.Signal]
-		revision := subscription.revision
-		subscription.mu.Unlock()
+		s.mu.Lock()
+		_, watched := s.watch[notification.Signal]
+		revision := s.revision
+		s.mu.Unlock()
 		if !watched {
 			continue
 		}
 		canonical, err := adaptErasedSignalNotification(notification)
 		if err != nil {
-			subscription.publishFailure(ctx, err)
-			return
+			return s.publishFailure(ctx, err)
 		}
 		event, err := acceptSignalWatchNotification(revision, canonical)
 		if err != nil {
-			subscription.publishFailure(ctx, err)
-			return
+			return s.publishFailure(ctx, err)
 		}
-		if !subscription.publish(ctx, event) {
-			return
+		if !s.publish(ctx, event) {
+			return nil
 		}
 	}
 }
 
-func (subscription *signalWatchSourceSubscription) readAdvanced(ctx context.Context, events <-chan erasedAdvancedSignalEvent) {
-	for event := range events {
+func (s *signalWatchSourceSubscription) readAdvanced(ctx context.Context, next func(<-chan struct{}) (erasedAdvancedSignalEvent, bool), closed <-chan struct{}) error {
+	for {
+		event, ok := next(closed)
+		if !ok {
+			break
+		}
 		switch event.kind {
 		case SignalSubscriptionEventNotification:
+			if ctx.Err() != nil {
+				continue
+			}
 			canonical, err := adaptErasedSignalNotification(event.notification)
 			if err != nil {
-				subscription.publishFailure(ctx, err)
-				return
+				return s.publishFailure(ctx, err)
 			}
 			notification, err := acceptSignalWatchNotification(event.revision, canonical)
 			if err != nil {
-				subscription.publishFailure(ctx, err)
-				return
+				return s.publishFailure(ctx, err)
 			}
-			if !subscription.publish(ctx, notification) {
-				return
+			if !s.publish(ctx, notification) {
+				// Close owns the channel's terminal boundary. Drain remaining
+				// notifications without admission, but retain a terminal failure.
+				continue
 			}
 		case SignalSubscriptionEventFailure:
 			if event.err == nil {
-				subscription.publishFailure(ctx, signalWatchSourceError("malformed failure event", event.revision))
-			} else {
-				subscription.publishFailure(ctx, event.err)
+				failure := signalWatchSourceError("malformed failure event", event.revision)
+				return s.publishFailure(ctx, failure)
 			}
-			return
+			return s.publishFailure(ctx, event.err)
 		default:
-			subscription.publishFailure(ctx, signalWatchSourceError("unknown watch event kind", event.revision))
-			return
+			failure := signalWatchSourceError("unknown watch event kind", event.revision)
+			return s.publishFailure(ctx, failure)
 		}
 	}
 	if ctx.Err() == nil {
-		subscription.publishFailure(ctx, signalWatchSourceError("signal subscription event stream closed without terminal failure or Close", 0))
+		failure := signalWatchSourceError("signal subscription event stream closed without terminal failure or Close", 0)
+		return s.publishFailure(ctx, failure)
 	}
+	return nil
 }
 
-func (subscription *signalWatchSourceSubscription) publish(ctx context.Context, event signalWatchEvent) bool {
+func (s *signalWatchSourceSubscription) publish(ctx context.Context, event signalWatchEvent) bool {
 	select {
-	case subscription.events <- event:
+	case s.events <- event:
 		return true
 	case <-ctx.Done():
 		return false
 	}
 }
 
-func (subscription *signalWatchSourceSubscription) publishFailure(ctx context.Context, err error) {
-	if err == nil {
-		return
+// publishFailure returns an independent settled failure when cancellation
+// prevents publication. Close joins the reader and transfers that result in
+// source order; it must not wait for space in the notification channel.
+func (s *signalWatchSourceSubscription) publishFailure(ctx context.Context, err error) error {
+	if err == nil || (ctx.Err() != nil && redundantCancellationValue(ctx, err)) {
+		return nil
 	}
-	overflow, ok := errors.AsType[*SignalSourceOverflowError](err)
-	if ok && !validSignalSourceOverflow(overflow) {
-		err = signalWatchSourceError("invalid signal source overflow", 0)
+	err = ownSignalSourceFailure(err)
+	if ctx.Err() != nil {
+		return err
 	}
 	failure, failureErr := acceptSignalWatchFailure(err)
-	if failureErr == nil {
-		subscription.publish(ctx, failure)
+	if failureErr != nil {
+		return joinOrdered(err, failureErr)
 	}
-}
-
-func (subscription *signalWatchSourceSubscription) ReadEvents(accept func(signalWatchEvent)) {
-	if subscription == nil || accept == nil {
-		return
-	}
-	for event := range subscription.events {
-		accept(event)
-	}
-}
-
-func (subscription *signalWatchSourceSubscription) Close() error {
-	if subscription == nil {
-		return nil
-	}
-	subscription.closeOnce.Do(func() {
-		subscription.mu.Lock()
-		subscription.closed = true
-		activations := make([]*signalSourceActivation, 0, len(subscription.active))
-		for _, activation := range subscription.active {
-			activations = append(activations, activation)
-		}
-		subscription.mu.Unlock()
-		subscription.cancel()
-		var errs []error
-		for _, activation := range activations {
-			if err := activation.close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		subscription.wg.Wait()
-		close(subscription.events)
-		subscription.closeErr = errors.Join(errs...)
-	})
-	return subscription.closeErr
-}
-
-func (activation *signalSourceActivation) close() error {
-	if activation == nil {
-		return nil
-	}
-	if activation.cancel != nil {
-		activation.cancel()
-	}
-	if activation.payload != nil {
-		return activation.payload.close()
+	if !s.publish(ctx, failure) {
+		return err
 	}
 	return nil
 }
 
-func adaptErasedSignalNotification(input SignalNotification[Signal]) (signalNotification, error) {
-	origin, ok := adaptSignalOrigin(input.Origin)
-	if !input.Signal.valid() || !ok {
-		return signalNotification{}, signalWatchSourceError("invalid signal notification", 0)
+func (s *signalWatchSourceSubscription) ReadEvents(accept func(signalWatchEvent)) {
+	if s == nil || accept == nil {
+		return
 	}
-	var sender *SignalSender
-	if input.Sender != nil {
-		adapted := SignalSender{
-			ProcessID: input.Sender.ProcessID,
-			UserID:    input.Sender.UserID,
-			Code:      input.Sender.Code,
+	for event := range s.events {
+		accept(event)
+	}
+}
+
+func (s *signalWatchSourceSubscription) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		type closeResult struct {
+			id         uint64
+			activation *signalSourceActivation
+			err        error
 		}
-		sender = &adapted
+		compareClose := func(a, b closeResult) int { return cmp.Compare(a.id, b.id) }
+		seen := make(map[*signalSourceActivation]struct{})
+		collectLocked := func() []closeResult {
+			var batch []closeResult
+			for id, activation := range s.active {
+				if _, already := seen[activation]; already {
+					continue
+				}
+				seen[activation] = struct{}{}
+				batch = append(batch, closeResult{
+					id:         id,
+					activation: activation,
+				})
+			}
+			return batch
+		}
+		closeBatch := func(batch []closeResult) {
+			slices.SortFunc(batch, compareClose)
+			for index := range batch {
+				batch[index].err = batch[index].activation.close()
+			}
+		}
+
+		s.mu.Lock()
+		s.closed = true
+		// Close already-admitted resources promptly: a host transition may be
+		// waiting for an existing stream to close before it can return.
+		initial := collectLocked()
+		rollback := append([]*signalSourceActivation(nil), s.closing...)
+		s.closing = nil
+		s.mu.Unlock()
+
+		s.cancel()
+		closeBatch(initial)
+		// Rollback already owns and publishes these release outcomes. Close
+		// joins their drain without republishing or moving the failure slot.
+		for _, activation := range rollback {
+			_ = activation.close()
+		}
+		// Close existing sources before waiting for admitted host transitions.
+		s.inflight.Wait()
+
+		s.mu.Lock()
+		late := collectLocked()
+		s.mu.Unlock()
+		closeBatch(late)
+
+		// Different host schedules may move an activation between batches.
+		finished := slices.Concat(initial, late)
+		slices.SortFunc(finished, compareClose)
+		var errs []error
+		for _, entry := range finished {
+			if entry.err != nil {
+				errs = append(errs, entry.err)
+			}
+		}
+		s.wg.Wait()
+		for _, entry := range finished {
+			s.lateFailures = appendError(s.lateFailures, entry.activation.readErr)
+		}
+		close(s.events)
+		s.closeErr = joinOrdered(errs...)
+	})
+	return s.closeErr
+}
+
+func (a *signalSourceActivation) close() error {
+	if a == nil {
+		return nil
 	}
-	notification, err := acceptSignalNotification(input.Signal, origin, sender, input.ObservedAt)
+	a.closeOnce.Do(func() {
+		defer close(a.closeDone)
+		if a.cancel != nil {
+			a.cancel()
+		}
+		if a.payload != nil {
+			closeErr := a.payload.close()
+			a.closeErr = ownSignalSourceFailure(closeErr)
+		}
+	})
+	return a.closeErr
+}
+
+func adaptErasedSignalNotification(input SignalNotification[Signal]) (signalNotification, error) {
+	notification, err := acceptSignalNotification(input.Signal, input.Origin, input.Sender, input.ObservedAt)
 	if err != nil {
 		return signalNotification{}, signalWatchSourceError("invalid signal notification", 0)
 	}
 	return notification, nil
-}
-
-func adaptSignalOrigin(origin SignalOrigin) (SignalOrigin, bool) {
-	switch origin {
-	case SignalOriginUnknown:
-		return SignalOriginUnknown, true
-	case SignalOriginTerminal:
-		return SignalOriginTerminal, true
-	case SignalOriginProcess:
-		return SignalOriginProcess, true
-	case SignalOriginKernel:
-		return SignalOriginKernel, true
-	case SignalOriginChild:
-		return SignalOriginChild, true
-	case SignalOriginRuntime:
-		return SignalOriginRuntime, true
-	default:
-		return SignalOriginUnknown, false
-	}
 }
 
 func validSignalSourceOverflow(overflow *SignalSourceOverflowError) bool {

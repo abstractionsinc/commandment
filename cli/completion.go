@@ -13,9 +13,8 @@ type authoringCompletion struct {
 	pending      []destinationDependency
 	dependencies []authoringDestinationDependency
 	options      []SourceOption
-	nativeKind   CompletionNativeKind
-	nativeMode   CompletionNativeMode
-	hasNative    bool
+	native       nativeCompletion
+	declared     bool
 	valid        bool
 }
 
@@ -52,74 +51,81 @@ type argumentDelegationCompletion[C any] struct {
 }
 
 // CompleteBy attaches semantic value completion to this flag declaration.
-func (flag FlagDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) flagCompletion[C, T] {
-	setFlagAuthoringCompletion(flag.state, flag.flag, valueCompletionAuthoring(complete, options))
+func (d FlagDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) flagCompletion[C, T] {
+	authoring := valueCompletionAuthoring(complete, options)
+	setFlagAuthoringCompletion(d.state, d.flag, authoring)
 	completion := flagCompletion[C, T]{
-		state: flag.state,
-		flag:  flag.flag,
+		state: d.state,
+		flag:  d.flag,
 	}
 	return completion
 }
 
 // CompleteTokensBy attaches token-language completion to this flag declaration.
-func (flag FlagDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) flagCompletion[C, T] {
-	setFlagAuthoringCompletion(flag.state, flag.flag, tokenCompletionAuthoring(complete, options))
+func (d FlagDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) flagCompletion[C, T] {
+	authoring := tokenCompletionAuthoring(complete, options)
+	setFlagAuthoringCompletion(d.state, d.flag, authoring)
 	completion := flagCompletion[C, T]{
-		state: flag.state,
-		flag:  flag.flag,
+		state: d.state,
+		flag:  d.flag,
 	}
 	return completion
 }
 
 // CompleteWith attaches client-native completion to this flag declaration.
-func (flag FlagDeclaration[C, T]) CompleteWith(native CompletionNativeKind) FlagDeclaration[C, T] {
-	setFlagAuthoringCompletion(flag.state, flag.flag, nativeCompletionAuthoring(native))
-	return flag
+func (d FlagDeclaration[C, T]) CompleteWith(native CompletionNativeKind) FlagDeclaration[C, T] {
+	authoring := nativeCompletionAuthoring(native)
+	setFlagAuthoringCompletion(d.state, d.flag, authoring)
+	return d
 }
 
 // From replaces the dependencies observed by this flag completion callback.
-func (completion flagCompletion[C, T]) From(dependencies ...Dependency) flagCompletion[C, T] {
-	setFlagCompletionDependencies(completion.state, completion.flag, dependencies)
-	return completion
+func (c flagCompletion[C, T]) From(dependencies ...Dependency) flagCompletion[C, T] {
+	setFlagCompletionDependencies(c.state, c.flag, dependencies)
+	return c
 }
 
 // FallbackTo adds client-native completion only when semantic completion contributes no match.
-func (completion flagCompletion[C, T]) FallbackTo(native CompletionNativeKind) flagCompletedDeclaration[C, T] {
-	composeFlagCompletion(completion.state, completion.flag, native, CompletionNativeOnNoMatch)
-	return flagCompletedDeclaration[C, T](completion)
+func (c flagCompletion[C, T]) FallbackTo(native CompletionNativeKind) flagCompletedDeclaration[C, T] {
+	composeFlagCompletion(c.state, c.flag, native, CompletionNativeOnNoMatch)
+	return flagCompletedDeclaration[C, T](c)
 }
 
 // CombineWith adds client-native completion alongside semantic completion.
-func (completion flagCompletion[C, T]) CombineWith(native CompletionNativeKind) flagCompletedDeclaration[C, T] {
-	composeFlagCompletion(completion.state, completion.flag, native, CompletionNativeAlways)
-	return flagCompletedDeclaration[C, T](completion)
+func (c flagCompletion[C, T]) CombineWith(native CompletionNativeKind) flagCompletedDeclaration[C, T] {
+	composeFlagCompletion(c.state, c.flag, native, CompletionNativeAlways)
+	return flagCompletedDeclaration[C, T](c)
 }
 
 // Long continues spelling authoring for the same flag after completion configuration.
-func (completion flagCompletion[C, T]) Long(name string) FlagSpellingDeclaration[C, T] {
-	return longFlagSpelling(completion.flagDeclaration(), name)
+func (c flagCompletion[C, T]) Long(name string) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return longFlagSpelling(declaration, name)
 }
 
 // Short continues spelling authoring for the same flag after completion configuration.
-func (completion flagCompletion[C, T]) Short(name rune) FlagSpellingDeclaration[C, T] {
-	return shortFlagSpelling(completion.flagDeclaration(), name)
+func (c flagCompletion[C, T]) Short(name rune) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return shortFlagSpelling(declaration, name)
 }
 
 // Literal continues spelling authoring for the same flag after completion configuration.
-func (completion flagCompletion[C, T]) Literal(spelling string) FlagSpellingDeclaration[C, T] {
-	return literalFlagSpelling(completion.flagDeclaration(), spelling)
+func (c flagCompletion[C, T]) Literal(spelling string) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return literalFlagSpelling(declaration, spelling)
 }
 
 // OptionalDependency identifies the flag destination as an optional dependency.
-func (completion flagCompletion[C, T]) OptionalDependency() Dependency {
-	return completion.flagDeclaration().OptionalDependency()
+func (c flagCompletion[C, T]) OptionalDependency() Dependency {
+	declaration := c.flagDeclaration()
+	return declaration.OptionalDependency()
 }
 
-func (completion flagCompletion[C, T]) flagDeclaration() FlagDeclaration[C, T] {
+func (c flagCompletion[C, T]) flagDeclaration() FlagDeclaration[C, T] {
 	var handle *destinationHandle
-	if completion.state != nil && completion.flag.valid() {
-		completion.state.use(func(draft *declarationDraft, _ commandRef) {
-			flag, ok := draft.flags.resolve(draft, completion.flag)
+	if c.state != nil && c.flag.valid() {
+		c.state.use(func(draft *declarationDraft, _ commandRef) {
+			flag, ok := draft.flags.resolve(draft, c.flag)
 			if !ok {
 				panic("cli: issued flag draft cannot resolve")
 			}
@@ -134,177 +140,220 @@ func (completion flagCompletion[C, T]) flagDeclaration() FlagDeclaration[C, T] {
 		handle: handle,
 	}
 	declaration := FlagDeclaration[C, T]{
-		state:       completion.state,
+		state:       c.state,
 		destination: destination,
-		flag:        completion.flag,
+		flag:        c.flag,
 	}
 	return declaration
 }
 
 // Long continues spelling authoring for the same flag after native composition.
-func (completion flagCompletedDeclaration[C, T]) Long(name string) FlagSpellingDeclaration[C, T] {
-	return longFlagSpelling(completion.flagDeclaration(), name)
+func (c flagCompletedDeclaration[C, T]) Long(name string) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return longFlagSpelling(declaration, name)
 }
 
 // Short continues spelling authoring for the same flag after native composition.
-func (completion flagCompletedDeclaration[C, T]) Short(name rune) FlagSpellingDeclaration[C, T] {
-	return shortFlagSpelling(completion.flagDeclaration(), name)
+func (c flagCompletedDeclaration[C, T]) Short(name rune) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return shortFlagSpelling(declaration, name)
 }
 
 // Literal continues spelling authoring for the same flag after native composition.
-func (completion flagCompletedDeclaration[C, T]) Literal(spelling string) FlagSpellingDeclaration[C, T] {
-	return literalFlagSpelling(completion.flagDeclaration(), spelling)
+func (c flagCompletedDeclaration[C, T]) Literal(spelling string) FlagSpellingDeclaration[C, T] {
+	declaration := c.flagDeclaration()
+	return literalFlagSpelling(declaration, spelling)
 }
 
 // OptionalDependency identifies the flag destination as an optional dependency.
-func (completion flagCompletedDeclaration[C, T]) OptionalDependency() Dependency {
-	return completion.flagDeclaration().OptionalDependency()
+func (c flagCompletedDeclaration[C, T]) OptionalDependency() Dependency {
+	declaration := c.flagDeclaration()
+	return declaration.OptionalDependency()
 }
 
-func (completion flagCompletedDeclaration[C, T]) flagDeclaration() FlagDeclaration[C, T] {
-	return flagCompletion[C, T](completion).flagDeclaration()
+func (c flagCompletedDeclaration[C, T]) flagDeclaration() FlagDeclaration[C, T] {
+	return flagCompletion[C, T](c).flagDeclaration()
 }
 
 // CompleteBy attaches semantic value completion to this positional declaration.
-func (argument ArgumentDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) argumentCompletion[C] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, valueCompletionAuthoring(complete, options))
+func (d ArgumentDeclaration[C, T]) CompleteBy(complete ValueCompleter[C], options ...SourceOption) argumentCompletion[C] {
+	authoring := valueCompletionAuthoring(complete, options)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
 	completion := argumentCompletion[C]{
-		state: argument.state,
-		term:  argument.term,
+		state: d.state,
+		term:  d.term,
 	}
 	return completion
 }
 
 // CompleteTokensBy attaches token-language completion to this positional declaration.
-func (argument ArgumentDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) argumentCompletion[C] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, tokenCompletionAuthoring(complete, options))
+func (d ArgumentDeclaration[C, T]) CompleteTokensBy(complete TokenLanguageCompleter[C], options ...SourceOption) argumentCompletion[C] {
+	authoring := tokenCompletionAuthoring(complete, options)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
 	completion := argumentCompletion[C]{
-		state: argument.state,
-		term:  argument.term,
+		state: d.state,
+		term:  d.term,
 	}
 	return completion
 }
 
 // CompleteWith attaches client-native completion to this positional declaration.
-func (argument ArgumentDeclaration[C, T]) CompleteWith(native CompletionNativeKind) ArgumentDeclaration[C, T] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, nativeCompletionAuthoring(native))
-	return argument
+func (d ArgumentDeclaration[C, T]) CompleteWith(native CompletionNativeKind) ArgumentDeclaration[C, T] {
+	authoring := nativeCompletionAuthoring(native)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
+	return d
 }
 
 // DelegateCompletionBy attaches semantic completion delegation to this positional declaration.
-func (argument ArgumentDeclaration[C, T]) DelegateCompletionBy(delegate CompletionDelegator[C], options ...SourceOption) argumentDelegationCompletion[C] {
-	setArgumentAuthoringCompletion(argument.state, argument.term, delegationCompletionAuthoring(delegate, nil, options))
+func (d ArgumentDeclaration[C, T]) DelegateCompletionBy(delegate CompletionDelegator[C], options ...SourceOption) argumentDelegationCompletion[C] {
+	authoring := delegationCompletionAuthoring(delegate, nil, options)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
 	completion := argumentDelegationCompletion[C]{
-		state: argument.state,
-		term:  argument.term,
+		state: d.state,
+		term:  d.term,
 	}
 	return completion
 }
 
 // From replaces the dependencies observed by this positional completion callback.
-func (completion argumentCompletion[C]) From(dependencies ...Dependency) argumentCompletion[C] {
-	setArgumentCompletionDependencies(completion.state, completion.term, dependencies)
-	return completion
+func (c argumentCompletion[C]) From(dependencies ...Dependency) argumentCompletion[C] {
+	setArgumentCompletionDependencies(c.state, c.term, dependencies)
+	return c
 }
 
 // FallbackTo adds client-native completion only when semantic completion contributes no match.
-func (completion argumentCompletion[C]) FallbackTo(native CompletionNativeKind) argumentCompletedDeclaration[C] {
-	composeArgumentCompletion(completion.state, completion.term, native, CompletionNativeOnNoMatch)
-	return argumentCompletedDeclaration[C](completion)
+func (c argumentCompletion[C]) FallbackTo(native CompletionNativeKind) argumentCompletedDeclaration[C] {
+	composeArgumentCompletion(c.state, c.term, native, CompletionNativeOnNoMatch)
+	return argumentCompletedDeclaration[C](c)
 }
 
 // CombineWith adds client-native completion alongside semantic completion.
-func (completion argumentCompletion[C]) CombineWith(native CompletionNativeKind) argumentCompletedDeclaration[C] {
-	composeArgumentCompletion(completion.state, completion.term, native, CompletionNativeAlways)
-	return argumentCompletedDeclaration[C](completion)
+func (c argumentCompletion[C]) CombineWith(native CompletionNativeKind) argumentCompletedDeclaration[C] {
+	composeArgumentCompletion(c.state, c.term, native, CompletionNativeAlways)
+	return argumentCompletedDeclaration[C](c)
 }
 
 // From replaces the dependencies observed by this positional delegation callback.
-func (completion argumentDelegationCompletion[C]) From(dependencies ...Dependency) argumentDelegationCompletion[C] {
-	setArgumentCompletionDependencies(completion.state, completion.term, dependencies)
-	return completion
+func (c argumentDelegationCompletion[C]) From(dependencies ...Dependency) argumentDelegationCompletion[C] {
+	setArgumentCompletionDependencies(c.state, c.term, dependencies)
+	return c
+}
+
+func (c *authoringCompletion) install(value authoringCompletion) bool {
+	if c.declared {
+		return false
+	}
+	*c = value.snapshot()
+	c.declared = true
+	return c.valid
+}
+
+func (c *authoringCompletion) replaceDependencies(dependencies []Dependency) bool {
+	pending, ok := dependencyDescriptors(dependencies)
+	c.pending = pending
+	c.dependencies = nil
+	if !ok {
+		c.valid = false
+	}
+	return ok
+}
+
+func (c *authoringCompletion) compose(native nativeCompletion) bool {
+	if !c.declared {
+		return false
+	}
+	if !c.callback.present() {
+		return false
+	}
+	if c.native.Present {
+		return false
+	}
+	c.native = native
+	if !native.validSelection() {
+		c.valid = false
+		return false
+	}
+	return true
 }
 
 func setFlagAuthoringCompletion(state *declarationSession, flag flagRef, completion authoringCompletion) {
-	mutateFlag(state, flag, func(record *flagDraft) {
-		if record.completionSet {
+	mutate := func(record *flagDraft) {
+		if !record.completion.install(completion) {
 			record.valid = false
-			return
 		}
-		record.completionSet = true
-		record.completion = snapshotAuthoringCompletion(completion)
-		record.valid = record.valid && completion.valid
-	})
+	}
+	mutateFlag(state, flag, mutate)
 }
 
 func setArgumentAuthoringCompletion(state *declarationSession, term argumentTermDraftRef, completion authoringCompletion) {
-	mutateArgumentTerm(state, term, func(record *argumentTermDraft) {
-		if record.completionSet {
+	mutate := func(record *argumentTermDraft) {
+		if !record.completion.install(completion) {
 			record.valid = false
-			return
 		}
-		record.completionSet = true
-		record.completion = snapshotAuthoringCompletion(completion)
-		record.valid = record.valid && completion.valid
-	})
+	}
+	mutateArgumentTerm(state, term, mutate)
 }
 
 func setFlagCompletionDependencies(state *declarationSession, flag flagRef, dependencies []Dependency) {
-	mutateFlag(state, flag, func(record *flagDraft) {
-		if !record.completionSet || record.completion.hasNative && !record.completion.callback.present() {
+	mutate := func(record *flagDraft) {
+		if !record.completion.declared {
 			record.valid = false
 			return
 		}
-		pending, ok := dependencyDescriptors(dependencies)
-		record.completion.pending = pending
-		record.completion.dependencies = nil
-		record.completion.valid = record.completion.valid && ok
-		record.valid = record.valid && ok
-	})
+		if record.completion.native.Present && !record.completion.callback.present() {
+			record.valid = false
+			return
+		}
+		if !record.completion.replaceDependencies(dependencies) {
+			record.valid = false
+		}
+	}
+	mutateFlag(state, flag, mutate)
 }
 
 func setArgumentCompletionDependencies(state *declarationSession, term argumentTermDraftRef, dependencies []Dependency) {
-	mutateArgumentTerm(state, term, func(record *argumentTermDraft) {
-		if !record.completionSet || !record.completion.callback.present() {
+	mutate := func(record *argumentTermDraft) {
+		if !record.completion.declared {
 			record.valid = false
 			return
 		}
-		pending, ok := dependencyDescriptors(dependencies)
-		record.completion.pending = pending
-		record.completion.dependencies = nil
-		record.completion.valid = record.completion.valid && ok
-		record.valid = record.valid && ok
-	})
+		if !record.completion.callback.present() {
+			record.valid = false
+			return
+		}
+		if !record.completion.replaceDependencies(dependencies) {
+			record.valid = false
+		}
+	}
+	mutateArgumentTerm(state, term, mutate)
 }
 
-func composeFlagCompletion(state *declarationSession, flag flagRef, native CompletionNativeKind, mode CompletionNativeMode) {
-	mutateFlag(state, flag, func(record *flagDraft) {
-		if !record.completionSet || !record.completion.callback.present() || record.completion.hasNative {
+func composeFlagCompletion(state *declarationSession, flag flagRef, kind CompletionNativeKind, mode CompletionNativeMode) {
+	native := nativeCompletion{
+		Kind:    kind,
+		Mode:    mode,
+		Present: true,
+	}
+	mutate := func(record *flagDraft) {
+		if !record.completion.compose(native) {
 			record.valid = false
-			return
 		}
-		ok := native.valid() && mode.valid()
-		record.completion.nativeKind = native
-		record.completion.nativeMode = mode
-		record.completion.hasNative = true
-		record.completion.valid = record.completion.valid && ok
-		record.valid = record.valid && ok
-	})
+	}
+	mutateFlag(state, flag, mutate)
 }
 
-func composeArgumentCompletion(state *declarationSession, term argumentTermDraftRef, native CompletionNativeKind, mode CompletionNativeMode) {
-	mutateArgumentTerm(state, term, func(record *argumentTermDraft) {
-		if !record.completionSet || !record.completion.callback.present() || record.completion.hasNative {
+func composeArgumentCompletion(state *declarationSession, term argumentTermDraftRef, kind CompletionNativeKind, mode CompletionNativeMode) {
+	native := nativeCompletion{
+		Kind:    kind,
+		Mode:    mode,
+		Present: true,
+	}
+	mutate := func(record *argumentTermDraft) {
+		if !record.completion.compose(native) {
 			record.valid = false
-			return
 		}
-		ok := native.valid() && mode.valid()
-		record.completion.nativeKind = native
-		record.completion.nativeMode = mode
-		record.completion.hasNative = true
-		record.completion.valid = record.completion.valid && ok
-		record.valid = record.valid && ok
-	})
+	}
+	mutateArgumentTerm(state, term, mutate)
 }
 
 func valueCompletionAuthoring[C any](complete ValueCompleter[C], options []SourceOption) authoringCompletion {
@@ -370,74 +419,77 @@ func delegationCompletionAuthoring[C any](delegate CompletionDelegator[C], depen
 }
 
 func nativeCompletionAuthoring(native CompletionNativeKind) authoringCompletion {
+	valid := native.valid()
+	selection := nativeCompletion{
+		Kind:    native,
+		Mode:    CompletionNativeAlways,
+		Present: true,
+	}
 	completion := authoringCompletion{
-		kind:       completionDeclarationKindNative,
-		nativeKind: native,
-		nativeMode: CompletionNativeAlways,
-		hasNative:  true,
-		valid:      native.valid(),
+		kind:   completionDeclarationKindNative,
+		native: selection,
+		valid:  valid,
 	}
 
 	return completion
 }
 
-func snapshotAuthoringCompletion(completion authoringCompletion) authoringCompletion {
-	completion.pending = append([]destinationDependency(nil), completion.pending...)
-	completion.dependencies = append([]authoringDestinationDependency(nil), completion.dependencies...)
-	completion.options = append([]SourceOption(nil), completion.options...)
-	return completion
+func (c *authoringCompletion) snapshot() authoringCompletion {
+	copyValue := *c
+	copyValue.pending = append([]destinationDependency(nil), c.pending...)
+	copyValue.dependencies = append([]authoringDestinationDependency(nil), c.dependencies...)
+	copyValue.options = append([]SourceOption(nil), c.options...)
+	return copyValue
 }
 
-func freezeAuthoringCompletion(draft *declarationDraft, completion authoringCompletion) (authoringCompletion, bool) {
-	completion = snapshotAuthoringCompletion(completion)
-	if draft == nil || !completion.valid {
-		return completion, false
+func (c *authoringCompletion) freeze(draft *declarationDraft) (authoringCompletion, bool) {
+	if draft == nil {
+		return c.snapshot(), false
 	}
-	dependencies, ok := freezeAuthoringDestinationDependencies(draft, completion.pending)
-	completion.pending = nil
-	completion.dependencies = dependencies
-	completion.valid = completion.valid && ok
-	return completion, completion.valid
+	if !c.valid {
+		return c.snapshot(), false
+	}
+	dependencies, ok := draft.freezeDependencies(c.pending)
+	frozen := *c
+	frozen.pending = nil
+	frozen.dependencies = dependencies
+	frozen.options = append([]SourceOption(nil), c.options...)
+	frozen.valid = ok
+	return frozen, ok
 }
 
-func prepareAuthoringCompletion(completion authoringCompletion, resolver destinationAcceptanceResolver) (completionDeclaration, completionCallback, bool) {
-	if !completion.valid {
+func (c *authoringCompletion) prepare(resolver destinationAcceptanceResolver) (completionDeclaration, completionCallback, bool) {
+	if !c.valid {
 		return completionDeclaration{}, completionCallback{}, false
 	}
-	source, ok := producerSource(completion.options)
-	if !ok || len(completion.pending) != 0 {
-		return completionDeclaration{}, completionCallback{}, false
-	}
-	resolved, ok := resolveDestinationDependencies(completion.dependencies, resolver)
+	source, ok := producerSource(c.options)
 	if !ok {
 		return completionDeclaration{}, completionCallback{}, false
 	}
-	callbackDraft := completion.callback
-	if callbackDraft.present() && len(resolved.keys) != 0 {
-		frozen := freezeResolvedDestinationDependencies(resolved)
-		callbackDraft = callbackDraft.withStateAliases(frozen.keys)
-	}
-	candidate := completionDeclarationCandidate{
-		Kind: completion.kind,
-		Callback: completionCallbackCandidate{
-			Callback:     callbackDraft,
-			Dependencies: resolved.requirements,
-			Source:       source,
-		},
-		Native: completionNativeCandidate{
-			Kind:    completion.nativeKind,
-			Mode:    completion.nativeMode,
-			Present: completion.hasNative,
-		},
-	}
-	if !callbackDraft.present() && completion.kind != completionDeclarationKindNative {
+	if len(c.pending) != 0 {
 		return completionDeclaration{}, completionCallback{}, false
 	}
-	definition := acceptCompletionDeclaration(candidate)
+	resolved, ok := resolveDestinationDependencies(c.dependencies, resolver)
+	if !ok {
+		return completionDeclaration{}, completionCallback{}, false
+	}
+	callbackDraft := c.callback
+	candidate := completionDeclarationCandidate{
+		Kind:         c.kind,
+		Callback:     callbackDraft,
+		Dependencies: resolved,
+		Source:       source,
+
+		Native: c.native,
+	}
+	if !callbackDraft.present() && c.kind != completionDeclarationKindNative {
+		return completionDeclaration{}, completionCallback{}, false
+	}
+	definition := candidate.accept(acceptanceCallbacksStaged)
 	if !definition.Valid() {
 		return completionDeclaration{}, completionCallback{}, false
 	}
-	callback := acceptCompletionCallback(callbackDraft, completion.kind)
+	callback := acceptCompletionCallback(callbackDraft, c.kind)
 	return definition, callback, true
 }
 
@@ -489,6 +541,15 @@ const (
 	// established as execution-equivalent.
 	CompletionInputFidelityExpanded
 )
+
+func (f CompletionInputFidelity) valid() bool {
+	switch f {
+	case CompletionInputFidelityExact, CompletionInputFidelityLexical, CompletionInputFidelityExpanded:
+		return true
+	default:
+		return false
+	}
+}
 
 // CompletionArgvTopology classifies whether observed word boundaries/cardinality are established
 // to map one-to-one to execution argv.
@@ -1073,8 +1134,8 @@ const (
 	CompletionNativeEnvironmentVariables
 )
 
-func (kind CompletionNativeKind) valid() bool {
-	return kind >= CompletionNativePaths && kind <= CompletionNativeEnvironmentVariables
+func (k CompletionNativeKind) valid() bool {
+	return k >= CompletionNativePaths && k <= CompletionNativeEnvironmentVariables
 }
 
 // CompletionNativeMode controls whether client-native completion is a target-specific no-match
@@ -1093,8 +1154,8 @@ const (
 	CompletionNativeAlways
 )
 
-func (mode CompletionNativeMode) valid() bool {
-	return mode == CompletionNativeOnNoMatch || mode == CompletionNativeAlways
+func (m CompletionNativeMode) valid() bool {
+	return m == CompletionNativeOnNoMatch || m == CompletionNativeAlways
 }
 
 // CompletionNativeIntent is callback-authored client-native completion intent for one semantic
@@ -1193,8 +1254,8 @@ const (
 	acceptanceCallbacksDetached
 )
 
-func (custody acceptanceCallbackCustody) detached() bool {
-	switch custody {
+func (c acceptanceCallbackCustody) detached() bool {
+	switch c {
 	case acceptanceCallbacksStaged:
 		return false
 	case acceptanceCallbacksDetached:
@@ -1214,8 +1275,8 @@ const (
 	completionDeclarationKindNative
 )
 
-func (kind completionDeclarationKind) Valid() bool {
-	return kind >= completionDeclarationKindValue && kind <= completionDeclarationKindNative
+func (k completionDeclarationKind) Valid() bool {
+	return k >= completionDeclarationKindValue && k <= completionDeclarationKindNative
 }
 
 type completionCallbackDraft struct {
@@ -1224,20 +1285,20 @@ type completionCallbackDraft struct {
 	delegation    func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
 }
 
-func (callback completionCallbackDraft) present() bool {
-	return callback.value != nil || callback.tokenLanguage != nil || callback.delegation != nil
+func (c completionCallbackDraft) present() bool {
+	return c.value != nil || c.tokenLanguage != nil || c.delegation != nil
 }
 
-func (callback completionCallbackDraft) validFor(kind completionDeclarationKind) bool {
+func (c completionCallbackDraft) validFor(kind completionDeclarationKind) bool {
 	switch kind {
 	case completionDeclarationKindValue:
-		return callback.value != nil && callback.tokenLanguage == nil && callback.delegation == nil
+		return c.value != nil && c.tokenLanguage == nil && c.delegation == nil
 	case completionDeclarationKindTokenLanguage:
-		return callback.value == nil && callback.tokenLanguage != nil && callback.delegation == nil
+		return c.value == nil && c.tokenLanguage != nil && c.delegation == nil
 	case completionDeclarationKindDelegation:
-		return callback.value == nil && callback.tokenLanguage == nil && callback.delegation != nil
+		return c.value == nil && c.tokenLanguage == nil && c.delegation != nil
 	case completionDeclarationKindNative:
-		return !callback.present()
+		return !c.present()
 	case completionDeclarationKindUnknown:
 		return false
 	default:
@@ -1245,37 +1306,9 @@ func (callback completionCallbackDraft) validFor(kind completionDeclarationKind)
 	}
 }
 
-func (callback completionCallbackDraft) withStateAliases(aliases map[destinationRef]ValueID) completionCallbackDraft {
-	if len(aliases) == 0 {
-		return callback
-	}
-	if callback.value != nil {
-		base := callback.value
-		callback.value = func(ctx context.Context, configuration any, request ValueCompletionRequest) (CompletionContribution, error) {
-			request.Dependencies = request.Dependencies.withStateAliases(aliases)
-			return base(ctx, configuration, request)
-		}
-	}
-	if callback.tokenLanguage != nil {
-		base := callback.tokenLanguage
-		callback.tokenLanguage = func(ctx context.Context, configuration any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
-			request.Dependencies = request.Dependencies.withStateAliases(aliases)
-			return base(ctx, configuration, request)
-		}
-	}
-	if callback.delegation != nil {
-		base := callback.delegation
-		callback.delegation = func(ctx context.Context, configuration any, request CompletionDelegationRequest) (CompletionDelegation, error) {
-			request.Dependencies = request.Dependencies.withStateAliases(aliases)
-			return base(ctx, configuration, request)
-		}
-	}
-	return callback
-}
-
 // Accepted callbacks carry exactly one typed signature. Raw authoring callbacks
 // remain malformed-capable until completion acceptance validates their kind.
-type acceptedCompletionCallback interface{ isAcceptedCompletionCallback() }
+type acceptedCompletionCallback interface{ acceptedCompletionCallback() }
 
 type (
 	valueCompletionCallback      func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
@@ -1283,29 +1316,29 @@ type (
 	delegationCompletionCallback func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
 )
 
-func (valueCompletionCallback) isAcceptedCompletionCallback()      {}
-func (tokenCompletionCallback) isAcceptedCompletionCallback()      {}
-func (delegationCompletionCallback) isAcceptedCompletionCallback() {}
+func (valueCompletionCallback) acceptedCompletionCallback()      {}
+func (tokenCompletionCallback) acceptedCompletionCallback()      {}
+func (delegationCompletionCallback) acceptedCompletionCallback() {}
 
 type completionCallback struct{ accepted acceptedCompletionCallback }
 
-func (callback completionCallback) present() bool {
-	return callback.accepted != nil
+func (c completionCallback) present() bool {
+	return c.accepted != nil
 }
 
-func (callback completionCallback) validFor(kind completionDeclarationKind) bool {
+func (c completionCallback) validFor(kind completionDeclarationKind) bool {
 	switch kind {
 	case completionDeclarationKindValue:
-		_, ok := callback.accepted.(valueCompletionCallback)
+		_, ok := c.accepted.(valueCompletionCallback)
 		return ok
 	case completionDeclarationKindTokenLanguage:
-		_, ok := callback.accepted.(tokenCompletionCallback)
+		_, ok := c.accepted.(tokenCompletionCallback)
 		return ok
 	case completionDeclarationKindDelegation:
-		_, ok := callback.accepted.(delegationCompletionCallback)
+		_, ok := c.accepted.(delegationCompletionCallback)
 		return ok
 	case completionDeclarationKindNative:
-		return callback.accepted == nil
+		return c.accepted == nil
 	default:
 		return false
 	}
@@ -1332,24 +1365,24 @@ func acceptCompletionCallback(raw completionCallbackDraft, kind completionDeclar
 	return result
 }
 
-func (callback completionCallback) Value(ctx context.Context, config any, request ValueCompletionRequest) (CompletionContribution, error) {
-	accepted, ok := callback.accepted.(valueCompletionCallback)
+func (c completionCallback) Value(ctx context.Context, config any, request ValueCompletionRequest) (CompletionContribution, error) {
+	accepted, ok := c.accepted.(valueCompletionCallback)
 	if !ok {
 		panic("cli: invalid accepted value completion callback")
 	}
 	return accepted(ctx, config, request)
 }
 
-func (callback completionCallback) TokenLanguage(ctx context.Context, config any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
-	accepted, ok := callback.accepted.(tokenCompletionCallback)
+func (c completionCallback) TokenLanguage(ctx context.Context, config any, request TokenLanguageCompletionRequest) (CompletionContribution, error) {
+	accepted, ok := c.accepted.(tokenCompletionCallback)
 	if !ok {
 		panic("cli: invalid accepted token completion callback")
 	}
 	return accepted(ctx, config, request)
 }
 
-func (callback completionCallback) Delegation(ctx context.Context, config any, request CompletionDelegationRequest) (CompletionDelegation, error) {
-	accepted, ok := callback.accepted.(delegationCompletionCallback)
+func (c completionCallback) Delegation(ctx context.Context, config any, request CompletionDelegationRequest) (CompletionDelegation, error) {
+	accepted, ok := c.accepted.(delegationCompletionCallback)
 	if !ok {
 		panic("cli: invalid accepted delegation completion callback")
 	}
@@ -1360,118 +1393,105 @@ type completionDeclaration struct {
 	kind         completionDeclarationKind
 	dependencies []dependencyRequirement
 	source       semanticProducerSource
-	nativeKind   CompletionNativeKind
-	nativeMode   CompletionNativeMode
-	hasNative    bool
+	native       nativeCompletion
 }
 
-// completionCallbackCandidate owns the callback-backed portion of a raw
-// completion declaration. It intentionally permits combinations that later
-// CompletionDeclaration.Valid rejects.
-type completionCallbackCandidate struct {
-	Callback     completionCallbackDraft
-	Dependencies []dependencyRequirement
-	Source       semanticProducerSource
-}
-
-// completionNativeCandidate owns native completion or native-fallback state.
-// Present distinguishes absent native state from malformed present state whose
-// kind or mode is invalid.
-type completionNativeCandidate struct {
+// Native state retains presence independently of its kind and mode so that
+// acceptance can reject contradictory authored declarations.
+type nativeCompletion struct {
 	Kind    CompletionNativeKind
 	Mode    CompletionNativeMode
 	Present bool
 }
 
-// completionDeclarationCandidate is the exact malformed-capable construction
-// subject for CompletionDeclaration. Acceptance remains owned by Valid and the
-// existing Draft attachment boundary.
+func (n nativeCompletion) validFor(kind completionDeclarationKind) bool {
+	if !n.Present {
+		return n.Kind == CompletionNativeUnknown && n.Mode == CompletionNativeModeUnknown
+	}
+	if kind == completionDeclarationKindDelegation {
+		return false
+	}
+	return n.validSelection()
+}
+
+func (n nativeCompletion) validSelection() bool {
+	if !n.Kind.valid() {
+		return false
+	}
+	return n.Mode.valid()
+}
+
+// completionDeclarationCandidate can represent malformed authoring inputs.
+// Executable custody is established at acceptance, not by construction.
 type completionDeclarationCandidate struct {
-	Kind     completionDeclarationKind
-	Callback completionCallbackCandidate
-	Native   completionNativeCandidate
+	Kind         completionDeclarationKind
+	Callback     completionCallbackDraft
+	Dependencies []dependencyRequirement
+	Source       semanticProducerSource
+	Native       nativeCompletion
 }
 
-func acceptCompletionDeclaration(candidate completionDeclarationCandidate) completionDeclaration {
-	return acceptCompletionDeclarationWithCustody(candidate, acceptanceCallbacksStaged)
-}
-
-func acceptDetachedCompletionDeclaration(candidate completionDeclarationCandidate) completionDeclaration {
-	return acceptCompletionDeclarationWithCustody(candidate, acceptanceCallbacksDetached)
-}
-
-func acceptCompletionDeclarationWithCustody(candidate completionDeclarationCandidate, custody acceptanceCallbackCustody) completionDeclaration {
+func (c completionDeclarationCandidate) accept(custody acceptanceCallbackCustody) completionDeclaration {
 	detached := custody.detached()
-	callbackPresent := candidate.Callback.Callback.present()
-	native := candidate.Kind == completionDeclarationKindNative
-	if native && (callbackPresent || !candidate.Native.Present) {
+	if !c.Kind.Valid() {
 		return completionDeclaration{}
 	}
-	if !native && !candidate.Kind.Valid() {
-		return completionDeclaration{}
-	}
-	if !native && callbackPresent && !candidate.Callback.Callback.validFor(candidate.Kind) {
-		return completionDeclaration{}
-	}
-	if !native && !callbackPresent && !detached {
-		return completionDeclaration{}
-	}
-	if candidate.Native.Present {
-		if candidate.Kind == completionDeclarationKindDelegation || !candidate.Native.Kind.valid() || !candidate.Native.Mode.valid() {
+	callback := c.Callback.present()
+	switch {
+	case c.Kind == completionDeclarationKindNative:
+		if callback || !c.Native.Present {
 			return completionDeclaration{}
 		}
-	} else if candidate.Native.Kind != CompletionNativeUnknown || candidate.Native.Mode != CompletionNativeModeUnknown {
+	case callback:
+		if !c.Callback.validFor(c.Kind) {
+			return completionDeclaration{}
+		}
+	case !detached:
 		return completionDeclaration{}
 	}
-
-	result := completionDeclaration{
-		kind:         candidate.Kind,
-		dependencies: append([]dependencyRequirement(nil), candidate.Callback.Dependencies...),
-		source:       candidate.Callback.Source,
-		nativeKind:   candidate.Native.Kind,
-		nativeMode:   candidate.Native.Mode,
-		hasNative:    candidate.Native.Present,
+	if !c.Native.validFor(c.Kind) {
+		return completionDeclaration{}
 	}
-
+	dependencies := append([]dependencyRequirement(nil), c.Dependencies...)
+	result := completionDeclaration{
+		kind:         c.Kind,
+		dependencies: dependencies,
+		source:       c.Source,
+		native:       c.Native,
+	}
 	return result
 }
 
-func (definition completionDeclaration) Valid() bool {
-	if !definition.kind.Valid() {
+func (d completionDeclaration) Valid() bool {
+	if !d.kind.Valid() {
 		return false
 	}
-	if definition.kind == completionDeclarationKindNative && !definition.hasNative {
+	if d.kind == completionDeclarationKindNative && !d.native.Present {
 		return false
 	}
-	if definition.hasNative {
-		if definition.kind == completionDeclarationKindDelegation || !definition.nativeKind.valid() ||
-			!definition.nativeMode.valid() {
-			return false
-		}
-	} else if definition.nativeKind != CompletionNativeUnknown || definition.nativeMode != CompletionNativeModeUnknown {
+	if !d.native.validFor(d.kind) {
 		return false
 	}
-	seen := make(map[ValueID]struct{}, len(definition.dependencies))
-	for _, dependency := range definition.dependencies {
-		if !dependency.Destination().present() {
+	seen := make(map[ValueID]struct{}, len(d.dependencies))
+	for _, dependency := range d.dependencies {
+		id := dependency.destination
+		if !id.present() {
 			return false
 		}
-		if _, duplicate := seen[dependency.Destination()]; duplicate {
+		if _, duplicate := seen[id]; duplicate {
 			return false
 		}
-		seen[dependency.Destination()] = struct{}{}
+		seen[id] = struct{}{}
 	}
 	return true
 }
 
-func (definition completionDeclaration) Kind() completionDeclarationKind { return definition.kind }
-
-func (definition completionDeclaration) Dependencies() []dependencyRequirement {
-	return append([]dependencyRequirement(nil), definition.dependencies...)
+func (d completionDeclaration) Native() (CompletionNativeKind, CompletionNativeMode, bool) {
+	return d.native.Kind, d.native.Mode, d.native.Present
 }
 
-func (definition completionDeclaration) Source() semanticProducerSource { return definition.source }
-
-func (definition completionDeclaration) Native() (CompletionNativeKind, CompletionNativeMode, bool) {
-	return definition.nativeKind, definition.nativeMode, definition.hasNative
+func (d completionDeclaration) snapshot() completionDeclaration {
+	d.dependencies = append([]dependencyRequirement(nil), d.dependencies...)
+	d.source = d.source.snapshot()
+	return d
 }

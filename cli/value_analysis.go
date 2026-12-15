@@ -1,6 +1,9 @@
 package cli
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // valueIssueKind identifies one operation-local failure discovered after
 // structural ownership is fixed. These failures never cause grammar
@@ -16,34 +19,44 @@ const (
 	valueIssueUnsupported
 )
 
-type valueIssue struct {
-	Kind        valueIssueKind
-	Destination ValueID
-	Origins     []InputOriginID
-	Err         error
+type valueIssueParticipant struct {
+	candidate valueCandidateRef
+	producer  int
+	component failedValueComponent
 }
 
-// valueCandidateRef identifies the exact accepted declaration that
-// contributed a candidate without depending on public artifact types.
+type valueIssue struct {
+	participants []valueIssueParticipant
+	Kind         valueIssueKind
+	Destination  ValueID
+	Origins      []InputOriginID
+	Err          error
+}
+
+// The private sequence identifies candidate allocations for the entire operation.
+// Its ordinals are never published or reused after rejected work.
+type valueCandidateSequence struct{ next int }
+
+// valueCandidateRef identifies one allocation independently of branch revision.
 type valueCandidateRef struct {
-	owner *analysisState
+	owner *valueCandidateSequence
 	index int
 }
 
-func (ref valueCandidateRef) valid() bool {
-	return ref.owner != nil && ref.index >= 0
+func (r valueCandidateRef) valid() bool {
+	return r.owner != nil && r.index >= 0
 }
 
-func (analysis *analysisState) allocateValueCandidateRef() valueCandidateRef {
-	if analysis == nil {
+func (b *branch) allocateValueCandidateRef() valueCandidateRef {
+	if b == nil || b.candidateIDs == nil {
 		panic("invocation: nil analysis state")
 	}
 	ref := valueCandidateRef{
-		owner: analysis,
-		index: analysis.nextValueCandidate,
+		owner: b.candidateIDs,
+		index: b.candidateIDs.next,
 	}
-	analysis.nextValueCandidate++
-	if analysis.nextValueCandidate < 0 {
+	b.candidateIDs.next++
+	if b.candidateIDs.next < 0 {
 		panic("invocation: value candidate reference exhausted")
 	}
 	return ref
@@ -51,7 +64,7 @@ func (analysis *analysisState) allocateValueCandidateRef() valueCandidateRef {
 
 // Only a flag and its optional spelling can identify the same declaration.
 // Other producer declaration identities are mutually exclusive.
-type valueCandidateDeclaration interface{ isValueCandidateDeclaration() }
+type valueCandidateDeclaration interface{ valueCandidateDeclaration() }
 
 type candidateFlagDeclaration struct {
 	flag     FlagID
@@ -62,17 +75,18 @@ type candidateArgumentDeclaration struct{ term ArgumentTermID }
 
 type candidateEnvironmentDeclaration struct{ input EnvironmentInputID }
 
-func (candidateFlagDeclaration) isValueCandidateDeclaration()        {}
-func (candidateArgumentDeclaration) isValueCandidateDeclaration()    {}
-func (candidateEnvironmentDeclaration) isValueCandidateDeclaration() {}
+func (candidateFlagDeclaration) valueCandidateDeclaration()        {}
+func (candidateArgumentDeclaration) valueCandidateDeclaration()    {}
+func (candidateEnvironmentDeclaration) valueCandidateDeclaration() {}
 
 type valueCandidateComponentObservation struct {
-	Input     string
-	HasInput  bool
-	Value     any
-	HasValue  bool
-	Origins   []InputOriginID
-	Sensitive bool
+	DomainEntry ValueDomainEntryID
+	Input       string
+	HasInput    bool
+	Value       any
+	HasValue    bool
+	Origins     []InputOriginID
+	Sensitive   bool
 }
 
 type valueCandidateEntryObservation struct {
@@ -81,6 +95,7 @@ type valueCandidateEntryObservation struct {
 }
 
 type valueCandidateObservation struct {
+	DomainEntry   ValueDomainEntryID
 	Meta          valueCandidateMeta
 	ProducerIndex int
 	Declaration   valueCandidateDeclaration
@@ -111,21 +126,32 @@ const (
 )
 
 type producerTracker struct {
-	called    bool
-	present   bool
-	err       error
-	blockedBy []ValueID
+	evaluation *producerReceipt
+	called     bool
+	present    bool
+	err        error
+	blockedBy  []ValueID
 }
+
+// valueProducerError marks an error returned by an authored value callback.
+// The underlying cause remains available through errors.Is/errors.As while
+// resolution can distinguish callback failure from text conversion failure.
+type valueProducerError struct{ err error }
+
+func (e valueProducerError) Error() string { return e.err.Error() }
+
+func (e valueProducerError) Unwrap() error { return e.err }
 
 type producerBlockedError struct {
 	destinations []ValueID
 }
 
-func (err producerBlockedError) Error() string {
+func (e producerBlockedError) Error() string {
 	return "value producer blocked by unresolved dependency"
 }
 
 type producerObservation struct {
+	evaluation   *producerReceipt
 	Kind         declaredProducerKind
 	ProducerKind ValueProducerKind
 	Tier         ResolutionTier
@@ -143,6 +169,9 @@ type valueCandidateComponentReference struct {
 }
 
 type destinationResolution struct {
+	population  *settlementPopulation
+	unsupported bool
+
 	State     analysisDestinationState
 	Value     any
 	Sensitive bool
@@ -163,33 +192,19 @@ type valueAnalysis struct {
 	Unsupported  bool
 }
 
-// analyzeValues resolves the selected/effective destination graph after
-// grammar ownership. It intentionally consumes the already-established
-// physical/semantic ownership result rather than reparsing input. The first
-// implementation wave covers ordinary flag/argument/environment candidates
-// and accepted static/computed/fact/derived producer plans plus atomically
-// accepted invocation-supplied defaults/facts. Profile-dependent grammars remain
-// unsupported until selected-profile ownership is established before parsing;
-// it is never guessed from Go type identity.
-func analyzeValues(ctx context.Context, operation *invocation, grammar grammarResult) valueAnalysis {
-	if operation == nil || operation.analysis == nil {
-		panic("invocation: nil operation")
-	}
-	return analyzeValuesAt(ctx, operation, operation.analysis, grammar)
-}
-
-func analyzeValuesAt(ctx context.Context, operation *invocation, state *analysisState, grammar grammarResult) valueAnalysis {
-	if operation == nil || state == nil {
+func (b *branch) resolveValues(ctx context.Context, operation *invocation, grammar grammarResult) valueAnalysis {
+	if operation == nil || b == nil {
 		panic("invocation: nil operation analysis")
 	}
-	release := state.work.enter()
+	release := b.work.enter()
 	defer release()
 
-	analysis := operationDependencySeed(state)
+	analysis := b.dependencySnapshot()
+	analysis.Unsupported = false
 	if len(grammar.Issues) != 0 {
 		return analysis
 	}
-	view := state.effectiveModel
+	view := b.model
 	model, ok := view.EffectiveGrammar()
 	if !ok {
 		analysis.Unsupported = true
@@ -201,41 +216,50 @@ func analyzeValuesAt(ctx context.Context, operation *invocation, state *analysis
 		selected[command] = struct{}{}
 	}
 
-	plans := make(map[ValueID][]valueCandidatePlan)
+	initialRecords := view.destinationsForCommandsOrdered(grammar.Selection.Path)
+	active := make(map[ValueID]struct{})
+	for _, record := range initialRecords {
+		if grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
+			active[record.meta.id] = struct{}{}
+		}
+	}
+	analysis = cloneValueAnalysisDestinations(analysis, active)
 	builder := valuePlanBuilder{
-		state:    state,
+		state:    b,
 		profiles: grammar.SelectedProfiles,
 		selected: selected,
-		plans:    plans,
+		plans:    make(map[ValueID][]valueCandidatePlan),
 		analysis: &analysis,
 	}
-	builder.appendGrammarValueCandidatePlans(ctx, operation, model, grammar)
-	builder.appendEnvironmentValueCandidatePlans(operation)
-	builder.appendValueSupplyPlans(ctx)
-	builder.appendShortcutDefaultPlans(model)
+	builder.addGrammar(ctx, model, grammar)
+	builder.addEnvironment(operation)
+	builder.addSupplies(ctx)
+	builder.addShortcutDefaults(ctx, model)
 
-	records := view.destinationsForCommandsOrdered(grammar.Selection.Path)
-	nodes := make([]valueSettlementNode, 0, len(records))
-	for _, record := range records {
+	effectiveRecords := view.destinationsForCommandsOrdered(grammar.Selection.Path)
+	nodes := make([]valueSettlementNode, 0, len(effectiveRecords))
+	suppliedFacts := b.suppliedFactDestinations()
+	for _, record := range effectiveRecords {
 		if !grammarProfileApplies(grammar.SelectedProfiles, record.command, record.meta.profile) {
 			continue
 		}
-		nodes = append(nodes, prepareValueSettlementNode(record, grammar.SelectedProfiles))
+		node := prepareValueSettlementNode(record, grammar.SelectedProfiles, suppliedFacts)
+		nodes = append(nodes, node)
 	}
-	settleValueDestinations(ctx, operation, state, model, grammar, nodes, plans, &analysis)
+	settleValueDestinations(ctx, operation, b, model, grammar, nodes, builder.plans, &analysis)
 	return analysis
 }
 
-func operationDependencySeed(state *analysisState) valueAnalysis {
-	state.dependencyMu.Lock()
-	defer state.dependencyMu.Unlock()
-	return cloneValueAnalysis(state.dependencyValues)
+func (b *branch) dependencySnapshot() valueAnalysis {
+	b.dependencyMu.Lock()
+	defer b.dependencyMu.Unlock()
+	return cloneValueAnalysis(b.dependencyValues)
 }
 
-func storeOperationDependencySeed(state *analysisState, analysis valueAnalysis) {
-	state.dependencyMu.Lock()
-	defer state.dependencyMu.Unlock()
-	state.dependencyValues = cloneValueAnalysis(analysis)
+func (b *branch) replaceDependencyValues(analysis valueAnalysis) {
+	b.dependencyMu.Lock()
+	defer b.dependencyMu.Unlock()
+	b.dependencyValues = cloneValueAnalysis(analysis)
 }
 
 func cloneValueAnalysis(analysis valueAnalysis) valueAnalysis {
@@ -252,6 +276,7 @@ func cloneValueAnalysis(analysis valueAnalysis) valueAnalysis {
 		cloned.Candidates[id] = cloneValueCandidateObservation(candidate)
 	}
 	for index := range cloned.Issues {
+		cloned.Issues[index].participants = slices.Clone(analysis.Issues[index].participants)
 		cloned.Issues[index].Origins = append([]InputOriginID(nil), analysis.Issues[index].Origins...)
 	}
 	return cloned
@@ -303,6 +328,7 @@ func cloneValueAnalysisDestinations(analysis valueAnalysis, destinations map[Val
 			continue
 		}
 		copyIssue := issue
+		copyIssue.participants = slices.Clone(issue.participants)
 		copyIssue.Origins = append([]InputOriginID(nil), issue.Origins...)
 		cloned.Issues = append(cloned.Issues, copyIssue)
 	}
@@ -328,6 +354,7 @@ func cloneDestinationResolution(resolution destinationResolution) destinationRes
 
 func cloneValueCandidateObservation(candidate valueCandidateObservation) valueCandidateObservation {
 	copyCandidate := candidate
+	copyCandidate.Meta = candidate.Meta.clone()
 	copyCandidate.Value = snapshotMutableValue(candidate.Value)
 	copyCandidate.Key = snapshotMutableValue(candidate.Key)
 	copyCandidate.TokenRepresentation = append([]string(nil), candidate.TokenRepresentation...)
@@ -344,4 +371,16 @@ func cloneValueCandidateObservation(candidate valueCandidateObservation) valueCa
 		copyCandidate.Entries[index].Value.Origins = append([]InputOriginID(nil), candidate.Entries[index].Value.Origins...)
 	}
 	return copyCandidate
+}
+
+func valueAnalysisIncomplete(analysis valueAnalysis) bool {
+	if analysis.Unsupported {
+		return true
+	}
+	for _, issue := range analysis.Issues {
+		if issue.Kind == valueIssueUnsupported || issue.Kind == valueIssueProducerBlocked {
+			return true
+		}
+	}
+	return false
 }

@@ -44,8 +44,8 @@ type ReferenceOptions struct {
 // application authoring, Commandment synthesis, or accepted provider materialization.
 type DeclarationOrigin uint8
 
-func (origin DeclarationOrigin) valid() bool {
-	return origin == DeclarationOriginApplication || origin == DeclarationOriginFrontend || origin == DeclarationOriginProvider
+func (o DeclarationOrigin) valid() bool {
+	return o == DeclarationOriginApplication || o == DeclarationOriginFrontend || o == DeclarationOriginProvider
 }
 
 const (
@@ -405,14 +405,16 @@ type SignalPolicyReference struct {
 // frontier contains a visibility condition. Availability is intentionally
 // excluded: grammar owns its earlier scheduling and may use only phase-legal
 // early inputs/Facts.
-func structuralPresentationNeedsValues(model *effectiveModel, grammar grammarResult) bool {
+func structuralPresentationNeedsValues(model *model, grammar grammarResult) bool {
 	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
 	for _, command := range grammar.Selection.Path {
 		selected[command] = struct{}{}
 	}
 	for _, record := range model.ConditionPolicies() {
-		if record.effect != ConditionEffectVisibility ||
-			!structuralConditionActive(model, selected, record.target) {
+		if record.effect != ConditionEffectVisibility {
+			continue
+		}
+		if !structuralConditionActive(model, selected, record.target) {
 			continue
 		}
 		owner := structuralConditionOwner(model, record.target)
@@ -423,15 +425,28 @@ func structuralPresentationNeedsValues(model *effectiveModel, grammar grammarRes
 	return false
 }
 
-// applyStructuralConditionsReference projects operation-effective structural
-// availability and visibility onto a detached Reference. It never changes
-// grammar ownership. Availability reuses the grammar's single-assignment
-// observation when present; a declaration first demanded only for presentation
-// is evaluated at that presentation frontier.
-func applyStructuralConditionsReference(ctx context.Context, reference *Reference, model *effectiveModel, grammar grammarResult, invocation *invocation) (bool, error) {
+// structuralSuppression is an invocation-local presentation result, not a
+// new semantic authority. It is obtained once from the condition ledger and
+// can be applied to either a public Reference or direct Completion candidates.
+type structuralSuppression struct {
+	target conditionTarget
+	effect ConditionEffect
+}
+
+// applyStructuralConditionsReference applies one settled condition observation
+// to the detached Reference. The condition ledger owns callback demand.
+func applyStructuralConditionsReference(ctx context.Context, reference *Reference, model *model, grammar grammarResult, invocation *invocation) (bool, error) {
 	if reference == nil || invocation == nil {
 		return false, nil
 	}
+	blocked, complete, err := observeStructuralSuppressions(ctx, model, grammar, invocation)
+	for _, item := range blocked {
+		applyStructuralReferenceTargetState(reference, item.target, item.effect)
+	}
+	return complete, err
+}
+
+func observeStructuralSuppressions(ctx context.Context, model *model, grammar grammarResult, invocation *invocation) ([]structuralSuppression, bool, error) {
 	selected := make(map[CommandID]struct{}, len(grammar.Selection.Path))
 	for _, command := range grammar.Selection.Path {
 		selected[command] = struct{}{}
@@ -443,6 +458,7 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 		}
 	}
 	complete := true
+	var blocked []structuralSuppression
 	var failures []error
 	for _, record := range model.ConditionPolicies() {
 		if !structuralConditionActive(model, selected, record.target) {
@@ -458,16 +474,18 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 			if observed, ok := availability[record.target]; ok {
 				materialization.Outcome = observed
 			} else {
-				materialization = invocation.evaluateGrammarCondition(ctx, grammarConditionDemand{
+				demand := grammarConditionDemand{
 					Policy:  record,
 					Grammar: grammar,
-				})
+				}
+				materialization = invocation.analysis.evaluateGrammarCondition(ctx, invocation, demand)
 			}
 		case ConditionEffectVisibility:
-			materialization = invocation.evaluateGrammarCondition(ctx, grammarConditionDemand{
+			demand := grammarConditionDemand{
 				Policy:  record,
 				Grammar: grammar,
-			})
+			}
+			materialization = invocation.analysis.evaluateGrammarCondition(ctx, invocation, demand)
 		default:
 			complete = false
 			continue
@@ -478,17 +496,23 @@ func applyStructuralConditionsReference(ctx context.Context, reference *Referenc
 		switch materialization.Outcome {
 		case conditionOutcomeSatisfied:
 		case conditionOutcomeUnsatisfied:
-			applyStructuralReferenceTargetState(reference, record.target, record.effect)
+			suppression := structuralSuppression{
+				target: record.target,
+				effect: record.effect,
+			}
+			blocked = append(blocked, suppression)
 		default:
-			// Completion must not advertise a declaration whose structural
-			// participation could not be established. Preserve the blocked/failed
-			// distinction through partiality and the causal error rather than
-			// projecting the target as if it were available.
-			applyStructuralReferenceTargetState(reference, record.target, record.effect)
+			// Completion must not advertise an unresolved declaration. Preserve
+			// blocked/failed status through partiality and the causal error.
+			suppression := structuralSuppression{
+				target: record.target,
+				effect: record.effect,
+			}
+			blocked = append(blocked, suppression)
 			complete = false
 		}
 	}
-	return complete, joinOrdered(failures...)
+	return blocked, complete, joinOrdered(failures...)
 }
 
 func applyStructuralReferenceTargetState(reference *Reference, target conditionTarget, effect ConditionEffect) {

@@ -38,13 +38,17 @@ var errUnsupportedProcessReraiseSignal = errors.New("cli: process reraise requir
 
 func processSignalReraise(processSignal os.Signal) error {
 	native, ok := processSignal.(syscall.Signal)
-	if !ok || native <= 0 {
+	if !ok {
 		return errUnsupportedProcessReraiseSignal
 	}
-	process, err := os.FindProcess(os.Getpid())
+	if native <= 0 {
+		return errUnsupportedProcessReraiseSignal
+	}
+	pid := os.Getpid()
+	process, err := os.FindProcess(pid)
 	if err != nil {
-		failure := &processSignalError{
-			operation: "find current process for signal reraise",
+		failure := processSignalError{
+			operation: signalFindProcess,
 			cause:     err,
 		}
 		return failure
@@ -53,8 +57,8 @@ func processSignalReraise(processSignal os.Signal) error {
 	// Commandment's own os/signal subscription.
 	signal.Reset(native)
 	if err := process.Signal(native); err != nil {
-		failure := &processSignalError{
-			operation: "reraise process signal",
+		failure := processSignalError{
+			operation: signalHostReraise,
 			cause:     err,
 		}
 		return failure

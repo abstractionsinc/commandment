@@ -29,9 +29,9 @@ type violation struct {
 	Origins []InputOriginID
 }
 
-func (violation violation) clone() violation {
-	violation.Origins = append([]InputOriginID(nil), violation.Origins...)
-	return violation
+func (v violation) clone() violation {
+	v.Origins = append([]InputOriginID(nil), v.Origins...)
+	return v
 }
 
 type ruleOutcome struct {
@@ -133,6 +133,7 @@ type policyAnalysis struct {
 	Blocked              bool
 	Truncated            bool
 	Unsupported          bool
+	SuppressionComplete  bool
 }
 
 // analyzePolicy evaluates the operation-effective policy
@@ -144,6 +145,11 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 		panic("invocation: nil policy operation")
 	}
 	result := policyAnalysis{}
+	suppressions := operation.analysis.model.NoticeSuppressionsForCommandsOrdered(selection.Path)
+	applies := func(record noticeSuppressionRecord) bool {
+		return grammarProfileApplies(selectedProfiles, record.command, record.profile)
+	}
+	result.SuppressionComplete = !slices.ContainsFunc(suppressions, applies)
 	blocked := valueAnalysisHasBlockingIssue(values)
 	if values.Unsupported || blocked {
 		result.Unsupported = values.Unsupported
@@ -154,14 +160,15 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 	// detached command-scoped family can be position-sorted in place, avoiding a
 	// second selected-record copy while preserving declaration order.
 
-	diagnostics := 0
+	var diagnostics int
 	limit := operation.DiagnosticLimit()
 	// Primary cancellation is a semantic frontier before each dependent policy
 	// evaluation. Already-recorded results remain authoritative; no later
 	// application callback or suppression condition starts after cancellation.
 	for _, command := range selection.Path {
-		rules := operation.analysis.effectiveModel.RulesForCommand(command)
-		slices.SortStableFunc(rules, func(left, right ruleRecord) int { return cmp.Compare(left.meta.position, right.meta.position) })
+		rules := operation.analysis.model.RulesForCommand(command)
+		compareRules := func(left, right ruleRecord) int { return cmp.Compare(left.meta.position, right.meta.position) }
+		slices.SortStableFunc(rules, compareRules)
 		for _, record := range rules {
 			if ctx.Err() != nil {
 				return result
@@ -206,13 +213,20 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 			break
 		}
 	}
-	if result.Blocked || result.Unsupported || ctx.Err() != nil {
+	if result.Blocked {
+		return result
+	}
+	if result.Unsupported {
+		return result
+	}
+	if ctx.Err() != nil {
 		return result
 	}
 
 	for _, command := range selection.Path {
-		advisories := operation.analysis.effectiveModel.AdvisoriesForCommand(command)
-		slices.SortStableFunc(advisories, func(left, right advisoryRecord) int { return cmp.Compare(left.meta.position, right.meta.position) })
+		advisories := operation.analysis.model.AdvisoriesForCommand(command)
+		compareAdvisories := func(left, right advisoryRecord) int { return cmp.Compare(left.meta.position, right.meta.position) }
+		slices.SortStableFunc(advisories, compareAdvisories)
 		for _, record := range advisories {
 			if ctx.Err() != nil {
 				return result
@@ -248,11 +262,13 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 			}
 		}
 	}
-	if result.Unsupported || ctx.Err() != nil {
+	if result.Unsupported {
+		return result
+	}
+	if ctx.Err() != nil {
 		return result
 	}
 
-	suppressions := operation.analysis.effectiveModel.NoticeSuppressionsForCommandsOrdered(selection.Path)
 	suppressionIndexes := make(map[CommandID]int)
 	for _, record := range suppressions {
 		if ctx.Err() != nil {
@@ -289,6 +305,7 @@ func analyzePolicy(ctx context.Context, operation *invocation, selection command
 		}
 		result.Suppressions[key] = entry
 	}
+	result.SuppressionComplete = !result.Unsupported
 	return result
 }
 
@@ -326,21 +343,25 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 		evaluation.Outcome = evaluateBuiltinRule(definition, values)
 		return evaluation
 	}
-	if hasUnreadyDependency(definition.Dependencies(), values) {
+	requirements := definition.dependencies
+	if !values.requirementsReady(requirements) {
 		evaluation.Outcome = upstreamBlockedRuleOutcome
 		return evaluation
 	}
-	configuration, ok := operation.analysisConfiguration(record.command, values.Destinations)
+	subjects := definition.subjects
+	authorized := policyAuthorizedDestinations(subjects, requirements)
+	configuration, ok := operation.analysis.configurationForDestinations(record.command, authorized, values.Destinations)
 	if !ok {
 		return evaluation
 	}
-	authorized := policyAuthorizedDestinations(definition.Subjects(), definition.Dependencies())
-	dependencies := dependenciesFromAuthorizedValueAnalysis(operation.scope, operation.analysis.effectiveModel, authorized, values)
+	requireDependencyScope(operation.scope, operation.analysis.model)
+	dependencies := values.dependencyView(operation.scope, operation.analysis.model, authorized)
 	result, err := definition.Evaluate(ctx, configuration, dependencies)
 	if err != nil {
+		joinedErr := errors.Join(errRuleEvaluation, err)
 		evaluation.Outcome = ruleOutcome{
 			Kind: ruleOutcomeEvaluationFailed,
-			Err:  errors.Join(errRuleEvaluation, err),
+			Err:  joinedErr,
 		}
 		return evaluation
 	}
@@ -354,7 +375,7 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 			})
 		}
 	case ruleValidateResult:
-		violations, ok := projectRuleViolations(operation, definition.Subjects(), values, result)
+		violations, ok := projectRuleViolations(operation, subjects, values, result)
 		if !ok {
 			evaluation.Outcome = ruleOutcome{
 				Kind: ruleOutcomeInvalidResult,
@@ -377,7 +398,7 @@ func evaluateRuleRecord(ctx context.Context, operation *invocation, record ruleR
 }
 
 func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOutcome {
-	subjects := definition.Subjects()
+	subjects := definition.subjects
 	states := make([]destinationResolution, len(subjects))
 	for i, destination := range subjects {
 		resolution, ok := values.Destinations[destination]
@@ -415,7 +436,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 		}
 	}
 	if isPresenceGroupRule(kind) {
-		present := 0
+		var present int
 		for _, state := range states {
 			switch state.State {
 			case destinationStateResolved:
@@ -427,7 +448,7 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 				return ruleOutcome{}
 			}
 		}
-		matched := false
+		var matched bool
 		switch kind {
 		case RuleExactlyOne:
 			matched = present == 1
@@ -493,7 +514,9 @@ func evaluateBuiltinRule(definition ruleDefinition, values valueAnalysis) ruleOu
 		}
 		rangeValue := definition.Count()
 		maximum, bounded := rangeValue.Maximum()
-		if count >= rangeValue.Minimum() && (!bounded || count <= maximum) {
+		meetsMinimum := count >= rangeValue.minimum
+		meetsMaximum := !bounded || count <= maximum
+		if meetsMinimum && meetsMaximum {
 			return satisfiedRuleOutcome
 		}
 		ruleViolation := violation{
@@ -560,17 +583,19 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 			return evaluation, nil
 		}
 	case AdvisoryKindDetector:
-		if hasUnreadyDependency(definition.Dependencies(), values) {
+		requirements := definition.dependencies()
+		if !values.requirementsReady(requirements) {
 			evaluation.Status = advisoryEvaluationBlocked
 			return evaluation, nil
 		}
-		configuration, ok := operation.analysisConfiguration(record.command, values.Destinations)
+		authorized := policyAuthorizedDestinations(definition.subjects, requirements)
+		configuration, ok := operation.analysis.configurationForDestinations(record.command, authorized, values.Destinations)
 		if !ok {
 			evaluation.Status = advisoryEvaluationUnsupported
 			return evaluation, nil
 		}
-		authorized := policyAuthorizedDestinations(definition.Subjects(), definition.Dependencies())
-		dependencies := dependenciesFromAuthorizedValueAnalysis(operation.scope, operation.analysis.effectiveModel, authorized, values)
+		requireDependencyScope(operation.scope, operation.analysis.model)
+		dependencies := values.dependencyView(operation.scope, operation.analysis.model, authorized)
 		var err error
 		matched, err = definition.Evaluate(ctx, configuration, dependencies)
 		if err != nil {
@@ -589,23 +614,13 @@ func evaluateAdvisoryRecord(ctx context.Context, operation *invocation, record a
 	evaluation.Status = advisoryEvaluationMatched
 	notice := &advisoryNotice{
 		AdvisoryID:   record.meta.id,
-		AdvisoryCode: definition.Code(),
-		Severity:     definition.Severity(),
-		Message:      definition.Message(),
-		Reason:       definition.Reason(),
-		Hint:         definition.Hint(),
+		AdvisoryCode: definition.code,
+		Severity:     definition.severity,
+		Message:      definition.message,
+		Reason:       definition.reason,
+		Hint:         definition.hint,
 	}
 	return evaluation, notice
-}
-
-func hasUnreadyDependency(requirements []dependencyRequirement, values valueAnalysis) bool {
-	for _, requirement := range requirements {
-		resolution, ok := values.Destinations[requirement.Destination()]
-		if !dependencyRequirementReady(requirement, resolution, ok) {
-			return true
-		}
-	}
-	return false
 }
 
 func policyAuthorizedDestinations(subjects []ValueID, dependencies []dependencyRequirement) []ValueID {
@@ -622,7 +637,7 @@ func policyAuthorizedDestinations(subjects []ValueID, dependencies []dependencyR
 		appendID(id)
 	}
 	for _, dependency := range dependencies {
-		appendID(dependency.Destination())
+		appendID(dependency.destination)
 	}
 	return result
 }
@@ -696,7 +711,7 @@ func projectRuleViolations(operation *invocation, subjects []ValueID, values val
 func collectAuthorizedOrigins(target map[uint32]InputOriginID, origins []InputOriginID) {
 	for _, origin := range origins {
 		if origin.present() {
-			target[origin.uint32()] = origin
+			target[origin.value] = origin
 		}
 	}
 }

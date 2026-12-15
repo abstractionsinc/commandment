@@ -68,12 +68,24 @@ fn __completion_@@ID@@_complete [@all-arguments]{
     current = $arguments[-1]
     cursor-byte = (__completion_@@ID@@_bytes $current)
 
+    # A scoped assignment in 0.11 restores an absent variable as empty.
+    # Require a successful presence observation before acquiring activation.
+    presence = ''
+    try {
+        presence = ((external sh) -c @@ACTIVATION_PROBE@@ 2>/dev/null | slurp)
+    } except _ {
+        return
+    }
+    if (and (!=s $presence present) (!=s $presence absent)) { return }
+
     response = [&]
     try {
         request = (__completion_@@ID@@_request @@SHELL_VERSION@@ $cursor-argument $cursor-byte $@arguments | slurp)
         response = (printf '%s' $request | E:@@ACTIVATION_IDENT@@=@@ACTIVATION_VALUE@@ (external $__completion_@@ID@@_app)  2>/dev/null | from-json)
     } except _ {
         return
+    } finally {
+        if (==s $presence absent) { del E:@@ACTIVATION_IDENT@@ }
     }
 
     replace = $response[replace]

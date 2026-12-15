@@ -66,11 +66,14 @@ fn __completion_@@ID@@_complete [@all-arguments]{
     cursor-byte = (__completion_@@ID@@_bytes $current)
 
     response = [&]
+    had-activation = (has-env @@ACTIVATION@@)
     try {
         external~ = (external $__completion_@@ID@@_app)
         response = (__completion_@@ID@@_request @@SHELL_VERSION@@ $cursor-argument $cursor-byte $@arguments | E:@@ACTIVATION_IDENT@@=@@ACTIVATION_VALUE@@ $external~  2>/dev/null | from-json)
     } except _ {
         return
+    } finally {
+        if (not $had-activation) { del E:@@ACTIVATION_IDENT@@ }
     }
 
     replace = $response[replace]

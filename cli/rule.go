@@ -18,15 +18,16 @@ type RuleDeclaration[C any] struct {
 
 // Subject declares that destination is a semantic subject of this custom Rule, authorizing
 // structured diagnostic, provenance, and state observation for that destination.
-func (declaration RuleDeclaration[C]) Subject[D, T any](destination destinationLike[D, T]) RuleDeclaration[C] {
-	stageRuleSubjectDirective(declaration.state, declaration.rule, destinationHandleOf(destination))
-	return declaration
+func (d RuleDeclaration[C]) Subject[D, T any](destination destinationLike[D, T]) RuleDeclaration[C] {
+	handle := destinationHandleOf(destination)
+	d.state.ruleSubject(d.rule, handle)
+	return d
 }
 
 // DependsOn declares a data dependency required to schedule and evaluate this custom Rule.
-func (declaration RuleDeclaration[C]) DependsOn(dependency Dependency) RuleDeclaration[C] {
-	stageRuleDirective(declaration.state, declaration.rule, ruleDirectiveDependency, dependency)
-	return declaration
+func (d RuleDeclaration[C]) DependsOn(dependency Dependency) RuleDeclaration[C] {
+	d.state.ruleDependency(d.rule, ruleDirectiveDependency, dependency)
+	return d
 }
 
 type ruleGroup struct {
@@ -36,11 +37,11 @@ type ruleGroup struct {
 
 // And appends dependency to this presence group while preserving the group's original Rule
 // declaration order.
-func (group ruleGroup) And(dependency Dependency) ruleGroup {
-	if group.session != nil {
-		stageRuleDirective(group.session, group.rule, ruleDirectiveGroupDependency, dependency)
+func (g ruleGroup) And(dependency Dependency) ruleGroup {
+	if g.session != nil {
+		g.session.ruleDependency(g.rule, ruleDirectiveGroupDependency, dependency)
 	}
-	return group
+	return g
 }
 
 // ruleAuthoringState is one immutable snapshot of the Rule authoring session.
@@ -68,211 +69,239 @@ type ruleComparisons[C any] struct {
 
 // authoringSession preserves builder-misuse diagnostics for a zero Rule
 // capability without manufacturing a second independent session owner.
-func (compare ruleComparisons[C]) authoringSession() *declarationSession {
-	if compare.ruleAuthoringState == nil {
+func (c ruleComparisons[C]) authoringSession() *declarationSession {
+	if c.ruleAuthoringState == nil {
 		return nil
 	}
-	return compare.session
+	return c.session
 }
 
 // CommandSelected returns a Rule activation condition that is satisfied only when the Rule's
 // owning command is the selected command for the invocation.
-func (rule ruleCapability[C]) CommandSelected() RuleCondition {
-	return commandSelectedRuleCondition(rule.Compare.authoringSession())
+func (r ruleCapability[C]) CommandSelected() RuleCondition {
+	session := r.Compare.authoringSession()
+	return commandSelectedRuleCondition(session)
 }
 
 // ContributedBy returns a Rule activation condition matching destination provenance against the
 // listed producer kinds.
-func (rule ruleCapability[C]) ContributedBy[D, T any](destination destinationLike[D, T], first ValueProducerKind, rest ...ValueProducerKind) RuleCondition {
-	return contributedByRuleCondition(rule.Compare.authoringSession(), destination, first, rest...)
+func (r ruleCapability[C]) ContributedBy[D, T any](destination destinationLike[D, T], first ValueProducerKind, rest ...ValueProducerKind) RuleCondition {
+	session := r.Compare.authoringSession()
+	return contributedByRuleCondition(session, destination, first, rest...)
 }
 
 // All returns the conjunction of Rule activation conditions.
-func (rule ruleCapability[C]) All(first RuleCondition, rest ...RuleCondition) RuleCondition {
-	return combineRuleConditions(rule.Compare.authoringSession(), ruleConditionAll, first, rest...)
+func (r ruleCapability[C]) All(first RuleCondition, rest ...RuleCondition) RuleCondition {
+	session := r.Compare.authoringSession()
+	return combineRuleConditions(session, ruleConditionAll, first, rest...)
 }
 
 // Any returns the disjunction of Rule activation conditions.
-func (rule ruleCapability[C]) Any(first RuleCondition, rest ...RuleCondition) RuleCondition {
-	return combineRuleConditions(rule.Compare.authoringSession(), ruleConditionAny, first, rest...)
+func (r ruleCapability[C]) Any(first RuleCondition, rest ...RuleCondition) RuleCondition {
+	session := r.Compare.authoringSession()
+	return combineRuleConditions(session, ruleConditionAny, first, rest...)
 }
 
 // Not returns the negation of a Rule activation condition.
-func (rule ruleCapability[C]) Not(condition RuleCondition) RuleCondition {
-	return combineRuleConditions(rule.Compare.authoringSession(), ruleConditionNot, condition)
+func (r ruleCapability[C]) Not(condition RuleCondition) RuleCondition {
+	session := r.Compare.authoringSession()
+	return combineRuleConditions(session, ruleConditionNot, condition)
 }
 
 // When returns a Rule scope activated only when condition is satisfied.
-func (scope ruleScope[C]) When(condition RuleCondition) ruleScope[C] {
-	return activatedRuleScope(scope, condition)
+func (s ruleScope[C]) When(condition RuleCondition) ruleScope[C] {
+	return activatedRuleScope(s, condition)
 }
 
 // Unless returns a Rule scope activated only when condition is not satisfied.
-func (scope ruleScope[C]) Unless(condition RuleCondition) ruleScope[C] {
-	return activatedUnlessRuleScope(scope, condition)
+func (s ruleScope[C]) Unless(condition RuleCondition) ruleScope[C] {
+	return activatedUnlessRuleScope(s, condition)
 }
 
 // Check declares a custom Rule whose predicate yields one generic invalid violation on false, nil;
 // a non-nil error is Rule evaluation failure.
-func (scope ruleScope[C]) Check(code RuleCode, check RulePredicate[C]) RuleDeclaration[C] {
-	return stageCustomRule(scope, code, ruleCallbackCheck, eraseRuleCheck(check))
+func (s ruleScope[C]) Check(code RuleCode, check RulePredicate[C]) RuleDeclaration[C] {
+	callback := eraseRuleCheck(check)
+	return s.stageCustom(code, ruleCallbackCheck, callback)
 }
 
 // Validate declares a custom Rule whose validator yields an ordered set of structured violations;
 // any non-nil error discards returned violations.
-func (scope ruleScope[C]) Validate(code RuleCode, validate RuleValidator[C]) RuleDeclaration[C] {
-	return stageCustomRule(scope, code, ruleCallbackValidate, eraseRuleValidate(validate))
+func (s ruleScope[C]) Validate(code RuleCode, validate RuleValidator[C]) RuleDeclaration[C] {
+	callback := eraseRuleValidate(validate)
+	return s.stageCustom(code, ruleCallbackValidate, callback)
 }
 
 // Require declares that destination must be semantically present; Go zero values remain present
 // when resolution succeeded.
-func (scope ruleScope[C]) Require[D, T any](destination destinationLike[D, T]) {
+func (s ruleScope[C]) Require[D, T any](destination destinationLike[D, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
 	draft := ruleDraft{
 		kind: RuleRequire,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Forbid declares that destination must be semantically absent.
-func (scope ruleScope[C]) Forbid[D, T any](destination destinationLike[D, T]) {
+func (s ruleScope[C]) Forbid[D, T any](destination destinationLike[D, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
 	draft := ruleDraft{
 		kind: RuleForbid,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // NotEmpty requires a resolved string destination to be nonempty.
-func (scope ruleScope[C]) NotEmpty[D any](destination destinationLike[D, string]) {
+func (s ruleScope[C]) NotEmpty[D any](destination destinationLike[D, string]) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value string) bool { return value != "" }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleNotEmpty,
-		builtinPredicate: unaryRulePredicate(func(value string) bool { return value != "" }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // In requires destination to equal one of the declared values.
-func (scope ruleScope[C]) In[D any, T comparable](destination destinationLike[D, T], first T, rest ...T) {
+func (s ruleScope[C]) In[D any, T comparable](destination destinationLike[D, T], first T, rest ...T) {
 	allowed := append([]T{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleIn,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(value T) bool {
-			return slices.Contains(allowed, value)
-		}),
+	predicate := func(value T) bool {
+		return slices.Contains(allowed, value)
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleIn,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // NotIn requires destination to equal none of the declared values.
-func (scope ruleScope[C]) NotIn[D any, T comparable](destination destinationLike[D, T], first T, rest ...T) {
+func (s ruleScope[C]) NotIn[D any, T comparable](destination destinationLike[D, T], first T, rest ...T) {
 	allowed := append([]T{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleNotIn,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(value T) bool {
-			return !slices.Contains(allowed, value)
-		}),
+	predicate := func(value T) bool {
+		return !slices.Contains(allowed, value)
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleNotIn,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Equal requires destination to equal value.
-func (scope ruleScope[C]) Equal[D any, T comparable](destination destinationLike[D, T], value T) {
+func (s ruleScope[C]) Equal[D any, T comparable](destination destinationLike[D, T], value T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(observed T) bool { return observed == value }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleEqual,
 		operands:         []any{value},
-		builtinPredicate: unaryRulePredicate(func(observed T) bool { return observed == value }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // NotEqual requires destination to differ from value.
-func (scope ruleScope[C]) NotEqual[D any, T comparable](destination destinationLike[D, T], value T) {
+func (s ruleScope[C]) NotEqual[D any, T comparable](destination destinationLike[D, T], value T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(observed T) bool { return observed != value }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleNotEqual,
 		operands:         []any{value},
-		builtinPredicate: unaryRulePredicate(func(observed T) bool { return observed != value }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Between requires destination to lie inclusively between minimum and maximum.
-func (scope ruleScope[C]) Between[D any, T cmp.Ordered](destination destinationLike[D, T], minimum, maximum T) {
+func (s ruleScope[C]) Between[D any, T cmp.Ordered](destination destinationLike[D, T], minimum, maximum T) {
 	if minimum > maximum {
-		if scope.Compare.ruleAuthoringState == nil {
+		if s.Compare.ruleAuthoringState == nil {
 			panicBuilderMisuse()
 		}
-		stageInvalidRule(scope.Compare.session, scope.Compare.profile)
+		s.Compare.session.stageRule(s.Compare.profile, ruleDraft{})
 		return
 	}
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value T) bool { return value >= minimum && value <= maximum }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleBetween,
 		operands:         []any{minimum, maximum},
-		builtinPredicate: unaryRulePredicate(func(value T) bool { return value >= minimum && value <= maximum }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // AtLeast requires destination to be greater than or equal to minimum.
-func (scope ruleScope[C]) AtLeast[D any, T cmp.Ordered](destination destinationLike[D, T], minimum T) {
+func (s ruleScope[C]) AtLeast[D any, T cmp.Ordered](destination destinationLike[D, T], minimum T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value T) bool { return value >= minimum }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleAtLeast,
 		operands:         []any{minimum},
-		builtinPredicate: unaryRulePredicate(func(value T) bool { return value >= minimum }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // AtMost requires destination to be less than or equal to maximum.
-func (scope ruleScope[C]) AtMost[D any, T cmp.Ordered](destination destinationLike[D, T], maximum T) {
+func (s ruleScope[C]) AtMost[D any, T cmp.Ordered](destination destinationLike[D, T], maximum T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value T) bool { return value <= maximum }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleAtMost,
 		operands:         []any{maximum},
-		builtinPredicate: unaryRulePredicate(func(value T) bool { return value <= maximum }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // GreaterThan requires destination to be strictly greater than minimum.
-func (scope ruleScope[C]) GreaterThan[D any, T cmp.Ordered](destination destinationLike[D, T], minimum T) {
+func (s ruleScope[C]) GreaterThan[D any, T cmp.Ordered](destination destinationLike[D, T], minimum T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value T) bool { return value > minimum }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleGreaterThan,
 		operands:         []any{minimum},
-		builtinPredicate: unaryRulePredicate(func(value T) bool { return value > minimum }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // LessThan requires destination to be strictly less than maximum.
-func (scope ruleScope[C]) LessThan[D any, T cmp.Ordered](destination destinationLike[D, T], maximum T) {
+func (s ruleScope[C]) LessThan[D any, T cmp.Ordered](destination destinationLike[D, T], maximum T) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
+	predicate := func(value T) bool { return value < maximum }
+	builtinPredicate := unaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleLessThan,
 		operands:         []any{maximum},
-		builtinPredicate: unaryRulePredicate(func(value T) bool { return value < maximum }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Match requires a string destination to match pattern using Go regular-expression semantics.
-func (scope ruleScope[C]) Match[D any](destination destinationLike[D, string], pattern string) {
+func (s ruleScope[C]) Match[D any](destination destinationLike[D, string], pattern string) {
 	compiled, err := regexp.Compile(pattern)
 	var predicate authoringBuiltinRulePredicate
 	if err == nil {
-		predicate = unaryRulePredicate(func(value string) bool { return compiled.MatchString(value) })
+		predicate2 := func(value string) bool { return compiled.MatchString(value) }
+		predicate = unaryRulePredicate(predicate2)
 	}
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
 	draft := ruleDraft{
@@ -280,313 +309,347 @@ func (scope ruleScope[C]) Match[D any](destination destinationLike[D, string], p
 		pattern:          pattern,
 		builtinPredicate: predicate,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // ItemCount requires the sequence destination's item count to satisfy count.
-func (scope ruleScope[C]) ItemCount[D, T any](destination destinationLike[D, []T], count CountRange) {
+func (s ruleScope[C]) ItemCount[D, T any](destination destinationLike[D, []T], count CountRange) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
 	draft := ruleDraft{
 		kind:  RuleItemCount,
 		count: count,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Contains requires the sequence destination to contain every declared value.
-func (scope ruleScope[C]) Contains[D any, T comparable](destination destinationLike[D, []T], first T, rest ...T) {
+func (s ruleScope[C]) Contains[D any, T comparable](destination destinationLike[D, []T], first T, rest ...T) {
 	allowed := append([]T{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleContains,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(sequence []T) bool {
-			for _, required := range allowed {
-				found := slices.Contains(sequence, required)
-				if !found {
-					return false
-				}
+	predicate := func(sequence []T) bool {
+		for _, required := range allowed {
+			found := slices.Contains(sequence, required)
+			if !found {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleContains,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // EachIn requires every sequence element to belong to the declared allowed set.
-func (scope ruleScope[C]) EachIn[D any, T comparable](destination destinationLike[D, []T], first T, rest ...T) {
+func (s ruleScope[C]) EachIn[D any, T comparable](destination destinationLike[D, []T], first T, rest ...T) {
 	allowed := append([]T{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleEachIn,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(sequence []T) bool {
-			for _, value := range sequence {
-				found := slices.Contains(allowed, value)
-				if !found {
-					return false
-				}
+	predicate := func(sequence []T) bool {
+		for _, value := range sequence {
+			found := slices.Contains(allowed, value)
+			if !found {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleEachIn,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // Unique requires sequence elements to be pairwise unique.
-func (scope ruleScope[C]) Unique[D any, T comparable](destination destinationLike[D, []T]) {
+func (s ruleScope[C]) Unique[D any, T comparable](destination destinationLike[D, []T]) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind: RuleUnique,
-		builtinPredicate: unaryRulePredicate(func(sequence []T) bool {
-			seen := make(map[T]struct{}, len(sequence))
-			for _, value := range sequence {
-				if _, ok := seen[value]; ok {
-					return false
-				}
-				seen[value] = struct{}{}
+	predicate := func(sequence []T) bool {
+		seen := make(map[T]struct{}, len(sequence))
+		for _, value := range sequence {
+			if _, ok := seen[value]; ok {
+				return false
 			}
-			return true
-		}),
+			seen[value] = struct{}{}
+		}
+		return true
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleUnique,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // EntryCount requires the keyed destination's entry count to satisfy count.
-func (scope ruleScope[C]) EntryCount[D any, K comparable, V any](destination destinationLike[D, map[K]V], count CountRange) {
+func (s ruleScope[C]) EntryCount[D any, K comparable, V any](destination destinationLike[D, map[K]V], count CountRange) {
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
 	draft := ruleDraft{
 		kind:  RuleEntryCount,
 		count: count,
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // HasKeys requires the keyed destination to contain every declared key.
-func (scope ruleScope[C]) HasKeys[D any, K comparable, V any](destination destinationLike[D, map[K]V], first K, rest ...K) {
+func (s ruleScope[C]) HasKeys[D any, K comparable, V any](destination destinationLike[D, map[K]V], first K, rest ...K) {
 	allowed := append([]K{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleHasKeys,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(keyed map[K]V) bool {
-			for _, key := range allowed {
-				if _, ok := keyed[key]; !ok {
-					return false
-				}
+	predicate := func(keyed map[K]V) bool {
+		for _, key := range allowed {
+			if _, ok := keyed[key]; !ok {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleHasKeys,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // KeysIn requires every key in the keyed destination to belong to the declared allowed set.
-func (scope ruleScope[C]) KeysIn[D any, K comparable, V any](destination destinationLike[D, map[K]V], first K, rest ...K) {
+func (s ruleScope[C]) KeysIn[D any, K comparable, V any](destination destinationLike[D, map[K]V], first K, rest ...K) {
 	allowed := append([]K{first}, rest...)
 	values := anySlice(allowed)
 	destinations := []*destinationHandle{destinationHandleOf(destination)}
-	draft := ruleDraft{
-		kind:     RuleKeysIn,
-		operands: values,
-		builtinPredicate: unaryRulePredicate(func(keyed map[K]V) bool {
-			for key := range keyed {
-				found := slices.Contains(allowed, key)
-				if !found {
-					return false
-				}
+	predicate := func(keyed map[K]V) bool {
+		for key := range keyed {
+			found := slices.Contains(allowed, key)
+			if !found {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(scope.Compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := unaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleKeysIn,
+		operands:         values,
+		builtinPredicate: builtinPredicate,
+	}
+	s.Compare.stageBuiltin(destinations, draft)
 }
 
 // ExactlyOne starts a heterogeneous presence group requiring exactly one dependency to be present;
 // And appends more members.
-func (scope ruleScope[C]) ExactlyOne(first, second Dependency) ruleGroup {
-	return stageRuleGroup(scope.Compare.ruleAuthoringState, RuleExactlyOne, first, second)
+func (s ruleScope[C]) ExactlyOne(first, second Dependency) ruleGroup {
+	return s.Compare.stageGroup(RuleExactlyOne, first, second)
 }
 
 // AllOrNone starts a heterogeneous presence group requiring either all dependencies or none to be
 // present; And appends more members.
-func (scope ruleScope[C]) AllOrNone(first, second Dependency) ruleGroup {
-	return stageRuleGroup(scope.Compare.ruleAuthoringState, RuleAllOrNone, first, second)
+func (s ruleScope[C]) AllOrNone(first, second Dependency) ruleGroup {
+	return s.Compare.stageGroup(RuleAllOrNone, first, second)
 }
 
 // AtMostOne starts a heterogeneous presence group allowing at most one present dependency; And
 // appends more members.
-func (scope ruleScope[C]) AtMostOne(first, second Dependency) ruleGroup {
-	return stageRuleGroup(scope.Compare.ruleAuthoringState, RuleAtMostOne, first, second)
+func (s ruleScope[C]) AtMostOne(first, second Dependency) ruleGroup {
+	return s.Compare.stageGroup(RuleAtMostOne, first, second)
 }
 
 // AtLeastOne starts a heterogeneous presence group requiring at least one present dependency; And
 // appends more members.
-func (scope ruleScope[C]) AtLeastOne(first, second Dependency) ruleGroup {
-	return stageRuleGroup(scope.Compare.ruleAuthoringState, RuleAtLeastOne, first, second)
+func (s ruleScope[C]) AtLeastOne(first, second Dependency) ruleGroup {
+	return s.Compare.stageGroup(RuleAtLeastOne, first, second)
 }
 
 // Equal requires the two destinations to resolve to equal values.
-func (compare ruleComparisons[C]) Equal[L, R any, T comparable](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) Equal[L, R any, T comparable](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left == right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleEqual,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left == right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // NotEqual requires the two destinations to resolve to different values.
-func (compare ruleComparisons[C]) NotEqual[L, R any, T comparable](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) NotEqual[L, R any, T comparable](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left != right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleNotEqual,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left != right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // LessThan requires left to be strictly less than right.
-func (compare ruleComparisons[C]) LessThan[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) LessThan[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left < right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleLessThan,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left < right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // AtMost requires left to be less than or equal to right.
-func (compare ruleComparisons[C]) AtMost[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) AtMost[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left <= right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleAtMost,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left <= right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // GreaterThan requires left to be strictly greater than right.
-func (compare ruleComparisons[C]) GreaterThan[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) GreaterThan[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left > right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleGreaterThan,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left > right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // AtLeast requires left to be greater than or equal to right.
-func (compare ruleComparisons[C]) AtLeast[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
+func (c ruleComparisons[C]) AtLeast[L, R any, T cmp.Ordered](left destinationLike[L, T], right destinationLike[R, T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
+	predicate := func(left, right T) bool { return left >= right }
+	builtinPredicate := binaryRulePredicate(predicate)
 	draft := ruleDraft{
 		kind:             RuleAtLeast,
-		builtinPredicate: binaryRulePredicate(func(left, right T) bool { return left >= right }),
+		builtinPredicate: builtinPredicate,
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	c.stageBuiltin(destinations, draft)
 }
 
 // In requires the scalar value destination to occur in the sequence collection destination.
-func (compare ruleComparisons[C]) In[L, R any, T comparable](value destinationLike[L, T], collection destinationLike[R, []T]) {
+func (c ruleComparisons[C]) In[L, R any, T comparable](value destinationLike[L, T], collection destinationLike[R, []T]) {
 	destinations := []*destinationHandle{destinationHandleOf(value), destinationHandleOf(collection)}
-	draft := ruleDraft{
-		kind: RuleIn,
-		builtinPredicate: binaryRulePredicate(func(value T, collection []T) bool {
-			return slices.Contains(collection, value)
-		}),
+	predicate := func(value T, collection []T) bool {
+		return slices.Contains(collection, value)
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleIn,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 // NotIn requires the scalar value destination not to occur in the sequence collection destination.
-func (compare ruleComparisons[C]) NotIn[L, R any, T comparable](value destinationLike[L, T], collection destinationLike[R, []T]) {
+func (c ruleComparisons[C]) NotIn[L, R any, T comparable](value destinationLike[L, T], collection destinationLike[R, []T]) {
 	destinations := []*destinationHandle{destinationHandleOf(value), destinationHandleOf(collection)}
-	draft := ruleDraft{
-		kind: RuleNotIn,
-		builtinPredicate: binaryRulePredicate(func(value T, collection []T) bool {
-			return !slices.Contains(collection, value)
-		}),
+	predicate := func(value T, collection []T) bool {
+		return !slices.Contains(collection, value)
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleNotIn,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 // SubsetOf requires every value in left to occur in right.
-func (compare ruleComparisons[C]) SubsetOf[L, R any, T comparable](left destinationLike[L, []T], right destinationLike[R, []T]) {
+func (c ruleComparisons[C]) SubsetOf[L, R any, T comparable](left destinationLike[L, []T], right destinationLike[R, []T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
-	draft := ruleDraft{
-		kind: RuleSubsetOf,
-		builtinPredicate: binaryRulePredicate(func(left, right []T) bool {
-			set := make(map[T]struct{}, len(right))
-			for _, value := range right {
-				set[value] = struct{}{}
+	predicate := func(left, right []T) bool {
+		set := make(map[T]struct{}, len(right))
+		for _, value := range right {
+			set[value] = struct{}{}
+		}
+		for _, value := range left {
+			if _, ok := set[value]; !ok {
+				return false
 			}
-			for _, value := range left {
-				if _, ok := set[value]; !ok {
-					return false
-				}
-			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleSubsetOf,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 // Disjoint requires left and right to share no values.
-func (compare ruleComparisons[C]) Disjoint[L, R any, T comparable](left destinationLike[L, []T], right destinationLike[R, []T]) {
+func (c ruleComparisons[C]) Disjoint[L, R any, T comparable](left destinationLike[L, []T], right destinationLike[R, []T]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
-	draft := ruleDraft{
-		kind: RuleDisjoint,
-		builtinPredicate: binaryRulePredicate(func(left, right []T) bool {
-			set := make(map[T]struct{}, len(right))
-			for _, value := range right {
-				set[value] = struct{}{}
+	predicate := func(left, right []T) bool {
+		set := make(map[T]struct{}, len(right))
+		for _, value := range right {
+			set[value] = struct{}{}
+		}
+		for _, value := range left {
+			if _, ok := set[value]; ok {
+				return false
 			}
-			for _, value := range left {
-				if _, ok := set[value]; ok {
-					return false
-				}
-			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleDisjoint,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 // KeysSubsetOf requires every key in left to occur in right.
-func (compare ruleComparisons[C]) KeysSubsetOf[L, R any, K comparable, LV, RV any](left destinationLike[L, map[K]LV], right destinationLike[R, map[K]RV]) {
+func (c ruleComparisons[C]) KeysSubsetOf[L, R any, K comparable, LV, RV any](left destinationLike[L, map[K]LV], right destinationLike[R, map[K]RV]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
-	draft := ruleDraft{
-		kind: RuleKeysSubsetOf,
-		builtinPredicate: binaryRulePredicate(func(left map[K]LV, right map[K]RV) bool {
-			for key := range left {
-				if _, ok := right[key]; !ok {
-					return false
-				}
+	predicate := func(left map[K]LV, right map[K]RV) bool {
+		for key := range left {
+			if _, ok := right[key]; !ok {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleKeysSubsetOf,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 // KeysDisjoint requires left and right to share no keys.
-func (compare ruleComparisons[C]) KeysDisjoint[L, R any, K comparable, LV, RV any](left destinationLike[L, map[K]LV], right destinationLike[R, map[K]RV]) {
+func (c ruleComparisons[C]) KeysDisjoint[L, R any, K comparable, LV, RV any](left destinationLike[L, map[K]LV], right destinationLike[R, map[K]RV]) {
 	destinations := []*destinationHandle{destinationHandleOf(left), destinationHandleOf(right)}
-	draft := ruleDraft{
-		kind: RuleKeysDisjoint,
-		builtinPredicate: binaryRulePredicate(func(left map[K]LV, right map[K]RV) bool {
-			for key := range left {
-				if _, ok := right[key]; ok {
-					return false
-				}
+	predicate := func(left map[K]LV, right map[K]RV) bool {
+		for key := range left {
+			if _, ok := right[key]; ok {
+				return false
 			}
-			return true
-		}),
+		}
+		return true
 	}
-	stageBuiltinRule(compare.ruleAuthoringState, destinations, draft)
+	builtinPredicate := binaryRulePredicate(predicate)
+	draft := ruleDraft{
+		kind:             RuleKeysDisjoint,
+		builtinPredicate: builtinPredicate,
+	}
+	c.stageBuiltin(destinations, draft)
 }
 
 type ruleConditionKind uint8
@@ -658,7 +721,7 @@ func contributedByRuleCondition[D, T any](state *declarationSession, destination
 		rawDestination := destination.destinationHandle()
 		state.use(func(draft *declarationDraft, _ commandRef) {
 			result.owner = draft.identity
-			result.destination, result.valid = captureAuthoringDestinationIdentity(draft, rawDestination)
+			result.destination, result.valid = draft.captureDestination(rawDestination)
 		})
 	}
 	result.producerKinds = append([]ValueProducerKind{first}, rest...)
@@ -733,9 +796,10 @@ func activatedRuleScope[C any](scope ruleScope[C], condition RuleCondition) rule
 	}
 	conditionState := ruleConditionStateOf(condition)
 	if conditionState == nil || !conditionState.valid {
+		owner := conditionStateOwner(scope.Compare.session)
 		condition = validationRuleCondition{
 			state: &ruleConditionState{
-				owner: conditionStateOwner(scope.Compare.session),
+				owner: owner,
 			},
 		}
 	} else if scope.Compare.activation != nil {
@@ -756,85 +820,86 @@ func conditionStateOwner(session *declarationSession) *draftIdentity {
 	return session.draft.identity
 }
 
-func stageInvalidRule(session *declarationSession, profile grammarProfileCaseRef) {
-	stageRule(session, profile, ruleDraft{})
-}
-
-func stageRule(session *declarationSession, profile grammarProfileCaseRef, rule ruleDraft) ruleDraftRef {
-	if session == nil {
-		panicBuilderMisuse()
-	}
-
-	var ref ruleDraftRef
-	session.use(func(draft *declarationDraft, command commandRef) {
-		ref = stageRuleInDraft(draft, command, profile, rule)
-	})
-	return ref
-}
-
-func stageRuleInDraft(draft *declarationDraft, command commandRef, profile grammarProfileCaseRef, rule ruleDraft) ruleDraftRef {
-	if draft == nil {
+func (d *declarationDraft) stageRule(command commandRef, profile grammarProfileCaseRef, rule ruleDraft) ruleDraftRef {
+	if d == nil {
 		return ruleDraftRef{}
 	}
-
-	rule.valid = rule.valid && draft.identity != nil
-	record := ruleDraft{
-		position:         draft.nextPosition(),
-		command:          command,
-		profile:          profile,
-		kind:             rule.kind,
-		code:             rule.code,
-		activation:       rule.activation,
-		destinations:     append([]destinationIdentity(nil), rule.destinations...),
-		operands:         append([]any(nil), rule.operands...),
-		count:            rule.count,
-		pattern:          rule.pattern,
-		callbackKind:     rule.callbackKind,
-		callback:         rule.callback,
-		builtinPredicate: rule.builtinPredicate,
-		valid:            rule.valid,
+	if d.identity == nil {
+		rule.valid = false
 	}
-	return draft.rules.append(draft, record)
+	rule.position = d.nextPosition()
+	rule.command = command
+	rule.profile = profile
+	rule.destinations = append([]destinationIdentity(nil), rule.destinations...)
+	rule.operands = append([]any(nil), rule.operands...)
+	return d.rules.append(d, rule)
 }
 
-func stageBuiltinRule(authoring *ruleAuthoringState, destinations []*destinationHandle, rule ruleDraft) {
-	if authoring == nil || authoring.session == nil {
+func (s *declarationSession) stageRule(profile grammarProfileCaseRef, rule ruleDraft) ruleDraftRef {
+	draft, command, release := s.acquire()
+	defer release()
+	return draft.stageRule(command, profile, rule)
+}
+
+func (a *ruleAuthoringState) stageBuiltin(destinations []*destinationHandle, rule ruleDraft) {
+	if a == nil {
+		panicBuilderMisuse()
+	}
+	if a.session == nil {
 		panicBuilderMisuse()
 	}
 
-	authoring.session.use(func(draft *declarationDraft, command commandRef) {
-		valid := rule.kind.valid() && rule.kind != RuleCustom && len(destinations) > 0
-		relations := make([]destinationIdentity, len(destinations))
-		if valid {
-			for index, destination := range destinations {
-				if destination == nil {
-					valid = false
-					break
-				}
-				relation, ok := captureAuthoringDestinationIdentity(draft, destination)
-				if !ok {
-					valid = false
-					break
-				}
-				relations[index] = relation
+	draft, command, release := a.session.acquire()
+	defer release()
+	valid := rule.kind.valid()
+	if valid {
+		valid = rule.kind != RuleCustom
+	}
+	if valid {
+		valid = len(destinations) > 0
+	}
+	relations := make([]destinationIdentity, len(destinations))
+	if valid {
+		for index, destination := range destinations {
+			if destination == nil {
+				valid = false
+				break
 			}
+			relation, ok := draft.captureDestination(destination)
+			if !ok {
+				valid = false
+				break
+			}
+			relations[index] = relation
 		}
-		if authoring.activation != nil {
-			condition := ruleConditionStateOf(authoring.activation)
-			valid = valid && condition != nil && condition.valid && condition.owner == draft.identity
+	}
+	if a.activation != nil {
+		condition := ruleConditionStateOf(a.activation)
+		if valid {
+			valid = condition != nil
 		}
-		if rule.kind == RuleMatch {
-			_, err := regexp.Compile(rule.pattern)
-			valid = valid && err == nil
+		if valid {
+			valid = condition.valid
 		}
-		if rule.kind == RuleItemCount || rule.kind == RuleEntryCount {
-			valid = valid && rule.count.valid
+		if valid {
+			valid = condition.owner == draft.identity
 		}
-		rule.activation = authoring.activation
-		rule.destinations = relations
-		rule.valid = valid
-		stageRuleInDraft(draft, command, authoring.profile, rule)
-	})
+	}
+	if rule.kind == RuleMatch {
+		_, err := regexp.Compile(rule.pattern)
+		if valid {
+			valid = err == nil
+		}
+	}
+	if rule.kind == RuleItemCount || rule.kind == RuleEntryCount {
+		if valid {
+			valid = rule.count.valid
+		}
+	}
+	rule.activation = a.activation
+	rule.destinations = relations
+	rule.valid = valid
+	draft.stageRule(command, a.profile, rule)
 }
 
 func unaryRulePredicate[T any](predicate func(T) bool) authoringBuiltinRulePredicate {
@@ -846,7 +911,10 @@ func unaryRulePredicate[T any](predicate func(T) bool) authoringBuiltinRulePredi
 			return false
 		}
 		value, ok := values[0].(T)
-		return ok && predicate(value)
+		if !ok {
+			return false
+		}
+		return predicate(value)
 	}
 }
 
@@ -862,31 +930,55 @@ func binaryRulePredicate[L, R any](predicate func(L, R) bool) authoringBuiltinRu
 		}
 		left, leftOK := values[0].(L)
 		right, rightOK := values[1].(R)
-		return leftOK && rightOK && predicate(left, right)
+		if !leftOK {
+			return false
+		}
+		if !rightOK {
+			return false
+		}
+		return predicate(left, right)
 	}
 }
 
-func stageCustomRule[C any](scope ruleScope[C], code RuleCode, callbackKind ruleCallbackKind, callback authoringRuleCallback) RuleDeclaration[C] {
-	if scope.Compare.ruleAuthoringState == nil {
+func (s ruleScope[C]) stageCustom(code RuleCode, callbackKind ruleCallbackKind, callback authoringRuleCallback) RuleDeclaration[C] {
+	if s.Compare.ruleAuthoringState == nil {
 		panicBuilderMisuse()
 	}
-	valid := scope.Compare.session != nil && validPolicyCode(string(code)) && callback != nil &&
-		(callbackKind == ruleCallbackCheck || callbackKind == ruleCallbackValidate)
-	if scope.Compare.activation != nil && scope.Compare.session != nil {
-		condition := ruleConditionStateOf(scope.Compare.activation)
-		valid = valid && condition != nil && condition.valid && condition.owner == conditionStateOwner(scope.Compare.session)
+	session := s.Compare.session
+	valid := session != nil
+	if valid {
+		valid = validPolicyCode(string(code))
+	}
+	if valid {
+		valid = callback != nil
+	}
+	if valid {
+		valid = callbackKind == ruleCallbackCheck || callbackKind == ruleCallbackValidate
+	}
+	if s.Compare.activation != nil && session != nil {
+		condition := ruleConditionStateOf(s.Compare.activation)
+		if valid {
+			valid = condition != nil
+		}
+		if valid {
+			valid = condition.valid
+		}
+		if valid {
+			owner := conditionStateOwner(session)
+			valid = condition.owner == owner
+		}
 	}
 	rule := ruleDraft{
 		kind:         RuleCustom,
 		code:         code,
-		activation:   scope.Compare.activation,
+		activation:   s.Compare.activation,
 		callbackKind: callbackKind,
 		callback:     callback,
 		valid:        valid,
 	}
-	ref := stageRule(scope.Compare.session, scope.Compare.profile, rule)
+	ref := session.stageRule(s.Compare.profile, rule)
 	declaration := RuleDeclaration[C]{
-		state: scope.Compare.session,
+		state: session,
 		rule:  ref,
 	}
 	return declaration
@@ -898,7 +990,10 @@ func eraseRuleCheck[C any](check RulePredicate[C]) authoringRuleCallback {
 	}
 	return func(ctx context.Context, raw any, dependencies Dependencies) (ruleCallbackResult, error) {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
+			panic("cli: invalid rule callback configuration")
+		}
+		if config == nil {
 			panic("cli: invalid rule callback configuration")
 		}
 		value, err := check(ctx, config, dependencies)
@@ -912,7 +1007,10 @@ func eraseRuleValidate[C any](validate RuleValidator[C]) authoringRuleCallback {
 	}
 	return func(ctx context.Context, raw any, dependencies Dependencies) (ruleCallbackResult, error) {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
+			panic("cli: invalid rule callback configuration")
+		}
+		if config == nil {
 			panic("cli: invalid rule callback configuration")
 		}
 		violations, err := validate(ctx, config, dependencies)
@@ -944,88 +1042,63 @@ func eraseRuleValidate[C any](validate RuleValidator[C]) authoringRuleCallback {
 	}
 }
 
-func stageRuleSubjectDirective(session *declarationSession, rule ruleDraftRef, destination *destinationHandle) {
-	if session == nil {
-		panicBuilderMisuse()
+func (s *declarationSession) ruleSubject(rule ruleDraftRef, destination *destinationHandle) {
+	draft, command, release := s.acquire()
+	defer release()
+	owner, found := draft.rules.resolve(draft, rule)
+	directive := ruleDirectiveDraft{
+		command: command,
+		rule:    rule,
+		kind:    ruleDirectiveSubject,
 	}
-
-	session.use(func(draft *declarationDraft, command commandRef) {
-		owner, ownerOK := draft.rules.resolve(draft, rule)
-		directive := ruleDirectiveDraft{
-			rule: rule,
-			kind: ruleDirectiveSubject,
+	if found {
+		if destination != nil {
+			directive.destination, directive.valid = draft.captureDestination(destination)
 		}
-		if ownerOK && destination != nil {
-			directive.destination, directive.valid = captureAuthoringDestinationIdentity(draft, destination)
-		}
-		profile := grammarProfileCaseRef{}
-		if ownerOK {
-			profile = owner.profile
-		}
-		record := ruleDirectiveDraft{
-			position:    draft.nextPosition(),
-			command:     command,
-			profile:     profile,
-			rule:        rule,
-			kind:        directive.kind,
-			destination: directive.destination,
-			optional:    directive.optional,
-			valid:       directive.valid,
-		}
-		draft.ruleDirectives.append(draft, record)
-	})
+		directive.profile = owner.profile
+	}
+	directive.position = draft.nextPosition()
+	draft.ruleDirectives.append(draft, directive)
 }
 
-func stageRuleDirective(session *declarationSession, rule ruleDraftRef, kind ruleDirectiveKind, dependency Dependency) {
-	if session == nil {
-		panicBuilderMisuse()
+func (s *declarationSession) ruleDependency(rule ruleDraftRef, kind ruleDirectiveKind, dependency Dependency) {
+	draft, command, release := s.acquire()
+	defer release()
+	owner, found := draft.rules.resolve(draft, rule)
+	directive := ruleDirectiveDraft{
+		command: command,
+		rule:    rule,
+		kind:    kind,
 	}
-
-	session.use(func(draft *declarationDraft, command commandRef) {
-		owner, ownerOK := draft.rules.resolve(draft, rule)
-		directive := ruleDirectiveDraft{
-			rule: rule,
-			kind: kind,
-		}
-		if ownerOK {
-			destination, optional := dependencyTarget(dependency)
-			directive.optional = optional
-			directive.destination, directive.valid = captureAuthoringDestinationIdentity(draft, destination)
-		}
-		profile := grammarProfileCaseRef{}
-		if ownerOK {
-			profile = owner.profile
-		}
-		record := ruleDirectiveDraft{
-			position:    draft.nextPosition(),
-			command:     command,
-			profile:     profile,
-			rule:        rule,
-			kind:        directive.kind,
-			destination: directive.destination,
-			optional:    directive.optional,
-			valid:       directive.valid,
-		}
-		draft.ruleDirectives.append(draft, record)
-	})
+	if found {
+		destination, optional := dependencyTarget(dependency)
+		directive.optional = optional
+		directive.destination, directive.valid = draft.captureDestination(destination)
+		directive.profile = owner.profile
+	}
+	directive.position = draft.nextPosition()
+	draft.ruleDirectives.append(draft, directive)
 }
 
-func stageRuleGroup(authoring *ruleAuthoringState, kind RuleKind, first, second Dependency) ruleGroup {
-	if authoring == nil || authoring.session == nil {
+func (a *ruleAuthoringState) stageGroup(kind RuleKind, first, second Dependency) ruleGroup {
+	if a == nil {
+		panicBuilderMisuse()
+	}
+	if a.session == nil {
 		panicBuilderMisuse()
 	}
 	rule := ruleDraft{
 		kind:       kind,
-		activation: authoring.activation,
+		activation: a.activation,
 		valid:      true,
 	}
-	ref := stageRule(authoring.session, authoring.profile, rule)
+	ref := a.session.stageRule(a.profile, rule)
 	if ref.issued() {
-		stageRuleDirective(authoring.session, ref, ruleDirectiveGroupDependency, first)
-		stageRuleDirective(authoring.session, ref, ruleDirectiveGroupDependency, second)
+		a.session.ruleDependency(ref, ruleDirectiveGroupDependency, first)
+		a.session.ruleDependency(ref, ruleDirectiveGroupDependency, second)
 	}
 	group := ruleGroup{
-		session: authoring.session,
+		session: a.session,
 		rule:    ref,
 	}
 	return group
@@ -1039,38 +1112,58 @@ func dependencyTarget(dependency Dependency) (*destinationHandle, bool) {
 }
 
 func validRuleDraft(value ruleDraft) bool {
-	if !value.valid || !value.kind.valid() {
+	if !value.valid {
+		return false
+	}
+	if !value.kind.valid() {
 		return false
 	}
 	if value.kind == RuleCustom {
-		return validPolicyCode(string(value.code)) && value.callback != nil &&
-			(value.callbackKind == ruleCallbackCheck || value.callbackKind == ruleCallbackValidate)
+		code := string(value.code)
+		if !validPolicyCode(code) {
+			return false
+		}
+		if value.callback == nil {
+			return false
+		}
+		return value.callbackKind == ruleCallbackCheck || value.callbackKind == ruleCallbackValidate
 	}
-	return value.code == "" && value.callback == nil && value.callbackKind == ruleCallbackNone
+	if value.code != "" {
+		return false
+	}
+	if value.callback != nil {
+		return false
+	}
+	return value.callbackKind == ruleCallbackNone
 }
 
 func validAdvisoryDraft(value advisoryDraft) bool {
 	if !value.valid {
 		return false
 	}
-	if !value.advisory.Severity.valid() {
-		return false
-	}
-	advisoryDeclarationValue := advisoryDeclaration{
-		Code:     string(value.advisory.Code),
-		Severity: value.advisory.Severity,
-		Message:  value.advisory.Message,
-	}
-	if !validateAdvisoryDeclaration(advisoryDeclarationValue) {
+	code := string(value.advisory.Code)
+	if !validAdvisoryContent(code, value.advisory.Severity, value.advisory.Message) {
 		return false
 	}
 	switch value.kind {
 	case AdvisoryKindAlways:
-		return value.condition.state == nil && value.callback == nil
+		if value.condition.state != nil {
+			return false
+		}
+		return value.callback == nil
 	case AdvisoryKindConditional:
-		return value.condition.state != nil && value.condition.state.valid && value.callback == nil
+		if value.condition.state == nil {
+			return false
+		}
+		if !value.condition.state.valid {
+			return false
+		}
+		return value.callback == nil
 	case AdvisoryKindDetector:
-		return value.condition.state == nil && value.callback != nil
+		if value.condition.state != nil {
+			return false
+		}
+		return value.callback != nil
 	default:
 		return false
 	}
@@ -1122,13 +1215,13 @@ type ruleViolation struct {
 // Callback results are disjoint accepted outcomes: a Check has only its truth
 // value, while a Validate has only its ordered structured violations.
 type (
-	ruleCallbackResult interface{ isRuleCallbackResult() }
+	ruleCallbackResult interface{ ruleCallbackResult() }
 	ruleCheckResult    bool
 	ruleValidateResult []ruleViolation
 )
 
-func (ruleCheckResult) isRuleCallbackResult()    {}
-func (ruleValidateResult) isRuleCallbackResult() {}
+func (ruleCheckResult) ruleCallbackResult()    {}
+func (ruleValidateResult) ruleCallbackResult() {}
 
 type (
 	ruleCallback         func(context.Context, any, Dependencies) (ruleCallbackResult, error)
@@ -1147,7 +1240,24 @@ type ruleDefinition struct {
 	payload      ruleDefinitionPayload
 }
 
-type ruleDefinitionPayload interface{ isRuleDefinitionPayload() }
+func (d ruleDefinition) snapshot() ruleDefinition {
+	d.subjects = append([]ValueID(nil), d.subjects...)
+	d.dependencies = append([]dependencyRequirement(nil), d.dependencies...)
+	if d.activation != nil {
+		activation := d.activation.snapshot()
+		d.activation = &activation
+	}
+	if payload, ok := d.payload.(builtinRuleOperands); ok {
+		payload.operands = append([]any(nil), payload.operands...)
+		for i := range payload.operands {
+			payload.operands[i] = snapshotMutableValue(payload.operands[i])
+		}
+		d.payload = payload
+	}
+	return d
+}
+
+type ruleDefinitionPayload interface{ ruleDefinitionPayload() }
 
 // A built-in accepted Rule carries its operator in the payload family that
 // consumes its data. Raw drafts keep malformed combinations rejectable.
@@ -1180,11 +1290,11 @@ type builtinRulePattern struct {
 	predicate ruleBuiltinPredicate
 }
 
-func (builtinRulePresence) isRuleDefinitionPayload()  {}
-func (builtinRulePredicate) isRuleDefinitionPayload() {}
-func (builtinRuleOperands) isRuleDefinitionPayload()  {}
-func (builtinRuleCount) isRuleDefinitionPayload()     {}
-func (builtinRulePattern) isRuleDefinitionPayload()   {}
+func (builtinRulePresence) ruleDefinitionPayload()  {}
+func (builtinRulePredicate) ruleDefinitionPayload() {}
+func (builtinRuleOperands) ruleDefinitionPayload()  {}
+func (builtinRuleCount) ruleDefinitionPayload()     {}
+func (builtinRulePattern) ruleDefinitionPayload()   {}
 
 func (p builtinRulePresence) Kind() RuleKind  { return p.kind }
 func (p builtinRulePredicate) Kind() RuleKind { return p.kind }
@@ -1269,10 +1379,10 @@ type customValidatePayload struct {
 	callback ruleValidateCallback
 }
 
-func (customCheckPayload) isRuleDefinitionPayload()    {}
-func (customValidatePayload) isRuleDefinitionPayload() {}
-func (p customCheckPayload) Code() string              { return p.code }
-func (p customValidatePayload) Code() string           { return p.code }
+func (customCheckPayload) ruleDefinitionPayload()    {}
+func (customValidatePayload) ruleDefinitionPayload() {}
+func (p customCheckPayload) Code() string            { return p.code }
+func (p customValidatePayload) Code() string         { return p.code }
 
 // Prepare at the last draft-to-accepted boundary so that the original invalid
 // callback-kind draft combinations still reject without occupying accepted state.
@@ -1282,35 +1392,37 @@ func prepareCustomRulePayload(code string, kind ruleCallbackKind, callback ruleC
 	}
 	switch kind {
 	case ruleCallbackCheck:
+		prepareCheckCallback := func(ctx context.Context, config any, deps Dependencies) (bool, error) {
+			result, err := callback(ctx, config, deps)
+			if err != nil {
+				return false, err
+			}
+			check, ok := result.(ruleCheckResult)
+			if !ok {
+				panic("semantic: invalid Check result variant")
+			}
+			return bool(check), nil
+		}
 		accepted := customCheckPayload{
-			code: code,
-			callback: func(ctx context.Context, config any, deps Dependencies) (bool, error) {
-				result, err := callback(ctx, config, deps)
-				if err != nil {
-					return false, err
-				}
-				check, ok := result.(ruleCheckResult)
-				if !ok {
-					panic("semantic: invalid Check result variant")
-				}
-				return bool(check), nil
-			},
+			code:     code,
+			callback: prepareCheckCallback,
 		}
 		return accepted
 	case ruleCallbackValidate:
+		prepareValidateCallback := func(ctx context.Context, config any, deps Dependencies) ([]ruleViolation, error) {
+			result, err := callback(ctx, config, deps)
+			if err != nil {
+				return nil, err
+			}
+			violations, ok := result.(ruleValidateResult)
+			if !ok {
+				panic("semantic: invalid Validate result variant")
+			}
+			return append([]ruleViolation(nil), violations...), nil
+		}
 		accepted := customValidatePayload{
-			code: code,
-			callback: func(ctx context.Context, config any, deps Dependencies) ([]ruleViolation, error) {
-				result, err := callback(ctx, config, deps)
-				if err != nil {
-					return nil, err
-				}
-				violations, ok := result.(ruleValidateResult)
-				if !ok {
-					panic("semantic: invalid Validate result variant")
-				}
-				return append([]ruleViolation(nil), violations...), nil
-			},
+			code:     code,
+			callback: prepareValidateCallback,
 		}
 		return accepted
 	default:
@@ -1318,50 +1430,10 @@ func prepareCustomRulePayload(code string, kind ruleCallbackKind, callback ruleC
 	}
 }
 
-type builtinRuleDefinitionInput struct {
-	Subjects     []ValueID
-	Dependencies []dependencyRequirement
-	Activation   *policyCondition
-	Payload      builtinRulePayload
-}
-
-type customRuleDefinitionInput struct {
-	Subjects     []ValueID
-	Dependencies []dependencyRequirement
-	Activation   *policyCondition
-	Payload      customRulePayload
-}
-
-func acceptBuiltinRuleDefinition(input builtinRuleDefinitionInput) ruleDefinition {
-	definition := ruleDefinition{
-		subjects:     input.Subjects,
-		dependencies: input.Dependencies,
-		activation:   input.Activation,
-		payload:      input.Payload,
-	}
-	return finalizeRuleDefinition(definition)
-}
-
-func acceptCustomRuleDefinition(input customRuleDefinitionInput) ruleDefinition {
-	definition := ruleDefinition{
-		subjects:     input.Subjects,
-		dependencies: input.Dependencies,
-		activation:   input.Activation,
-		payload:      input.Payload,
-	}
-	return finalizeRuleDefinition(definition)
-}
-
-func finalizeRuleDefinition(definition ruleDefinition) ruleDefinition {
-	definition.subjects = append([]ValueID(nil), definition.subjects...)
-	definition.dependencies = append([]dependencyRequirement(nil), definition.dependencies...)
+func acceptRule(definition ruleDefinition) ruleDefinition {
 	if operands, ok := definition.payload.(builtinRuleOperands); ok {
 		operands.operands = append([]any(nil), operands.operands...)
 		definition.payload = operands
-	}
-	if definition.activation != nil {
-		activationCopy := *definition.activation
-		definition.activation = &activationCopy
 	}
 	if !definition.Valid() {
 		panic("semantic: invalid Rule definition")
@@ -1371,59 +1443,90 @@ func finalizeRuleDefinition(definition ruleDefinition) ruleDefinition {
 
 const binaryRuleSubjectCount = 2
 
-func (definition ruleDefinition) Valid() bool {
-	for _, id := range definition.subjects {
+func (d ruleDefinition) Valid() bool {
+	for _, id := range d.subjects {
 		if !id.present() {
 			return false
 		}
 	}
-	for _, dependency := range definition.dependencies {
-		if !dependency.Destination().present() {
+	for _, dependency := range d.dependencies {
+		if !dependency.destination.present() {
 			return false
 		}
 	}
-	if definition.activation != nil && !definition.activation.Valid() {
-		return false
+	if d.activation != nil {
+		if !d.activation.Valid() {
+			return false
+		}
 	}
-	switch payload := definition.payload.(type) {
+	switch payload := d.payload.(type) {
 	case customCheckPayload:
-		return payload.code != "" && payload.callback != nil
-	case customValidatePayload:
-		return payload.code != "" && payload.callback != nil
-	case builtinRulePayload:
-		if !payload.Kind().valid() || payload.Kind() == RuleCustom {
+		if payload.code == "" {
 			return false
 		}
-		oneSubject := len(definition.subjects) == 1
-		twoSubjects := len(definition.subjects) == binaryRuleSubjectCount
-		groupSubjects := len(definition.subjects) >= binaryRuleSubjectCount
+		return payload.callback != nil
+	case customValidatePayload:
+		if payload.code == "" {
+			return false
+		}
+		return payload.callback != nil
+	case builtinRulePayload:
+		kind := payload.Kind()
+		if !kind.valid() {
+			return false
+		}
+		if kind == RuleCustom {
+			return false
+		}
+		oneSubject := len(d.subjects) == 1
+		twoSubjects := len(d.subjects) == binaryRuleSubjectCount
+		groupSubjects := len(d.subjects) >= binaryRuleSubjectCount
 		operands, hasOperands := payload.(builtinRuleOperands)
 		predicateValue, predicateOnly := payload.(builtinRulePredicate)
 		_, presence := payload.(builtinRulePresence)
 		// Predicate-backed families cannot be valid executable accepted Rules
 		// without their evaluator. Presence and count Rule kinds evaluate
 		// directly and intentionally have no such requirement.
-		if predicateOnly && predicateValue.predicate == nil || hasOperands && operands.predicate == nil {
+		if predicateOnly && predicateValue.predicate == nil {
+			return false
+		}
+		if hasOperands && operands.predicate == nil {
 			return false
 		}
 
-		switch payload.Kind() {
+		switch kind {
 		case RuleRequire, RuleForbid:
 			return oneSubject && presence
 		case RuleNotEmpty, RuleUnique:
 			return oneSubject && predicateOnly
 		case RuleIn, RuleNotIn:
-			return (oneSubject && hasOperands && len(operands.operands) > 0) || (twoSubjects && predicateOnly)
+			scalarOperands := oneSubject && hasOperands && len(operands.operands) > 0
+			binaryPredicate := twoSubjects && predicateOnly
+			return scalarOperands || binaryPredicate
 		case RuleEqual, RuleNotEqual, RuleAtLeast, RuleAtMost, RuleGreaterThan, RuleLessThan:
-			return (oneSubject && hasOperands && len(operands.operands) == 1) || (twoSubjects && predicateOnly)
+			singleOperand := oneSubject && hasOperands && len(operands.operands) == 1
+			binaryPredicate := twoSubjects && predicateOnly
+			return singleOperand || binaryPredicate
 		case RuleBetween:
 			return oneSubject && hasOperands && len(operands.operands) == 2
 		case RuleMatch:
 			pattern, ok := payload.(builtinRulePattern)
-			return oneSubject && ok && pattern.predicate != nil
+			if !oneSubject {
+				return false
+			}
+			if !ok {
+				return false
+			}
+			return pattern.predicate != nil
 		case RuleItemCount, RuleEntryCount:
 			count, ok := payload.(builtinRuleCount)
-			return oneSubject && ok && count.count.valid()
+			if !oneSubject {
+				return false
+			}
+			if !ok {
+				return false
+			}
+			return count.count.valid()
 		case RuleContains, RuleEachIn, RuleHasKeys, RuleKeysIn:
 			return oneSubject && hasOperands && len(operands.operands) > 0
 		case RuleSubsetOf, RuleDisjoint, RuleKeysSubsetOf, RuleKeysDisjoint:
@@ -1438,8 +1541,8 @@ func (definition ruleDefinition) Valid() bool {
 	}
 }
 
-func (definition ruleDefinition) Kind() RuleKind {
-	switch payload := definition.payload.(type) {
+func (d ruleDefinition) Kind() RuleKind {
+	switch payload := d.payload.(type) {
 	case builtinRulePayload:
 		return payload.Kind()
 	case customRulePayload:
@@ -1449,39 +1552,31 @@ func (definition ruleDefinition) Kind() RuleKind {
 	}
 }
 
-func (definition ruleDefinition) Code() string {
-	if payload, ok := definition.payload.(customRulePayload); ok {
+func (d ruleDefinition) Code() string {
+	if payload, ok := d.payload.(customRulePayload); ok {
 		return payload.Code()
 	}
 	return ""
 }
 
-func (definition ruleDefinition) Subjects() []ValueID {
-	return append([]ValueID(nil), definition.subjects...)
-}
-
-func (definition ruleDefinition) Dependencies() []dependencyRequirement {
-	return append([]dependencyRequirement(nil), definition.dependencies...)
-}
-
-func (definition ruleDefinition) Operands() []any {
-	if payload, ok := definition.payload.(builtinRulePayload); ok {
+func (d ruleDefinition) operands() []any {
+	if payload, ok := d.payload.(builtinRulePayload); ok {
 		if operands, ok := payload.(builtinRuleOperands); ok {
-			return append([]any(nil), operands.operands...)
+			return operands.operands
 		}
 	}
 	return nil
 }
 
-func (definition ruleDefinition) Activation() (policyCondition, bool) {
-	if definition.activation == nil {
+func (d ruleDefinition) Activation() (policyCondition, bool) {
+	if d.activation == nil {
 		return policyCondition{}, false
 	}
-	return *definition.activation, true
+	return *d.activation, true
 }
 
-func (definition ruleDefinition) Count() semanticCountRange {
-	if payload, ok := definition.payload.(builtinRulePayload); ok {
+func (d ruleDefinition) Count() semanticCountRange {
+	if payload, ok := d.payload.(builtinRulePayload); ok {
 		if count, ok := payload.(builtinRuleCount); ok {
 			return count.count
 		}
@@ -1489,8 +1584,8 @@ func (definition ruleDefinition) Count() semanticCountRange {
 	return semanticCountRange{}
 }
 
-func (definition ruleDefinition) Pattern() string {
-	if payload, ok := definition.payload.(builtinRulePayload); ok {
+func (d ruleDefinition) Pattern() string {
+	if payload, ok := d.payload.(builtinRulePayload); ok {
 		if pattern, ok := payload.(builtinRulePattern); ok {
 			return pattern.pattern
 		}
@@ -1498,8 +1593,8 @@ func (definition ruleDefinition) Pattern() string {
 	return ""
 }
 
-func (definition ruleDefinition) BuiltinPredicate() (ruleBuiltinPredicate, bool) {
-	if payload, ok := definition.payload.(builtinRulePayload); ok {
+func (d ruleDefinition) BuiltinPredicate() (ruleBuiltinPredicate, bool) {
+	if payload, ok := d.payload.(builtinRulePayload); ok {
 		switch data := payload.(type) {
 		case builtinRulePredicate:
 			return data.predicate, data.predicate != nil
@@ -1512,8 +1607,8 @@ func (definition ruleDefinition) BuiltinPredicate() (ruleBuiltinPredicate, bool)
 	return nil, false
 }
 
-func (definition ruleDefinition) Evaluate(ctx context.Context, config any, dependencies Dependencies) (ruleCallbackResult, error) {
-	switch payload := definition.payload.(type) {
+func (d ruleDefinition) Evaluate(ctx context.Context, config any, dependencies Dependencies) (ruleCallbackResult, error) {
+	switch payload := d.payload.(type) {
 	case customCheckPayload:
 		if payload.callback == nil {
 			panic("semantic: Rule has no Check callback")
@@ -1546,8 +1641,9 @@ type ruleRecord struct {
 
 func acceptRuleRecord(id RuleID, command CommandID, position declarationPosition) ruleRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := ruleRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record

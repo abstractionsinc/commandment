@@ -50,146 +50,211 @@ type signalActions[C any] struct {
 }
 
 // Ignore completes a plan that consumes the match without application action.
-func (actions signalActions[C]) Ignore() SignalActionPlan[C] { return signalIgnore(actions) }
+func (a signalActions[C]) Ignore() SignalActionPlan[C] {
+	action := authoringSignalAction{
+		kind:  signalActionKindIgnore,
+		valid: true,
+	}
+	return a.complete(action)
+}
 
 // Cancel appends primary-command cancellation and returns a continuation because later actions in
 // the same successful sequence are still permitted.
-func (actions signalActions[C]) Cancel() signalSequence[C] { return signalCancel(actions) }
+func (a signalActions[C]) Cancel() signalSequence[C] {
+	action := cancelSignalAction
+	return a.sequence(action)
+}
 
 // Handle appends the application signal handler; signal callbacks are serialized per invocation but
 // may overlap command execution, so application code owns synchronization of shared mutable
 // configuration.
-func (actions signalActions[C]) Handle(handler SignalHandler[C]) signalSequence[C] {
-	return signalHandle(actions, handler)
+func (a signalActions[C]) Handle(handler SignalHandler[C]) signalSequence[C] {
+	action := eraseSignalHandler(handler)
+	return a.sequence(action)
 }
 
 // Forward appends forwarding of the matched signal event to target.
-func (actions signalActions[C]) Forward(target SignalTarget[C]) signalSequence[C] {
-	return signalForward(actions, target)
+func (a signalActions[C]) Forward(target SignalTarget[C]) signalSequence[C] {
+	action := signalTargetAction(signalActionKindForward, target, Signal{}, nil)
+	return a.sequence(action)
 }
 
 // Send appends delivery of the specified signal to target.
-func (actions signalActions[C]) Send(target SignalTarget[C], signal Signal) signalSequence[C] {
-	return signalSend(actions, target, signal)
+func (a signalActions[C]) Send(target SignalTarget[C], signal Signal) signalSequence[C] {
+	action := signalTargetAction(signalActionKindSend, target, signal, nil)
+	return a.sequence(action)
 }
 
 // SendFrom appends delivery to target using the signal read from source when the action executes.
-func (actions signalActions[C]) SendFrom(target SignalTarget[C], source Destination[C, Signal]) signalSequence[C] {
-	return signalSendFrom(actions, target, source)
+func (a signalActions[C]) SendFrom(target SignalTarget[C], source Destination[C, Signal]) signalSequence[C] {
+	var owner *draftIdentity
+	if a.session != nil {
+		a.session.use(func(draft *declarationDraft, _ commandRef) {
+			owner = draft.identity
+		})
+	}
+	destination := signalDestination(owner, source.handle)
+	action := signalTargetAction(signalActionKindSend, target, Signal{}, destination)
+	return a.sequence(action)
 }
 
 // Emit appends delivery of the structured SignalEvent to endpoint.
-func (actions signalActions[C]) Emit(endpoint SignalEndpointDeclaration[C]) signalSequence[C] {
-	return signalEmit(actions, endpoint)
+func (a signalActions[C]) Emit(endpoint SignalEndpointDeclaration[C]) signalSequence[C] {
+	var owner *draftIdentity
+	if a.session != nil {
+		a.session.use(func(draft *declarationDraft, _ commandRef) {
+			owner = draft.identity
+		})
+	}
+	ref := signalEndpoint(owner, endpoint.endpoint)
+	valid := ref.valid()
+	action := authoringSignalAction{
+		kind:     signalActionKindEmit,
+		endpoint: ref,
+		valid:    valid,
+	}
+	return a.sequence(action)
 }
 
 // Abort completes the plan with the terminal abort action and exit code.
-func (actions signalActions[C]) Abort(code int) SignalActionPlan[C] {
-	return signalAbort(actions, code)
+func (a signalActions[C]) Abort(code int) SignalActionPlan[C] {
+	action := signalAbortAction(code)
+	return a.complete(action)
 }
 
 // Reraise completes the plan with the terminal host reraise action.
-func (actions signalActions[C]) Reraise() SignalActionPlan[C] { return signalReraise(actions) }
+func (a signalActions[C]) Reraise() SignalActionPlan[C] {
+	action := reraiseSignalAction
+	return a.complete(action)
+}
 
 // ThenCancel appends primary-command cancellation without ending the immediate action sequence.
-func (sequence signalSequence[C]) ThenCancel() signalSequence[C] {
-	return sequenceAppend(sequence, cancelSignalAction)
+func (s signalSequence[C]) ThenCancel() signalSequence[C] {
+	return s.append(cancelSignalAction)
 }
 
 // ThenHandle appends an application signal handler after the preceding immediate actions.
-func (sequence signalSequence[C]) ThenHandle(handler SignalHandler[C]) signalSequence[C] {
-	return sequenceAppend(sequence, eraseSignalHandler(handler))
+func (s signalSequence[C]) ThenHandle(handler SignalHandler[C]) signalSequence[C] {
+	action := eraseSignalHandler(handler)
+	return s.append(action)
 }
 
 // ThenForward appends forwarding after the preceding immediate actions.
-func (sequence signalSequence[C]) ThenForward(target SignalTarget[C]) signalSequence[C] {
-	return sequenceAppend(sequence, signalForwardAction(target))
+func (s signalSequence[C]) ThenForward(target SignalTarget[C]) signalSequence[C] {
+	action := signalForwardAction(target)
+	return s.append(action)
 }
 
 // ThenSend appends delivery of signal to target after the preceding immediate actions.
-func (sequence signalSequence[C]) ThenSend(target SignalTarget[C], signal Signal) signalSequence[C] {
-	return sequenceAppend(sequence, signalSendAction(target, signal))
+func (s signalSequence[C]) ThenSend(target SignalTarget[C], signal Signal) signalSequence[C] {
+	action := signalSendAction(target, signal)
+	return s.append(action)
 }
 
 // ThenSendFrom appends target delivery using the signal read from source after the preceding
 // immediate actions.
-func (sequence signalSequence[C]) ThenSendFrom(target SignalTarget[C], source Destination[C, Signal]) signalSequence[C] {
-	return sequenceAppend(sequence, signalSendFromAction(sequence.state, target, source))
+func (s signalSequence[C]) ThenSendFrom(target SignalTarget[C], source Destination[C, Signal]) signalSequence[C] {
+	action := signalSendFromAction(s.state, target, source)
+	return s.append(action)
 }
 
 // ThenEmit appends structured event delivery to endpoint after the preceding immediate actions.
-func (sequence signalSequence[C]) ThenEmit(endpoint SignalEndpointDeclaration[C]) signalSequence[C] {
-	return sequenceAppend(sequence, signalEmitAction(sequence.state, endpoint))
+func (s signalSequence[C]) ThenEmit(endpoint SignalEndpointDeclaration[C]) signalSequence[C] {
+	action := signalEmitAction(s.state, endpoint)
+	return s.append(action)
 }
 
 // ThenAbort completes the plan with a terminal abort action after all preceding immediate actions
 // succeed.
-func (sequence signalSequence[C]) ThenAbort(code int) SignalActionPlan[C] {
-	return sequenceTerminal(sequence, signalAbortAction(code))
+func (s signalSequence[C]) ThenAbort(code int) SignalActionPlan[C] {
+	action := signalAbortAction(code)
+	return s.terminal(action)
 }
 
 // ThenReraise completes the plan with terminal host reraise after all preceding immediate actions
 // succeed.
-func (sequence signalSequence[C]) ThenReraise() SignalActionPlan[C] {
-	return sequenceTerminal(sequence, reraiseSignalAction)
+func (s signalSequence[C]) ThenReraise() SignalActionPlan[C] {
+	return s.terminal(reraiseSignalAction)
 }
 
 // After schedules a delayed escalation only after all preceding immediate actions succeed; the
 // returned escalation must be completed with one terminal action.
-func (sequence signalSequence[C]) After(duration time.Duration) signalEscalation[C] {
-	return sequenceAfter(sequence, duration, nil)
+func (s signalSequence[C]) After(duration time.Duration) signalEscalation[C] {
+	return s.after(duration, nil)
 }
 
 // AfterFrom schedules delayed escalation using the duration stored in delay after all preceding
 // immediate actions succeed.
-func (sequence signalSequence[C]) AfterFrom(delay Destination[C, time.Duration]) signalEscalation[C] {
-	return sequenceAfter(sequence, 0, signalActionPlanDestination(sequence.state, delay.handle))
+func (s signalSequence[C]) AfterFrom(delay Destination[C, time.Duration]) signalEscalation[C] {
+	destination := s.state.destination(delay.handle)
+	return s.after(0, destination)
 }
 
 // Cancel completes the delayed escalation with primary-command cancellation.
-func (escalation signalEscalation[C]) Cancel() SignalActionPlan[C] {
-	return escalationComplete(escalation, cancelSignalAction)
+func (e signalEscalation[C]) Cancel() SignalActionPlan[C] {
+	return e.complete(cancelSignalAction)
 }
 
 // Handle completes the delayed escalation with an application signal handler.
-func (escalation signalEscalation[C]) Handle(handler SignalHandler[C]) SignalActionPlan[C] {
-	return escalationComplete(escalation, eraseSignalHandler(handler))
+func (e signalEscalation[C]) Handle(handler SignalHandler[C]) SignalActionPlan[C] {
+	action := eraseSignalHandler(handler)
+	return e.complete(action)
 }
 
 // Forward completes the delayed escalation by forwarding to target.
-func (escalation signalEscalation[C]) Forward(target SignalTarget[C]) SignalActionPlan[C] {
-	return escalationComplete(escalation, signalForwardAction(target))
+func (e signalEscalation[C]) Forward(target SignalTarget[C]) SignalActionPlan[C] {
+	action := signalForwardAction(target)
+	return e.complete(action)
 }
 
 // Send completes the delayed escalation by delivering signal to target.
-func (escalation signalEscalation[C]) Send(target SignalTarget[C], signal Signal) SignalActionPlan[C] {
-	return escalationComplete(escalation, signalSendAction(target, signal))
+func (e signalEscalation[C]) Send(target SignalTarget[C], signal Signal) SignalActionPlan[C] {
+	action := signalSendAction(target, signal)
+	return e.complete(action)
 }
 
 // SendFrom completes the delayed escalation by reading the signal from source and delivering it to
 // target.
-func (escalation signalEscalation[C]) SendFrom(target SignalTarget[C], source Destination[C, Signal]) SignalActionPlan[C] {
-	return escalationComplete(escalation, signalSendFromAction(escalation.state, target, source))
+func (e signalEscalation[C]) SendFrom(target SignalTarget[C], source Destination[C, Signal]) SignalActionPlan[C] {
+	action := signalSendFromAction(e.state, target, source)
+	return e.complete(action)
 }
 
 // Abort completes the delayed escalation with terminal abort and exit code.
-func (escalation signalEscalation[C]) Abort(code int) SignalActionPlan[C] {
-	return escalationComplete(escalation, signalAbortAction(code))
+func (e signalEscalation[C]) Abort(code int) SignalActionPlan[C] {
+	action := signalAbortAction(code)
+	return e.complete(action)
 }
 
 // Reraise completes the delayed escalation with terminal host reraise.
-func (escalation signalEscalation[C]) Reraise() SignalActionPlan[C] {
-	return escalationComplete(escalation, reraiseSignalAction)
+func (e signalEscalation[C]) Reraise() SignalActionPlan[C] {
+	return e.complete(reraiseSignalAction)
 }
 
-func newSignalActionPlan[C any](actions signalActions[C], action authoringSignalAction) *signalActionPlanState {
+func (a signalActions[C]) sequence(action authoringSignalAction) signalSequence[C] {
+	state := a.plan(action)
+	sequence := signalSequence[C]{
+		state: state,
+	}
+	return sequence
+}
+
+func (a signalActions[C]) complete(action authoringSignalAction) SignalActionPlan[C] {
+	state := a.plan(action)
+	plan := signalCompletePlan[C]{
+		state: state,
+	}
+	return plan
+}
+
+func (a signalActions[C]) plan(action authoringSignalAction) *signalActionPlanState {
 	plan := &signalActionPlanState{
-		config:  actions.config,
+		config:  a.config,
 		actions: []authoringSignalAction{action},
 		valid:   action.valid,
 	}
-	if actions.session != nil {
-		actions.session.use(func(draft *declarationDraft, _ commandRef) {
+	if a.session != nil {
+		a.session.use(func(draft *declarationDraft, _ commandRef) {
 			plan.owner = draft.identity
 		})
 	}
@@ -197,17 +262,17 @@ func newSignalActionPlan[C any](actions signalActions[C], action authoringSignal
 	return plan
 }
 
-func cloneSignalActionPlan(state *signalActionPlanState) *signalActionPlanState {
-	if state == nil {
+func (s *signalActionPlanState) clone() *signalActionPlanState {
+	if s == nil {
 		return nil
 	}
-	cloned := *state
-	cloned.actions = append([]authoringSignalAction(nil), state.actions...)
+	cloned := *s
+	cloned.actions = append([]authoringSignalAction(nil), s.actions...)
 	return &cloned
 }
 
-func appendSignalAction(state *signalActionPlanState, action authoringSignalAction) *signalActionPlanState {
-	plan := cloneSignalActionPlan(state)
+func (s *signalActionPlanState) append(action authoringSignalAction) *signalActionPlanState {
+	plan := s.clone()
 	if plan == nil {
 		return nil
 	}
@@ -224,140 +289,57 @@ func appendSignalAction(state *signalActionPlanState, action authoringSignalActi
 	return plan
 }
 
-func signalEscalate(state *signalActionPlanState, duration time.Duration, destination *destinationHandle) *signalActionPlanState {
-	plan := cloneSignalActionPlan(state)
+func (s *signalActionPlanState) escalate(duration time.Duration, destination *destinationHandle) *signalActionPlanState {
+	plan := s.clone()
 	if plan == nil {
 		return nil
 	}
-	if plan.pendingDelay || (destination == nil && duration <= 0) ||
-		destination != nil && !stagedDestinationOwnedBy(destination, plan.owner) {
+	if plan.pendingDelay {
 		plan.valid = false
-	} else {
-		plan.pendingDelay = true
-		plan.delay = duration
-		plan.delayValue = destination
+		return plan
 	}
+	if destination == nil && duration <= 0 {
+		plan.valid = false
+		return plan
+	}
+	if destination != nil && !stagedDestinationOwnedBy(destination, plan.owner) {
+		plan.valid = false
+		return plan
+	}
+	plan.pendingDelay = true
+	plan.delay = duration
+	plan.delayValue = destination
 	return plan
 }
 
-func signalIgnore[C any](actions signalActions[C]) SignalActionPlan[C] {
-	action := authoringSignalAction{
-		kind:  signalActionKindIgnore,
-		valid: true,
-	}
-	plan := signalCompletePlan[C]{
-		state: newSignalActionPlan(actions, action),
-	}
-	return plan
-}
-
-func signalCancel[C any](actions signalActions[C]) signalSequence[C] {
-	action := cancelSignalAction
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, action),
-	}
-	return sequence
-}
-
-func signalHandle[C any](actions signalActions[C], handler SignalHandler[C]) signalSequence[C] {
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, eraseSignalHandler(handler)),
-	}
-	return sequence
-}
-
-func signalForward[C any](actions signalActions[C], target SignalTarget[C]) signalSequence[C] {
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, signalTargetAction(signalActionKindForward, target, Signal{}, nil)),
-	}
-	return sequence
-}
-
-func signalSend[C any](actions signalActions[C], target SignalTarget[C], signal Signal) signalSequence[C] {
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, signalTargetAction(signalActionKindSend, target, signal, nil)),
-	}
-	return sequence
-}
-
-func signalSendFrom[C any](actions signalActions[C], target SignalTarget[C], source Destination[C, Signal]) signalSequence[C] {
-	var owner *draftIdentity
-	if actions.session != nil {
-		actions.session.use(func(draft *declarationDraft, _ commandRef) {
-			owner = draft.identity
-		})
-	}
-	destination := signalDestination(owner, source.handle)
-	action := signalTargetAction(signalActionKindSend, target, Signal{}, destination)
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, action),
-	}
-	return sequence
-}
-
-func signalEmit[C any](actions signalActions[C], endpoint SignalEndpointDeclaration[C]) signalSequence[C] {
-	var owner *draftIdentity
-	if actions.session != nil {
-		actions.session.use(func(draft *declarationDraft, _ commandRef) {
-			owner = draft.identity
-		})
-	}
-	ref := signalEndpoint(owner, endpoint.endpoint)
-	authoringSignalActionValue := authoringSignalAction{
-		kind:     signalActionKindEmit,
-		endpoint: ref,
-		valid:    ref.valid(),
-	}
-	sequence := signalSequence[C]{
-		state: newSignalActionPlan(actions, authoringSignalActionValue),
-	}
-	return sequence
-}
-
-func signalAbort[C any](actions signalActions[C], code int) SignalActionPlan[C] {
-	authoringSignalActionValue := authoringSignalAction{
-		kind:     signalActionKindAbort,
-		exitCode: code,
-		valid:    true,
-	}
-	plan := signalCompletePlan[C]{
-		state: newSignalActionPlan(actions, authoringSignalActionValue),
-	}
-	return plan
-}
-
-func signalReraise[C any](actions signalActions[C]) SignalActionPlan[C] {
-	action := reraiseSignalAction
-	plan := signalCompletePlan[C]{
-		state: newSignalActionPlan(actions, action),
-	}
-	return plan
-}
-
-func sequenceAppend[C any](sequence signalSequence[C], action authoringSignalAction) signalSequence[C] {
+func (s signalSequence[C]) append(action authoringSignalAction) signalSequence[C] {
+	state := s.state.append(action)
 	result := signalSequence[C]{
-		state: appendSignalAction(sequence.state, action),
+		state: state,
 	}
 	return result
 }
 
-func sequenceTerminal[C any](sequence signalSequence[C], action authoringSignalAction) SignalActionPlan[C] {
+func (s signalSequence[C]) terminal(action authoringSignalAction) SignalActionPlan[C] {
+	state := s.state.append(action)
 	plan := signalCompletePlan[C]{
-		state: appendSignalAction(sequence.state, action),
+		state: state,
 	}
 	return plan
 }
 
-func sequenceAfter[C any](sequence signalSequence[C], duration time.Duration, destination *destinationHandle) signalEscalation[C] {
+func (s signalSequence[C]) after(duration time.Duration, destination *destinationHandle) signalEscalation[C] {
+	state := s.state.escalate(duration, destination)
 	escalation := signalEscalation[C]{
-		state: signalEscalate(sequence.state, duration, destination),
+		state: state,
 	}
 	return escalation
 }
 
-func escalationComplete[C any](escalation signalEscalation[C], action authoringSignalAction) SignalActionPlan[C] {
+func (e signalEscalation[C]) complete(action authoringSignalAction) SignalActionPlan[C] {
+	state := e.state.append(action)
 	plan := signalCompletePlan[C]{
-		state: appendSignalAction(escalation.state, action),
+		state: state,
 	}
 	return plan
 }
@@ -387,9 +369,10 @@ func eraseSignalHandler[C any](handler SignalHandler[C]) authoringSignalAction {
 }
 
 func eraseSignalTarget[C any](target SignalTarget[C]) authoringSignalTarget {
+	validName := target.Name != "" && !containsForbiddenDeclarationText(target.Name)
 	result := authoringSignalTarget{
 		name:      target.Name,
-		validName: target.Name != "" && !containsForbiddenDeclarationText(target.Name),
+		validName: validName,
 	}
 	if target.Deliver != nil {
 		typed := target.Deliver
@@ -409,12 +392,12 @@ func eraseSignalTarget[C any](target SignalTarget[C]) authoringSignalTarget {
 			if !ok || config == nil {
 				panic("cli: invalid signal sender callback configuration")
 			}
-			signalSenderValue := SignalSender{
+			senderCopy := SignalSender{
 				ProcessID: sender.ProcessID,
 				UserID:    sender.UserID,
 				Code:      sender.Code,
 			}
-			return typed(ctx, config, signalSenderValue)
+			return typed(ctx, config, senderCopy)
 		}
 	}
 	return result
@@ -423,9 +406,11 @@ func eraseSignalTarget[C any](target SignalTarget[C]) authoringSignalTarget {
 func signalTargetAction[C any](kind signalActionKind, target SignalTarget[C], signal Signal, destination *destinationHandle) authoringSignalAction {
 	erased := eraseSignalTarget(target)
 	valid := erased.validName && erased.deliver != nil
-	if kind == signalActionKindSend {
-		valid = valid && (signal.valid() || destination != nil) &&
-			(!signal.valid() || destination == nil)
+	if kind == signalActionKindSend && valid {
+		signalValid := signal.valid()
+		hasDestination := destination != nil
+		exactlyOneSource := signalValid != hasDestination
+		valid = exactlyOneSource
 	}
 	action := authoringSignalAction{
 		kind:        kind,
@@ -442,9 +427,9 @@ func signalTargetAction[C any](kind signalActionKind, target SignalTarget[C], si
 func signalActionPlanStateOf[C any](plan SignalActionPlan[C]) *signalActionPlanState {
 	switch plan := plan.(type) {
 	case signalCompletePlan[C]:
-		return cloneSignalActionPlan(plan.state)
+		return plan.state.clone()
 	case signalSequence[C]:
-		return cloneSignalActionPlan(plan.state)
+		return plan.state.clone()
 	default:
 		return nil
 	}
@@ -461,11 +446,11 @@ func signalDestination(owner *draftIdentity, destination *destinationHandle) *de
 	return destination
 }
 
-func signalActionPlanDestination(state *signalActionPlanState, destination *destinationHandle) *destinationHandle {
-	if state == nil {
+func (s *signalActionPlanState) destination(destination *destinationHandle) *destinationHandle {
+	if s == nil {
 		return nil
 	}
-	return signalDestination(state.owner, destination)
+	return signalDestination(s.owner, destination)
 }
 
 func signalEndpoint(owner *draftIdentity, endpoint signalEndpointDraftRef) signalEndpointDraftRef {
@@ -480,7 +465,7 @@ func signalEndpointOverlapsDestination(draft *declarationDraft, binding configur
 		return false
 	}
 	for _, entry := range draft.destinations.entries {
-		if semanticConfigurationBindingsOverlap(binding, entry.value.binding) {
+		if binding.overlaps(entry.value.binding) {
 			return true
 		}
 	}
@@ -506,11 +491,8 @@ func signalSendAction[C any](target SignalTarget[C], signal Signal) authoringSig
 }
 
 func signalSendFromAction[C any](state *signalActionPlanState, target SignalTarget[C], source Destination[C, Signal]) authoringSignalAction {
-	var owner *draftIdentity
-	if state != nil {
-		owner = state.owner
-	}
-	return signalTargetAction(signalActionKindSend, target, Signal{}, signalDestination(owner, source.handle))
+	destination := state.destination(source.handle)
+	return signalTargetAction(signalActionKindSend, target, Signal{}, destination)
 }
 
 func signalEmitAction[C any](state *signalActionPlanState, endpoint SignalEndpointDeclaration[C]) authoringSignalAction {
@@ -519,10 +501,11 @@ func signalEmitAction[C any](state *signalActionPlanState, endpoint SignalEndpoi
 		owner = state.owner
 	}
 	endpointRef := signalEndpoint(owner, endpoint.endpoint)
+	valid := endpointRef.valid()
 	action := authoringSignalAction{
 		kind:     signalActionKindEmit,
 		endpoint: endpointRef,
-		valid:    endpointRef.valid(),
+		valid:    valid,
 	}
 
 	return action
@@ -571,13 +554,13 @@ type signalPlanCompatibility struct {
 	missingHostCapabilities   SignalHostCapabilities
 }
 
-func (compatibility signalPlanCompatibility) compatible() bool {
-	return len(compatibility.missingSignals) == 0 &&
-		compatibility.missingSourceCapabilities == 0 &&
-		compatibility.missingHostCapabilities == 0
+func (c signalPlanCompatibility) compatible() bool {
+	return len(c.missingSignals) == 0 &&
+		c.missingSourceCapabilities == 0 &&
+		c.missingHostCapabilities == 0
 }
 
-func buildSignalPlan(model *effectiveModel, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (signalPlan, bool) {
+func buildSignalPlan(model *model, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (signalPlan, bool) {
 	effective := effectiveSignalPolicies(model, selection, selectedProfiles)
 	plan := signalPlan{
 		policies: make([]signalPlanPolicy, 0, len(effective)),
@@ -585,7 +568,7 @@ func buildSignalPlan(model *effectiveModel, selection commandSelection, selected
 	seenSignals := make(map[Signal]struct{})
 	for _, record := range effective {
 		definition, ok := record.Definition()
-		if !ok || !definition.Valid() {
+		if !ok {
 			return signalPlan{}, false
 		}
 		item := signalPlanPolicy{
@@ -613,60 +596,52 @@ func buildSignalPlan(model *effectiveModel, selection commandSelection, selected
 			continue
 		}
 
-		plan.requiredSource |= definition.RequiredSourceCapabilities()
-		plan.requiredHost |= definition.RequiredHostCapabilities()
+		plan.requiredSource |= definition.requiredSource
+		plan.requiredHost |= definition.requiredHost
 		// Listed membership is already concrete without a source description and
 		// is retained for useful missing-source diagnostics. Class selectors are
 		// frozen later against the source description.
-		if definition.Selector().Kind() == signalSelectorKindListed {
-			for _, signal := range effectiveListedSignals(definition.Selector()) {
-				if _, duplicate := seenSignals[signal]; duplicate {
-					continue
-				}
-				seenSignals[signal] = struct{}{}
-				plan.requiredSignals = append(plan.requiredSignals, signal)
+		for _, signal := range definition.selector.effectiveListedSignals() {
+			if _, duplicate := seenSignals[signal]; duplicate {
+				continue
 			}
+			seenSignals[signal] = struct{}{}
+			plan.requiredSignals = append(plan.requiredSignals, signal)
 		}
 	}
 	return plan, true
 }
 
-func validateCompiledSignalSourcePolicies(model staticProgram, description semanticSignalSourceDescription) error {
-	if !model.Valid() || !description.Valid() {
+func (d signalDescription) validateCompiledPolicies(model program) error {
+	if !model.Valid() {
 		return errInvalidSignalSourceDeclaration
 	}
 	for _, record := range model.SignalPolicies() {
 		definition, ok := record.Definition()
-		if !ok || !definition.Valid() {
+		if !ok {
 			return errInvalidSignalSourceDeclaration
 		}
-		if definition.RequiredSourceCapabilities()&SignalSourceCapabilityReraise == 0 {
+		if definition.requiredSource&SignalSourceCapabilityReraise == 0 {
 			continue
 		}
-		if err := validateReraiseSelector(description, definition.Selector()); err != nil {
+		if err := d.validateReraise(definition.selector); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateProviderSignalSourcePolicies(declarations batchDeclarations, description semanticSignalSourceDescription) error {
-	if !description.Valid() {
-		return errInvalidSignalSourceDeclaration
-	}
-	for _, record := range declarations.order {
+func (d signalDescription) validateProviderPolicies(declarations batchDeclarations) (int, error) {
+	for index, record := range declarations.order {
 		if record.kind != declarationRecordSignalPolicy {
 			continue
 		}
 		if record.familyIndex < 0 || record.familyIndex >= len(declarations.signalPolicies) {
-			return errInvalidSignalSourceDeclaration
+			return index, errInvalidSignalSourceDeclaration
 		}
 		policyValue := batchSignalPolicyAcceptanceInput(&declarations, declarations.signalPolicies[record.familyIndex])
-		if policyValue.match == nil || policyValue.plan == nil {
-			return errInvalidSignalSourceDeclaration
-		}
-		reraise := false
-		for _, action := range policyValue.plan.actions {
+		var reraise bool
+		for _, action := range policyValue.actions {
 			if _, ok := action.action.(signalReraiseAction); ok {
 				reraise = true
 				break
@@ -675,53 +650,37 @@ func validateProviderSignalSourcePolicies(declarations batchDeclarations, descri
 		if !reraise {
 			continue
 		}
-		phases, ok := prepareSignalPhases(policyValue.match.phases)
+		selector, ok := policyValue.match.selector()
 		if !ok {
-			return errInvalidSignalSourceDeclaration
+			return index, errInvalidSignalSourceDeclaration
 		}
-		origins, ok := prepareSignalOrigins(policyValue.match.origins)
-		if !ok {
-			return errInvalidSignalSourceDeclaration
-		}
-		excludedOrigins, ok := prepareSignalOrigins(policyValue.match.excludedOrigins)
-		if !ok {
-			return errInvalidSignalSourceDeclaration
-		}
-		input := signalSelectorInput{
-			Kind:            policyValue.match.kind,
-			Signals:         semanticSignalIDs(policyValue.match.signals),
-			ExcludedSignals: semanticSignalIDs(policyValue.match.excludedSignals),
-			Origins:         origins,
-			ExcludedOrigins: excludedOrigins,
-			ExcludedSender:  policyValue.match.excludedSender.name,
-			Phases:          phases,
-		}
-		selector := acceptSignalSelectorDefinition(input)
-		if !selector.Valid() {
-			return errInvalidSignalSourceDeclaration
-		}
-		if err := validateReraiseSelector(description, selector); err != nil {
-			return err
+		if err := d.validateReraise(selector); err != nil {
+			return index, err
 		}
 	}
-	return nil
+	return -1, nil
 }
 
-func validateReraiseSelector(description semanticSignalSourceDescription, selector signalSelectorDefinition) error {
-	resolved := resolveSignalSelector(description, selector)
+func (d signalDescription) validateReraise(selector signalSelectorDefinition) error {
+	resolved := d.resolveSelector(selector)
 	requirement, err := acceptSignalRequirement(resolved, SignalSourceCapabilityReraise, 0)
 	if err != nil {
 		return errInvalidSignalSourceDeclaration
 	}
-	compatibility, err := evaluateSignalCompatibility(description, requirement, 0)
-	if err != nil || len(compatibility.MissingSignals()) != 0 ||
-		compatibility.MissingSourceCapabilities() != 0 {
+	compatibility, err := d.compatibility(requirement, 0)
+	if err != nil {
+		return errInvalidSignalSourceDeclaration
+	}
+	if len(compatibility.missingSignals) != 0 {
+		return errInvalidSignalSourceDeclaration
+	}
+	if compatibility.missingSourceCapabilities != 0 {
 		return errInvalidSignalSourceDeclaration
 	}
 	return nil
 }
 
-func resolveSignalPlan(description semanticSignalSourceDescription, plan signalPlan, availableHost SignalHostCapabilities) (resolvedSignalPlan, error) {
+func (d signalDescription) resolvePlan(plan signalPlan, availableHost SignalHostCapabilities) (resolvedSignalPlan, error) {
 	resolved := resolvedSignalPlan{
 		base:         plan,
 		policies:     make([]resolvedSignalPlanPolicy, 0, len(plan.policies)),
@@ -731,6 +690,7 @@ func resolveSignalPlan(description semanticSignalSourceDescription, plan signalP
 		},
 	}
 	seenAll := make(map[Signal]struct{})
+	seenMissing := make(map[Signal]struct{})
 	seenEndpoint := make(map[SignalEndpointID]struct{})
 	seenByPhase := make(map[SignalPhase]map[Signal]struct{})
 
@@ -743,25 +703,32 @@ func resolveSignalPlan(description semanticSignalSourceDescription, plan signalP
 			continue
 		}
 
-		item.resolvedSignals = resolveSignalSelector(description, policy.definition.Selector())
-		requirement, err := acceptSignalRequirement(item.resolvedSignals, policy.definition.RequiredSourceCapabilities(), policy.definition.RequiredHostCapabilities())
+		selector := policy.definition.selector
+		item.resolvedSignals = d.resolveSelector(selector)
+		requirement, err := acceptSignalRequirement(item.resolvedSignals, policy.definition.requiredSource, policy.definition.requiredHost)
 		if err != nil {
 			return resolvedSignalPlan{}, err
 		}
-		compatibility, err := evaluateSignalCompatibility(description, requirement, availableHost)
+		compatibility, err := d.compatibility(requirement, availableHost)
 		if err != nil {
 			return resolvedSignalPlan{}, err
 		}
-		appendUniqueSignals(&resolved.compatibility.missingSignals, compatibility.MissingSignals())
-		resolved.compatibility.missingSourceCapabilities |= compatibility.MissingSourceCapabilities()
-		resolved.compatibility.missingHostCapabilities |= compatibility.MissingHostCapabilities()
+		for _, signal := range compatibility.missingSignals {
+			if _, duplicate := seenMissing[signal]; duplicate {
+				continue
+			}
+			seenMissing[signal] = struct{}{}
+			resolved.compatibility.missingSignals = append(resolved.compatibility.missingSignals, signal)
+		}
+		resolved.compatibility.missingSourceCapabilities |= compatibility.missingSourceCapabilities
+		resolved.compatibility.missingHostCapabilities |= compatibility.missingHostCapabilities
 
-		for _, signal := range compatibility.ResolvedSignals() {
+		for _, signal := range compatibility.resolvedSignals {
 			if _, duplicate := seenAll[signal]; !duplicate {
 				seenAll[signal] = struct{}{}
 				resolved.resolvedSignals = append(resolved.resolvedSignals, signal)
 			}
-			for _, phase := range policy.definition.Selector().Phases() {
+			for _, phase := range selector.phases {
 				if seenByPhase[phase] == nil {
 					seenByPhase[phase] = make(map[Signal]struct{})
 				}
@@ -772,7 +739,7 @@ func resolveSignalPlan(description semanticSignalSourceDescription, plan signalP
 				resolved.watchByPhase[phase] = append(resolved.watchByPhase[phase], signal)
 			}
 		}
-		for _, action := range policy.definition.Actions() {
+		for _, action := range policy.definition.actions {
 			endpoint, present := action.Endpoint()
 			if !present {
 				continue
@@ -788,65 +755,47 @@ func resolveSignalPlan(description semanticSignalSourceDescription, plan signalP
 	return resolved, nil
 }
 
-func resolveSignalSelector(description semanticSignalSourceDescription, selector signalSelectorDefinition) []Signal {
-	excluded := make(map[Signal]struct{}, len(selector.ExcludedSignals()))
-	for _, signal := range selector.ExcludedSignals() {
-		excluded[signal] = struct{}{}
-	}
-
+func (d signalDescription) resolveSelector(selector signalSelectorDefinition) []Signal {
 	var candidates []Signal
-	switch selector.Kind() {
-	case signalSelectorKindListed:
-		candidates = selector.Signals()
-	case signalSelectorKindInterrupt, signalSelectorKindTerminate,
-		signalSelectorKindAsynchronous, signalSelectorKindShutdown:
-		for _, descriptor := range description.Descriptors() {
-			selected := false
-			switch selector.Kind() {
+	switch payload := selector.payload.(type) {
+	case listedSignalSelector:
+		candidates = payload.signals
+	case classSignalSelector:
+		for _, signal := range d.order {
+			descriptor := d.bySignal[signal]
+			var selected bool
+			switch payload.kind {
 			case signalSelectorKindInterrupt:
-				selected = descriptor.Classes()&SignalClassInterrupt != 0
+				selected = descriptor.classes&SignalClassInterrupt != 0
 			case signalSelectorKindTerminate:
-				selected = descriptor.Classes()&SignalClassTerminate != 0
+				selected = descriptor.classes&SignalClassTerminate != 0
 			case signalSelectorKindAsynchronous:
-				selected = !descriptor.Reserved()
+				selected = !descriptor.reserved
 			case signalSelectorKindShutdown:
-				selected = descriptor.Reserved()
+				selected = descriptor.reserved
 			case signalSelectorKindUnknown, signalSelectorKindListed:
 			}
 			if selected {
-				candidates = append(candidates, descriptor.Signal())
+				candidates = append(candidates, signal)
 			}
 		}
-	case signalSelectorKindUnknown:
 	}
 
-	result := make([]Signal, 0, len(candidates))
-	for _, signal := range candidates {
-		if _, skip := excluded[signal]; skip {
-			continue
-		}
-		result = append(result, signal)
-	}
-	return result
+	return selector.withoutExcludedSignals(candidates)
 }
 
-func appendUniqueSignals(dst *[]Signal, values []Signal) {
-	seen := make(map[Signal]struct{}, len(*dst)+len(values))
-	for _, signal := range *dst {
-		seen[signal] = struct{}{}
-	}
-	for _, signal := range values {
-		if _, duplicate := seen[signal]; duplicate {
-			continue
+func (p signalPlan) hasActivePolicy() bool {
+	for _, policy := range p.policies {
+		if policy.active {
+			return true
 		}
-		seen[signal] = struct{}{}
-		*dst = append(*dst, signal)
 	}
+	return false
 }
 
-func (plan signalPlan) activePolicyIDs() []SignalPolicyID {
+func (p signalPlan) activePolicyIDs() []SignalPolicyID {
 	var result []SignalPolicyID
-	for _, policy := range plan.policies {
+	for _, policy := range p.policies {
 		if policy.active {
 			result = append(result, policy.record.meta.id)
 		}
@@ -854,17 +803,16 @@ func (plan signalPlan) activePolicyIDs() []SignalPolicyID {
 	return result
 }
 
-func (plan resolvedSignalPlan) activePolicyIDs(phase SignalPhase) []SignalPolicyID {
+func (p resolvedSignalPlan) activePolicyIDs(phase SignalPhase) []SignalPolicyID {
 	var result []SignalPolicyID
-	for _, policy := range plan.policies {
-		if !policy.active || !slices.Contains(policy.definition.Selector().Phases(), phase) {
+	for _, policy := range p.policies {
+		if !policy.active {
+			continue
+		}
+		if !slices.Contains(policy.definition.selector.phases, phase) {
 			continue
 		}
 		result = append(result, policy.record.meta.id)
 	}
 	return result
-}
-
-func (plan resolvedSignalPlan) watch(phase SignalPhase) []Signal {
-	return append([]Signal(nil), plan.watchByPhase[phase]...)
 }

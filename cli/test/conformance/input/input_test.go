@@ -3,7 +3,6 @@ package conformance
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -14,9 +13,10 @@ import (
 
 func TestNormalizeAnalysisLimitsPreservesAnalysisLimitsInvariant(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t)
 	limits := cli.AnalysisLimits{
 		Diagnostics: 7,
@@ -44,9 +44,10 @@ func TestNormalizeAnalysisLimitsPreservesAnalysisLimitsInvariant(t *testing.T) {
 
 func TestNormalizeAnalysisLimitsRejectsEveryNegativeField(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	cases := []cli.AnalysisLimits{
 		{
 			Diagnostics: -1,
@@ -71,9 +72,10 @@ func TestNormalizeAnalysisLimitsRejectsEveryNegativeField(t *testing.T) {
 		}},
 	}
 	for index, limits := range cases {
-		if _, err := app.Inspect(t.Context(), cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Limits: limits,
-		}); err == nil {
+		}
+		if _, err := app.Inspect(t.Context(), request); err == nil {
 			t.Fatalf("case %d accepted negative analysis limit: %#v", index, limits)
 		}
 		completionRequest := cli.CompletionRequest{
@@ -88,8 +90,6 @@ func TestNormalizeAnalysisLimitsRejectsEveryNegativeField(t *testing.T) {
 		}
 	}
 }
-
-var _ = errors.Is
 
 type inputTestOrderedErrors []error
 
@@ -122,9 +122,10 @@ func (err *cyclicInputError) Unwrap() error { return err }
 
 func TestRejectionOptionPreservesInputSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"--unknown"},
 	}).Require(
@@ -156,7 +157,7 @@ func TestMalformedRejectionMessageOptionsYieldParserFailure(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			type config = inputRejectionValueConfig
-			app := clitest.Compile(t, cli.Definition[config]{
+			definition := cli.Definition[config]{
 				Name: "tool",
 				Declare: func(root *cli.CommandBuilder[config]) {
 					value := root.Values.String(&root.Config.Value)
@@ -169,10 +170,12 @@ func TestMalformedRejectionMessageOptionsYieldParserFailure(t *testing.T) {
 						})
 					})
 				},
-			})
-			proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.InspectionRequest{
 				Args: []string{"bad"},
-			})
+			}
+			proof := clitest.Inspect(t.Context(), app, request)
 			proof.Require(
 				t,
 				clitest.InspectionRejected(),
@@ -207,7 +210,7 @@ func TestCollectInputRejections(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			type config = inputRejectionValueConfig
-			app := clitest.Compile(t, cli.Definition[config]{
+			definition := cli.Definition[config]{
 				Name: "tool",
 				Declare: func(root *cli.CommandBuilder[config]) {
 					value := root.Values.String(&root.Config.Value)
@@ -220,12 +223,14 @@ func TestCollectInputRejections(t *testing.T) {
 						})
 					})
 				},
-			})
-			proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.InspectionRequest{
 				Args: []string{"bad"},
-			})
+			}
+			proof := clitest.Inspect(t.Context(), app, request)
 			failureExpectations := []clitest.DiagnosticReportExpectation{
-				clitest.Diagnostic(cli.DiagnosticInputParserFailure).Present(),
+				clitest.DiagnosticAt(0).Code(cli.DiagnosticInputParserFailure),
 			}
 			if test.truncated {
 				failureExpectations = append(failureExpectations, clitest.DiagnosticsTruncated())
@@ -253,7 +258,7 @@ type inputScalarSeqMapConfig struct {
 func TestEnvironmentAuthoringLowersExactGranularitySensitivityAndPrefixSyntax(t *testing.T) {
 	t.Parallel()
 	type config = inputTagsLabelsConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "environment",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			tags := root.Values.Sequence(&root.Config.Tags, cli.Value.String())
@@ -262,7 +267,8 @@ func TestEnvironmentAuthoringLowersExactGranularitySensitivityAndPrefixSyntax(t 
 			root.Values.Environment(labels, "TOOL_LABELS").WholeKeyed(";")
 			root.Values.EnvironmentPrefix(labels, "APP_LABEL_").Sensitive()
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	tags := root.Environment("TOOL_TAGS")
 	labels := root.Environment("TOOL_LABELS")
@@ -436,9 +442,10 @@ func TestCompletionInputDetachesOperationOwnedContainers(t *testing.T) {
 
 func TestCompletionInputRejectsInvalidOperationInputBeforeUse(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "completion-invalid",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	cases := []struct {
 		name string
 		in   cli.CompletionRequest
@@ -559,10 +566,11 @@ func TestInspectionInputRejectsInvalidProviderPreflightBeforeSemanticUse(t *test
 	t.Parallel()
 	type config = inputDetachmentRequiredConfig
 	var required cli.Destination[config, string]
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name:    "tool",
 		Declare: func(root *cli.CommandBuilder[config]) { required = root.Facts.Require(&root.Config.Required) },
-	})
+	}
+	app := clitest.Compile(t, definition)
 	validDefault := cli.DefaultsFor[config](func(context.Context, *cli.DefaultSupply[config]) error { return nil })
 	validFact := cli.FactsFor[config](
 		func(_ context.Context, s *cli.FactSupply[config]) error { s.Set(required, "ok"); return nil },
@@ -596,9 +604,10 @@ func TestInspectionInputRejectsInvalidProviderPreflightBeforeSemanticUse(t *test
 
 func TestInspectionInputRejectsMalformedEnvironment(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Env: cli.Env{{
 			Name:  "BAD=NAME",
@@ -665,7 +674,11 @@ func inputTokenLanguageInspection(ctx context.Context, t *testing.T, parse func(
 	request := cli.InspectionRequest{
 		Args: append([]string(nil), args...),
 	}
-	return app.Inspect(ctx, request)
+	inspection, err := app.Inspect(ctx, request)
+	if err != nil {
+		return inspection, fmt.Errorf("inspect configured input: %w", err)
+	}
+	return inspection, nil
 }
 
 func inputInspectionHasDiagnosticCode(inspection cli.Inspection, code cli.DiagnosticCode) bool {
@@ -735,4 +748,23 @@ func TestMatchEnvironmentProducersPreservesProducerThenDuplicateEntryOrder(t *te
 		c3.ElementAt(0).Sensitive(),
 		c3.Sensitive(),
 	)
+}
+
+func TestEnvironmentHelpersPreserveEntriesOrderingAndMalformedError(t *testing.T) {
+	t.Parallel()
+
+	env, err := cli.EnvFromEnviron([]string{"B=2", "A=1=tail"})
+	if err != nil || len(env) != 2 || env[0].Name != "B" || env[0].Value != "2" ||
+		env[1].Name != "A" || env[1].Value != "1=tail" {
+		t.Fatalf("EnvFromEnviron = %#v, %v", env, err)
+	}
+	_, err = cli.EnvFromEnviron([]string{"broken"})
+	if err == nil || err.Error() != "cli: malformed environment entry" {
+		t.Fatalf("malformed EnvFromEnviron error = %v", err)
+	}
+
+	env = cli.EnvFromMap(map[string]string{"B": "2", "A": "1"})
+	if len(env) != 2 || env[0].Name != "A" || env[0].Value != "1" || env[1].Name != "B" || env[1].Value != "2" {
+		t.Fatalf("EnvFromMap = %#v", env)
+	}
 }

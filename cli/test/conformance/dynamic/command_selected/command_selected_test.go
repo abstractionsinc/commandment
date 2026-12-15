@@ -40,9 +40,13 @@ func TestProviderRuleMayApplyOnlyWhenOwningCommandIsSelected(t *testing.T) {
 	directRequest := cli.RunRequest{
 		Args: []string{"dynamic"},
 	}
-	if err := app.Run(t.Context(), directRequest); err == nil {
+	directErr := app.Run(t.Context(), directRequest)
+	if directErr == nil {
 		t.Fatal("Run(dynamic) error = nil, want selected-command Rule violation")
 	}
+	clitest.Diagnostics(directErr).Require(t,
+		clitest.Diagnostic(cli.DiagnosticRuleViolation).Present(),
+	)
 	childRequest := cli.RunRequest{
 		Args: []string{"dynamic", "show"},
 	}

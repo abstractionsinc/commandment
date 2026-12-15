@@ -1,80 +1,83 @@
 package cli
 
 type argumentTermAcceptanceInput struct {
-	formIndex          int
-	destinationIndex   int
-	kind               argumentTermKind
-	name               string
-	count              CountRange
-	tokenLanguage      any
-	literal            string
-	completion         authoringCompletion
-	completionSet      bool
-	optional           bool
-	optionalSet        bool
-	allocation         argumentAllocationPreference
-	allocationSet      bool
-	hyphenValues       HyphenValueMode
-	hyphenValuesSet    bool
-	description        string
-	descriptionSet     bool
-	hidden             bool
-	hiddenSet          bool
-	release            ReleaseLifecycle
-	releaseSet         bool
-	sourceSensitive    bool
-	sourceSensitiveSet bool
-	endOfOptions       bool
-	endOfOptionsSet    bool
+	formIndex        int
+	destinationIndex int
+	kind             argumentTermKind
+	name             string
+	count            CountRange
+	tokenLanguage    any
+	literal          string
+	completion       authoringCompletion
+
+	optional        bool
+	allocation      argumentAllocationPreference
+	hyphenValues    HyphenValueMode
+	hyphenValuesSet bool
+	description     string
+	descriptionSet  bool
+	hidden          bool
+	release         ReleaseLifecycle
+	releaseSet      bool
+	sourceSensitive bool
+	endOfOptions    bool
 }
 
-func (input declarationPlan) argumentTermInput(source *declarationDraft, record declarationPlanRecord) (argumentTermAcceptanceInput, bool) {
-	if source == nil || record.kind != declarationRecordArgumentTerm {
+func (p declarationPlan) term(record declarationRecord) (argumentTermAcceptanceInput, bool) {
+	source := p.draft
+	if source == nil {
+		return argumentTermAcceptanceInput{}, false
+	}
+	if record.kind != declarationRecordArgumentTerm {
 		return argumentTermAcceptanceInput{}, false
 	}
 	value := source.argumentTerms.entries[record.familyIndex].value
-	formIndex, formOK := input.indexes.argumentForms[value.form]
+	formIndex, formOK := p.indexes.argumentForms[value.form]
 	destinationIndex := -1
 	destinationOK := value.kind == argumentTermLiteral
 	if value.destination.valid() {
-		destinationIndex, destinationOK = input.indexes.destinations[value.destination]
+		destinationIndex, destinationOK = p.indexes.destinations[value.destination]
 	}
-	if !value.valid || !formOK || !destinationOK {
+	if !value.valid {
 		return argumentTermAcceptanceInput{}, false
 	}
-	result := argumentTermAcceptanceInput{
-		formIndex:          formIndex,
-		destinationIndex:   destinationIndex,
-		kind:               value.kind,
-		name:               value.name,
-		count:              value.count,
-		tokenLanguage:      value.tokenLanguage,
-		literal:            value.literal,
-		completion:         snapshotAuthoringCompletion(value.completion),
-		completionSet:      value.completionSet,
-		optional:           value.optional,
-		optionalSet:        value.optionalSet,
-		allocation:         value.allocation,
-		allocationSet:      value.allocationSet,
-		hyphenValues:       value.hyphenValues,
-		hyphenValuesSet:    value.hyphenValuesSet,
-		description:        value.description,
-		descriptionSet:     value.descriptionSet,
-		hidden:             value.hidden,
-		hiddenSet:          value.hiddenSet,
-		release:            value.release,
-		releaseSet:         value.releaseSet,
-		sourceSensitive:    value.sourceSensitive,
-		sourceSensitiveSet: value.sourceSensitiveSet,
-		endOfOptions:       value.endOfOptions,
-		endOfOptionsSet:    value.endOfOptionsSet,
+	if !formOK {
+		return argumentTermAcceptanceInput{}, false
 	}
-	if result.completionSet {
-		frozen, complete := freezeAuthoringCompletion(source, result.completion)
+	if !destinationOK {
+		return argumentTermAcceptanceInput{}, false
+	}
+	var completion authoringCompletion
+	if value.completion.declared {
+		frozen, complete := value.completion.freeze(source)
 		if !complete {
 			return argumentTermAcceptanceInput{}, false
 		}
-		result.completion = frozen
+		completion = frozen
+	} else {
+		completion = value.completion.snapshot()
+	}
+	result := argumentTermAcceptanceInput{
+		formIndex:        formIndex,
+		destinationIndex: destinationIndex,
+		kind:             value.kind,
+		name:             value.name,
+		count:            value.count,
+		tokenLanguage:    value.tokenLanguage,
+		literal:          value.literal,
+		completion:       completion,
+
+		optional:        value.optional,
+		allocation:      value.allocation,
+		hyphenValues:    value.hyphenValues,
+		hyphenValuesSet: value.hyphenValuesSet,
+		description:     value.description,
+		descriptionSet:  value.descriptionSet,
+		hidden:          value.hidden,
+		release:         value.release,
+		releaseSet:      value.releaseSet,
+		sourceSensitive: value.sourceSensitive,
+		endOfOptions:    value.endOfOptions,
 	}
 	return result, true
 }
@@ -104,114 +107,276 @@ type ArgumentFormBuilder[C any] struct {
 
 // Form starts one explicit positional argument form. The callback is authoring-scoped, and its
 // terms are recorded in declaration order.
-func (arguments *Arguments[C]) Form(declare func(*ArgumentFormBuilder[C])) ArgumentFormDeclaration[C] {
-	return declareArgumentForm(arguments, declare)
+func (a *Arguments[C]) Form(declare func(*ArgumentFormBuilder[C])) ArgumentFormDeclaration[C] {
+	if a == nil {
+		panicBuilderMisuse()
+	}
+	if a.session == nil {
+		panicBuilderMisuse()
+	}
+	if a.authoring == nil {
+		panicBuilderMisuse()
+	}
+
+	previousMode := a.authoring.mode
+	validMode := previousMode != argumentAuthoringModeImplicit
+	if previousMode == argumentAuthoringModeUnset {
+		a.authoring.mode = argumentAuthoringModeExplicit
+	}
+
+	var form argumentFormDraftRef
+	if declare == nil {
+		a.session.use(func(draft *declarationDraft, command commandRef) {
+			form = stageArgumentFormOnDraft(a.session, a.profile, draft, command, false)
+		})
+		result := ArgumentFormDeclaration[C]{
+			state: a.session,
+			form:  form,
+		}
+		return result
+	}
+
+	draft, command, resume := a.session.suspend()
+	defer resume()
+
+	contribution := draft.beginContribution(a.session.application)
+	defer contribution.rollback()
+	defer func() {
+		if !contribution.closed {
+			a.authoring.mode = previousMode
+		}
+	}()
+
+	form = stageArgumentFormOnDraft(a.session, a.profile, draft, command, validMode)
+	result := ArgumentFormDeclaration[C]{
+		state: a.session,
+		form:  form,
+	}
+	child := a.session.prepareChild(command)
+	builder := ArgumentFormBuilder[C]{
+		Config:  a.Config,
+		session: child,
+		profile: a.profile,
+		form:    form,
+	}
+	if cause := child.invoke(func() {
+		declare(&builder)
+	}); cause != nil {
+		abortBuilder(cause)
+	}
+	if contribution.rejected() {
+		result.form = argumentFormDraftRef{}
+		return result
+	}
+
+	contribution.commit()
+	return result
 }
 
 // Value declares a positional value parsed by language and bound to storage.
-func (arguments *Arguments[C]) Value[T any](storage *T, name string, language ValueLanguage[T]) ArgumentDeclaration[C, T] {
-	return declareArgumentValue(implicitArgumentForm(arguments), storage, name, language)
+func (a *Arguments[C]) Value[T any](storage *T, name string, language ValueLanguage[T]) ArgumentDeclaration[C, T] {
+	form := a.implicitForm()
+	return form.Value(storage, name, language)
 }
 
 // ValueFor declares a positional value that contributes to an existing typed destination.
-func (arguments *Arguments[C]) ValueFor[T any](destination destinationLike[C, T], name string) ArgumentDeclaration[C, T] {
-	return declareArgumentValueFor(implicitArgumentForm(arguments), destination, name)
+func (a *Arguments[C]) ValueFor[T any](destination destinationLike[C, T], name string) ArgumentDeclaration[C, T] {
+	form := a.implicitForm()
+	return form.ValueFor(destination, name)
 }
 
 // Sequence declares a positional sequence whose accepted element count is constrained by count and
 // whose values preserve input order.
-func (arguments *Arguments[C]) Sequence[T any](destination destinationLike[C, []T], name string, count CountRange) ArgumentDeclaration[C, []T] {
-	return declareArgumentSequence(implicitArgumentForm(arguments), destination, name, count)
+func (a *Arguments[C]) Sequence[T any](destination destinationLike[C, []T], name string, count CountRange) ArgumentDeclaration[C, []T] {
+	form := a.implicitForm()
+	return form.Sequence(destination, name, count)
 }
 
 // Tokens declares a positional value parsed from a TokenLanguage.
-func (arguments *Arguments[C]) Tokens[T any](destination destinationLike[C, T], name string, language TokenLanguage[T]) ArgumentDeclaration[C, T] {
-	return declareArgumentTokens(implicitArgumentForm(arguments), destination, name, language)
+func (a *Arguments[C]) Tokens[T any](destination destinationLike[C, T], name string, language TokenLanguage[T]) ArgumentDeclaration[C, T] {
+	form := a.implicitForm()
+	return form.Tokens(destination, name, language)
 }
 
 // Literal declares a fixed positional token that produces no destination value.
-func (arguments *Arguments[C]) Literal(token string) ArgumentLiteralDeclaration[C] {
-	return declareArgumentLiteral(implicitArgumentForm(arguments), token)
+func (a *Arguments[C]) Literal(token string) ArgumentLiteralDeclaration[C] {
+	form := a.implicitForm()
+	return form.Literal(token)
 }
 
 // Remainder declares a positional term that captures remaining tokens into the destination,
 // subject to count.
-func (arguments *Arguments[C]) Remainder(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentRemainder(implicitArgumentForm(arguments), destination, name, count)
+func (a *Arguments[C]) Remainder(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
+	form := a.implicitForm()
+	return form.Remainder(destination, name, count)
 }
 
 // PassThrough declares a positional term that passes consumed tokens through to the destination,
 // subject to count.
-func (arguments *Arguments[C]) PassThrough(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentPassThrough(implicitArgumentForm(arguments), destination, name, count)
+func (a *Arguments[C]) PassThrough(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
+	form := a.implicitForm()
+	return form.PassThrough(destination, name, count)
 }
 
 // String declares a string positional value using the built-in string language.
-func (arguments *Arguments[C]) String(storage *string, name string) ArgumentDeclaration[C, string] {
-	return declareArgumentString(implicitArgumentForm(arguments), storage, name)
+func (a *Arguments[C]) String(storage *string, name string) ArgumentDeclaration[C, string] {
+	form := a.implicitForm()
+	return form.String(storage, name)
 }
 
 // Int declares an integer positional value using the built-in integer language.
-func (arguments *Arguments[C]) Int(storage *int, name string) ArgumentDeclaration[C, int] {
-	return declareArgumentInt(implicitArgumentForm(arguments), storage, name)
+func (a *Arguments[C]) Int(storage *int, name string) ArgumentDeclaration[C, int] {
+	form := a.implicitForm()
+	return form.Int(storage, name)
 }
 
 // Strings declares an ordered sequence of string positional values constrained by count.
-func (arguments *Arguments[C]) Strings(storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentStrings(implicitArgumentForm(arguments), storage, name, count)
+func (a *Arguments[C]) Strings(storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
+	form := a.implicitForm()
+	return form.Strings(storage, name, count)
 }
 
 // Value declares a positional value parsed by language and bound to storage.
-func (form *ArgumentFormBuilder[C]) Value[T any](storage *T, name string, language ValueLanguage[T]) ArgumentDeclaration[C, T] {
-	return declareArgumentValue(form, storage, name, language)
+func (f *ArgumentFormBuilder[C]) Value[T any](storage *T, name string, language ValueLanguage[T]) ArgumentDeclaration[C, T] {
+	normalized, err := normalizeValueLanguage(language)
+	count := Count.Exactly(1)
+	term := argumentTermDraft{
+		kind:  argumentTermValue,
+		name:  name,
+		count: count,
+	}
+	destination := destinationDraft{
+		kind: destinationDeclarationValue,
+	}
+	if err == nil {
+		destination.languageValid = true
+		destination.definition, destination.definitionComplete, destination.domainUses = normalized.scalarDefinition()
+	}
+	return f.embedded(storage, term, destination)
 }
 
 // ValueFor declares a positional value that contributes to an existing typed destination.
-func (form *ArgumentFormBuilder[C]) ValueFor[T any](destination destinationLike[C, T], name string) ArgumentDeclaration[C, T] {
-	return declareArgumentValueFor(form, destination, name)
+func (f *ArgumentFormBuilder[C]) ValueFor[T any](destination destinationLike[C, T], name string) ArgumentDeclaration[C, T] {
+	count := Count.Exactly(1)
+	term := argumentTermDraft{
+		kind:  argumentTermValue,
+		name:  name,
+		count: count,
+	}
+	return f.attached(destination, term)
 }
 
 // Sequence declares a positional sequence whose accepted element count is constrained by count and
 // whose values preserve input order.
-func (form *ArgumentFormBuilder[C]) Sequence[T any](destination destinationLike[C, []T], name string, count CountRange) ArgumentDeclaration[C, []T] {
-	return declareArgumentSequence(form, destination, name, count)
+func (f *ArgumentFormBuilder[C]) Sequence[T any](destination destinationLike[C, []T], name string, count CountRange) ArgumentDeclaration[C, []T] {
+	term := argumentTermDraft{
+		kind:  argumentTermSequence,
+		name:  name,
+		count: count,
+	}
+	return f.attached(destination, term)
 }
 
 // Tokens declares a positional value parsed from a TokenLanguage.
-func (form *ArgumentFormBuilder[C]) Tokens[T any](destination destinationLike[C, T], name string, language TokenLanguage[T]) ArgumentDeclaration[C, T] {
-	return declareArgumentTokens(form, destination, name, language)
+func (f *ArgumentFormBuilder[C]) Tokens[T any](destination destinationLike[C, T], name string, language TokenLanguage[T]) ArgumentDeclaration[C, T] {
+	term := argumentTermDraft{
+		kind: argumentTermTokens,
+		name: name,
+	}
+	normalized, err := normalizeTokenLanguage(language)
+	if err == nil {
+		term.count = normalized.count
+		term.tokenLanguage = normalized
+	}
+	return f.attached(destination, term)
 }
 
 // Literal declares a fixed positional token that produces no destination value.
-func (form *ArgumentFormBuilder[C]) Literal(token string) ArgumentLiteralDeclaration[C] {
-	return declareArgumentLiteral(form, token)
+func (f *ArgumentFormBuilder[C]) Literal(token string) ArgumentLiteralDeclaration[C] {
+	if f == nil {
+		panicBuilderMisuse()
+	}
+	if f.session == nil {
+		panicBuilderMisuse()
+	}
+	if !f.form.valid() {
+		panicBuilderMisuse()
+	}
+	count := Count.Exactly(1)
+	term := argumentTermDraft{
+		kind:    argumentTermLiteral,
+		literal: token,
+		count:   count,
+		valid:   true,
+	}
+	var ref argumentTermDraftRef
+	f.session.use(func(draft *declarationDraft, command commandRef) {
+		term.valid = term.valid && f.form.ownedBy(draft.identity)
+		position := draft.nextPosition()
+		ref = draft.stageArgumentTerm(command, f.profile, f.form, position, term, destinationRef{})
+	})
+	declaration := ArgumentLiteralDeclaration[C]{
+		state: f.session,
+		term:  ref,
+	}
+	return declaration
 }
 
 // Remainder declares a positional term that captures remaining tokens into the destination,
 // subject to count.
-func (form *ArgumentFormBuilder[C]) Remainder(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentRemainder(form, destination, name, count)
+func (f *ArgumentFormBuilder[C]) Remainder(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
+	term := argumentTermDraft{
+		kind:  argumentTermRemainder,
+		name:  name,
+		count: count,
+	}
+	return f.attached(destination, term)
 }
 
 // PassThrough declares a positional term that passes consumed tokens through to the destination,
 // subject to count.
-func (form *ArgumentFormBuilder[C]) PassThrough(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentPassThrough(form, destination, name, count)
+func (f *ArgumentFormBuilder[C]) PassThrough(destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
+	term := argumentTermDraft{
+		kind:  argumentTermPassThrough,
+		name:  name,
+		count: count,
+	}
+	return f.attached(destination, term)
 }
 
 // String declares a string positional value using the built-in string language.
-func (form *ArgumentFormBuilder[C]) String(storage *string, name string) ArgumentDeclaration[C, string] {
-	return declareArgumentString(form, storage, name)
+func (f *ArgumentFormBuilder[C]) String(storage *string, name string) ArgumentDeclaration[C, string] {
+	language := Value.String()
+	return f.Value(storage, name, language)
 }
 
 // Int declares an integer positional value using the built-in integer language.
-func (form *ArgumentFormBuilder[C]) Int(storage *int, name string) ArgumentDeclaration[C, int] {
-	return declareArgumentInt(form, storage, name)
+func (f *ArgumentFormBuilder[C]) Int(storage *int, name string) ArgumentDeclaration[C, int] {
+	language := Value.Int()
+	return f.Value(storage, name, language)
 }
 
 // Strings declares an ordered sequence of string positional values constrained by count.
-func (form *ArgumentFormBuilder[C]) Strings(storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareArgumentStrings(form, storage, name, count)
+func (f *ArgumentFormBuilder[C]) Strings(storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
+	language := Value.String()
+	normalized, err := normalizeValueLanguage[string](language)
+	if err != nil {
+		panic(err)
+	}
+	definition, complete, uses := normalized.sequenceDefinition()
+	term := argumentTermDraft{
+		kind:  argumentTermSequence,
+		name:  name,
+		count: count,
+	}
+	destination := destinationDraft{
+		kind:               destinationDeclarationSequence,
+		languageValid:      true,
+		definition:         definition,
+		definitionComplete: complete,
+		domainUses:         uses,
+	}
+	return f.embedded(storage, term, destination)
 }
 
 // HyphenValueMode selects how a value-producing flag or positional argument may consume tokens
@@ -244,292 +409,140 @@ const (
 	argumentAuthoringModeExplicit
 )
 
-func declareArgumentForm[C any](arguments *Arguments[C], declare func(*ArgumentFormBuilder[C])) ArgumentFormDeclaration[C] {
-	if arguments == nil || arguments.session == nil || arguments.authoring == nil {
+func (a *Arguments[C]) implicitForm() *ArgumentFormBuilder[C] {
+	if a == nil {
+		panicBuilderMisuse()
+	}
+	if a.session == nil {
+		panicBuilderMisuse()
+	}
+	if a.authoring == nil {
 		panicBuilderMisuse()
 	}
 
-	validMode := arguments.authoring.mode != argumentAuthoringModeImplicit
-	if arguments.authoring.mode == argumentAuthoringModeUnset {
-		arguments.authoring.mode = argumentAuthoringModeExplicit
-	}
-
-	var form argumentFormDraftRef
-	arguments.session.use(func(draft *declarationDraft, command commandRef) {
-		form = stageArgumentFormOnDraft(arguments.session, arguments.profile, draft, command, declare != nil && validMode)
-	})
-
-	result := ArgumentFormDeclaration[C]{
-		state: arguments.session,
-		form:  form,
-	}
-	if declare == nil {
-		return result
-	}
-
-	draft, command, resume := arguments.session.suspend()
-	defer resume()
-
-	contribution := draft.beginContribution()
-	defer contribution.rollback()
-
-	child := arguments.session.prepareChild(command)
-	builder := ArgumentFormBuilder[C]{
-		Config:  arguments.Config,
-		session: child,
-		profile: arguments.profile,
-		form:    form,
-	}
-	if cause := child.invoke(func() {
-		declare(&builder)
-	}); cause != nil {
-		abortBuilder(cause)
-	}
-	if contribution.rejected() {
-		return result
-	}
-
-	contribution.commit()
-	return result
-}
-
-func implicitArgumentForm[C any](arguments *Arguments[C]) *ArgumentFormBuilder[C] {
-	if arguments == nil || arguments.session == nil || arguments.authoring == nil {
-		panicBuilderMisuse()
-	}
-
-	if !arguments.authoring.implicitForm.valid() {
-		validMode := arguments.authoring.mode != argumentAuthoringModeExplicit
-		if arguments.authoring.mode == argumentAuthoringModeUnset {
-			arguments.authoring.mode = argumentAuthoringModeImplicit
+	if !a.authoring.implicitForm.valid() {
+		validMode := a.authoring.mode != argumentAuthoringModeExplicit
+		if a.authoring.mode == argumentAuthoringModeUnset {
+			a.authoring.mode = argumentAuthoringModeImplicit
 		}
-		arguments.session.use(func(draft *declarationDraft, command commandRef) {
-			arguments.authoring.implicitForm = stageArgumentFormOnDraft(arguments.session, arguments.profile, draft, command, validMode)
+		a.session.use(func(draft *declarationDraft, command commandRef) {
+			a.authoring.implicitForm = stageArgumentFormOnDraft(a.session, a.profile, draft, command, validMode)
 		})
 	}
 
 	builder := ArgumentFormBuilder[C]{
-		Config:  arguments.Config,
-		session: arguments.session,
-		profile: arguments.profile,
-		form:    arguments.authoring.implicitForm,
+		Config:  a.Config,
+		session: a.session,
+		profile: a.profile,
+		form:    a.authoring.implicitForm,
 	}
 
 	return &builder
 }
 
-func declareAttachedArgument[C, T any](form *ArgumentFormBuilder[C], destination destinationLike[C, T], kind argumentTermKind, name string, count CountRange, tokenLanguage any) ArgumentDeclaration[C, T] {
+// attached stages a term that contributes to an existing destination. The
+// typed public authoring operation establishes the term's actual variant.
+func (f *ArgumentFormBuilder[C]) attached[T any](destination destinationLike[C, T], term argumentTermDraft) ArgumentDeclaration[C, T] {
+	if f == nil {
+		panicBuilderMisuse()
+	}
+	if f.session == nil {
+		panicBuilderMisuse()
+	}
+	if !f.form.valid() {
+		panicBuilderMisuse()
+	}
 	handle := destinationHandleOf(destination)
-	valid := form != nil && form.session != nil && form.form.valid() && handle != nil && count.valid
-	session := formState(form)
-	formRef := formRecord(form)
-	termDraft := argumentTermDraft{
-		kind:          kind,
-		name:          name,
-		count:         count,
-		tokenLanguage: tokenLanguage,
-		valid:         valid,
-	}
-	term, handle := stageAttachedArgumentTerm(session, form.profile, formRef, termDraft, handle)
-	returnedDestination := Destination[C, T]{
+	term.valid = handle != nil && term.count.valid
+	var ref argumentTermDraftRef
+	f.session.use(func(draft *declarationDraft, command commandRef) {
+		destinationRef, ok := draft.stagedDestinationRef(handle)
+		term.valid = term.valid && f.form.ownedBy(draft.identity) && ok
+		position := draft.nextPosition()
+		ref = draft.stageArgumentTerm(command, f.profile, f.form, position, term, destinationRef)
+	})
+	bound := Destination[C, T]{
 		handle: handle,
 	}
 	declaration := ArgumentDeclaration[C, T]{
-		state:       session,
-		destination: returnedDestination,
-		term:        term,
+		state:       f.session,
+		destination: bound,
+		term:        ref,
 	}
 	return declaration
 }
 
-func declareEmbeddedArgument[C, T any](form *ArgumentFormBuilder[C], storage *T, kind argumentTermKind, destinationKind destinationDeclarationKind, language any, name string, count CountRange) ArgumentDeclaration[C, T] {
-	var bindingOK bool
-	var binding configurationBinding
-	if form != nil {
-		binding, bindingOK = bindConfigurationStorage(form.Config, storage)
+// embedded establishes the destination's configuration binding and stages the
+// term and its destination at one declaration position.
+func (f *ArgumentFormBuilder[C]) embedded[T any](storage *T, term argumentTermDraft, destination destinationDraft) ArgumentDeclaration[C, T] {
+	if f == nil {
+		panicBuilderMisuse()
 	}
-	destination := destinationDraft{
-		kind:     destinationKind,
-		storage:  storage,
-		language: language,
-		binding:  binding,
-		valid:    storage != nil && bindingOK,
+	if f.session == nil {
+		panicBuilderMisuse()
 	}
-	valid := form != nil && form.session != nil && form.form.valid() && count.valid && validEmbeddedDestinationDraft(destination)
-	session := formState(form)
-	formRef := formRecord(form)
-	termDraft := argumentTermDraft{
-		kind:  kind,
-		name:  name,
-		count: count,
-		valid: valid,
+	if !f.form.valid() {
+		panicBuilderMisuse()
 	}
-	term, handle := stageEmbeddedArgumentTerm(session, form.profile, formRef, termDraft, destination)
-	returnedDestination := Destination[C, T]{
+	binding, ok := bindConfigurationStorage(f.Config, storage)
+	destination.storage = storage
+	destination.binding = binding
+	destination.valid = storage != nil && ok
+	term.valid = term.count.valid && validEmbeddedDestinationDraft(destination)
+	var ref argumentTermDraftRef
+	var handle *destinationHandle
+	f.session.use(func(draft *declarationDraft, command commandRef) {
+		position := draft.nextPosition()
+		term.valid = term.valid && f.form.ownedBy(draft.identity)
+		var destinationRef destinationRef
+		destinationRef, handle = f.session.stageDestinationAt(f.profile, position, destination)
+		ref = draft.stageArgumentTerm(command, f.profile, f.form, position, term, destinationRef)
+	})
+	bound := Destination[C, T]{
 		handle: handle,
 	}
 	declaration := ArgumentDeclaration[C, T]{
-		state:       session,
-		destination: returnedDestination,
-		term:        term,
+		state:       f.session,
+		destination: bound,
+		term:        ref,
 	}
 	return declaration
-}
-
-func declareArgumentValue[C, T any](form *ArgumentFormBuilder[C], storage *T, name string, language ValueLanguage[T]) ArgumentDeclaration[C, T] {
-	normalized, err := normalizeValueLanguage(language)
-	if err != nil {
-		return declareEmbeddedArgument(form, storage, argumentTermValue, destinationDeclarationValue, nil, name, Count.Exactly(1))
-	}
-	definition, definitionComplete, domainUses := scalarDestinationDefinition(language)
-	var binding configurationBinding
-	var bindingOK bool
-	if form != nil {
-		binding, bindingOK = bindConfigurationStorage(form.Config, storage)
-	}
-	destination := destinationDraft{
-		kind:               destinationDeclarationValue,
-		storage:            storage,
-		language:           normalized,
-		binding:            binding,
-		definition:         definition,
-		definitionComplete: definitionComplete,
-		domainUses:         domainUses,
-		valid:              storage != nil && bindingOK,
-	}
-	valid := form != nil && form.session != nil && form.form.valid() && validEmbeddedDestinationDraft(destination)
-	session := formState(form)
-	formRef := formRecord(form)
-	termDraft := argumentTermDraft{
-		kind:  argumentTermValue,
-		name:  name,
-		count: Count.Exactly(1),
-		valid: valid,
-	}
-	term, handle := stageEmbeddedArgumentTerm(session, form.profile, formRef, termDraft, destination)
-	returnedDestination := Destination[C, T]{
-		handle: handle,
-	}
-	declaration := ArgumentDeclaration[C, T]{
-		state:       session,
-		destination: returnedDestination,
-		term:        term,
-	}
-	return declaration
-}
-
-func declareArgumentValueFor[C, T any](form *ArgumentFormBuilder[C], destination destinationLike[C, T], name string) ArgumentDeclaration[C, T] {
-	return declareAttachedArgument(form, destination, argumentTermValue, name, Count.Exactly(1), nil)
-}
-
-func declareArgumentSequence[C, T any](form *ArgumentFormBuilder[C], destination destinationLike[C, []T], name string, count CountRange) ArgumentDeclaration[C, []T] {
-	return declareAttachedArgument(form, destination, argumentTermSequence, name, count, nil)
-}
-
-func declareArgumentTokens[C, T any](form *ArgumentFormBuilder[C], destination destinationLike[C, T], name string, language TokenLanguage[T]) ArgumentDeclaration[C, T] {
-	normalized, err := normalizeTokenLanguage(language)
-	if err != nil {
-		return declareAttachedArgument(form, destination, argumentTermTokens, name, CountRange{}, nil)
-	}
-	return declareAttachedArgument(form, destination, argumentTermTokens, name, normalized.count, normalized)
-}
-
-func declareArgumentLiteral[C any](form *ArgumentFormBuilder[C], token string) ArgumentLiteralDeclaration[C] {
-	state := formState(form)
-	record := formRecord(form)
-	termDraft := argumentTermDraft{
-		kind:    argumentTermLiteral,
-		literal: token,
-		count:   Count.Exactly(1),
-		valid:   state != nil && record.valid(),
-	}
-	term := stageLiteralArgumentTerm(state, form.profile, record, termDraft)
-	declaration := ArgumentLiteralDeclaration[C]{
-		state: state,
-		term:  term,
-	}
-	return declaration
-}
-
-func declareArgumentRemainder[C any](form *ArgumentFormBuilder[C], destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareAttachedArgument(form, destination, argumentTermRemainder, name, count, nil)
-}
-
-func declareArgumentPassThrough[C any](form *ArgumentFormBuilder[C], destination destinationLike[C, []string], name string, count CountRange) ArgumentDeclaration[C, []string] {
-	return declareAttachedArgument(form, destination, argumentTermPassThrough, name, count, nil)
-}
-
-func declareArgumentString[C any](form *ArgumentFormBuilder[C], storage *string, name string) ArgumentDeclaration[C, string] {
-	language, err := normalizeValueLanguage[string](Value.String())
-	if err != nil {
-		panic(err)
-	}
-	return declareEmbeddedArgument(form, storage, argumentTermValue, destinationDeclarationValue, language, name, Count.Exactly(1))
-}
-
-func declareArgumentInt[C any](form *ArgumentFormBuilder[C], storage *int, name string) ArgumentDeclaration[C, int] {
-	language, err := normalizeValueLanguage[int](Value.Int())
-	if err != nil {
-		panic(err)
-	}
-	return declareEmbeddedArgument(form, storage, argumentTermValue, destinationDeclarationValue, language, name, Count.Exactly(1))
-}
-
-func declareArgumentStrings[C any](form *ArgumentFormBuilder[C], storage *[]string, name string, count CountRange) ArgumentDeclaration[C, []string] {
-	language, err := normalizeValueLanguage[string](Value.String())
-	if err != nil {
-		panic(err)
-	}
-	return declareEmbeddedArgument(form, storage, argumentTermSequence, destinationDeclarationSequence, language, name, count)
-}
-
-func formState[C any](form *ArgumentFormBuilder[C]) *declarationSession {
-	if form == nil {
-		return nil
-	}
-	return form.session
-}
-
-func formRecord[C any](form *ArgumentFormBuilder[C]) argumentFormDraftRef {
-	if form == nil {
-		return argumentFormDraftRef{}
-	}
-	return form.form
 }
 
 // AvailableWhen sets the structural availability condition for this argument form; unavailable
 // forms are excluded before downstream selection and execution.
-func (form ArgumentFormDeclaration[C]) AvailableWhen(condition Condition) ArgumentFormDeclaration[C] {
-	if !form.form.valid() {
+func (d ArgumentFormDeclaration[C]) AvailableWhen(condition Condition) ArgumentFormDeclaration[C] {
+	if !d.form.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringArgumentFormConditionTarget{
-		reference: form.form,
+		reference: d.form,
 	}
-	stageAvailabilityCondition(form.state, grammarProfileCaseRef{}, target, condition)
-	return form
+	stageAvailabilityCondition(d.state, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // VisibleWhen sets the presentation visibility condition for this argument form without changing
 // whether an otherwise available form may be selected.
-func (form ArgumentFormDeclaration[C]) VisibleWhen(condition Condition) ArgumentFormDeclaration[C] {
-	if !form.form.valid() {
+func (d ArgumentFormDeclaration[C]) VisibleWhen(condition Condition) ArgumentFormDeclaration[C] {
+	if !d.form.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringArgumentFormConditionTarget{
-		reference: form.form,
+		reference: d.form,
 	}
-	stageVisibilityCondition(form.state, grammarProfileCaseRef{}, target, condition)
-	return form
+	stageVisibilityCondition(d.state, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // Selects declares the destination value selected when this argument form is the effective form.
-func (form ArgumentFormDeclaration[C]) Selects[T any](destination destinationLike[C, T], value T) ArgumentFormDeclaration[C] {
-	if !form.form.valid() || form.state == nil {
+func (d ArgumentFormDeclaration[C]) Selects[T any](destination destinationLike[C, T], value T) ArgumentFormDeclaration[C] {
+	if !d.form.valid() || d.state == nil {
 		panicBuilderMisuse()
 	}
-	stageArgumentFormSelection(form.state, form.form, destinationHandleOf(destination), value)
-	return form
+	handle := destinationHandleOf(destination)
+	stageArgumentFormSelection(d.state, d.form, handle, value)
+	return d
 }
 
 func mutateArgumentTerm(session *declarationSession, ref argumentTermDraftRef, mutate func(*argumentTermDraft)) {
@@ -549,10 +562,10 @@ func mutateArgumentTerm(session *declarationSession, ref argumentTermDraftRef, m
 	})
 }
 
-func (declaration ArgumentDeclaration[C, T]) destinationFor(*C, *T) {}
+func (d ArgumentDeclaration[C, T]) destinationFor(*C, *T) {}
 
-func (declaration ArgumentDeclaration[C, T]) destinationHandle() *destinationHandle {
-	return declaration.destination.destinationHandle()
+func (d ArgumentDeclaration[C, T]) destinationHandle() *destinationHandle {
+	return d.destination.destinationHandle()
 }
 
 // ArgumentDeclaration identifies one staged value-producing positional argument and preserves its
@@ -583,148 +596,153 @@ type ArgumentLiteralDeclaration[C any] struct {
 }
 
 // Destination returns the typed destination produced by this positional argument.
-func (declaration ArgumentDeclaration[C, T]) Destination() Destination[C, T] {
-	return declaration.destination
+func (d ArgumentDeclaration[C, T]) Destination() Destination[C, T] {
+	return d.destination
 }
 
 // VisibleWhen makes the flag visible only when condition holds without changing the declaration
 // identity.
-func (declaration FlagDeclaration[C, T]) VisibleWhen(condition Condition) FlagDeclaration[C, T] {
-	if !declaration.flag.valid() {
+func (d FlagDeclaration[C, T]) VisibleWhen(condition Condition) FlagDeclaration[C, T] {
+	if !d.flag.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringFlagConditionTarget{
-		reference: declaration.flag,
+		reference: d.flag,
 	}
-	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
-	return declaration
+	stageVisibilityCondition(d.state, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // AvailableWhen makes the positional argument structurally available only when condition holds.
-func (declaration ArgumentDeclaration[C, T]) AvailableWhen(condition Condition) ArgumentDeclaration[C, T] {
-	if !declaration.term.valid() {
+func (d ArgumentDeclaration[C, T]) AvailableWhen(condition Condition) ArgumentDeclaration[C, T] {
+	if !d.term.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringArgumentTermConditionTarget{
-		reference: declaration.term,
+		reference: d.term,
 	}
-	stageAvailabilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
-	return declaration
+	stageAvailabilityCondition(d.state, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // VisibleWhen makes the positional argument visible only when condition holds without changing its
 // declaration identity.
-func (declaration ArgumentDeclaration[C, T]) VisibleWhen(condition Condition) ArgumentDeclaration[C, T] {
-	if !declaration.term.valid() {
+func (d ArgumentDeclaration[C, T]) VisibleWhen(condition Condition) ArgumentDeclaration[C, T] {
+	if !d.term.valid() {
 		panicBuilderMisuse()
 	}
 	target := authoringArgumentTermConditionTarget{
-		reference: declaration.term,
+		reference: d.term,
 	}
-	stageVisibilityCondition(declaration.state, grammarProfileCaseRef{}, target, condition)
-	return declaration
+	stageVisibilityCondition(d.state, grammarProfileCaseRef{}, target, condition)
+	return d
 }
 
 // Greedy selects greedy token allocation for the positional term.
-func (declaration ArgumentDeclaration[C, T]) Greedy() ArgumentDeclaration[C, T] {
-	return declaration.argumentAllocation(argumentAllocationGreedy)
+func (d ArgumentDeclaration[C, T]) Greedy() ArgumentDeclaration[C, T] {
+	return d.argumentAllocation(argumentAllocationGreedy)
 }
 
 // Minimal selects minimal token allocation for the positional term.
-func (declaration ArgumentDeclaration[C, T]) Minimal() ArgumentDeclaration[C, T] {
-	return declaration.argumentAllocation(argumentAllocationMinimal)
+func (d ArgumentDeclaration[C, T]) Minimal() ArgumentDeclaration[C, T] {
+	return d.argumentAllocation(argumentAllocationMinimal)
 }
 
-func (declaration ArgumentDeclaration[C, T]) argumentAllocation(allocation argumentAllocationPreference) ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
-		if term.allocationSet {
+func (d ArgumentDeclaration[C, T]) argumentAllocation(allocation argumentAllocationPreference) ArgumentDeclaration[C, T] {
+	applyAllocation := func(term *argumentTermDraft) {
+		if term.allocation != argumentAllocationUnspecified {
 			term.valid = false
 			return
 		}
-		term.allocationSet = true
 		term.allocation = allocation
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyAllocation)
+	return d
 }
 
 // HyphenValues sets how hyphen-prefixed tokens may be consumed by this positional term.
-func (declaration ArgumentDeclaration[C, T]) HyphenValues(mode HyphenValueMode) ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
+func (d ArgumentDeclaration[C, T]) HyphenValues(mode HyphenValueMode) ArgumentDeclaration[C, T] {
+	applyHyphenValues := func(term *argumentTermDraft) {
 		if term.hyphenValuesSet {
 			term.valid = false
 			return
 		}
 		term.hyphenValuesSet = true
 		term.hyphenValues = mode
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyHyphenValues)
+	return d
 }
 
 // Description sets presentation text for the positional term.
-func (declaration ArgumentDeclaration[C, T]) Description(text string) ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
+func (d ArgumentDeclaration[C, T]) Description(text string) ArgumentDeclaration[C, T] {
+	applyDescription := func(term *argumentTermDraft) {
 		if term.descriptionSet {
 			term.valid = false
 			return
 		}
 		term.descriptionSet = true
 		term.description = text
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyDescription)
+	return d
 }
 
 // Hidden omits the positional term from ordinary presentation.
-func (declaration ArgumentDeclaration[C, T]) Hidden() ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
-		if term.hiddenSet {
+func (d ArgumentDeclaration[C, T]) Hidden() ArgumentDeclaration[C, T] {
+	applyHidden := func(term *argumentTermDraft) {
+		if term.hidden {
 			term.valid = false
 			return
 		}
-		term.hiddenSet = true
 		term.hidden = true
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyHidden)
+	return d
 }
 
 // Release attaches the declared release lifecycle to the positional term.
-func (declaration ArgumentDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
+func (d ArgumentDeclaration[C, T]) Release(lifecycle ReleaseLifecycle) ArgumentDeclaration[C, T] {
+	applyRelease := func(term *argumentTermDraft) {
 		if term.releaseSet {
 			term.valid = false
 			return
 		}
 		term.releaseSet = true
 		term.release = lifecycle
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyRelease)
+	return d
 }
 
 // Sensitive marks values produced by this positional term as sensitive.
-func (declaration ArgumentDeclaration[C, T]) Sensitive() ArgumentDeclaration[C, T] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
-		if term.sourceSensitiveSet {
+func (d ArgumentDeclaration[C, T]) Sensitive() ArgumentDeclaration[C, T] {
+	applySensitive := func(term *argumentTermDraft) {
+		if term.sourceSensitive {
 			term.valid = false
 			return
 		}
-		term.sourceSensitiveSet = true
 		term.sourceSensitive = true
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applySensitive)
+	return d
 }
 
 // EndOfOptions makes this literal transfer subsequent tokens out of option recognition.
-func (declaration ArgumentLiteralDeclaration[C]) EndOfOptions() ArgumentLiteralDeclaration[C] {
-	mutateArgumentTerm(declaration.state, declaration.term, func(term *argumentTermDraft) {
-		if term.endOfOptionsSet {
+func (d ArgumentLiteralDeclaration[C]) EndOfOptions() ArgumentLiteralDeclaration[C] {
+	applyEndOfOptions := func(term *argumentTermDraft) {
+		if term.endOfOptions {
 			term.valid = false
 			return
 		}
-		term.endOfOptionsSet = true
 		term.endOfOptions = true
-	})
-	return declaration
+	}
+	mutateArgumentTerm(d.state, d.term, applyEndOfOptions)
+	return d
 }
 
+// argumentAllocationPreference resolves otherwise-ambiguous positional token
+// allocation. Zero means no preference.
 type argumentAllocationPreference uint8
 
 const (
@@ -755,15 +773,17 @@ func stageArgumentFormLifecycle(session *declarationSession, target argumentForm
 		if source, ok := draft.argumentForms.resolve(draft, target); ok {
 			profile = source.profile
 		}
+		position := draft.nextPosition()
+		valid := target.ownedBy(draft.identity)
 		record := lifecycleDirectiveDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  profile,
 			target: authoringArgumentFormLifecycleTarget{
 				reference: target,
 			},
 			lifecycle: lifecycle,
-			valid:     target.ownedBy(draft.identity),
+			valid:     valid,
 		}
 		draft.lifecycleDirectives.append(draft, record)
 	})
@@ -779,15 +799,17 @@ func stageArgumentTermLifecycle(session *declarationSession, target argumentTerm
 		if source, ok := draft.argumentTerms.resolve(draft, target); ok {
 			profile = source.profile
 		}
+		position := draft.nextPosition()
+		valid := target.ownedBy(draft.identity)
 		record := lifecycleDirectiveDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  profile,
 			target: authoringArgumentTermLifecycleTarget{
 				reference: target,
 			},
 			lifecycle: lifecycle,
-			valid:     target.ownedBy(draft.identity),
+			valid:     valid,
 		}
 		draft.lifecycleDirectives.append(draft, record)
 	})
@@ -801,8 +823,9 @@ func stageArgumentFormOnDraft(session *declarationSession, profile grammarProfil
 		panic("cli: declaration session draft mismatch")
 	}
 
+	position := draft.nextPosition()
 	record := argumentFormDraft{
-		position: draft.nextPosition(),
+		position: position,
 		command:  command,
 		profile:  profile,
 		valid:    valid,
@@ -810,8 +833,8 @@ func stageArgumentFormOnDraft(session *declarationSession, profile grammarProfil
 	return draft.argumentForms.append(draft, record)
 }
 
-func stageArgumentTermOnDraft(draft *declarationDraft, command commandRef, profile grammarProfileCaseRef, form argumentFormDraftRef, position declarationPosition, term argumentTermDraft, destination destinationRef) argumentTermDraftRef {
-	if draft == nil {
+func (d *declarationDraft) stageArgumentTerm(command commandRef, profile grammarProfileCaseRef, form argumentFormDraftRef, position declarationPosition, term argumentTermDraft, destination destinationRef) argumentTermDraftRef {
+	if d == nil {
 		panic("cli: nil declaration draft")
 	}
 	term.position = position
@@ -819,71 +842,8 @@ func stageArgumentTermOnDraft(draft *declarationDraft, command commandRef, profi
 	term.profile = profile
 	term.form = form
 	term.destination = destination
-	term.completion = snapshotAuthoringCompletion(term.completion)
-	return draft.argumentTerms.append(draft, term)
-}
-
-func stageAttachedArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft, destination *destinationHandle) (argumentTermDraftRef, *destinationHandle) {
-	if session == nil || !form.valid() {
-		panicBuilderMisuse()
-	}
-
-	var ref argumentTermDraftRef
-	session.use(func(draft *declarationDraft, command commandRef) {
-		valid := term.valid && form.ownedBy(draft.identity)
-		var destinationRef destinationRef
-		if destination == nil {
-			valid = false
-		} else {
-			identity, ok := destination.currentIdentity().(stagedDestinationIdentity)
-			if !ok || !identity.ref.ownedBy(draft.identity) {
-				valid = false
-			} else {
-				destinationRef = identity.ref
-			}
-		}
-		term.valid = valid
-		ref = stageArgumentTermOnDraft(draft, command, profile, form, draft.nextPosition(), term, destinationRef)
-	})
-	return ref, destination
-}
-
-func stageEmbeddedArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft, destination destinationDraft) (argumentTermDraftRef, *destinationHandle) {
-	if session == nil || !form.valid() {
-		panicBuilderMisuse()
-	}
-
-	var ref argumentTermDraftRef
-	var handle *destinationHandle
-	session.use(func(draft *declarationDraft, command commandRef) {
-		position := draft.nextPosition()
-		valid := term.valid && form.ownedBy(draft.identity)
-		handle = stageDestinationRecordOnDraft(session, draft, command, profile, position, destination)
-		var destinationRef destinationRef
-		if handle == nil {
-			valid = false
-		} else if identity, ok := handle.currentIdentity().(stagedDestinationIdentity); ok {
-			destinationRef = identity.ref
-		} else {
-			valid = false
-		}
-		term.valid = valid
-		ref = stageArgumentTermOnDraft(draft, command, profile, form, position, term, destinationRef)
-	})
-	return ref, handle
-}
-
-func stageLiteralArgumentTerm(session *declarationSession, profile grammarProfileCaseRef, form argumentFormDraftRef, term argumentTermDraft) argumentTermDraftRef {
-	if session == nil || !form.valid() {
-		panicBuilderMisuse()
-	}
-
-	var ref argumentTermDraftRef
-	session.use(func(draft *declarationDraft, command commandRef) {
-		term.valid = term.valid && form.ownedBy(draft.identity)
-		ref = stageArgumentTermOnDraft(draft, command, profile, form, draft.nextPosition(), term, destinationRef{})
-	})
-	return ref
+	term.completion = term.completion.snapshot()
+	return d.argumentTerms.append(d, term)
 }
 
 func stageArgumentFormSelection(session *declarationSession, form argumentFormDraftRef, destination *destinationHandle, value any) {
@@ -896,25 +856,27 @@ func stageArgumentFormSelection(session *declarationSession, form argumentFormDr
 
 	session.use(func(draft *declarationDraft, command commandRef) {
 		formRecord, formOK := draft.argumentForms.resolve(draft, form)
-		relation, relationOK := captureAuthoringDestinationIdentity(draft, destination)
+		relation, relationOK := draft.captureDestination(destination)
 		profile := grammarProfileCaseRef{}
 		if formOK {
 			profile = formRecord.profile
 		}
+		position := draft.nextPosition()
+		snapshotValue := snapshotMutableValue(value)
 		record := argumentFormSelectionDraft{
-			position:    draft.nextPosition(),
+			position:    position,
 			command:     command,
 			profile:     profile,
 			form:        form,
 			destination: relation,
-			value:       snapshotMutableValue(value),
+			value:       snapshotValue,
 			valid:       formOK && relationOK,
 		}
 		draft.argumentFormSelections.append(draft, record)
 	})
 }
 
-type argumentTermPayload interface{ isArgumentTermPayload() }
+type argumentTermPayload interface{ argumentTermPayload() }
 
 type literalArgumentTerm struct {
 	text         string
@@ -933,15 +895,15 @@ type tokensArgumentTerm struct {
 	language     tokenLanguage
 }
 
-func (literalArgumentTerm) isArgumentTermPayload()     {}
-func (destinationArgumentTerm) isArgumentTermPayload() {}
-func (tokensArgumentTerm) isArgumentTermPayload()      {}
+func (literalArgumentTerm) argumentTermPayload()     {}
+func (destinationArgumentTerm) argumentTermPayload() {}
+func (tokensArgumentTerm) argumentTermPayload()      {}
 
 type argumentTermGrammar struct {
 	id         ArgumentTermID
 	disabled   bool
 	count      semanticCountRange
-	allocation semanticArgumentAllocationPreference
+	allocation argumentAllocationPreference
 	payload    argumentTermPayload
 	position   declarationPosition
 }
@@ -953,7 +915,7 @@ type argumentTermGrammarInput struct {
 	HasDestination bool
 	Count          semanticCountRange
 	Literal        string
-	Allocation     semanticArgumentAllocationPreference
+	Allocation     argumentAllocationPreference
 	EndOfOptions   bool
 	HyphenValues   HyphenValueMode
 	TokenName      string
@@ -962,51 +924,101 @@ type argumentTermGrammarInput struct {
 	Position       declarationPosition
 }
 
-func validArgumentTermGrammarInput(input argumentTermGrammarInput) bool {
-	if !input.ID.present() || input.Kind == ArgumentTermUnknown || !input.Count.valid() {
+func (m HyphenValueMode) valid() bool {
+	switch m {
+	case HyphenValueDisallow, HyphenValueNegativeNumbers, HyphenValueAllow:
+		return true
+	default:
 		return false
 	}
-	hyphen := input.HyphenValues
-	if hyphen == HyphenValueUnknown {
-		hyphen = HyphenValueDisallow
+}
+
+func (m HyphenValueMode) normalized() HyphenValueMode {
+	if m == HyphenValueUnknown {
+		return HyphenValueDisallow
 	}
-	if hyphen != HyphenValueDisallow && hyphen != HyphenValueNegativeNumbers && hyphen != HyphenValueAllow {
+	return m
+}
+
+func (p argumentAllocationPreference) valid() bool {
+	switch p {
+	case argumentAllocationUnspecified, argumentAllocationGreedy, argumentAllocationMinimal:
+		return true
+	default:
 		return false
 	}
-	if input.Allocation != semanticArgumentAllocationUnspecified && input.Allocation != semanticArgumentAllocationGreedy &&
-		input.Allocation != semanticArgumentAllocationMinimal {
+}
+
+func (i argumentTermGrammarInput) valid() bool {
+	if !i.ID.present() {
 		return false
 	}
-	switch input.Kind {
+	if !i.Count.valid() {
+		return false
+	}
+	hyphen := i.HyphenValues.normalized()
+	if !hyphen.valid() {
+		return false
+	}
+	if !i.Allocation.valid() {
+		return false
+	}
+	if i.Kind != ArgumentTermLiteral {
+		if !i.HasDestination {
+			return false
+		}
+		if !i.Destination.present() {
+			return false
+		}
+		if i.Literal != "" {
+			return false
+		}
+		if i.EndOfOptions {
+			return false
+		}
+	}
+	switch i.Kind {
 	case ArgumentTermLiteral:
-		if input.HasDestination || input.Literal == "" || input.Count.Minimum() != 1 {
+		if i.HasDestination {
 			return false
 		}
-		maximum, bounded := input.Count.Maximum()
-		return bounded && maximum == 1 && input.Allocation == semanticArgumentAllocationUnspecified &&
-			hyphen == HyphenValueDisallow
+		if i.Literal == "" {
+			return false
+		}
+		if i.Count.minimum != 1 {
+			return false
+		}
+		maximum, bounded := i.Count.Maximum()
+		if !bounded {
+			return false
+		}
+		if maximum != 1 {
+			return false
+		}
+		if i.Allocation != argumentAllocationUnspecified {
+			return false
+		}
+		return hyphen == HyphenValueDisallow
 	case ArgumentTermValue, ArgumentTermRemainder, ArgumentTermPassThrough:
-		return input.HasDestination && input.Destination.present() && input.Literal == "" && !input.EndOfOptions &&
-			input.TokenName == "" && len(input.TokenSyntax) == 0
-	case ArgumentTermTokens:
-		if !input.HasDestination || !input.Destination.present() || input.Literal != "" || input.EndOfOptions ||
-			input.TokenName == "" {
+		if i.TokenName != "" {
 			return false
 		}
-		return !input.TokenLanguage.Valid() || input.TokenLanguage.Name() == input.TokenName
+		return len(i.TokenSyntax) == 0
+	case ArgumentTermTokens:
+		if i.TokenName == "" {
+			return false
+		}
+		if !i.TokenLanguage.Valid() {
+			return true
+		}
+		return i.TokenLanguage.Name() == i.TokenName
 	default:
 		return false
 	}
 }
 
 func acceptArgumentTermGrammar(input argumentTermGrammarInput) argumentTermGrammar {
-	if !validArgumentTermGrammarInput(input) {
-		panic("semantic: invalid argument term")
-	}
-	hyphen := input.HyphenValues
-	if hyphen == HyphenValueUnknown {
-		hyphen = HyphenValueDisallow
-	}
+	hyphen := input.HyphenValues.normalized()
 	var payload argumentTermPayload
 	switch input.Kind {
 	case ArgumentTermLiteral:
@@ -1039,10 +1051,10 @@ func acceptArgumentTermGrammar(input argumentTermGrammarInput) argumentTermGramm
 	return grammar
 }
 
-func (term argumentTermGrammar) Enabled() bool { return !term.disabled }
+func (t argumentTermGrammar) Enabled() bool { return !t.disabled }
 
-func (term argumentTermGrammar) Kind() ArgumentTermKind {
-	switch payload := term.payload.(type) {
+func (t argumentTermGrammar) Kind() ArgumentTermKind {
+	switch payload := t.payload.(type) {
 	case literalArgumentTerm:
 		return ArgumentTermLiteral
 	case tokensArgumentTerm:
@@ -1054,8 +1066,8 @@ func (term argumentTermGrammar) Kind() ArgumentTermKind {
 	}
 }
 
-func (term argumentTermGrammar) Destination() (ValueID, bool) {
-	switch payload := term.payload.(type) {
+func (t argumentTermGrammar) Destination() (ValueID, bool) {
+	switch payload := t.payload.(type) {
 	case tokensArgumentTerm:
 		return payload.destination, true
 	case destinationArgumentTerm:
@@ -1065,18 +1077,18 @@ func (term argumentTermGrammar) Destination() (ValueID, bool) {
 	}
 }
 
-func (term argumentTermGrammar) Literal() string {
-	payload, _ := term.payload.(literalArgumentTerm)
+func (t argumentTermGrammar) Literal() string {
+	payload, _ := t.payload.(literalArgumentTerm)
 	return payload.text
 }
 
-func (term argumentTermGrammar) EndOfOptions() bool {
-	payload, _ := term.payload.(literalArgumentTerm)
+func (t argumentTermGrammar) EndOfOptions() bool {
+	payload, _ := t.payload.(literalArgumentTerm)
 	return payload.endOfOptions
 }
 
-func (term argumentTermGrammar) HyphenValues() HyphenValueMode {
-	switch payload := term.payload.(type) {
+func (t argumentTermGrammar) HyphenValues() HyphenValueMode {
+	switch payload := t.payload.(type) {
 	case destinationArgumentTerm:
 		return payload.hyphenValues
 	case tokensArgumentTerm:
@@ -1086,21 +1098,21 @@ func (term argumentTermGrammar) HyphenValues() HyphenValueMode {
 	}
 }
 
-func (term argumentTermGrammar) TokenName() string {
-	payload, _ := term.payload.(tokensArgumentTerm)
+func (t argumentTermGrammar) TokenName() string {
+	payload, _ := t.payload.(tokensArgumentTerm)
 	return payload.name
 }
 
-func (term argumentTermGrammar) TokenLanguage() (tokenLanguage, bool) {
-	payload, ok := term.payload.(tokensArgumentTerm)
+func (t argumentTermGrammar) TokenLanguage() (tokenLanguage, bool) {
+	payload, ok := t.payload.(tokensArgumentTerm)
 	if !ok {
 		return tokenLanguage{}, false
 	}
 	return payload.language, payload.language.Valid()
 }
 
-func (term argumentTermGrammar) TokenSyntax() []string {
-	payload, _ := term.payload.(tokensArgumentTerm)
+func (t argumentTermGrammar) TokenSyntax() []string {
+	payload, _ := t.payload.(tokensArgumentTerm)
 	return append([]string(nil), payload.syntax...)
 }
 
@@ -1113,31 +1125,27 @@ type argumentFormGrammar struct {
 	enabled  bool
 }
 
-type argumentFormGrammarInput struct {
-	ID       ArgumentFormID
-	Command  CommandID
-	Terms    []argumentTermGrammar
-	Position declarationPosition
-	Enabled  bool
+func cloneArgumentTermGrammars(input []argumentTermGrammar) []argumentTermGrammar {
+	result := append([]argumentTermGrammar(nil), input...)
+	for i := range result {
+		if payload, ok := result[i].payload.(tokensArgumentTerm); ok {
+			payload.syntax = append([]string(nil), payload.syntax...)
+			result[i].payload = payload
+		}
+	}
+	return result
 }
 
-func acceptArgumentFormGrammar(input argumentFormGrammarInput) argumentFormGrammar {
-	if !input.ID.present() || !input.Command.present() {
-		panic("semantic: invalid argument form grammar")
+func cloneArgumentFormGrammars(input []argumentFormGrammar) []argumentFormGrammar {
+	result := append([]argumentFormGrammar(nil), input...)
+	for i := range result {
+		result[i].terms = cloneArgumentTermGrammars(input[i].terms)
 	}
-	grammar := argumentFormGrammar{
-		id:       input.ID,
-		command:  input.Command,
-		terms:    append([]argumentTermGrammar(nil), input.Terms...),
-		position: input.Position,
-		enabled:  input.Enabled,
-	}
-
-	return grammar
+	return result
 }
 
-func (form argumentFormGrammar) Terms() []argumentTermGrammar {
-	return append([]argumentTermGrammar(nil), form.terms...)
+func (f argumentFormGrammar) Terms() []argumentTermGrammar {
+	return append([]argumentTermGrammar(nil), f.terms...)
 }
 
 type argumentFormSelection struct {
@@ -1163,26 +1171,22 @@ type argumentFormRecord struct {
 
 func acceptArgumentFormRecord(id ArgumentFormID, command CommandID, position declarationPosition) argumentFormRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := argumentFormRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record
 }
 
-func (record argumentFormRecord) Selections() []argumentFormSelection {
-	return append([]argumentFormSelection(nil), record.selections...)
-}
-
-type argumentDestination struct {
-	id      ValueID
-	present bool
+func (r argumentFormRecord) Selections() []argumentFormSelection {
+	return append([]argumentFormSelection(nil), r.selections...)
 }
 
 type argumentTermRecord struct {
 	meta            recordMeta[ArgumentTermID]
 	form            ArgumentFormID
-	destination     argumentDestination
+	destination     ValueID
 	presentation    presentation
 	name            string
 	sourceSensitive bool
@@ -1194,8 +1198,9 @@ func acceptArgumentTermRecord(id ArgumentTermID, form ArgumentFormID, position d
 	if !form.present() {
 		panic("semantic: invalid argument-form identity")
 	}
+	meta := acceptRecordMeta(id, position)
 	record := argumentTermRecord{
-		meta: acceptRecordMeta(id, position),
+		meta: meta,
 		form: form,
 	}
 	return record
@@ -1204,17 +1209,14 @@ func acceptArgumentTermRecord(id ArgumentTermID, form ArgumentFormID, position d
 func acceptArgumentValueTermRecord(id ArgumentTermID, form ArgumentFormID, destination ValueID, position declarationPosition) argumentTermRecord {
 	mustDestination(destination)
 	record := acceptArgumentTermRecord(id, form, position)
-	record.destination = argumentDestination{
-		id:      destination,
-		present: true,
-	}
+	record.destination = destination
 	return record
 }
 
-func (record argumentTermRecord) Completion() (completionDeclaration, bool) {
-	return record.completion, record.completion.Valid()
+func (r argumentTermRecord) Completion() (completionDeclaration, bool) {
+	return r.completion, r.completion.Valid()
 }
 
-func (record argumentTermRecord) Destination() (ValueID, bool) {
-	return record.destination.id, record.destination.present
+func (r argumentTermRecord) Destination() (ValueID, bool) {
+	return r.destination, r.destination.present()
 }

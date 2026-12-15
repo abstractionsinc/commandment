@@ -63,4 +63,16 @@ func TestProviderCommandPreservesCustomKeyedEntries(t *testing.T) {
 	if got["app"] != 7 || got["tier"] != 2 || len(got) != 2 {
 		t.Fatalf("provider keyed result = %#v", got)
 	}
+	for _, args := range [][]string{
+		{"dynamic", "--labels", "app=7,bad"},
+		{"dynamic", "--labels", "app=seven"},
+	} {
+		got = nil
+		if err := app.Run(t.Context(), cli.RunRequest{Args: args}); err == nil {
+			t.Fatalf("Run(%v) error = nil, want keyed-entry rejection", args)
+		}
+		if got != nil {
+			t.Fatalf("Run(%v) published partial map %#v", args, got)
+		}
+	}
 }

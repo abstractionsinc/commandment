@@ -7,8 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -24,10 +24,6 @@ var (
 	errResponseFileContradictorySnapshot = errors.New("contradictory snapshot for logical source key")
 	errInvalidResponseExpansion          = errors.New("invocation: invalid response expansion")
 	errInvalidResponseIncludeAncestry    = errors.New("invocation: invalid response include ancestry")
-	errInvalidResponseExpansionParent    = errors.New("invocation: invalid response expansion parent")
-	errInvalidResponseExpansionCommit    = errors.New("invocation: invalid response expansion commit")
-	errResponseExpansionParentOwnership  = errors.New("invocation: response expansion parent does not own argument")
-	errResponseExpansionSessionOwnership = errors.New("invocation: response expansion does not belong to session")
 )
 
 var errResponseFileUnrepresentable = errors.New("response-file expansion exceeds representable size")
@@ -47,22 +43,36 @@ type responseExpansionValidationError struct {
 	index int
 }
 
-func (err responseExpansionValidationError) Error() string {
-	switch err.kind {
+func (e responseExpansionValidationError) Error() string {
+	switch e.kind {
 	case responseExpansionInvalidSource:
-		return fmt.Sprintf("invocation: invalid response expansion source %d", err.index)
+		return fmt.Sprintf("invocation: invalid response expansion source %d", e.index)
 	case responseExpansionInvalidSourceIndex:
-		return fmt.Sprintf("invocation: invalid response expansion source index %d", err.index)
+		return fmt.Sprintf("invocation: invalid response expansion source index %d", e.index)
 	case responseExpansionInvalidSpan:
-		return fmt.Sprintf("invocation: invalid response expansion span at entry %d", err.index)
+		return fmt.Sprintf("invocation: invalid response expansion span at entry %d", e.index)
 	default:
 		return "invocation: invalid response expansion"
 	}
 }
 
 func validateResponseFileLimits(limits ResponseFileLimits) error {
-	if limits.Depth < 0 || limits.SourceBytes < 0 || limits.TotalSourceBytes < 0 ||
-		limits.TotalTokens < 0 || limits.TokenBytes < 0 || limits.IncludeReferences < 0 {
+	if limits.Depth < 0 {
+		return errInvalidResponseFileLimits
+	}
+	if limits.SourceBytes < 0 {
+		return errInvalidResponseFileLimits
+	}
+	if limits.TotalSourceBytes < 0 {
+		return errInvalidResponseFileLimits
+	}
+	if limits.TotalTokens < 0 {
+		return errInvalidResponseFileLimits
+	}
+	if limits.TokenBytes < 0 {
+		return errInvalidResponseFileLimits
+	}
+	if limits.IncludeReferences < 0 {
 		return errInvalidResponseFileLimits
 	}
 	return nil
@@ -77,14 +87,12 @@ type responseFileSnapshot struct {
 	Sensitive   bool
 }
 
-type analysisResponseFileLoad func(context.Context, string, string) (responseFileSnapshot, error)
+func cloneResponseFileSnapshot(snapshot responseFileSnapshot) responseFileSnapshot {
+	snapshot.Content = append([]byte(nil), snapshot.Content...)
+	return snapshot
+}
 
-// responseStreamRecognition is the no-prefix-copy counterpart used when the
-// caller owns an incremental canonical grammar cursor. The callback observes
-// the same lexical entry boundary as ResponseRecognition; it owns advancement
-// of any caller-local semantic cursor only after deciding that the lexeme is a
-// literal rather than an include.
-type responseStreamRecognition func(lexeme responseLexeme) (path, literal string, include bool, err error)
+type analysisResponseFileLoad func(context.Context, string, string) (responseFileSnapshot, error)
 
 type responseFileErrorKind uint8
 
@@ -107,12 +115,15 @@ type responseFileError struct {
 	Err   error
 
 	source *responseFileFailureSource
+
+	event responseFailureEvent
 }
 
 // responseFileFailureSource is detached diagnostic source context retained from
 // an acquired response snapshot. It is not accepted lexical output and does not
 // commit a failed include prefix into the operation.
 type responseFileFailureSource struct {
+	identity  provenanceKey
 	Key       string
 	Revision  string
 	Location  string
@@ -122,8 +133,18 @@ type responseFileFailureSource struct {
 	End       int
 }
 
+// ownedResponseFileError follows only the response argument's own error carrier.
+// Host causes never authorize a new frontend classification.
+func ownedResponseFileError(err error) (*responseFileError, bool) {
+	if expansion, ok := err.(*responseArgumentExpansionError); ok { //nolint:errorlint // Exact argument owner.
+		err = expansion.err
+	}
+	failure, ok := err.(*responseFileError) //nolint:errorlint // Exact source owner.
+	return failure, ok
+}
+
 func responseFileFailureSourceOf(err error) (responseFileFailureSource, bool) {
-	responseErr, ok := errors.AsType[*responseFileError](err)
+	responseErr, ok := ownedResponseFileError(err)
 	if !ok || responseErr.source == nil {
 		return responseFileFailureSource{}, false
 	}
@@ -132,11 +153,11 @@ func responseFileFailureSourceOf(err error) (responseFileFailureSource, bool) {
 	return result, true
 }
 
-func (err *responseFileError) Error() string {
-	if err == nil {
+func (e *responseFileError) Error() string {
+	if e == nil {
 		return "response-file analysis failed"
 	}
-	switch err.Kind {
+	switch e.Kind {
 	case responseFileErrorAccessUnavailable:
 		return "response-file access unavailable"
 	case responseFileErrorLoad:
@@ -156,21 +177,20 @@ func (err *responseFileError) Error() string {
 	}
 }
 
-func (err *responseFileError) Unwrap() error {
-	if err == nil {
+func (e *responseFileError) Unwrap() error {
+	if e == nil {
 		return nil
 	}
-	return err.Err
+	return e.Err
 }
 
 type responseLexeme struct {
+	coordinates      inputByteMap
 	Text             string
 	Start            int
 	End              int
 	escapedLeadingAt bool
 }
-
-func (lexeme responseLexeme) EscapedLeadingAt() bool { return lexeme.escapedLeadingAt }
 
 type responseReference struct {
 	Path string
@@ -203,7 +223,7 @@ func recognizeResponseArgument(text string) (string, string, bool) {
 	return recognizeResponseToken(text, false)
 }
 
-func decodeResponseFile(content []byte) ([]responseLexeme, error) {
+func decodeResponseFile(content []byte) ([]responseLexeme, *responseFileError) {
 	if !utf8.Valid(content) {
 		failure := &responseFileError{
 			Kind: responseFileErrorText,
@@ -211,15 +231,20 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 		}
 		return nil, failure
 	}
-	startOffset := 0
+	var startOffset int
 	if bytes.HasPrefix(content, []byte{0xef, 0xbb, 0xbf}) {
 		startOffset = 3
 	}
 
 	var lexemes []responseLexeme
 	var token []byte
+	var coordinates inputByteMap
+	appendBytes := func(start, end int) {
+		coordinates.append(len(token), start, end-start)
+		token = append(token, content[start:end]...)
+	}
 	tokenStart := -1
-	escapedLeadingAt := false
+	var escapedLeadingAt bool
 	quote := byte(0)
 	lineOnlyWhitespace := true
 
@@ -227,14 +252,16 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 		if tokenStart < 0 {
 			return
 		}
-		responseLexemeValue := responseLexeme{
+		lexeme := responseLexeme{
 			Text:             string(token),
+			coordinates:      coordinates,
 			Start:            tokenStart,
 			End:              end,
 			escapedLeadingAt: escapedLeadingAt,
 		}
-		lexemes = append(lexemes, responseLexemeValue)
+		lexemes = append(lexemes, lexeme)
 		token = token[:0]
+		coordinates = inputByteMap{}
 		tokenStart = -1
 		escapedLeadingAt = false
 	}
@@ -267,10 +294,10 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 			if tokenStart < 0 {
 				tokenStart = i
 			}
-			token = append(token, content[i:i+size]...)
+			appendBytes(i, i+size)
 			if r == '\n' || r == '\r' {
 				if r == '\r' && i+size < len(content) && content[i+size] == '\n' {
-					token = append(token, '\n')
+					appendBytes(i+size, i+size+1)
 					i++
 				}
 				lineOnlyWhitespace = true
@@ -280,9 +307,6 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 			i += size
 			continue
 		case r == '\\':
-			if tokenStart < 0 {
-				tokenStart = i
-			}
 			next := i + size
 			if next >= len(content) {
 				failure := &responseFileError{
@@ -300,10 +324,13 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 				lineOnlyWhitespace = true
 				continue
 			}
+			if tokenStart < 0 {
+				tokenStart = i
+			}
 			if len(token) == 0 && nextRune == '@' {
 				escapedLeadingAt = true
 			}
-			token = append(token, content[next:next+nextSize]...)
+			appendBytes(next, next+nextSize)
 			lineOnlyWhitespace = false
 			i = next + nextSize
 			continue
@@ -317,10 +344,10 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 			if tokenStart < 0 {
 				tokenStart = i
 			}
-			token = append(token, content[i:i+size]...)
+			appendBytes(i, i+size)
 			if r == '\n' || r == '\r' {
 				if r == '\r' && i+size < len(content) && content[i+size] == '\n' {
-					token = append(token, '\n')
+					appendBytes(i+size, i+size+1)
 					i++
 				}
 				lineOnlyWhitespace = true
@@ -335,6 +362,8 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 		case '\'', '"':
 			if tokenStart < 0 {
 				tokenStart = i
+				coordinates.emptyBoundary = i + size
+				coordinates.hasEmptyBoundary = true
 			}
 			quote = content[i]
 			lineOnlyWhitespace = false
@@ -363,7 +392,7 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 			if tokenStart < 0 {
 				tokenStart = i
 			}
-			token = append(token, '#')
+			appendBytes(i, i+size)
 			lineOnlyWhitespace = false
 			i += size
 		case ' ', '\t':
@@ -380,7 +409,7 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 			if tokenStart < 0 {
 				tokenStart = i
 			}
-			token = append(token, content[i:i+size]...)
+			appendBytes(i, i+size)
 			lineOnlyWhitespace = false
 			i += size
 		}
@@ -396,13 +425,25 @@ func decodeResponseFile(content []byte) ([]responseLexeme, error) {
 	return lexemes, nil
 }
 
-type responseExpansionSource struct {
+// responseSource contains immutable source data shared by every occurrence
+// and continuation that accepts the same logical snapshot.
+type responseSource struct {
 	snapshot responseFileSnapshot
 	revision string
 	lexemes  []responseLexeme
+	failure  *responseFileError
+}
+
+type responseExpansionSource struct {
+	*responseSource
+
+	identity provenanceKey
 }
 
 type responseExpansionEntry struct {
+	occurrence    inputOccurrenceIdentity
+	coordinates   inputByteMap
+	decodedSkip   int
 	sourceIndex   int
 	start         int
 	end           int
@@ -419,161 +460,289 @@ type responseExpansion struct {
 }
 
 type responseExpansionSessionCommit struct {
-	session *responseFileSession
+	session   *responseFileSession
+	committed bool
+}
 
-	sourceByKey  map[string]responseFileSnapshot
+// responseAcquisitionOccurrence identifies one authored response occurrence.
+// The root form names an actual argv occurrence; the nested form names the
+// containing acquisition and accepting entry range.
+type responseAcquisitionOccurrence struct {
+	root   inputOccurrenceIdentity
+	parent *responseAcquisition
+	start  int
+	end    int
+}
+
+type responseAcquisitionKey struct {
+	occurrence responseAcquisitionOccurrence
+	path       string
+	base       string
+}
+
+// responseAcquisition retains one host acquisition. The ledger protects the
+// successful token charges; each continuation still owns recognition and
+// provenance.
+type responseAcquisition struct {
+	snapshot      responseFileSnapshot
+	err           error
+	chargedTokens []uint64
+}
+
+// responseFailureEvent identifies one failed acquisition or lexical admission.
+// A token index of -1 identifies frame admission, not a decoded token.
+type responseFailureEvent struct {
+	acquisition *responseAcquisition
+	token       int
+	kind        responseFileErrorKind
+	limit       string
+}
+
+func responseEventFailure(err error, acquisition *responseAcquisition, token int) error {
+	if failure, ok := err.(*responseFileError); ok { //nolint:errorlint // Exact response owner.
+		failure.event = responseFailureEvent{
+			acquisition: acquisition,
+			token:       token,
+			kind:        failure.Kind,
+			limit:       failure.Limit,
+		}
+	}
+	return err
+}
+
+// responseAcquisitionLedger owns operation-wide acquisition, snapshot equality,
+// and successful budget charges. Forked sessions share this ledger, not their
+// accepted provenance or interpretation.
+type responseAcquisitionLedger struct {
+	mu           sync.Mutex
+	values       map[responseAcquisitionKey]*responseAcquisition
+	sources      map[string]*responseSource
 	uniqueBytes  int
 	tokenCount   int
 	includeCount int
-	committed    bool
 }
 
-type responseExpandedToken struct {
-	Text   string
-	Origin originRef
+func (l *responseAcquisitionLedger) tokenCountValue() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.tokenCount
 }
 
-type responseInclude struct {
-	Path     string
-	Spelling string
-	Origin   originRef
-	Role     tokenRole
+func (l *responseAcquisitionLedger) chargeToken(acquisition *responseAcquisition, index, count int, limits ResponseFileLimits, path string) (inputOccurrenceIdentity, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if acquisition.chargedTokens != nil && acquisition.chargedTokens[index] != 0 {
+		occurrence := inputOccurrenceIdentity{
+			serial:   acquisition.chargedTokens[index],
+			response: true,
+		}
+		return occurrence, nil
+	}
+	if err := responseTokenCountError(limits, path, l.tokenCount); err != nil {
+		return inputOccurrenceIdentity{}, err
+	}
+	if acquisition.chargedTokens == nil {
+		acquisition.chargedTokens = make([]uint64, count)
+	}
+	l.tokenCount++
+	if l.tokenCount <= 0 {
+		panic("cli: response token identity exhausted")
+	}
+	serial := uint64(l.tokenCount)
+	acquisition.chargedTokens[index] = serial
+	occurrence := inputOccurrenceIdentity{
+		serial:   serial,
+		response: true,
+	}
+	return occurrence, nil
 }
 
-type committedResponseEntry struct {
-	Spelling string
-	Origin   originRef
-	Include  bool
+func (l *responseAcquisitionLedger) acquire(ctx context.Context, load analysisResponseFileLoad, key responseAcquisitionKey, limits ResponseFileLimits) *responseAcquisition {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if receipt := l.values[key]; receipt != nil {
+		return receipt
+	}
+	receipt := &responseAcquisition{}
+	l.values[key] = receipt
+	switch {
+	case limits.IncludeReferences > 0 && l.includeCount >= limits.IncludeReferences:
+		receipt.err = responseLimitError(key.path, "include-references")
+	case l.includeCount == math.MaxInt:
+		receipt.err = responseUnrepresentable(key.path)
+	default:
+		l.includeCount++
+		receipt.snapshot, receipt.err = load(ctx, key.path, key.base)
+		if receipt.err == nil {
+			if prior := l.sources[receipt.snapshot.Key]; prior != nil && sameResponseSnapshot(prior.snapshot, receipt.snapshot) {
+				receipt.snapshot = prior.snapshot
+			} else {
+				receipt.snapshot = cloneResponseFileSnapshot(receipt.snapshot)
+			}
+		}
+	}
+	return receipt
 }
 
-type committedResponseExpansion struct {
-	Tokens   []responseExpandedToken
-	Includes []responseInclude
-	Entries  []committedResponseEntry
+// acceptSource checks operation-wide snapshot equality and unique bytes.
+// Only a successful charge installs source data. Decoding is independent of
+// grammar and can be retained once; failure context is attached by the branch.
+func (l *responseAcquisitionLedger) acceptSource(snapshot responseFileSnapshot, limits ResponseFileLimits, path string) (*responseSource, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if accepted := l.sources[snapshot.Key]; accepted != nil {
+		if !sameResponseSnapshot(accepted.snapshot, snapshot) {
+			failure := &responseFileError{
+				Kind: responseFileErrorSource,
+				Path: path,
+				Key:  snapshot.Key,
+				Err:  errResponseFileContradictorySnapshot,
+			}
+			return nil, failure
+		}
+		return accepted, nil
+	}
+	content := len(snapshot.Content)
+	limit := limits.TotalSourceBytes
+	if limit > 0 && (l.uniqueBytes > limit || content > limit-l.uniqueBytes) {
+		return nil, responseLimitError(path, "total-source-bytes")
+	}
+	if content > math.MaxInt-l.uniqueBytes {
+		return nil, responseUnrepresentable(path)
+	}
+	revision := snapshot.Revision
+	if revision == "" {
+		revision = exactContentRevision(snapshot.Content)
+	}
+	lexemes, failure := decodeResponseFile(snapshot.Content)
+	source := &responseSource{
+		snapshot: snapshot,
+		revision: revision,
+		lexemes:  lexemes,
+		failure:  failure,
+	}
+	if l.sources == nil {
+		l.sources = make(map[string]*responseSource)
+	}
+	l.sources[snapshot.Key] = source
+	l.uniqueBytes += content
+	return source, nil
 }
 
-// responseFileSession owns response-file snapshot identity and
-// aggregate budgets across the accepted frames of one frontend operation.
-// Frames are staged independently and enter this state only through Commit.
+// responseFileSession couples the operation's physical response ledger to
+// this branch's accepted source identities. Staged identities enter the
+// branch only through commit.
 type responseFileSession struct {
 	limits ResponseFileLimits
 
-	sourceByKey  map[string]responseFileSnapshot
-	lexemesByKey map[string][]responseLexeme
-	uniqueBytes  int
-	tokenCount   int
-	includeCount int
+	acquisitions *responseAcquisitionLedger
+	provenance   map[string]provenanceKey
 }
 
 type responseExpansionState struct {
-	load            analysisResponseFileLoad
-	session         *responseFileSession
-	streamRecognize responseStreamRecognition
+	load       analysisResponseFileLoad
+	ledger     *responseAcquisitionLedger
+	occurrence responseAcquisitionOccurrence
+	session    *responseFileSession
 
 	sources     []responseExpansionSource
 	sourceByKey map[string]int
 	active      map[string]struct{}
 	entries     []responseExpansionEntry
-
-	pendingByKey map[string]responseFileSnapshot
-	uniqueBytes  int
-	tokenCount   int
-	includeCount int
 }
 
 // prepareResponseFileSession creates one empty operation-lifetime
 // response-file accounting session.
-func prepareResponseFileSession(limits ResponseFileLimits) (*responseFileSession, error) {
-	if err := validateResponseFileLimits(limits); err != nil {
-		return nil, err
-	}
+func prepareResponseFileSession(limits ResponseFileLimits) *responseFileSession {
 	session := &responseFileSession{
-		limits:       limits,
-		sourceByKey:  make(map[string]responseFileSnapshot),
-		lexemesByKey: make(map[string][]responseLexeme),
+		limits: limits,
+		acquisitions: &responseAcquisitionLedger{
+			values: make(map[responseAcquisitionKey]*responseAcquisition),
+		},
+		provenance: make(map[string]provenanceKey),
 	}
-	return session, nil
+	return session
 }
 
-// StageWithStreamRecognition stages one speculative response frame with an
-// incremental grammar cursor. Only Commit makes the staged result authoritative.
-func (session *responseFileSession) StageWithStreamRecognition(ctx context.Context, load analysisResponseFileLoad, reference responseReference, recognize responseStreamRecognition) (responseExpansion, error) {
-	if session == nil {
+func (s *responseFileSession) prepareExpansion(ctx context.Context, load analysisResponseFileLoad, reference responseReference) (*responseExpansionState, error) {
+	if s == nil {
 		failure := &responseFileError{
 			Kind: responseFileErrorInvalid,
 			Err:  errResponseFileNilExpansionSession,
 		}
-		return responseExpansion{}, failure
+		return nil, failure
 	}
 	if ctx == nil {
 		failure := &responseFileError{
 			Kind: responseFileErrorCancellation,
 			Err:  context.Canceled,
 		}
-		return responseExpansion{}, failure
+		return nil, failure
 	}
 	if reference.Path == "" {
 		failure := &responseFileError{
 			Kind: responseFileErrorInvalid,
 			Err:  errResponseFileEmptyPath,
 		}
-		return responseExpansion{}, failure
+		return nil, failure
 	}
 	if load == nil {
 		failure := &responseFileError{
 			Kind: responseFileErrorAccessUnavailable,
 			Path: reference.Path,
 		}
-		return responseExpansion{}, failure
+		return nil, failure
 	}
 	state := &responseExpansionState{
-		load:            load,
-		session:         session,
-		streamRecognize: recognize,
-		sourceByKey:     make(map[string]int),
-		active:          make(map[string]struct{}),
-		pendingByKey:    make(map[string]responseFileSnapshot),
-		uniqueBytes:     session.uniqueBytes,
-		tokenCount:      session.tokenCount,
-		includeCount:    session.includeCount,
+		load:        load,
+		ledger:      s.acquisitions,
+		session:     s,
+		sourceByKey: make(map[string]int),
+		active:      make(map[string]struct{}),
 	}
-	if err := state.expand(ctx, reference.Path, reference.Base); err != nil {
-		return responseExpansion{}, err
-	}
+	return state, nil
+}
+
+func (s *responseExpansionState) expansion() responseExpansion {
 	result := responseExpansion{
-		sources: append([]responseExpansionSource(nil), state.sources...),
-		entries: append([]responseExpansionEntry(nil), state.entries...),
+		sources: append([]responseExpansionSource(nil), s.sources...),
+		entries: append([]responseExpansionEntry(nil), s.entries...),
 		commit: &responseExpansionSessionCommit{
-			session:      session,
-			sourceByKey:  state.pendingByKey,
-			uniqueBytes:  state.uniqueBytes,
-			tokenCount:   state.tokenCount,
-			includeCount: state.includeCount,
+			session: s.session,
 		},
 	}
-	return result, nil
+	return result
 }
 
 // commit accepts one successfully staged response frame into the operation
 // session. The caller must commit canonical operation argv/source/origin state
 // before calling Commit; rejected frames are discarded by omitting this call.
-func (session *responseFileSession) commit(expansion responseExpansion) {
+func (s *responseFileSession) commit(expansion responseExpansion) {
 	commit := expansion.commit
-	if session == nil || commit == nil || commit.session != session || commit.committed {
+	if s == nil {
 		panic("invocation: invalid response-file expansion session commit")
 	}
-	maps.Copy(session.sourceByKey, commit.sourceByKey)
-	if session.lexemesByKey == nil {
-		session.lexemesByKey = make(map[string][]responseLexeme)
+	if commit == nil {
+		panic("invocation: invalid response-file expansion session commit")
+	}
+	if commit.session != s {
+		panic("invocation: invalid response-file expansion session commit")
+	}
+	if commit.committed {
+		panic("invocation: invalid response-file expansion session commit")
 	}
 	for _, source := range expansion.sources {
-		if _, cached := session.lexemesByKey[source.snapshot.Key]; !cached {
-			session.lexemesByKey[source.snapshot.Key] = source.lexemes
+		if source.identity.scope == nil || source.identity.id == 0 {
+			panic("cli: response source lacks accepted provenance")
 		}
+		if accepted, ok := s.provenance[source.snapshot.Key]; ok {
+			if accepted != source.identity {
+				panic("cli: accepted response source identity changed")
+			}
+			continue
+		}
+		s.provenance[source.snapshot.Key] = source.identity
 	}
-	session.uniqueBytes = commit.uniqueBytes
-	session.tokenCount = commit.tokenCount
-	session.includeCount = commit.includeCount
 	commit.committed = true
 }
 
@@ -581,6 +750,7 @@ func (session *responseFileSession) commit(expansion responseExpansion) {
 // The explicit stack lets valid acyclic response inputs exceed Go call-stack depth
 // without changing grammar recognition or include-order source acquisition.
 type responseExpansionFrame struct {
+	acquisition   *responseAcquisition
 	path          string
 	key           string
 	sourceIndex   int
@@ -589,121 +759,142 @@ type responseExpansionFrame struct {
 	next          int
 }
 
-func (state *responseExpansionState) expand(ctx context.Context, path, base string) error {
-	root, err := state.openFrame(ctx, path, base, 1, -1)
-	if err != nil {
-		return err
+// nextEntry performs response lexical recognition and budget acceptance. The
+// consumer decides when to request the next entry, after advancing grammar.
+func (s *responseExpansionState) nextEntry(ctx context.Context, frame *responseExpansionFrame, scanner *grammarScanner) (responseExpansionEntry, error) {
+	if err := checkResponseCancellation(ctx, frame.path); err != nil {
+		if frame.parentInclude >= 0 {
+			entry := s.entries[frame.parentInclude]
+			s.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
+		}
+		return responseExpansionEntry{}, err
 	}
-	stack := []responseExpansionFrame{root}
-	for len(stack) != 0 {
-		frame := &stack[len(stack)-1]
-		if frame.next == len(frame.lexemes) {
-			delete(state.active, frame.key)
-			stack = stack[:len(stack)-1]
-			continue
-		}
-		if err := checkResponseCancellation(ctx, frame.path); err != nil {
-			if frame.parentInclude >= 0 {
-				entry := state.entries[frame.parentInclude]
-				state.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
-			}
-			return err
-		}
-		lexeme := frame.lexemes[frame.next]
-		frame.next++
-		childPath, literal, include, err := state.recognizeLexeme(lexeme)
-		if err != nil {
-			state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-			return err
-		}
-		if include {
-			if len(state.entries) == math.MaxInt || len(stack) == math.MaxInt {
-				err := responseUnrepresentable(frame.path)
-				state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-				return err
-			}
-			entryIndex := len(state.entries)
-			state.entries = append(state.entries, responseExpansionEntry{
-				sourceIndex:   frame.sourceIndex,
-				start:         lexeme.Start,
-				end:           lexeme.End,
-				text:          childPath,
-				spelling:      lexeme.Text,
-				include:       true,
-				parentInclude: frame.parentInclude,
-			})
-			child, err := state.openFrame(ctx, childPath, state.sources[frame.sourceIndex].snapshot.IncludeBase, len(stack)+1, entryIndex)
-			if err != nil {
-				state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-				return err
-			}
-			stack = append(stack, child)
-			continue
-		}
-		if state.session.limits.TokenBytes > 0 && len(literal) > state.session.limits.TokenBytes {
-			err := responseLimitError(frame.path, "token-bytes")
-			state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-			return err
-		}
-		if state.session.limits.TotalTokens > 0 && state.tokenCount >= state.session.limits.TotalTokens {
-			err := responseLimitError(frame.path, "total-tokens")
-			state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-			return err
-		}
-		if state.tokenCount == math.MaxInt || len(state.entries) == math.MaxInt {
-			err := responseUnrepresentable(frame.path)
-			state.attachFailureSource(err, frame.sourceIndex, lexeme.Start, lexeme.End)
-			return err
-		}
-		state.tokenCount++
-		state.entries = append(state.entries, responseExpansionEntry{
-			sourceIndex:   frame.sourceIndex,
-			start:         lexeme.Start,
-			end:           lexeme.End,
-			text:          literal,
-			parentInclude: frame.parentInclude,
-		})
+	index := frame.next
+	lexeme := frame.lexemes[index]
+	frame.next++
+	childPath, literal, include := scanner.recognizeResponseInput(lexeme.Text, true, lexeme.escapedLeadingAt)
+	entry := responseExpansionEntry{
+		sourceIndex:   frame.sourceIndex,
+		start:         lexeme.Start,
+		end:           lexeme.End,
+		parentInclude: frame.parentInclude,
+	}
+	if err := responseEntryAdmissionError(s.session.limits, frame.path, literal, include, len(s.entries), 0); err != nil {
+		s.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
+		failure := responseEventFailure(err, frame.acquisition, index)
+		return responseExpansionEntry{}, failure
+	}
+	if include {
+		entry.text = childPath
+		entry.spelling = lexeme.Text
+		entry.include = true
+		return entry, nil
+	}
+	occurrence, err := s.ledger.chargeToken(frame.acquisition, index, len(frame.lexemes), s.session.limits, frame.path)
+	if err != nil {
+		s.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
+		failure := responseEventFailure(err, frame.acquisition, index)
+		return responseExpansionEntry{}, failure
+	}
+	// Recognition either preserves the decoded text or removes one literal-at marker.
+	skip := len(lexeme.Text) - len(literal)
+	if skip < 0 || lexeme.Text[skip:] != literal {
+		panic("cli: response recognition changed decoded byte ownership")
+	}
+	entry.occurrence = occurrence
+	entry.text = literal
+	entry.coordinates = lexeme.coordinates
+	entry.decodedSkip = skip
+	return entry, nil
+}
+
+// responseEntryAdmissionError is the pure admission policy shared by actual
+// expansion and established-only shortcut Help recognition. Includes consume
+// entry representation but not the decoded ordinary-token allowance.
+func responseEntryAdmissionError(limits ResponseFileLimits, path, literal string, include bool, entries, tokens int) error {
+	if entries == math.MaxInt {
+		return responseUnrepresentable(path)
+	}
+	if include {
+		return nil
+	}
+	if limits.TokenBytes > 0 && len(literal) > limits.TokenBytes {
+		return responseLimitError(path, "token-bytes")
+	}
+	return responseTokenCountError(limits, path, tokens)
+}
+
+func responseTokenCountError(limits ResponseFileLimits, path string, tokens int) error {
+	if limits.TotalTokens > 0 && tokens >= limits.TotalTokens {
+		return responseLimitError(path, "total-tokens")
+	}
+	if tokens == math.MaxInt {
+		return responseUnrepresentable(path)
 	}
 	return nil
 }
 
+func (s *responseExpansionState) openChild(ctx context.Context, frame responseExpansionFrame, entry responseExpansionEntry, depth, entryIndex int) (responseExpansionFrame, error) {
+	if depth == math.MaxInt {
+		err := responseUnrepresentable(frame.path)
+		s.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
+		return responseExpansionFrame{}, err
+	}
+	s.occurrence = responseAcquisitionOccurrence{
+		parent: frame.acquisition,
+		start:  entry.start,
+		end:    entry.end,
+	}
+	child, err := s.openFrame(ctx, entry.text, s.sources[frame.sourceIndex].snapshot.IncludeBase, depth+1, entryIndex)
+	if err != nil {
+		s.attachFailureSource(err, entry.sourceIndex, entry.start, entry.end)
+	}
+	return child, err
+}
+
 // openFrame revalidates every loader result, including an already seen key.
-// Equal snapshots reuse only the decoded lexemes, never a loader callback.
-func (state *responseExpansionState) openFrame(ctx context.Context, path, base string, depth, parentInclude int) (responseExpansionFrame, error) {
+// Equal snapshots reuse accepted provenance and decoded lexemes, never a loader callback.
+func (s *responseExpansionState) openFrame(ctx context.Context, path, base string, depth, parentInclude int) (responseExpansionFrame, error) {
 	if err := checkResponseCancellation(ctx, path); err != nil {
 		return responseExpansionFrame{}, err
 	}
-	limits := state.session.limits
-	if limits.IncludeReferences > 0 && state.includeCount >= limits.IncludeReferences {
-		return responseExpansionFrame{}, responseLimitError(path, "include-references")
-	}
-	if state.includeCount == math.MaxInt {
-		return responseExpansionFrame{}, responseUnrepresentable(path)
-	}
-	state.includeCount++
+	limits := s.session.limits
 	if limits.Depth > 0 && depth > limits.Depth {
 		return responseExpansionFrame{}, responseLimitError(path, "depth")
 	}
-
-	snapshot, err := state.load(ctx, path, base)
+	key := responseAcquisitionKey{
+		occurrence: s.occurrence,
+		path:       path,
+		base:       base,
+	}
+	if key.occurrence.parent == nil && !key.occurrence.root.valid() {
+		panic("missing acquisition occurrence")
+	}
+	acquisition := s.ledger.acquire(ctx, s.load, key, limits)
+	snapshot, err := acquisition.snapshot, acquisition.err
+	mark := func(err error) error {
+		return responseEventFailure(err, acquisition, -1)
+	}
 	if err != nil {
-		if cancellation := responseCancellationError(ctx, path); cancellation != nil {
-			return responseExpansionFrame{}, cancellation
+		if canceled, ok := err.(*responseFileError); ok { //nolint:errorlint // Exact acquisition-owned cancellation.
+			failure := *canceled
+			return responseExpansionFrame{}, mark(&failure)
 		}
-		if errors.Is(err, errResponseFileSourceBytesExceeded) {
+		if exactErrorIdentity(err, errResponseFileSourceBytesExceeded) {
 			limit := "source-bytes"
 			if limits.TotalSourceBytes > 0 &&
 				(limits.SourceBytes == 0 || limits.TotalSourceBytes < limits.SourceBytes) {
 				limit = "total-source-bytes"
 			}
-			return responseExpansionFrame{}, responseLimitError(path, limit)
+			limitFailure := responseLimitError(path, limit)
+			return responseExpansionFrame{}, mark(limitFailure)
 		}
 		failure := &responseFileError{
 			Kind: responseFileErrorLoad,
 			Path: path,
 			Err:  err,
 		}
-		return responseExpansionFrame{}, failure
+		return responseExpansionFrame{}, mark(failure)
 	}
 	if err := checkResponseCancellation(ctx, path); err != nil {
 		return responseExpansionFrame{}, err
@@ -714,112 +905,65 @@ func (state *responseExpansionState) openFrame(ctx context.Context, path, base s
 			Path: path,
 			Err:  errResponseFileEmptyLogicalSourceKey,
 		}
-		return responseExpansionFrame{}, failure
+		return responseExpansionFrame{}, mark(failure)
 	}
 	if limits.SourceBytes > 0 && len(snapshot.Content) > limits.SourceBytes {
-		return responseExpansionFrame{}, responseLimitError(path, "source-bytes")
+		sourceBytesFailure := responseLimitError(path, "source-bytes")
+		return responseExpansionFrame{}, mark(sourceBytesFailure)
 	}
-	if _, cycle := state.active[snapshot.Key]; cycle {
+	if _, cycle := s.active[snapshot.Key]; cycle {
 		failure := &responseFileError{
 			Kind: responseFileErrorCycle,
 			Path: path,
 			Key:  snapshot.Key,
 		}
-		return responseExpansionFrame{}, failure
+		return responseExpansionFrame{}, mark(failure)
 	}
 
-	sourceIndex, err := state.acceptSnapshot(path, snapshot)
+	data, err := s.ledger.acceptSource(snapshot, limits, path)
 	if err != nil {
-		return responseExpansionFrame{}, err
+		return responseExpansionFrame{}, mark(err)
 	}
-
-	state.active[snapshot.Key] = struct{}{}
-	source := &state.sources[sourceIndex]
-	if source.lexemes == nil {
-		lexemes, err := decodeResponseFile(snapshot.Content)
-		if err != nil {
-			if responseErr, ok := errors.AsType[*responseFileError](err); ok {
-				responseErr.Path = path
-				responseErr.Key = snapshot.Key
-			}
-			state.attachFailureSource(err, sourceIndex, 0, len(snapshot.Content))
-			return responseExpansionFrame{}, err
-		}
-		// A valid empty source is also a decoded source. Preserve that state
-		// without forcing repeat decoding for later equal-key includes.
-		source.lexemes = lexemes
-		if lexemes == nil {
-			source.lexemes = []responseLexeme{}
-		}
+	sourceIndex, err := s.addSource(path, data)
+	if err != nil {
+		return responseExpansionFrame{}, mark(err)
 	}
+	if data.failure != nil {
+		failure := *data.failure
+		failure.Path = path
+		failure.Key = snapshot.Key
+		s.attachFailureSource(&failure, sourceIndex, 0, len(snapshot.Content))
+		return responseExpansionFrame{}, mark(&failure)
+	}
+	s.active[snapshot.Key] = struct{}{}
 	frame := responseExpansionFrame{
+		acquisition:   acquisition,
 		path:          path,
 		key:           snapshot.Key,
 		sourceIndex:   sourceIndex,
 		parentInclude: parentInclude,
-		lexemes:       source.lexemes,
+		lexemes:       data.lexemes,
 	}
 	return frame, nil
 }
 
-// acceptSnapshot owns operation-local key equality, unique-byte accounting and
-// the first defensive copy. Loader calls always occur before this operation;
-// only equal decoded content is reused between required acquisitions.
-func (state *responseExpansionState) acceptSnapshot(path string, snapshot responseFileSnapshot) (int, error) {
-	if sourceIndex, existing := state.sourceByKey[snapshot.Key]; existing {
-		if !sameResponseSnapshot(state.sources[sourceIndex].snapshot, snapshot) {
-			failure := &responseFileError{
-				Kind: responseFileErrorSource,
-				Path: path,
-				Key:  snapshot.Key,
-				Err:  errResponseFileContradictorySnapshot,
-			}
-			return 0, failure
-		}
-		return sourceIndex, nil
+// addSource establishes the branch-local source index. The ledger has
+// already established snapshot equality; no branch repeats that decision.
+func (s *responseExpansionState) addSource(path string, source *responseSource) (int, error) {
+	key := source.snapshot.Key
+	if index, ok := s.sourceByKey[key]; ok {
+		return index, nil
 	}
-
-	accepted, acceptedBeforeFrame := state.session.sourceByKey[snapshot.Key]
-	if acceptedBeforeFrame && !sameResponseSnapshot(accepted, snapshot) {
-		failure := &responseFileError{
-			Kind: responseFileErrorSource,
-			Path: path,
-			Key:  snapshot.Key,
-			Err:  errResponseFileContradictorySnapshot,
-		}
-		return 0, failure
-	}
-	if !acceptedBeforeFrame {
-		limit := state.session.limits.TotalSourceBytes
-		if limit > 0 && (state.uniqueBytes > limit || len(snapshot.Content) > limit-state.uniqueBytes) {
-			return 0, responseLimitError(path, "total-source-bytes")
-		}
-		if len(snapshot.Content) > math.MaxInt-state.uniqueBytes {
-			return 0, responseUnrepresentable(path)
-		}
-		state.uniqueBytes += len(snapshot.Content)
-		// Clone only newly accepted mutable callback content.
-		snapshot = cloneResponseSnapshot(snapshot)
-		state.pendingByKey[snapshot.Key] = snapshot
-	} else {
-		// A prior committed source is already immutable and detached.
-		snapshot = accepted
-	}
-	if len(state.sources) == math.MaxInt {
+	if len(s.sources) == math.MaxInt {
 		return 0, responseUnrepresentable(path)
 	}
-	revision := snapshot.Revision
-	if revision == "" {
-		revision = exactContentRevision(snapshot.Content)
-	}
-	sourceIndex := len(state.sources)
-	state.sources = append(state.sources, responseExpansionSource{
-		snapshot: snapshot,
-		revision: revision,
-		lexemes:  state.session.lexemesByKey[snapshot.Key],
+	index := len(s.sources)
+	s.sources = append(s.sources, responseExpansionSource{
+		responseSource: source,
+		identity:       s.session.provenance[key],
 	})
-	state.sourceByKey[snapshot.Key] = sourceIndex
-	return sourceIndex, nil
+	s.sourceByKey[key] = index
+	return index, nil
 }
 
 func responseUnrepresentable(path string) error {
@@ -831,25 +975,23 @@ func responseUnrepresentable(path string) error {
 	return failure
 }
 
-func (state *responseExpansionState) recognizeLexeme(lexeme responseLexeme) (string, string, bool, error) {
-	if state.streamRecognize != nil {
-		return state.streamRecognize(lexeme)
-	}
-	path, literal, include := recognizeResponseToken(lexeme.Text, lexeme.escapedLeadingAt)
-	return path, literal, include, nil
-}
-
-func (state *responseExpansionState) attachFailureSource(err error, sourceIndex, start, end int) {
-	responseErr, ok := errors.AsType[*responseFileError](err)
-	if !ok || responseErr.source != nil || sourceIndex < 0 ||
-		sourceIndex >= len(state.sources) {
+func (s *responseExpansionState) attachFailureSource(err error, sourceIndex, start, end int) {
+	responseErr, ok := err.(*responseFileError) //nolint:errorlint // Exact source error.
+	if !ok {
 		return
 	}
-	source := state.sources[sourceIndex]
+	if responseErr.source != nil {
+		return
+	}
+	if sourceIndex < 0 || sourceIndex >= len(s.sources) {
+		return
+	}
+	source := s.sources[sourceIndex]
 	if start < 0 || end < start || end > len(source.snapshot.Content) {
 		return
 	}
 	responseErr.source = &responseFileFailureSource{
+		identity:  source.identity,
 		Key:       source.snapshot.Key,
 		Revision:  source.revision,
 		Location:  source.snapshot.Location,
@@ -879,23 +1021,6 @@ func checkResponseCancellation(ctx context.Context, path string) error {
 	}
 }
 
-func responseCancellationError(ctx context.Context, path string) error {
-	if ctx.Err() == nil {
-		return nil
-	}
-	cause := context.Cause(ctx)
-	if cause == nil {
-		cause = ctx.Err()
-	}
-	result := &responseFileError{
-		Kind: responseFileErrorCancellation,
-		Path: path,
-		Err:  cause,
-	}
-
-	return result
-}
-
 func responseLimitError(path, limit string) error {
 	result := &responseFileError{
 		Kind:  responseFileErrorLimit,
@@ -904,12 +1029,6 @@ func responseLimitError(path, limit string) error {
 	}
 
 	return result
-}
-
-func cloneResponseSnapshot(snapshot responseFileSnapshot) responseFileSnapshot {
-	clone := snapshot
-	clone.Content = append([]byte(nil), snapshot.Content...)
-	return clone
 }
 
 func sameResponseSnapshot(left, right responseFileSnapshot) bool {
@@ -923,22 +1042,23 @@ func sameResponseSnapshot(left, right responseFileSnapshot) bool {
 
 func exactContentRevision(content []byte) string {
 	digest := sha256.Sum256(content)
-	return "sha256:" + hex.EncodeToString(digest[:])
+	encoded := hex.EncodeToString(digest[:])
+	return "sha256:" + encoded
 }
 
-func (expansion responseExpansion) Valid() bool {
-	return len(expansion.sources) > 0
+func (e responseExpansion) Valid() bool {
+	return len(e.sources) > 0
 }
 
 // TokenTexts returns the detached flattened token text produced by a staged
 // expansion. It exposes no source/origin identity and does not commit the
 // expansion session; Completion uses it only for speculative grammar branches.
-func (expansion responseExpansion) TokenTexts() []string {
-	if !expansion.Valid() {
+func (e responseExpansion) TokenTexts() []string {
+	if !e.Valid() {
 		return nil
 	}
-	result := make([]string, 0, len(expansion.entries))
-	for _, entry := range expansion.entries {
+	result := make([]string, 0, len(e.entries))
+	for _, entry := range e.entries {
 		if entry.include {
 			continue
 		}
@@ -952,7 +1072,7 @@ func validateResponseExpansion(expansion responseExpansion) error {
 		return errInvalidResponseExpansion
 	}
 	for index, source := range expansion.sources {
-		if source.snapshot.Key == "" || source.revision == "" {
+		if source.responseSource == nil || source.snapshot.Key == "" || source.revision == "" {
 			failure := responseExpansionValidationError{
 				kind:  responseExpansionInvalidSource,
 				index: index,
@@ -985,102 +1105,6 @@ func validateResponseExpansion(expansion responseExpansion) error {
 	return nil
 }
 
-func (analysis *analysisState) commitResponseExpansionProvenance(operation *invocation, expansion responseExpansion, parent originRef) (committedResponseExpansion, error) {
-	if operation == nil || !expansion.Valid() {
-		return committedResponseExpansion{}, errInvalidResponseExpansion
-	}
-	if parent.operation != operation || !parent.id.present() || !analysis.hasOrigin(parent.id) {
-		return committedResponseExpansion{}, errInvalidResponseExpansionParent
-	}
-
-	if err := validateResponseExpansion(expansion); err != nil {
-		return committedResponseExpansion{}, err
-	}
-
-	sourceRefs := make([]sourceRef, len(expansion.sources))
-	for index, source := range expansion.sources {
-		sourceRefs[index] = analysis.addResponseSource(operation, source)
-	}
-
-	includeOrigins := make(map[int]originRef)
-	committed := committedResponseExpansion{}
-	for index, entry := range expansion.entries {
-		parents := []originRef{parent}
-		if entry.parentInclude >= 0 {
-			includeParent, ok := includeOrigins[entry.parentInclude]
-			if !ok {
-				return committedResponseExpansion{}, errInvalidResponseIncludeAncestry
-			}
-			parents = []originRef{includeParent}
-		}
-		sensitive := expansion.sources[entry.sourceIndex].snapshot.Sensitive || analysis.originSensitive(parents[0].id)
-		span := spanRef{
-			Source: sourceRefs[entry.sourceIndex],
-			Entry:  -1,
-			Start:  entry.start,
-			End:    entry.end,
-		}
-		origin := analysis.addOrigin(operation, span, parents, sensitive)
-		entry2 := committedResponseEntry{
-			Spelling: entry.spelling,
-			Origin:   origin,
-			Include:  entry.include,
-		}
-		committed.Entries = append(committed.Entries, entry2)
-		if entry.include {
-			includeOrigins[index] = origin
-			responseIncludeValue := responseInclude{
-				Path:     entry.text,
-				Spelling: entry.spelling,
-				Origin:   origin,
-				Role:     tokenRoleResponseFile,
-			}
-			committed.Includes = append(committed.Includes, responseIncludeValue)
-			continue
-		}
-		committed.Tokens = append(committed.Tokens, responseExpandedToken{
-			Text:   entry.text,
-			Origin: origin,
-		})
-	}
-	return committed, nil
-}
-
-// CommitResponseExpansion commits a staged response-file frame as one
-// operation-owned transition. Provenance, argv, include observations, and the
-// operation-lifetime response budget/session advance together or not at all.
-func (operation *invocation) CommitResponseExpansion(index int, spelling string, expansion responseExpansion, parent originRef, session *responseFileSession) (int, error) {
-	return operation.analysis.commitResponseExpansion(operation, index, spelling, expansion, parent, session)
-}
-
-func (analysis *analysisState) commitResponseExpansion(operation *invocation, index int, spelling string, expansion responseExpansion, parent originRef, session *responseFileSession) (int, error) {
-	if operation == nil || index < 0 || index >= len(analysis.args) || spelling == "" || session == nil {
-		return 0, errInvalidResponseExpansionCommit
-	}
-	if parent.operation != operation || !parent.id.present() || analysis.provenance.argumentOrigins[index].id != parent.id {
-		return 0, errResponseExpansionParentOwnership
-	}
-	if expansion.commit == nil || expansion.commit.session != session || expansion.commit.committed {
-		return 0, errResponseExpansionSessionOwnership
-	}
-	if err := validateResponseExpansion(expansion); err != nil {
-		return 0, err
-	}
-
-	// After the complete preflight above, the remaining helpers operate only on
-	// identities created from this operation and on a session proven to own the
-	// staged frame. They therefore cannot reject independently.
-	committed, err := analysis.commitResponseExpansionProvenance(operation, expansion, parent)
-	if err != nil {
-		return 0, err
-	}
-	if err := analysis.spliceResponseExpansion(operation, index, spelling, committed); err != nil {
-		panic("invocation: response commit preflight invariant: " + err.Error())
-	}
-	session.commit(expansion)
-	return len(committed.Tokens), nil
-}
-
 type responseArgumentExpansionError struct {
 	argument  int
 	prefix    grammarPrefixResult
@@ -1088,22 +1112,22 @@ type responseArgumentExpansionError struct {
 	err       error
 }
 
-func (err *responseArgumentExpansionError) Error() string {
-	if err == nil || err.err == nil {
+func (e *responseArgumentExpansionError) Error() string {
+	if e == nil || e.err == nil {
 		return "response argument expansion failed"
 	}
-	return err.err.Error()
+	return e.err.Error()
 }
 
-func (err *responseArgumentExpansionError) Unwrap() error {
-	if err == nil {
+func (e *responseArgumentExpansionError) Unwrap() error {
+	if e == nil {
 		return nil
 	}
-	return err.err
+	return e.err
 }
 
 func responseExpansionFailureArgument(err error) (int, bool) {
-	expansionErr, ok := errors.AsType[*responseArgumentExpansionError](err)
+	expansionErr, ok := err.(*responseArgumentExpansionError) //nolint:errorlint // Exact expansion-owned error.
 	if !ok {
 		return 0, false
 	}
@@ -1111,152 +1135,26 @@ func responseExpansionFailureArgument(err error) (int, bool) {
 }
 
 func responseExpansionFailurePrefix(err error) (grammarPrefixResult, bool) {
-	expansionErr, ok := errors.AsType[*responseArgumentExpansionError](err)
+	expansionErr, ok := err.(*responseArgumentExpansionError) //nolint:errorlint // Exact expansion-owned error.
 	if !ok || !expansionErr.hasPrefix {
 		return grammarPrefixResult{}, false
 	}
 	return expansionErr.prefix, true
 }
 
-// settleResponseRange consumes complete response inclusions through the same
-// operation-local grammar frontier that recognizes ordinary committed input.
-// It mutates only the supplied analysis snapshot; an authoritative include is
-// first applied to a full child snapshot and then published atomically.
-func settleResponseRange(ctx context.Context, operation *invocation, analysis *analysisState, start, stopBefore int, skipArgument grammarTokenIndex) (int, error) {
-	cursor := stopBefore
-	if operation == nil || analysis == nil || analysis.responses == nil {
-		panic("cli: response settlement requires active analysis")
+// recognizeResponseInput asks the canonical scanner about response semantics
+// only for input whose interpretation would change. Ordinary tokens advance
+// the selector grammar without a preliminary dialect-settlement effect.
+func (s *grammarScanner) recognizeResponseInput(text string, decoded, escaped bool) (string, string, bool) {
+	var path, literal string
+	var include bool
+	if decoded {
+		path, literal, include = recognizeResponseToken(text, escaped)
+	} else {
+		path, literal, include = recognizeResponseArgument(text)
 	}
-	if start < 0 || start > len(analysis.args) || start > cursor {
-		panic("cli: response settlement range is invalid")
+	if (include || literal != text) && s.responseRecognitionEnabled(text) {
+		return path, literal, include
 	}
-
-	grammarCursor := prepareOperationGrammarPrefixCursorAt(ctx, operation, analysis, start, skipArgument)
-
-	for index := start; ; {
-		if index >= cursor {
-			return cursor, nil
-		}
-		if !grammarCursor.Ready() {
-			return cursor, nil
-		}
-
-		dialect, ok := grammarCursor.Dialect()
-		if index < 0 || index >= len(analysis.args) {
-			panic("cli: response settlement index escaped analysis input")
-		}
-		argument := analysis.args[index]
-		if !ok || !dialect.ResponseFiles() {
-			grammarCursor.Append(argument)
-			index++
-			continue
-		}
-
-		path, literal, include := recognizeResponseArgument(argument)
-		if !include {
-			if literal != argument {
-				if err := analysis.rewriteArgument(index, literal); err != nil {
-					failure := &responseArgumentExpansionError{
-						argument: index,
-						err:      err,
-					}
-					return cursor, failure
-				}
-			}
-			grammarCursor.Append(literal)
-			index++
-			continue
-		}
-
-		parent, ok := analysis.argumentOrigin(index)
-		if !ok {
-			panic("cli: response include has no committed input origin")
-		}
-
-		authoritative := operation.analysis == analysis
-		if !authoritative {
-			expansion, err := stageResponseExpansion(ctx, operation, analysis, grammarCursor, path)
-			if err != nil {
-				failure := &responseArgumentExpansionError{
-					argument: index,
-					err:      err,
-				}
-				return cursor, failure
-			}
-			produced, err := analysis.commitResponseExpansion(operation, index, argument, expansion, parent, analysis.responses)
-			if err != nil {
-				failure := &responseArgumentExpansionError{
-					argument: index,
-					err:      err,
-				}
-				return cursor, failure
-			}
-			grammarCursor.RefreshCommittedOrigins()
-			cursor += produced - 1
-			index += produced
-			continue
-		}
-
-		prefix := grammarCursor.Prefix()
-		child := analysis.forkResponse(operation)
-		childCursor := prepareOperationGrammarPrefixCursorAt(ctx, operation, child, index, skipArgument)
-		expansion, err := stageResponseExpansion(ctx, operation, child, childCursor, path)
-		if err != nil {
-			failure := &responseArgumentExpansionError{
-				argument:  index,
-				prefix:    prefix,
-				hasPrefix: true,
-				err:       err,
-			}
-			return cursor, failure
-		}
-		childParent, ok := child.argumentOrigin(index)
-		if !ok {
-			panic("cli: response child include has no committed input origin")
-		}
-		produced, err := child.commitResponseExpansion(operation, index, argument, expansion, childParent, child.responses)
-		if err != nil {
-			failure := &responseArgumentExpansionError{
-				argument:  index,
-				prefix:    prefix,
-				hasPrefix: true,
-				err:       err,
-			}
-			return cursor, failure
-		}
-		operation.publishResponse(prepareResponseCommit(analysis, child))
-
-		analysis = child
-		cursor += produced - 1
-		index += produced
-		grammarCursor = prepareOperationGrammarPrefixCursorAt(ctx, operation, child, index, skipArgument)
-	}
-}
-
-func grammarResponseStreamRecognition(grammarCursor *grammarPrefixCursor) responseStreamRecognition {
-	return func(lexeme responseLexeme) (string, string, bool, error) {
-		if !grammarCursor.Ready() {
-			grammarCursor.Append(lexeme.Text)
-			return "", lexeme.Text, false, nil
-		}
-		selectedDialect, dialectOK := grammarCursor.Dialect()
-		if !dialectOK || !selectedDialect.ResponseFiles() {
-			grammarCursor.Append(lexeme.Text)
-			return "", lexeme.Text, false, nil
-		}
-		childPath, childLiteral, childInclude := recognizeResponseToken(lexeme.Text, lexeme.EscapedLeadingAt())
-		if !childInclude {
-			grammarCursor.Append(childLiteral)
-		}
-		return childPath, childLiteral, childInclude, nil
-	}
-}
-
-func stageResponseExpansion(ctx context.Context, operation *invocation, analysis *analysisState, grammarCursor *grammarPrefixCursor, path string) (responseExpansion, error) {
-	reference := responseReference{
-		Path: path,
-		Base: operation.input.workingDirectory,
-	}
-	recognition := grammarResponseStreamRecognition(grammarCursor)
-	return analysis.responses.StageWithStreamRecognition(ctx, responseFileLoad(operation.input.responseFiles, responseFileAcquisitionLimit(operation.input.limits.ResponseFiles)), reference, recognition)
+	return "", text, false
 }

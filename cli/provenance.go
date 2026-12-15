@@ -5,21 +5,25 @@ import (
 	"slices"
 )
 
+// The allocation scope and original dense ID identify an input record, not
+// its current branch, contents, revision, or detached report number.
+type provenanceKey struct {
+	scope *inputCounters
+	id    uint32
+}
+
 // sourceRef is an operation-local capability reference to one accepted input source.
 type sourceRef struct {
 	operation *invocation
 	id        InputSourceID
 }
 
-func (ref sourceRef) ID() InputSourceID { return ref.id }
-
 // originRef is an operation-local capability reference to one accepted input origin.
 type originRef struct {
-	operation *invocation
-	id        InputOriginID
+	operation  *invocation
+	id         InputOriginID
+	occurrence inputOccurrenceIdentity
 }
-
-func (ref originRef) ID() InputOriginID { return ref.id }
 
 // spanRef keeps mutable-operation origin validation separate from the detached
 // semantic ID stored after acceptance.
@@ -30,56 +34,66 @@ type spanRef struct {
 	End    int
 }
 
+type clusterOriginKey struct {
+	parent InputOriginID
+	span   semanticInputSpan
+}
+
 type invocationProvenance struct {
+	clusterOrigins       map[clusterOriginKey]originRef
 	sources              []inputSourceRecord
 	origins              []inputOriginRecord
 	argumentSource       sourceRef
 	environmentSource    sourceRef
-	argumentOrigins      []originRef
+	argumentBindings     []scannerInputBinding
 	environmentOrigins   []originRef
 	responseIncludes     []responseIncludeObservation
 	shortcutInputEntries map[InputSourceID][]string
 }
 
-func (operation *invocation) initializeInputSources() {
-	operation.analysis.provenance.argumentSource = operation.addSource(InputKindArguments, exactInputEntriesRevision(operation.analysis.args), false)
-	operation.analysis.provenance.argumentOrigins = make([]originRef, len(operation.analysis.args))
-	for index, argument := range operation.analysis.args {
+func (op *invocation) initializeInputSources() {
+	argumentRevision := exactInputEntriesRevision(op.analysis.args)
+	op.analysis.provenance.argumentSource = op.addSource(InputKindArguments, argumentRevision, false)
+	op.analysis.provenance.argumentBindings = make([]scannerInputBinding, len(op.analysis.args))
+	for index, argument := range op.analysis.args {
 		span := spanRef{
-			Source: operation.analysis.provenance.argumentSource,
+			Source: op.analysis.provenance.argumentSource,
 			Entry:  index,
 			Start:  0,
 			End:    len(argument),
 		}
-		operation.analysis.provenance.argumentOrigins[index] = operation.addOrigin(span, nil, false)
+		origin := op.addOrigin(span, nil, false)
+		op.analysis.provenance.argumentBindings[index] = admittedScannerBinding(origin)
 	}
 
-	environmentEntries := make([]string, len(operation.input.environment))
-	for index, entry := range operation.input.environment {
+	environmentEntries := make([]string, len(op.input.environment))
+	for index, entry := range op.input.environment {
 		environmentEntries[index] = entry.Name + "=" + entry.Value
 	}
-	operation.analysis.provenance.environmentSource = operation.addSource(InputKindEnvironment, exactInputEntriesRevision(environmentEntries), false)
-	operation.analysis.provenance.environmentOrigins = make([]originRef, len(operation.input.environment))
-	for index, entry := range operation.input.environment {
+	environmentRevision := exactInputEntriesRevision(environmentEntries)
+	op.analysis.provenance.environmentSource = op.addSource(InputKindEnvironment, environmentRevision, false)
+	op.analysis.provenance.environmentOrigins = make([]originRef, len(op.input.environment))
+	for index, entry := range op.input.environment {
 		// The prepared Env shape has structured Name/Value fields rather than
 		// caller-owned raw NAME=VALUE storage. The full prepared element extent
 		// is represented deterministically as len(name)+1+len(value).
 		span := spanRef{
-			Source: operation.analysis.provenance.environmentSource,
+			Source: op.analysis.provenance.environmentSource,
 			Entry:  index,
 			Start:  0,
 			End:    len(entry.Name) + 1 + len(entry.Value),
 		}
-		operation.analysis.provenance.environmentOrigins[index] = operation.addOrigin(span, nil, false)
+		op.analysis.provenance.environmentOrigins[index] = op.addOrigin(span, nil, false)
 	}
 }
 
-func (analysis *analysisState) addSource(operation *invocation, kind InputKind, revision string, sensitive bool) sourceRef {
-	if analysis == nil || operation == nil {
+func (b *branch) addSource(operation *invocation, kind InputKind, revision string, sensitive bool) sourceRef {
+	if b == nil || operation == nil {
 		panic("invocation: invalid input source owner")
 	}
-	id := analysis.ids.AllocateInputSourceID()
-	analysis.provenance.sources = append(analysis.provenance.sources, acceptInputSourceRecord(id, kind, revision, sensitive))
+	id := b.ids.allocateSource()
+	record := acceptInputSourceRecord(b.ids.inputs, id, kind, revision, sensitive)
+	b.provenance.sources = append(b.provenance.sources, record)
 	ref := sourceRef{
 		operation: operation,
 		id:        id,
@@ -87,23 +101,24 @@ func (analysis *analysisState) addSource(operation *invocation, kind InputKind, 
 	return ref
 }
 
-func (operation *invocation) addSource(kind InputKind, revision string, sensitive bool) sourceRef {
-	if operation == nil {
+func (op *invocation) addSource(kind InputKind, revision string, sensitive bool) sourceRef {
+	if op == nil {
 		panic("invocation: nil operation")
 	}
-	return operation.analysis.addSource(operation, kind, revision, sensitive)
+	return op.analysis.addSource(op, kind, revision, sensitive)
 }
 
-func (analysis *analysisState) addShortcutSource(operation *invocation, entry CommandEntryID, tokens []string, sensitive bool) sourceRef {
-	if analysis == nil || operation == nil {
+func (b *branch) addShortcutSource(operation *invocation, entry CommandEntryID, tokens []string, sensitive bool) sourceRef {
+	if b == nil || operation == nil {
 		panic("invocation: invalid shortcut source owner")
 	}
-	id := analysis.ids.AllocateInputSourceID()
-	analysis.provenance.sources = append(analysis.provenance.sources, acceptShortcutInputSourceRecord(id, entry, sensitive))
-	if analysis.provenance.shortcutInputEntries == nil {
-		analysis.provenance.shortcutInputEntries = make(map[InputSourceID][]string)
+	id := b.ids.allocateSource()
+	record := acceptShortcutInputSourceRecord(b.ids.inputs, id, entry, sensitive)
+	b.provenance.sources = append(b.provenance.sources, record)
+	if b.provenance.shortcutInputEntries == nil {
+		b.provenance.shortcutInputEntries = make(map[InputSourceID][]string)
 	}
-	analysis.provenance.shortcutInputEntries[id] = append([]string(nil), tokens...)
+	b.provenance.shortcutInputEntries[id] = append([]string(nil), tokens...)
 	ref := sourceRef{
 		operation: operation,
 		id:        id,
@@ -111,116 +126,158 @@ func (analysis *analysisState) addShortcutSource(operation *invocation, entry Co
 	return ref
 }
 
-func (operation *invocation) addShortcutSource(entry CommandEntryID, tokens []string, sensitive bool) sourceRef {
-	if operation == nil {
-		panic("invocation: nil operation")
-	}
-	return operation.analysis.addShortcutSource(operation, entry, tokens, sensitive)
-}
-
-func (analysis *analysisState) addResponseSource(operation *invocation, source responseExpansionSource) sourceRef {
-	if analysis == nil || operation == nil {
+func (b *branch) addResponseSource(source responseExpansionSource) provenanceKey {
+	if b == nil || source.identity != (provenanceKey{}) {
 		panic("invocation: invalid response source owner")
 	}
-	id := analysis.ids.AllocateInputSourceID()
-	input := responseInputSourceInput{
-		ID:          id,
-		Key:         source.snapshot.Key,
-		Revision:    source.revision,
-		Location:    source.snapshot.Location,
-		IncludeBase: source.snapshot.IncludeBase,
-		Content:     append([]byte(nil), source.snapshot.Content...),
-		Sensitive:   source.snapshot.Sensitive,
+	id := b.ids.allocateSource()
+	if !id.present() {
+		panic("semantic: invalid response input source record")
 	}
-	analysis.provenance.sources = append(analysis.provenance.sources, acceptResponseInputSourceRecord(input))
-	ref := sourceRef{
-		operation: operation,
+	if source.snapshot.Key == "" {
+		panic("semantic: invalid response input source record")
+	}
+	if source.revision == "" {
+		panic("semantic: invalid response input source record")
+	}
+	payload := responseInputSource{
+		revision:    source.revision,
+		key:         source.snapshot.Key,
+		location:    source.snapshot.Location,
+		includeBase: source.snapshot.IncludeBase,
+		flatText:    string(source.snapshot.Content),
+	}
+	record := inputSourceRecord{
 		id:        id,
+		scope:     b.ids.inputs,
+		payload:   payload,
+		sensitive: source.snapshot.Sensitive,
 	}
-	return ref
+	b.provenance.sources = append(b.provenance.sources, record)
+	key := provenanceKey{
+		scope: record.scope,
+		id:    id.value,
+	}
+	return key
 }
 
-func (analysis *analysisState) addOrigin(operation *invocation, span spanRef, parents []originRef, sensitive bool) originRef {
-	if analysis == nil || operation == nil || span.Source.operation != operation || !span.Source.id.present() {
+func (b *branch) addOrigin(operation *invocation, span spanRef, parents []originRef, sensitive bool) originRef {
+	return b.addOriginForOccurrence(operation, span, parents, sensitive, inputOccurrenceIdentity{})
+}
+
+func (b *branch) addOriginForOccurrence(operation *invocation, span spanRef, parents []originRef, sensitive bool, occurrence inputOccurrenceIdentity) originRef {
+	if b == nil {
+		panic("invocation: foreign or unknown input source")
+	}
+	if operation == nil {
+		panic("invocation: foreign or unknown input source")
+	}
+	if span.Source.operation != operation {
+		panic("invocation: foreign or unknown input source")
+	}
+	if !span.Source.id.present() {
 		panic("invocation: foreign or unknown input source")
 	}
 	semanticParents := make([]InputOriginID, len(parents))
 	for index, parent := range parents {
-		if parent.operation != operation || !parent.id.present() || !analysis.hasOrigin(parent.id) {
+		if parent.operation != operation {
+			panic("invocation: foreign or unknown input origin parent")
+		}
+		if !parent.id.present() {
+			panic("invocation: foreign or unknown input origin parent")
+		}
+		if !b.hasOrigin(parent.id) {
 			panic("invocation: foreign or unknown input origin parent")
 		}
 		semanticParents[index] = parent.id
 	}
-	id := analysis.ids.AllocateInputOriginID()
+	id := b.ids.allocateOrigin()
 	semanticSpan := semanticInputSpan{
 		Source: span.Source.id,
 		Entry:  span.Entry,
 		Start:  span.Start,
 		End:    span.End,
 	}
-	record := acceptInputOriginRecord(id, semanticSpan, semanticParents, sensitive)
-	analysis.provenance.origins = append(analysis.provenance.origins, record)
+	if !occurrence.valid() {
+		occurrence = operation.allocateInputOccurrence()
+	}
+	record := acceptInputOriginRecord(b.ids.inputs, id, semanticSpan, semanticParents, sensitive)
+	record.occurrence = occurrence
+	b.provenance.origins = append(b.provenance.origins, record)
 	ref := originRef{
-		operation: operation,
-		id:        id,
+		operation:  operation,
+		id:         id,
+		occurrence: occurrence,
 	}
 	return ref
 }
 
-func (operation *invocation) addOrigin(span spanRef, parents []originRef, sensitive bool) originRef {
-	if operation == nil {
+func (op *invocation) addOrigin(span spanRef, parents []originRef, sensitive bool) originRef {
+	if op == nil {
 		panic("invocation: nil operation")
 	}
-	return operation.analysis.addOrigin(operation, span, parents, sensitive)
+	return op.analysis.addOrigin(op, span, parents, sensitive)
 }
 
-func (analysis *analysisState) originRecord(id InputOriginID) (inputOriginRecord, bool) {
-	if analysis == nil || !id.present() {
+func (b *branch) sourceRecord(id InputSourceID) (inputSourceRecord, bool) {
+	if b == nil || !id.present() {
+		return inputSourceRecord{}, false
+	}
+	position := int(id.value) - 1
+	if position < 0 || position >= len(b.provenance.sources) {
+		return inputSourceRecord{}, false
+	}
+	record := b.provenance.sources[position]
+	return record, record.id == id
+}
+
+func (b *branch) originRecord(id InputOriginID) (inputOriginRecord, bool) {
+	if b == nil || !id.present() {
 		return inputOriginRecord{}, false
 	}
-	position := int(id.uint32()) - 1
-	if position < 0 || position >= len(analysis.provenance.origins) {
+	position := int(id.value) - 1
+	if position < 0 || position >= len(b.provenance.origins) {
 		return inputOriginRecord{}, false
 	}
-	record := analysis.provenance.origins[position]
+	record := b.provenance.origins[position]
 	if record.id != id {
 		return inputOriginRecord{}, false
 	}
 	return record, true
 }
 
-func (operation *invocation) originRecord(id InputOriginID) (inputOriginRecord, bool) {
-	if operation == nil {
+func (op *invocation) originRecord(id InputOriginID) (inputOriginRecord, bool) {
+	if op == nil {
 		return inputOriginRecord{}, false
 	}
-	return operation.analysis.originRecord(id)
+	return op.analysis.originRecord(id)
 }
 
-func (analysis *analysisState) hasOrigin(id InputOriginID) bool {
-	_, ok := analysis.originRecord(id)
+func (b *branch) hasOrigin(id InputOriginID) bool {
+	_, ok := b.originRecord(id)
 	return ok
 }
 
-func (analysis *analysisState) originSensitive(id InputOriginID) bool {
-	record, ok := analysis.originRecord(id)
+func (b *branch) originSensitive(id InputOriginID) bool {
+	record, ok := b.originRecord(id)
 	return ok && record.sensitive
 }
 
-func (operation *invocation) originSensitive(id InputOriginID) bool {
-	if operation == nil {
+func (op *invocation) originSensitive(id InputOriginID) bool {
+	if op == nil {
 		return false
 	}
-	return operation.analysis.originSensitive(id)
+	return op.analysis.originSensitive(id)
 }
 
-func (analysis *analysisState) originsSensitive(ids []InputOriginID) bool {
-	return slices.ContainsFunc(ids, analysis.originSensitive)
+func (b *branch) originsSensitive(ids []InputOriginID) bool {
+	return slices.ContainsFunc(ids, b.originSensitive)
 }
 
-func (analysis *analysisState) commonOriginSource(ids []InputOriginID) InputSourceID {
+func (b *branch) commonOriginSource(ids []InputOriginID) InputSourceID {
 	var source InputSourceID
 	for _, id := range ids {
-		record, ok := analysis.originRecord(id)
+		record, ok := b.originRecord(id)
 		if !ok {
 			return InputSourceID{}
 		}
@@ -235,89 +292,74 @@ func (analysis *analysisState) commonOriginSource(ids []InputOriginID) InputSour
 	return source
 }
 
-func (analysis *analysisState) sourcesSnapshot() []inputSourceRecord {
-	if analysis == nil {
+func (b *branch) sourcesSnapshot() []inputSourceRecord {
+	if b == nil {
 		return nil
 	}
-	return append([]inputSourceRecord(nil), analysis.provenance.sources...)
+	return append([]inputSourceRecord(nil), b.provenance.sources...)
 }
 
-func (operation *invocation) Sources() []inputSourceRecord {
-	if operation == nil {
+func (op *invocation) Sources() []inputSourceRecord {
+	if op == nil {
 		return nil
 	}
-	return operation.analysis.sourcesSnapshot()
+	return op.analysis.sourcesSnapshot()
 }
 
-func (analysis *analysisState) originsSnapshot() []inputOriginRecord {
-	if analysis == nil {
+func (b *branch) originsSnapshot() []inputOriginRecord {
+	if b == nil {
 		return nil
 	}
-	return append([]inputOriginRecord(nil), analysis.provenance.origins...)
+	return append([]inputOriginRecord(nil), b.provenance.origins...)
 }
 
-func (operation *invocation) Origins() []inputOriginRecord {
-	if operation == nil {
+func (op *invocation) Origins() []inputOriginRecord {
+	if op == nil {
 		return nil
 	}
-	return operation.analysis.originsSnapshot()
+	return op.analysis.originsSnapshot()
 }
 
-func (operation *invocation) ArgumentSource() sourceRef {
-	return operation.analysis.provenance.argumentSource
+func (op *invocation) ArgumentSource() sourceRef {
+	return op.analysis.provenance.argumentSource
 }
 
-func (operation *invocation) EnvironmentSource() sourceRef {
-	return operation.analysis.provenance.environmentSource
+func (op *invocation) EnvironmentSource() sourceRef {
+	return op.analysis.provenance.environmentSource
 }
 
-func (analysis *analysisState) argumentOrigin(index int) (originRef, bool) {
-	if analysis == nil || index < 0 || index >= len(analysis.provenance.argumentOrigins) {
+func (b *branch) argumentOrigin(index int) (originRef, bool) {
+	if b == nil || index < 0 || index >= len(b.provenance.argumentBindings) {
 		return originRef{}, false
 	}
-	return analysis.provenance.argumentOrigins[index], true
+	return b.provenance.argumentBindings[index].origin, true
 }
 
-func (operation *invocation) ArgumentOrigin(index int) (originRef, bool) {
-	if operation == nil {
+func (op *invocation) ArgumentOrigin(index int) (originRef, bool) {
+	if op == nil {
 		return originRef{}, false
 	}
-	return operation.analysis.argumentOrigin(index)
+	return op.analysis.argumentOrigin(index)
 }
 
-func (analysis *analysisState) environmentOrigin(index int) (originRef, bool) {
-	if analysis == nil || index < 0 || index >= len(analysis.provenance.environmentOrigins) {
+func (b *branch) environmentOrigin(index int) (originRef, bool) {
+	if b == nil || index < 0 || index >= len(b.provenance.environmentOrigins) {
 		return originRef{}, false
 	}
-	return analysis.provenance.environmentOrigins[index], true
+	return b.provenance.environmentOrigins[index], true
 }
 
-func (operation *invocation) EnvironmentOrigin(index int) (originRef, bool) {
-	if operation == nil {
-		return originRef{}, false
-	}
-	return operation.analysis.environmentOrigin(index)
-}
-
-func (operation *invocation) Origin(id InputOriginID) (originRef, bool) {
-	if _, ok := operation.originRecord(id); !ok {
+func (op *invocation) Origin(id InputOriginID) (originRef, bool) {
+	record, ok := op.originRecord(id)
+	if !ok {
 		return originRef{}, false
 	}
 	ref := originRef{
-		operation: operation,
-		id:        id,
+		operation:  op,
+		id:         id,
+		occurrence: record.occurrence,
 	}
 	return ref, true
-}
-
-// AddDerivedOrigin records one generated provenance fragment from already
-// accepted parents. Requiring committed parents at insertion makes ancestry a
-// DAG by construction while preserving parent order.
-func (operation *invocation) AddDerivedOrigin(span spanRef, parents []originRef, sensitive bool) originRef {
-	if operation == nil {
-		panic("invocation: nil operation")
-	}
-	return operation.addOrigin(span, parents, sensitive)
 }
 
 // InputSourceKind classifies one operation-local input container. This is
@@ -326,7 +368,7 @@ func (operation *invocation) AddDerivedOrigin(span spanRef, parents []originRef,
 // inputSourceRecord carries exactly the kind-specific provenance of one
 // immutable source. Normal, shortcut and response sources have different
 // lifetimes and identities; their inactive payloads cannot coexist.
-type inputSourcePayload interface{ isInputSourcePayload() }
+type inputSourcePayload interface{ inputSourcePayload() }
 
 type ordinaryInputSource struct {
 	kind     InputKind
@@ -343,18 +385,25 @@ type (
 	}
 )
 
-func (ordinaryInputSource) isInputSourcePayload() {}
-func (shortcutInputSource) isInputSourcePayload() {}
-func (responseInputSource) isInputSourcePayload() {}
+func (ordinaryInputSource) inputSourcePayload() {}
+func (shortcutInputSource) inputSourcePayload() {}
+func (responseInputSource) inputSourcePayload() {}
 
 type inputSourceRecord struct {
+	scope     *inputCounters
 	id        InputSourceID
 	payload   inputSourcePayload
 	sensitive bool
 }
 
-func acceptInputSourceRecord(id InputSourceID, kind InputKind, revision string, sensitive bool) inputSourceRecord {
-	if !id.present() || kind == InputKindUnknown || kind == InputKindShortcut || kind == InputKindResponseFile {
+func acceptInputSourceRecord(scope *inputCounters, id InputSourceID, kind InputKind, revision string, sensitive bool) inputSourceRecord {
+	if scope == nil {
+		panic("semantic: invalid input source record")
+	}
+	if !id.present() {
+		panic("semantic: invalid input source record")
+	}
+	if kind == InputKindUnknown || kind == InputKindShortcut || kind == InputKindResponseFile {
 		panic("semantic: invalid input source record")
 	}
 	payload := ordinaryInputSource{
@@ -362,6 +411,7 @@ func acceptInputSourceRecord(id InputSourceID, kind InputKind, revision string, 
 		revision: revision,
 	}
 	record := inputSourceRecord{
+		scope:     scope,
 		id:        id,
 		payload:   payload,
 		sensitive: sensitive,
@@ -369,14 +419,21 @@ func acceptInputSourceRecord(id InputSourceID, kind InputKind, revision string, 
 	return record
 }
 
-func acceptShortcutInputSourceRecord(id InputSourceID, shortcut CommandEntryID, sensitive bool) inputSourceRecord {
-	if !id.present() || !shortcut.present() {
+func acceptShortcutInputSourceRecord(scope *inputCounters, id InputSourceID, shortcut CommandEntryID, sensitive bool) inputSourceRecord {
+	if scope == nil {
+		panic("semantic: invalid shortcut input source record")
+	}
+	if !id.present() {
+		panic("semantic: invalid shortcut input source record")
+	}
+	if !shortcut.present() {
 		panic("semantic: invalid shortcut input source record")
 	}
 	payload := shortcutInputSource{
 		entry: shortcut,
 	}
 	record := inputSourceRecord{
+		scope:     scope,
 		id:        id,
 		payload:   payload,
 		sensitive: sensitive,
@@ -384,38 +441,8 @@ func acceptShortcutInputSourceRecord(id InputSourceID, shortcut CommandEntryID, 
 	return record
 }
 
-// responseInputSourceInput is the complete immutable payload of one response-file input source.
-type responseInputSourceInput struct {
-	ID          InputSourceID
-	Key         string
-	Revision    string
-	Location    string
-	IncludeBase string
-	Content     []byte
-	Sensitive   bool
-}
-
-func acceptResponseInputSourceRecord(input responseInputSourceInput) inputSourceRecord {
-	if !input.ID.present() || input.Key == "" || input.Revision == "" {
-		panic("semantic: invalid response input source record")
-	}
-	payload := responseInputSource{
-		revision:    input.Revision,
-		key:         input.Key,
-		location:    input.Location,
-		includeBase: input.IncludeBase,
-		flatText:    string(input.Content),
-	}
-	record := inputSourceRecord{
-		id:        input.ID,
-		payload:   payload,
-		sensitive: input.Sensitive,
-	}
-	return record
-}
-
-func (record inputSourceRecord) Kind() InputKind {
-	switch payload := record.payload.(type) {
+func (r inputSourceRecord) Kind() InputKind {
+	switch payload := r.payload.(type) {
 	case ordinaryInputSource:
 		return payload.kind
 	case shortcutInputSource:
@@ -427,8 +454,8 @@ func (record inputSourceRecord) Kind() InputKind {
 	}
 }
 
-func (record inputSourceRecord) Revision() string {
-	switch payload := record.payload.(type) {
+func (r inputSourceRecord) Revision() string {
+	switch payload := r.payload.(type) {
 	case ordinaryInputSource:
 		return payload.revision
 	case responseInputSource:
@@ -438,33 +465,33 @@ func (record inputSourceRecord) Revision() string {
 	}
 }
 
-func (record inputSourceRecord) Key() string {
-	payload, _ := record.payload.(responseInputSource)
+func (r inputSourceRecord) Key() string {
+	payload, _ := r.payload.(responseInputSource)
 	return payload.key
 }
 
-func (record inputSourceRecord) Location() string {
-	payload, _ := record.payload.(responseInputSource)
+func (r inputSourceRecord) Location() string {
+	payload, _ := r.payload.(responseInputSource)
 	return payload.location
 }
 
-func (record inputSourceRecord) IncludeBase() string {
-	payload, _ := record.payload.(responseInputSource)
+func (r inputSourceRecord) IncludeBase() string {
+	payload, _ := r.payload.(responseInputSource)
 	return payload.includeBase
 }
 
-func (record inputSourceRecord) FlatText() (string, bool) {
-	payload, ok := record.payload.(responseInputSource)
+func (r inputSourceRecord) FlatText() (string, bool) {
+	payload, ok := r.payload.(responseInputSource)
 	return payload.flatText, ok
 }
 
-func (record inputSourceRecord) CommandShortcut() CommandEntryID {
-	payload, _ := record.payload.(shortcutInputSource)
+func (r inputSourceRecord) CommandShortcut() CommandEntryID {
+	payload, _ := r.payload.(shortcutInputSource)
 	return payload.entry
 }
 
 func exactInputEntriesRevision(entries []string) string {
-	encoded := make([]byte, 0)
+	var encoded []byte
 	var size [8]byte
 	for _, entry := range entries {
 		binary.BigEndian.PutUint64(size[:], uint64(len(entry)))
@@ -484,21 +511,30 @@ type semanticInputSpan struct {
 	End    int
 }
 
-func (span semanticInputSpan) Valid() bool {
-	return span.Source.present() && span.Entry >= -1 && span.Start >= 0 && span.End >= span.Start
+func (s semanticInputSpan) Valid() bool {
+	return s.Source.present() && s.Entry >= -1 && s.Start >= 0 && s.End >= s.Start
 }
 
 // inputOriginRecord is one immutable provenance fragment. Parent order is
 // semantic generator order and is snapshotted on construction.
 type inputOriginRecord struct {
-	id        InputOriginID
-	span      semanticInputSpan
-	parents   []InputOriginID
-	sensitive bool
+	occurrence inputOccurrenceIdentity
+	scope      *inputCounters
+	decoded    *decodedInputOrigin
+	id         InputOriginID
+	span       semanticInputSpan
+	parents    []InputOriginID
+	sensitive  bool
 }
 
-func acceptInputOriginRecord(id InputOriginID, span semanticInputSpan, parents []InputOriginID, sensitive bool) inputOriginRecord {
-	if !id.present() || !span.Valid() {
+func acceptInputOriginRecord(scope *inputCounters, id InputOriginID, span semanticInputSpan, parents []InputOriginID, sensitive bool) inputOriginRecord {
+	if scope == nil {
+		panic("semantic: invalid input origin record")
+	}
+	if !id.present() {
+		panic("semantic: invalid input origin record")
+	}
+	if !span.Valid() {
 		panic("semantic: invalid input origin record")
 	}
 	seen := make(map[InputOriginID]struct{}, len(parents))
@@ -512,6 +548,7 @@ func acceptInputOriginRecord(id InputOriginID, span semanticInputSpan, parents [
 		seen[parent] = struct{}{}
 	}
 	record := inputOriginRecord{
+		scope:     scope,
 		id:        id,
 		span:      span,
 		parents:   append([]InputOriginID(nil), parents...),
@@ -519,8 +556,4 @@ func acceptInputOriginRecord(id InputOriginID, span semanticInputSpan, parents [
 	}
 
 	return record
-}
-
-func (record inputOriginRecord) Parents() []InputOriginID {
-	return append([]InputOriginID(nil), record.parents...)
 }

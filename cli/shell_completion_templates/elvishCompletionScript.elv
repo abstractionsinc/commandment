@@ -11,13 +11,13 @@ fn __completion_@@ID@@_record_escape {|value|
     for byte [(str:to-utf8-bytes $value)] {
         var encoded = ''
         if (== $byte 0x5c) {
-            set encoded = '\\\\'
+            set encoded = '\\'
         } elif (== $byte 0x09) {
-            set encoded = '\\t'
+            set encoded = '\t'
         } elif (== $byte 0x0a) {
-            set encoded = '\\n'
+            set encoded = '\n'
         } elif (== $byte 0x0d) {
-            set encoded = '\\r'
+            set encoded = '\r'
         } elif (and (>= $byte 0x20) (<= $byte 0x7e)) {
             set encoded = (str:from-utf8-bytes $byte)
         } else {
@@ -102,4 +102,7 @@ fn __completion_@@ID@@_complete {|@all-arguments|
     }
 }
 
+if (has-key $edit:completion:arg-completer $__completion_@@ID@@_app) {
+    fail (str:join '' ['completion: completion already registered for ' $__completion_@@ID@@_app])
+}
 set edit:completion:arg-completer[$__completion_@@ID@@_app] = $__completion_@@ID@@_complete~

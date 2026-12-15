@@ -31,13 +31,22 @@ type flagLexicalNamespace struct {
 
 type analysisOperationGrammarScope struct {
 	operation  *invocation
-	analysis   *analysisState
+	analysis   *branch
 	base       grammarView
 	generation int
 	selected   map[CommandID]GrammarProfileID
 }
 
-func analysisEffectiveGrammar(operation *invocation, analysis *analysisState, base grammarView, generation int, selected map[CommandID]GrammarProfileID) grammarView {
+func analysisEffectiveGrammar(operation *invocation, analysis *branch, base grammarView, generation int, selected map[CommandID]GrammarProfileID) grammarView {
+	if operation == nil {
+		panic("cli: invalid operation grammar scope")
+	}
+	if analysis == nil {
+		panic("cli: invalid operation grammar scope")
+	}
+	if base == nil {
+		panic("cli: invalid operation grammar scope")
+	}
 	result := analysisOperationGrammarScope{
 		operation:  operation,
 		analysis:   analysis,
@@ -49,68 +58,19 @@ func analysisEffectiveGrammar(operation *invocation, analysis *analysisState, ba
 	return result
 }
 
-func (scope analysisOperationGrammarScope) lexicalNamespaceKey(command CommandID) (lexicalNamespaceKey, bool) {
-	if scope.operation == nil {
-		return lexicalNamespaceKey{}, false
-	}
+func (s analysisOperationGrammarScope) lexicalNamespaceKey(command CommandID) lexicalNamespaceKey {
 	result := lexicalNamespaceKey{
-		frontier: scope.generation,
+		frontier: s.generation,
 		command:  command,
-		profile:  scope.selected[command],
+		profile:  s.selected[command],
 	}
-	return result, true
+	return result
 }
 
-func (analysis *analysisState) cachedCommandLexicalNamespace(key lexicalNamespaceKey, build func() *commandLexicalNamespace) *commandLexicalNamespace {
-	if analysis == nil {
-		panic("cli: nil analysis grammar cache")
-	}
-	analysis.grammar.mu.RLock()
-	cached := analysis.grammar.commandLexicalNamespaces[key]
-	analysis.grammar.mu.RUnlock()
-	if cached != nil {
-		return cached
-	}
-	built := build()
-	analysis.grammar.mu.Lock()
-	if analysis.grammar.commandLexicalNamespaces == nil {
-		analysis.grammar.commandLexicalNamespaces = make(map[lexicalNamespaceKey]*commandLexicalNamespace)
-	}
-	if cached = analysis.grammar.commandLexicalNamespaces[key]; cached == nil {
-		analysis.grammar.commandLexicalNamespaces[key] = built
-		cached = built
-	}
-	analysis.grammar.mu.Unlock()
-	return cached
-}
-
-func (analysis *analysisState) cachedFlagLexicalNamespace(key lexicalNamespaceKey, build func() *flagLexicalNamespace) *flagLexicalNamespace {
-	if analysis == nil {
-		panic("cli: nil analysis grammar cache")
-	}
-	analysis.grammar.mu.RLock()
-	cached := analysis.grammar.flagLexicalNamespaces[key]
-	analysis.grammar.mu.RUnlock()
-	if cached != nil {
-		return cached
-	}
-	built := build()
-	analysis.grammar.mu.Lock()
-	if analysis.grammar.flagLexicalNamespaces == nil {
-		analysis.grammar.flagLexicalNamespaces = make(map[lexicalNamespaceKey]*flagLexicalNamespace)
-	}
-	if cached = analysis.grammar.flagLexicalNamespaces[key]; cached == nil {
-		analysis.grammar.flagLexicalNamespaces[key] = built
-		cached = built
-	}
-	analysis.grammar.mu.Unlock()
-	return cached
-}
-
-func (scope analysisOperationGrammarScope) commandLexicalNamespace(parent CommandID) *commandLexicalNamespace {
+func (s analysisOperationGrammarScope) commandLexicalNamespace(parent CommandID) *commandLexicalNamespace {
 	build := func() *commandLexicalNamespace {
-		entries, actions := lifecycleOwnedCommandGrammar(scope.analysis, scope.base, scope.selected, parent)
-		dialect, ok := scope.Dialect(parent)
+		entries, actions := lifecycleOwnedCommandGrammar(s.analysis, s.base, s.selected, parent)
+		dialect, ok := s.Dialect(parent)
 		if !ok {
 			namespace := &commandLexicalNamespace{
 				entries: entries,
@@ -118,8 +78,9 @@ func (scope analysisOperationGrammarScope) commandLexicalNamespace(parent Comman
 			}
 			return namespace
 		}
-		mode := dialect.CommandNormalization()
-		canonicalLifecycles := canonicalCommandEntryLifecycles(scope.analysis, scope.base.CommandEntries(parent))
+		mode := dialect.commandNormalization
+		commandEntries := s.base.CommandEntries(parent)
+		canonicalLifecycles := s.analysis.model.canonicalLifecycles(commandEntries)
 		namespace := &commandLexicalNamespace{
 			entries:      entries,
 			actions:      actions,
@@ -131,8 +92,12 @@ func (scope analysisOperationGrammarScope) commandLexicalNamespace(parent Comman
 			if !valid {
 				continue
 			}
-			life := effectiveCommandEntryLifecycleWithCanonical(scope.analysis, scope.base, entry, canonicalLifecycles)
-			state, _ := evaluateLifecycle(scope.operation.program.Application().release, life, "")
+			life, ok := s.analysis.model.entryLifecycle(s.base, entry, canonicalLifecycles)
+			state := LifecycleStateUnknown
+			if ok {
+				release := s.operation.program.Application().release
+				state, _ = evaluateLifecycle(release, life, "")
+			}
 			member := commandLexicalMember{
 				name:      name,
 				entry:     entry,
@@ -148,7 +113,9 @@ func (scope analysisOperationGrammarScope) commandLexicalNamespace(parent Comman
 			if !valid {
 				continue
 			}
-			state, _ := evaluateLifecycle(scope.operation.program.Application().release, actionLifecycle(scope.analysis, action.id), "")
+			release := s.operation.program.Application().release
+			lifecycle := actionLifecycle(s.analysis, action.id)
+			state, _ := evaluateLifecycle(release, lifecycle, "")
 			member := commandLexicalMember{
 				name:      name,
 				action:    action,
@@ -159,74 +126,70 @@ func (scope analysisOperationGrammarScope) commandLexicalNamespace(parent Comman
 		}
 		return namespace
 	}
-	if key, ok := scope.lexicalNamespaceKey(parent); ok {
-		return scope.analysis.cachedCommandLexicalNamespace(key, build)
-	}
-	return build()
+	namespaceKey := s.lexicalNamespaceKey(parent)
+	return s.analysis.grammar.commandNamespace(namespaceKey, build)
 }
 
-func (scope analysisOperationGrammarScope) flagLexicalNamespace(command CommandID) *flagLexicalNamespace {
+func (s analysisOperationGrammarScope) flagLexicalNamespace(command CommandID) *flagLexicalNamespace {
 	build := func() *flagLexicalNamespace {
-		flags, actions := lifecycleOwnedFlagGrammar(scope.analysis, scope.base, scope.selected, command)
+		flags, actions := lifecycleOwnedFlagGrammar(s.analysis, s.base, s.selected, command)
 		namespace := &flagLexicalNamespace{
 			flags:   flags,
 			actions: actions,
 		}
 		return namespace
 	}
-	if key, ok := scope.lexicalNamespaceKey(command); ok {
-		return scope.analysis.cachedFlagLexicalNamespace(key, build)
-	}
-	return build()
+	namespaceKey := s.lexicalNamespaceKey(command)
+	return s.analysis.grammar.flagNamespace(namespaceKey, build)
 }
 
-func (scope analysisOperationGrammarScope) Root() CommandID { return scope.base.Root() }
+func (s analysisOperationGrammarScope) Root() CommandID { return s.base.Root() }
 
-func (scope analysisOperationGrammarScope) Dialect(command CommandID) (dialect, bool) {
-	if profile := scope.selected[command]; profile.present() {
-		if dialect, ok := scope.base.ProfileDialect(profile); ok {
+func (s analysisOperationGrammarScope) Dialect(command CommandID) (dialect, bool) {
+	if profile := s.selected[command]; profile.present() {
+		if dialect, ok := s.base.ProfileDialect(profile); ok {
 			return dialect, true
 		}
 	}
-	return scope.base.Dialect(command)
+	return s.base.Dialect(command)
 }
 
-func (scope analysisOperationGrammarScope) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
-	return scope.base.ProfileDialect(profile)
+func (s analysisOperationGrammarScope) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
+	return s.base.ProfileDialect(profile)
 }
 
-func (scope analysisOperationGrammarScope) Profiles(command CommandID) []GrammarProfileID {
-	return scope.base.Profiles(command)
+func (s analysisOperationGrammarScope) Profiles(command CommandID) []GrammarProfileID {
+	return s.base.Profiles(command)
 }
 
-func (scope analysisOperationGrammarScope) CommandEntries(parent CommandID) []commandEntryGrammar {
-	namespace := scope.commandLexicalNamespace(parent)
+func (s analysisOperationGrammarScope) CommandEntries(parent CommandID) []commandEntryGrammar {
+	namespace := s.commandLexicalNamespace(parent)
 	return append([]commandEntryGrammar(nil), namespace.entries...)
 }
 
-func (scope analysisOperationGrammarScope) ActionCommands(parent CommandID) []actionCommandGrammar {
-	namespace := scope.commandLexicalNamespace(parent)
+func (s analysisOperationGrammarScope) ActionCommands(parent CommandID) []actionCommandGrammar {
+	namespace := s.commandLexicalNamespace(parent)
 	return append([]actionCommandGrammar(nil), namespace.actions...)
 }
 
-func (scope analysisOperationGrammarScope) ActionFlags(command CommandID) []semanticActionFlagGrammar {
-	namespace := scope.flagLexicalNamespace(command)
+func (s analysisOperationGrammarScope) ActionFlags(command CommandID) []semanticActionFlagGrammar {
+	namespace := s.flagLexicalNamespace(command)
 	return append([]semanticActionFlagGrammar(nil), namespace.actions...)
 }
 
-func (scope analysisOperationGrammarScope) Flags(command CommandID) []flagGrammar {
-	namespace := scope.flagLexicalNamespace(command)
+func (s analysisOperationGrammarScope) Flags(command CommandID) []flagGrammar {
+	namespace := s.flagLexicalNamespace(command)
 	return append([]flagGrammar(nil), namespace.flags...)
 }
 
-func (scope analysisOperationGrammarScope) ArgumentForms(command CommandID) []argumentFormGrammar {
-	forms := scope.base.ArgumentForms(command)
+func (s analysisOperationGrammarScope) ArgumentForms(command CommandID) []argumentFormGrammar {
+	forms := s.base.ArgumentForms(command)
 	result := make([]argumentFormGrammar, 0, len(forms))
 	for _, form := range forms {
-		if form.profile.present() && scope.selected[command] != form.profile {
+		if form.profile.present() && s.selected[command] != form.profile {
 			continue
 		}
-		state := argumentFormLifecycleState(scope.analysis, form.id)
+		state := argumentFormLifecycleState(s.analysis, form.id)
 		if state == LifecycleStateNotIntroduced || state == LifecycleStateRemoved {
 			form.enabled = false
 			result = append(result, form)
@@ -234,12 +197,12 @@ func (scope analysisOperationGrammarScope) ArgumentForms(command CommandID) []ar
 		}
 		terms := form.Terms()
 		for i := range terms {
-			state := argumentTermLifecycleState(scope.analysis, terms[i].id)
+			state := argumentTermLifecycleState(s.analysis, terms[i].id)
 			if state == LifecycleStateNotIntroduced || state == LifecycleStateRemoved {
 				terms[i].disabled = true
 			}
 		}
-		form.terms = append([]argumentTermGrammar(nil), terms...)
+		form.terms = terms
 		result = append(result, form)
 	}
 	return result
@@ -253,73 +216,73 @@ type availabilityGrammar struct {
 	argumentTerms map[ArgumentTermID]bool
 }
 
-func (grammar availabilityGrammar) Root() CommandID { return grammar.base.Root() }
+func (g availabilityGrammar) Root() CommandID { return g.base.Root() }
 
-func (grammar availabilityGrammar) Dialect(command CommandID) (dialect, bool) {
-	return grammar.base.Dialect(command)
+func (g availabilityGrammar) Dialect(command CommandID) (dialect, bool) {
+	return g.base.Dialect(command)
 }
 
-func (grammar availabilityGrammar) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
-	return grammar.base.ProfileDialect(profile)
+func (g availabilityGrammar) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
+	return g.base.ProfileDialect(profile)
 }
 
-func (grammar availabilityGrammar) Profiles(command CommandID) []GrammarProfileID {
-	return grammar.base.Profiles(command)
+func (g availabilityGrammar) Profiles(command CommandID) []GrammarProfileID {
+	return g.base.Profiles(command)
 }
 
-func (grammar availabilityGrammar) CommandEntries(parent CommandID) []commandEntryGrammar {
-	entries := grammar.base.CommandEntries(parent)
-	if len(grammar.commands) == 0 {
+func (g availabilityGrammar) CommandEntries(parent CommandID) []commandEntryGrammar {
+	entries := g.base.CommandEntries(parent)
+	if len(g.commands) == 0 {
 		return entries
 	}
 	for i := range entries {
-		if enabled, ok := grammar.commands[entries[i].target]; ok && !enabled {
+		if enabled, ok := g.commands[entries[i].target]; ok && !enabled {
 			entries[i].enabled = false
 		}
 	}
 	return entries
 }
 
-func (grammar availabilityGrammar) ActionCommands(parent CommandID) []actionCommandGrammar {
-	return grammar.base.ActionCommands(parent)
+func (g availabilityGrammar) ActionCommands(parent CommandID) []actionCommandGrammar {
+	return g.base.ActionCommands(parent)
 }
 
-func (grammar availabilityGrammar) ActionFlags(command CommandID) []semanticActionFlagGrammar {
-	return grammar.base.ActionFlags(command)
+func (g availabilityGrammar) ActionFlags(command CommandID) []semanticActionFlagGrammar {
+	return g.base.ActionFlags(command)
 }
 
-func (grammar availabilityGrammar) Flags(command CommandID) []flagGrammar {
-	flags := grammar.base.Flags(command)
-	if len(grammar.flags) == 0 {
+func (g availabilityGrammar) Flags(command CommandID) []flagGrammar {
+	flags := g.base.Flags(command)
+	if len(g.flags) == 0 {
 		return flags
 	}
 	for i := range flags {
-		if enabled, ok := grammar.flags[flags[i].id]; ok && !enabled {
+		if enabled, ok := g.flags[flags[i].id]; ok && !enabled {
 			flags[i].disabled = true
 		}
 	}
 	return flags
 }
 
-func (grammar availabilityGrammar) ArgumentForms(command CommandID) []argumentFormGrammar {
-	forms := grammar.base.ArgumentForms(command)
-	if len(grammar.argumentForms) == 0 && len(grammar.argumentTerms) == 0 {
+func (g availabilityGrammar) ArgumentForms(command CommandID) []argumentFormGrammar {
+	forms := g.base.ArgumentForms(command)
+	if len(g.argumentForms) == 0 && len(g.argumentTerms) == 0 {
 		return forms
 	}
 	for i := range forms {
-		if enabled, ok := grammar.argumentForms[forms[i].id]; ok && !enabled {
+		if enabled, ok := g.argumentForms[forms[i].id]; ok && !enabled {
 			forms[i].enabled = false
 		}
 		terms := forms[i].Terms()
-		changed := false
+		var changed bool
 		for j := range terms {
-			if enabled, ok := grammar.argumentTerms[terms[j].id]; ok && !enabled {
+			if enabled, ok := g.argumentTerms[terms[j].id]; ok && !enabled {
 				terms[j].disabled = true
 				changed = true
 			}
 		}
 		if changed {
-			forms[i].terms = append([]argumentTermGrammar(nil), terms...)
+			forms[i].terms = terms
 		}
 	}
 	return forms
@@ -328,11 +291,17 @@ func (grammar availabilityGrammar) ArgumentForms(command CommandID) []argumentFo
 // scope returns the bounded operation grammar read surface for
 // the supplied selected-profile state. The returned reader is a lightweight
 // view; it owns no publication or parser state.
-func operationGrammarScope(operation *invocation, analysis *analysisState, selected map[CommandID]GrammarProfileID) (grammarView, bool) {
-	if operation == nil || analysis == nil || analysis.effectiveModel == nil {
+func operationGrammarScope(operation *invocation, analysis *branch, selected map[CommandID]GrammarProfileID) (grammarView, bool) {
+	if operation == nil {
 		return nil, false
 	}
-	base, generation, ok := analysis.effectiveModel.GrammarSnapshot()
+	if analysis == nil {
+		return nil, false
+	}
+	if analysis.model == nil {
+		return nil, false
+	}
+	base, generation, ok := analysis.model.GrammarSnapshot()
 	if !ok {
 		return nil, false
 	}
@@ -419,18 +388,18 @@ func unboundedCountRange(minimum int) CountRange {
 }
 
 // Minimum returns the inclusive minimum count.
-func (count CountRange) Minimum() int { return count.minimum }
+func (c CountRange) Minimum() int { return c.minimum }
 
 // Maximum returns the inclusive maximum count and reports false when the range is unbounded.
-func (count CountRange) Maximum() (int, bool) {
-	if count.unbounded {
+func (c CountRange) Maximum() (int, bool) {
+	if c.unbounded {
 		return 0, false
 	}
-	return count.maximum, true
+	return c.maximum, true
 }
 
 // Unbounded reports whether the range has no maximum.
-func (count CountRange) Unbounded() bool { return count.unbounded }
+func (c CountRange) Unbounded() bool { return c.unbounded }
 
 // semanticCountRange is a validated bounded-or-unbounded structural cardinality.
 type semanticCountRange struct {
@@ -461,12 +430,13 @@ func unboundedCount(minimum int) semanticCountRange {
 	return count
 }
 
-func (count semanticCountRange) Minimum() int { return count.minimum }
+func (c semanticCountRange) Maximum() (int, bool) { return c.maximum, !c.unbounded }
 
-func (count semanticCountRange) Maximum() (int, bool) { return count.maximum, !count.unbounded }
-
-func (count semanticCountRange) valid() bool {
-	return count.minimum >= 0 && (count.unbounded || count.maximum >= count.minimum)
+func (c semanticCountRange) valid() bool {
+	if c.minimum < 0 {
+		return false
+	}
+	return c.unbounded || c.maximum >= c.minimum
 }
 
 // grammarInput is immutable-constructor input for the static compiled grammar.
@@ -521,6 +491,8 @@ func acceptGrammarModel(input grammarInput) grammarModel {
 	if !input.Root.present() {
 		panic("semantic: invalid grammar root")
 	}
+	flags := cloneFlagGrammars(input.Flags)
+	argumentForms := cloneArgumentFormGrammars(input.ArgumentForms)
 	model := grammarModel{
 		root:                 input.Root,
 		dialects:             make(map[CommandID]dialect, len(input.Dialects)),
@@ -529,8 +501,8 @@ func acceptGrammarModel(input grammarInput) grammarModel {
 		commandEntries:       append([]commandEntryGrammar(nil), input.CommandEntries...),
 		actionCommands:       append([]actionCommandGrammar(nil), input.ActionCommands...),
 		actionFlags:          append([]semanticActionFlagGrammar(nil), input.ActionFlags...),
-		flags:                append([]flagGrammar(nil), input.Flags...),
-		argumentForms:        append([]argumentFormGrammar(nil), input.ArgumentForms...),
+		flags:                flags,
+		argumentForms:        argumentForms,
 		entriesByParent:      make(map[CommandID][]commandEntryGrammar),
 		actionsByParent:      make(map[CommandID][]actionCommandGrammar),
 		actionFlagsByCommand: make(map[CommandID][]semanticActionFlagGrammar),
@@ -568,7 +540,13 @@ func acceptGrammarModel(input grammarInput) grammarModel {
 	seenProfileOrder := make(map[GrammarProfileID]struct{}, len(input.ProfileOrder))
 	for _, profile := range input.ProfileOrder {
 		command, ok := input.ProfileCommands[profile]
-		if !profile.present() || !ok || !command.present() {
+		if !profile.present() {
+			panic("semantic: invalid grammar-profile command")
+		}
+		if !ok {
+			panic("semantic: invalid grammar-profile command")
+		}
+		if !command.present() {
 			panic("semantic: invalid grammar-profile command")
 		}
 		if _, ok := model.profileDialects[profile]; !ok {
@@ -610,60 +588,42 @@ func cloneDialect(dialect dialect) dialect {
 	return result
 }
 
-func (model grammarModel) Valid() bool { return model.root.present() }
+func (g grammarModel) Valid() bool { return g.root.present() }
 
-func (model grammarModel) Root() CommandID { return model.root }
+func (g grammarModel) Root() CommandID { return g.root }
 
-func (model grammarModel) Dialect(command CommandID) (dialect, bool) {
-	dialect, ok := model.dialects[command]
+func (g grammarModel) Dialect(command CommandID) (dialect, bool) {
+	dialect, ok := g.dialects[command]
 	return cloneDialect(dialect), ok
 }
 
-func (model grammarModel) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
-	dialect, ok := model.profileDialects[profile]
+func (g grammarModel) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
+	dialect, ok := g.profileDialects[profile]
 	return cloneDialect(dialect), ok
 }
 
-func (model grammarModel) Profiles(command CommandID) []GrammarProfileID {
-	return append([]GrammarProfileID(nil), model.profilesByCommand[command]...)
+func (g grammarModel) Profiles(command CommandID) []GrammarProfileID {
+	return append([]GrammarProfileID(nil), g.profilesByCommand[command]...)
 }
 
-func (model grammarModel) CommandEntries(parent CommandID) []commandEntryGrammar {
-	return append([]commandEntryGrammar(nil), model.entriesByParent[parent]...)
+func (g grammarModel) CommandEntries(parent CommandID) []commandEntryGrammar {
+	return append([]commandEntryGrammar(nil), g.entriesByParent[parent]...)
 }
 
-func (model grammarModel) ActionCommands(parent CommandID) []actionCommandGrammar {
-	return append([]actionCommandGrammar(nil), model.actionsByParent[parent]...)
+func (g grammarModel) ActionCommands(parent CommandID) []actionCommandGrammar {
+	return append([]actionCommandGrammar(nil), g.actionsByParent[parent]...)
 }
 
-func (model grammarModel) ActionFlags(command CommandID) []semanticActionFlagGrammar {
-	return append([]semanticActionFlagGrammar(nil), model.actionFlagsByCommand[command]...)
+func (g grammarModel) ActionFlags(command CommandID) []semanticActionFlagGrammar {
+	return append([]semanticActionFlagGrammar(nil), g.actionFlagsByCommand[command]...)
 }
 
-func (model grammarModel) Flags(command CommandID) []flagGrammar {
-	return append([]flagGrammar(nil), model.flagsByCommand[command]...)
+func (g grammarModel) Flags(command CommandID) []flagGrammar {
+	return append([]flagGrammar(nil), g.flagsByCommand[command]...)
 }
 
-func (model grammarModel) ArgumentForms(command CommandID) []argumentFormGrammar {
-	return append([]argumentFormGrammar(nil), model.formsByCommand[command]...)
-}
-
-func (model grammarModel) AllCommandEntries() []commandEntryGrammar {
-	return append([]commandEntryGrammar(nil), model.commandEntries...)
-}
-
-func (model grammarModel) AllActionCommands() []actionCommandGrammar {
-	return append([]actionCommandGrammar(nil), model.actionCommands...)
-}
-
-func (model grammarModel) AllActionFlags() []semanticActionFlagGrammar {
-	return append([]semanticActionFlagGrammar(nil), model.actionFlags...)
-}
-
-func (model grammarModel) AllFlags() []flagGrammar { return append([]flagGrammar(nil), model.flags...) }
-
-func (model grammarModel) AllArgumentForms() []argumentFormGrammar {
-	return append([]argumentFormGrammar(nil), model.argumentForms...)
+func (g grammarModel) ArgumentForms(command CommandID) []argumentFormGrammar {
+	return append([]argumentFormGrammar(nil), g.formsByCommand[command]...)
 }
 
 type providerGrammarValue[T any] struct {
@@ -682,58 +642,65 @@ type providerGrammarIndex struct {
 	argumentForms   map[CommandID][]providerGrammarValue[argumentFormGrammar]
 }
 
-func (index *providerGrammarIndex) empty() bool {
-	return index.dialects == nil &&
-		index.profileDialects == nil &&
-		index.profiles == nil &&
-		index.commandEntries == nil &&
-		index.actionCommands == nil &&
-		index.actionFlags == nil &&
-		index.flags == nil &&
-		index.argumentForms == nil
+func (i *providerGrammarIndex) empty() bool {
+	return i.dialects == nil &&
+		i.profileDialects == nil &&
+		i.profiles == nil &&
+		i.commandEntries == nil &&
+		i.actionCommands == nil &&
+		i.actionFlags == nil &&
+		i.flags == nil &&
+		i.argumentForms == nil
 }
 
-func appendProviderGrammarValue[K comparable, T any](index *map[K][]providerGrammarValue[T], key K, frontier int, value T) {
-	if *index == nil {
-		*index = make(map[K][]providerGrammarValue[T])
+func appendProviderGrammarValue[K comparable, T any](index map[K][]providerGrammarValue[T], key K, frontier int, value T) map[K][]providerGrammarValue[T] {
+	if index == nil {
+		index = make(map[K][]providerGrammarValue[T])
 	}
-	(*index)[key] = append((*index)[key], providerGrammarValue[T]{
+	index[key] = append(index[key], providerGrammarValue[T]{
 		frontier: frontier,
 		value:    value,
 	})
+	return index
 }
 
-func (index *providerGrammarIndex) add(delta grammarDelta, frontier int) {
-	if index == nil || frontier <= 0 || delta.Empty() {
+func (i *providerGrammarIndex) add(delta grammarDelta, frontier int) {
+	if i == nil {
+		return
+	}
+	if frontier <= 0 {
+		return
+	}
+	if delta.Empty() {
 		return
 	}
 	input := delta.Input()
 	for command, dialect := range input.Dialects {
-		appendProviderGrammarValue(&index.dialects, command, frontier, dialect)
+		i.dialects = appendProviderGrammarValue(i.dialects, command, frontier, dialect)
 	}
 	for profile, dialect := range input.ProfileDialects {
-		appendProviderGrammarValue(&index.profileDialects, profile, frontier, dialect)
+		i.profileDialects = appendProviderGrammarValue(i.profileDialects, profile, frontier, dialect)
 	}
 	for _, profile := range input.ProfileOrder {
 		command, ok := input.ProfileCommands[profile]
 		if ok {
-			appendProviderGrammarValue(&index.profiles, command, frontier, profile)
+			i.profiles = appendProviderGrammarValue(i.profiles, command, frontier, profile)
 		}
 	}
 	for _, entry := range input.CommandEntries {
-		appendProviderGrammarValue(&index.commandEntries, entry.parent, frontier, entry)
+		i.commandEntries = appendProviderGrammarValue(i.commandEntries, entry.parent, frontier, entry)
 	}
 	for _, action := range input.ActionCommands {
-		appendProviderGrammarValue(&index.actionCommands, action.parent, frontier, action)
+		i.actionCommands = appendProviderGrammarValue(i.actionCommands, action.parent, frontier, action)
 	}
 	for _, action := range input.ActionFlags {
-		appendProviderGrammarValue(&index.actionFlags, action.parent, frontier, action)
+		i.actionFlags = appendProviderGrammarValue(i.actionFlags, action.parent, frontier, action)
 	}
 	for _, flag := range input.Flags {
-		appendProviderGrammarValue(&index.flags, flag.command, frontier, flag)
+		i.flags = appendProviderGrammarValue(i.flags, flag.command, frontier, flag)
 	}
 	for _, form := range input.ArgumentForms {
-		appendProviderGrammarValue(&index.argumentForms, form.command, frontier, form)
+		i.argumentForms = appendProviderGrammarValue(i.argumentForms, form.command, frontier, form)
 	}
 }
 
@@ -764,112 +731,160 @@ func providerGrammarList[T any](base []T, values []providerGrammarValue[T], fron
 // the effective-declarations index is rebuildable acceleration keyed only by query scope.
 type effectiveGrammar struct {
 	base               grammarModel
-	state              *effectiveModel
+	state              *model
 	frontier           int
 	hasProviderGrammar bool
 }
 
-func (model *effectiveModel) effectiveGrammarLocked() (effectiveGrammar, bool) {
-	base, ok := model.base.Grammar()
+func (m *model) effectiveGrammarLocked() (effectiveGrammar, bool) {
+	base, ok := m.base.Grammar()
 	if !ok || !base.Valid() {
 		return effectiveGrammar{}, false
 	}
+	hasProviderGrammar := !m.grammar.empty()
 	result := effectiveGrammar{
 		base:               base,
-		state:              model,
-		frontier:           len(model.providers),
-		hasProviderGrammar: !model.grammar.empty(),
+		state:              m,
+		frontier:           len(m.providers),
+		hasProviderGrammar: hasProviderGrammar,
 	}
 	return result, true
 }
 
-func (model *effectiveModel) GrammarGeneration(grammar grammarView) (int, bool) {
-	if model == nil {
+func (m *model) GrammarGeneration(grammar grammarView) (int, bool) {
+	if m == nil {
 		return 0, false
 	}
 	effective, ok := grammar.(effectiveGrammar)
-	if !ok || effective.state != model {
+	if !ok || effective.state != m {
 		return 0, false
 	}
 	return effective.frontier, true
 }
 
-func (grammar effectiveGrammar) Root() CommandID { return grammar.base.Root() }
+func (g effectiveGrammar) Root() CommandID { return g.base.Root() }
 
-func (grammar effectiveGrammar) Dialect(command CommandID) (dialect, bool) {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.Dialect(command)
+func (g effectiveGrammar) Dialect(command CommandID) (dialect, bool) {
+	if !g.hasProviderGrammar {
+		return g.base.Dialect(command)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	if dialect, ok := providerGrammarLatest(grammar.state.grammar.dialects[command], grammar.frontier); ok {
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	if dialect, ok := providerGrammarLatest(g.state.grammar.dialects[command], g.frontier); ok {
 		return dialect, true
 	}
-	return grammar.base.Dialect(command)
+	return g.base.Dialect(command)
 }
 
-func (grammar effectiveGrammar) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.ProfileDialect(profile)
+func (g effectiveGrammar) ProfileDialect(profile GrammarProfileID) (dialect, bool) {
+	if !g.hasProviderGrammar {
+		return g.base.ProfileDialect(profile)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	if dialect, ok := providerGrammarLatest(grammar.state.grammar.profileDialects[profile], grammar.frontier); ok {
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	if dialect, ok := providerGrammarLatest(g.state.grammar.profileDialects[profile], g.frontier); ok {
 		return dialect, true
 	}
-	return grammar.base.ProfileDialect(profile)
+	return g.base.ProfileDialect(profile)
 }
 
-func (grammar effectiveGrammar) Profiles(command CommandID) []GrammarProfileID {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.Profiles(command)
+func (g effectiveGrammar) Profiles(command CommandID) []GrammarProfileID {
+	if !g.hasProviderGrammar {
+		return g.base.Profiles(command)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.Profiles(command), grammar.state.grammar.profiles[command], grammar.frontier)
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	profiles := g.base.Profiles(command)
+	return providerGrammarList(profiles, g.state.grammar.profiles[command], g.frontier)
 }
 
-func (grammar effectiveGrammar) CommandEntries(parent CommandID) []commandEntryGrammar {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.CommandEntries(parent)
+func (g effectiveGrammar) CommandEntries(parent CommandID) []commandEntryGrammar {
+	if !g.hasProviderGrammar {
+		return g.base.CommandEntries(parent)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.CommandEntries(parent), grammar.state.grammar.commandEntries[parent], grammar.frontier)
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	entries := g.base.CommandEntries(parent)
+	return providerGrammarList(entries, g.state.grammar.commandEntries[parent], g.frontier)
 }
 
-func (grammar effectiveGrammar) ActionCommands(parent CommandID) []actionCommandGrammar {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.ActionCommands(parent)
+func (g effectiveGrammar) ActionCommands(parent CommandID) []actionCommandGrammar {
+	if !g.hasProviderGrammar {
+		return g.base.ActionCommands(parent)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.ActionCommands(parent), grammar.state.grammar.actionCommands[parent], grammar.frontier)
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	actions := g.base.ActionCommands(parent)
+	return providerGrammarList(actions, g.state.grammar.actionCommands[parent], g.frontier)
 }
 
-func (grammar effectiveGrammar) ActionFlags(command CommandID) []semanticActionFlagGrammar {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.ActionFlags(command)
+func (g effectiveGrammar) ActionFlags(command CommandID) []semanticActionFlagGrammar {
+	if !g.hasProviderGrammar {
+		return g.base.ActionFlags(command)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.ActionFlags(command), grammar.state.grammar.actionFlags[command], grammar.frontier)
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	actionFlags := g.base.ActionFlags(command)
+	return providerGrammarList(actionFlags, g.state.grammar.actionFlags[command], g.frontier)
 }
 
-func (grammar effectiveGrammar) Flags(command CommandID) []flagGrammar {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.Flags(command)
+func (g effectiveGrammar) Flags(command CommandID) []flagGrammar {
+	if !g.hasProviderGrammar {
+		return g.base.Flags(command)
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.Flags(command), grammar.state.grammar.flags[command], grammar.frontier)
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	flags := g.base.Flags(command)
+	return providerGrammarList(flags, g.state.grammar.flags[command], g.frontier)
 }
 
-func (grammar effectiveGrammar) ArgumentForms(command CommandID) []argumentFormGrammar {
-	if !grammar.hasProviderGrammar {
-		return grammar.base.ArgumentForms(command)
+// firstSpellingLocked reads the same ordered flag population as Flags without
+// constructing a detached collection. The caller holds the model read lock.
+func (g effectiveGrammar) firstSpellingLocked(command CommandID, id FlagID) (string, bool) {
+	for _, flag := range g.base.flagsByCommand[command] {
+		if flag.id != id {
+			continue
+		}
+		if len(flag.spellings) != 0 {
+			return flag.spellings[0].text, true
+		}
 	}
-	grammar.state.mu.RLock()
-	defer grammar.state.mu.RUnlock()
-	return providerGrammarList(grammar.base.ArgumentForms(command), grammar.state.grammar.argumentForms[command], grammar.frontier)
+	if g.hasProviderGrammar {
+		for _, entry := range g.state.grammar.flags[command] {
+			if entry.frontier > g.frontier {
+				break
+			}
+			flag := entry.value
+			if flag.id != id {
+				continue
+			}
+			if len(flag.spellings) != 0 {
+				return flag.spellings[0].text, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (g effectiveGrammar) hasArgumentForms(command CommandID) bool {
+	if len(g.base.formsByCommand[command]) != 0 {
+		return true
+	}
+	if !g.hasProviderGrammar {
+		return false
+	}
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	entries := g.state.grammar.argumentForms[command]
+	return len(entries) != 0 && entries[0].frontier <= g.frontier
+}
+
+func (g effectiveGrammar) ArgumentForms(command CommandID) []argumentFormGrammar {
+	if !g.hasProviderGrammar {
+		return g.base.ArgumentForms(command)
+	}
+	g.state.mu.RLock()
+	defer g.state.mu.RUnlock()
+	forms := g.base.ArgumentForms(command)
+	return providerGrammarList(forms, g.state.grammar.argumentForms[command], g.frontier)
 }

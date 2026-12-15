@@ -8,6 +8,17 @@ import (
 	"strings"
 )
 
+type releaseOrderValue struct {
+	version semVer
+	ordinal int
+}
+
+type lifecycleOrder struct {
+	introduced releaseOrderValue
+	deprecated releaseOrderValue
+	removed    releaseOrderValue
+}
+
 type authoringLifecycleTarget interface {
 	authoringLifecycleTarget()
 }
@@ -30,38 +41,38 @@ func (authoringArgumentFormLifecycleTarget) authoringLifecycleTarget() {}
 
 func (authoringArgumentTermLifecycleTarget) authoringLifecycleTarget() {}
 
-func stageStaticLifecycles(input declarationPlan, source *declarationDraft, draft *declarationCandidate, state *staticAcceptanceState) error {
-	for index := range len(input.records) {
-		record := input.records[index]
+func (s *staticAcceptance) stageLifecycles() error {
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordLifecycleDirective {
 			continue
 		}
-		directive := source.lifecycleDirectives.entries[record.familyIndex].value
-		position := input.positionFor(index)
+		directive := s.plan.draft.lifecycleDirectives.entries[record.familyIndex].value
+		position := s.plan.positionFor(index)
 		lifecycle := directive.lifecycle
-		targetIndex, indexed := input.lifecycleTargetIndex(directive.target)
+		targetIndex, indexed := s.plan.lifecycleTargetIndex(directive.target)
 		if !indexed {
 			return errStaticDeclarationRejected
 		}
 		switch directive.target.(type) {
 		case authoringEnvironmentLifecycleTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.environment.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.environment.id.present() {
 				panic("cli: lifecycle target environment identity is unavailable")
 			}
-			draft.EnvironmentInputLifecycle(slot.environment, lifecycle, position)
+			s.candidate.EnvironmentInputLifecycle(slot.environment, lifecycle, position)
 		case authoringArgumentFormLifecycleTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.argumentForm.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.argumentForm.id.present() {
 				panic("cli: lifecycle target argument-form identity is unavailable")
 			}
-			draft.ArgumentFormLifecycle(slot.argumentForm, lifecycle, position)
+			s.candidate.ArgumentFormLifecycle(slot.argumentForm, lifecycle, position)
 		case authoringArgumentTermLifecycleTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.argumentTerm.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.argumentTerm.id.present() {
 				panic("cli: lifecycle target argument-term identity is unavailable")
 			}
-			draft.ArgumentTermLifecycle(slot.argumentTerm, lifecycle, position)
+			s.candidate.ArgumentTermLifecycle(slot.argumentTerm, lifecycle, position)
 		default:
 			return errStaticDeclarationRejected
 		}
@@ -70,229 +81,96 @@ func stageStaticLifecycles(input declarationPlan, source *declarationDraft, draf
 }
 
 // validateLifecycleLexicalCollisions joins declaration lifecycle authority to
-// the shared normalization/collision proof for any static declaration transaction.
-// Common declarations are checked in every concrete profile branch because a
-// profile is a namespace partition, while availability is deliberately not.
-func validateLifecycleLexicalCollisions(scheme ReleaseScheme, input declarationRecordInput, model grammarModel) []rejection {
+// the shared complete-token ownership proof. The proof retains the canonical
+// declaration path, effective profile branches and active lifecycle intervals,
+// so inherited declarations are not flattened into a descendant profile.
+func validateLifecycleLexicalCollisions(scheme ReleaseScheme, input declarationRecordInput, model grammarModel, deferredNamespace CommandID) []rejection {
 	ranks, rankRejections := lifecycleBoundaryRanks(scheme, input)
 	if len(rankRejections) != 0 {
 		return rankRejections
 	}
-	commandRecords := make(map[CommandEntryID]commandEntryRecord, len(input.CommandEntries))
-	canonicalByTarget := make(map[CommandID]ReleaseLifecycle)
-	grammarEntries := make(map[CommandEntryID]commandEntryGrammar, len(model.AllCommandEntries()))
-	for _, entry := range model.AllCommandEntries() {
-		grammarEntries[entry.id] = entry
+	rejections := validateDeclaredLifecycleIntervals(scheme, input, model, ranks)
+	index := newOwnershipIndex(model, input, scheme, ranks)
+	lexicalRejections := validateLexicalOwnership(index, nil, deferredNamespace)
+	rejections = append(rejections, lexicalRejections...)
+	clusterRejections := validateInitialClusterOwnership(index, deferredNamespace)
+	rejections = append(rejections, clusterRejections...)
+	return normalizeRejections(rejections)
+}
+
+// validateDeclaredLifecycleIntervals retains the established rejection for an
+// invalid normalization or an empty declaration interval. Ownership facts are
+// derived only from valid declarations; these rejections close the acceptance
+// decision before collision proof is observed.
+func validateDeclaredLifecycleIntervals(scheme ReleaseScheme, input declarationRecordInput, model grammarModel, ranks map[string]int64) []rejection {
+	var rejections []rejection
+	add := func(life ReleaseLifecycle, position declarationPosition, subject uint64) {
+		if _, ok := acceptanceLifecycleInterval(life, ranks); ok {
+			return
+		}
+		rejections = append(rejections, rejection{
+			Kind:    rejectionInvalidLifecycleInterval,
+			Order:   uint64(position),
+			Subject: subject,
+		})
 	}
-	for _, record := range input.CommandEntries {
-		commandRecords[record.meta.id] = record
-		if grammar, ok := grammarEntries[record.meta.id]; ok && grammar.kind == CommandEntryCanonical {
-			canonicalByTarget[record.target] = record.lifecycle
+	index := newOwnershipIndex(model, input, scheme, ranks)
+	canonical := make(map[CommandID]ReleaseLifecycle)
+	for target, entry := range index.canonical {
+		if life, ok := index.entryLife[entry.id]; ok {
+			canonical[target] = life
 		}
 	}
-	actionRecords := make(map[ActionEntryID]actionEntryRecord, len(input.ActionEntries))
+	for _, entry := range model.commandEntries {
+		life, ok := index.entryLife[entry.id]
+		if !ok {
+			continue
+		}
+		if entry.kind != CommandEntryCanonical {
+			life = commandTargetRecognitionLifecycle(scheme, entry.parent, entry.target, life, canonical, index.parents)
+		}
+		add(life, entry.position, 1<<32|uint64(entry.id))
+	}
 	for _, record := range input.ActionEntries {
-		actionRecords[record.meta.id] = record
+		add(record.lifecycle, record.meta.position, 2<<32|uint64(record.meta.id))
 	}
-	flagRecords := make(map[FlagID]flagRecord, len(input.Flags))
 	for _, record := range input.Flags {
-		flagRecords[record.meta.id] = record
+		add(record.lifecycle, record.meta.position, 3<<32|uint64(record.meta.id))
 	}
-	spellingRecords := make(map[FlagSpellingID]flagSpellingRecord, len(input.FlagSpellings))
 	for _, record := range input.FlagSpellings {
-		spellingRecords[record.meta.id] = record
+		add(record.lifecycle, record.meta.position, 4<<32|uint64(record.meta.id))
 	}
-
-	var lexical []lexicalEntry
-	commands := map[CommandID]struct{}{model.Root(): {}}
-	for _, entry := range model.AllCommandEntries() {
-		commands[entry.parent] = struct{}{}
+	flagLife := make(map[FlagID]ReleaseLifecycle, len(input.Flags))
+	for _, record := range input.Flags {
+		flagLife[record.meta.id] = record.lifecycle
 	}
-	for _, action := range model.AllActionCommands() {
-		commands[action.parent] = struct{}{}
+	for _, record := range input.FlagSpellings {
+		if life, ok := flagLife[record.flag]; ok {
+			combined := intersectReleaseLifecycles(scheme, life, record.lifecycle)
+			add(combined, record.meta.position, 4<<32|uint64(record.meta.id))
+		}
 	}
-	for command := range commands {
-		for _, profile := range grammarBranches(model, command) {
-			dialect, ok := grammarBranchDialect(model, command, profile)
-			if !ok {
-				failure := rejection{
-					Kind: rejectionStructuralInvalidity,
-				}
-				return []rejection{failure}
-			}
-			mode := dialect.CommandNormalization()
-			if !mode.valid() {
-				failure := rejection{
+	for _, record := range input.ArgumentForms {
+		add(record.lifecycle, record.meta.position, 5<<32|uint64(record.meta.id))
+	}
+	for _, record := range input.ArgumentTerms {
+		add(record.lifecycle, record.meta.position, 6<<32|uint64(record.meta.id))
+	}
+	for _, command := range inputCommands(model, index) {
+		for _, branch := range index.scopeBranches(command) {
+			if !branch.dialect.commandNormalization.valid() {
+				rejections = append(rejections, rejection{
 					Kind: rejectionInvalidNormalization,
-				}
-				return []rejection{failure}
+				})
 			}
-			for _, entry := range model.CommandEntries(command) {
-				if !grammarBranchContains(profile, entry.profile) {
-					continue
-				}
-				record, ok := commandRecords[entry.id]
-				if !ok {
-					failure := rejection{
-						Kind:  rejectionStructuralInvalidity,
-						Order: uint64(entry.position),
-					}
-					return []rejection{failure}
-				}
-				life := record.lifecycle
-				if entry.kind != CommandEntryCanonical {
-					life = intersectReleaseLifecycles(scheme, life, canonicalByTarget[entry.target])
-				}
-				interval, valid := acceptanceLifecycleInterval(life, ranks)
-				if !valid {
-					failure := rejection{
-						Kind:    rejectionInvalidLifecycleInterval,
-						Order:   uint64(entry.position),
-						Subject: uint64(entry.id.uint32()),
-					}
-					return []rejection{failure}
-				}
-				entry2 := lexicalEntry{
-					Name:      entry.name,
-					Mode:      mode,
-					Namespace: uint64(command.uint32()),
-					Profile:   uint64(profile.uint32()),
-					Lifecycle: interval,
-					Order:     uint64(entry.position),
-					Subject:   uint64(entry.id.uint32()),
-				}
-				lexical = append(lexical, entry2)
-			}
-			for _, action := range model.ActionCommands(command) {
-				record, ok := actionRecords[action.id]
-				if !ok {
-					failure := rejection{
-						Kind:  rejectionStructuralInvalidity,
-						Order: uint64(action.position),
-					}
-					return []rejection{failure}
-				}
-				interval, valid := acceptanceLifecycleInterval(record.lifecycle, ranks)
-				if !valid {
-					failure := rejection{
-						Kind:    rejectionInvalidLifecycleInterval,
-						Order:   uint64(action.position),
-						Subject: 1<<32 | uint64(action.id.uint32()),
-					}
-					return []rejection{failure}
-				}
-				entry3 := lexicalEntry{
-					Name:      action.name,
-					Mode:      mode,
-					Namespace: uint64(command.uint32()),
-					Profile:   uint64(profile.uint32()),
-					Lifecycle: interval,
-					Order:     uint64(action.position),
-					Subject:   1<<32 | uint64(action.id.uint32()),
-				}
-				lexical = append(lexical, entry3)
+			if !branch.dialect.flagNormalization.valid() {
+				rejections = append(rejections, rejection{
+					Kind: rejectionInvalidNormalization,
+				})
 			}
 		}
 	}
-
-	flagCommands := make(map[CommandID]struct{})
-	for _, flag := range model.AllFlags() {
-		flagCommands[flag.command] = struct{}{}
-	}
-	for _, action := range model.AllActionFlags() {
-		flagCommands[action.parent] = struct{}{}
-	}
-	for command := range flagCommands {
-		for _, profile := range grammarBranches(model, command) {
-			dialect, ok := grammarBranchDialect(model, command, profile)
-			if !ok {
-				failure := rejection{
-					Kind: rejectionStructuralInvalidity,
-				}
-				return []rejection{failure}
-			}
-			mode := dialect.FlagNormalization()
-			if !mode.valid() {
-				failure := rejection{
-					Kind: rejectionInvalidNormalization,
-				}
-				return []rejection{failure}
-			}
-			for _, flag := range model.Flags(command) {
-				if !grammarBranchContains(profile, flag.profile) {
-					continue
-				}
-				flagRecord, ok := flagRecords[flag.id]
-				if !ok {
-					failure := rejection{
-						Kind:  rejectionStructuralInvalidity,
-						Order: uint64(flag.position),
-					}
-					return []rejection{failure}
-				}
-				for _, spelling := range flag.Spellings() {
-					record, ok := spellingRecords[spelling.id]
-					if !ok {
-						failure := rejection{
-							Kind:  rejectionStructuralInvalidity,
-							Order: uint64(spelling.position),
-						}
-						return []rejection{failure}
-					}
-					life := intersectReleaseLifecycles(scheme, flagRecord.lifecycle, record.lifecycle)
-					interval, valid := acceptanceLifecycleInterval(life, ranks)
-					if !valid {
-						failure := rejection{
-							Kind:    rejectionInvalidLifecycleInterval,
-							Order:   uint64(spelling.position),
-							Subject: 2<<32 | uint64(spelling.id.uint32()),
-						}
-						return []rejection{failure}
-					}
-					entry4 := lexicalEntry{
-						Name:      spelling.text,
-						Mode:      mode,
-						Namespace: uint64(command.uint32()) | 1<<63,
-						Profile:   uint64(profile.uint32()),
-						Lifecycle: interval,
-						Order:     uint64(spelling.position),
-						Subject:   2<<32 | uint64(spelling.id.uint32()),
-					}
-					lexical = append(lexical, entry4)
-				}
-			}
-			for _, action := range model.ActionFlags(command) {
-				record, ok := actionRecords[action.id]
-				if !ok {
-					failure := rejection{
-						Kind:  rejectionStructuralInvalidity,
-						Order: uint64(action.position),
-					}
-					return []rejection{failure}
-				}
-				interval, valid := acceptanceLifecycleInterval(record.lifecycle, ranks)
-				if !valid {
-					failure := rejection{
-						Kind:    rejectionInvalidLifecycleInterval,
-						Order:   uint64(action.position),
-						Subject: 3<<32 | uint64(action.id.uint32()),
-					}
-					return []rejection{failure}
-				}
-				entry5 := lexicalEntry{
-					Name:      action.text,
-					Mode:      mode,
-					Namespace: uint64(command.uint32()) | 1<<63,
-					Profile:   uint64(profile.uint32()),
-					Lifecycle: interval,
-					Order:     uint64(action.position),
-					Subject:   3<<32 | uint64(action.id.uint32()),
-				}
-				lexical = append(lexical, entry5)
-			}
-		}
-	}
-	return validateLexicalCollisions(lexical)
+	return normalizeRejections(rejections)
 }
 
 func lifecycleBoundaryRanks(scheme ReleaseScheme, input declarationRecordInput) (map[string]int64, []rejection) {
@@ -317,6 +195,12 @@ func lifecycleBoundaryRanks(scheme ReleaseScheme, input declarationRecordInput) 
 	for _, r := range input.FlagSpellings {
 		add(r.lifecycle)
 	}
+	for _, r := range input.ArgumentForms {
+		add(r.lifecycle)
+	}
+	for _, r := range input.ArgumentTerms {
+		add(r.lifecycle)
+	}
 	if len(set) == 0 {
 		return map[string]int64{}, nil
 	}
@@ -327,22 +211,33 @@ func lifecycleBoundaryRanks(scheme ReleaseScheme, input declarationRecordInput) 
 		return nil, []rejection{failure}
 	}
 	values := make([]string, 0, len(set))
+	orders := make(map[string]releaseOrderValue, len(set))
 	for value := range set {
-		if scheme.validate(value) != nil {
+		order, err := scheme.state.resolveOrder(value)
+		if err != nil {
 			failure := rejection{
 				Kind: rejectionInvalidLifecycleInterval,
 			}
 			return nil, []rejection{failure}
 		}
+		orders[value] = order
 		values = append(values, value)
 	}
-	slices.SortFunc(values, func(left, right string) int {
-		order, _ := scheme.compare(left, right)
-		return order
-	})
+	compareValues := func(left, right string) int {
+		leftOrder := orders[left]
+		rightOrder := orders[right]
+		return scheme.compareOrder(leftOrder, rightOrder)
+	}
+	slices.SortFunc(values, compareValues)
 	ranks := make(map[string]int64, len(values))
+	var rank int64
 	for i, value := range values {
-		ranks[value] = int64(i + 1)
+		if i == 0 {
+			rank = 1
+		} else if scheme.compareOrder(orders[values[i-1]], orders[value]) != 0 {
+			rank++
+		}
+		ranks[value] = rank
 	}
 	return ranks, nil
 }
@@ -358,6 +253,15 @@ func acceptanceLifecycleInterval(l ReleaseLifecycle, ranks map[string]int64) (li
 	return interval, interval.Valid()
 }
 
+// commandTargetRecognitionLifecycle narrows a lexical entry by every
+// canonical command on its target path. For an alias that path has one step.
+func commandTargetRecognitionLifecycle(scheme ReleaseScheme, owner, target CommandID, life ReleaseLifecycle, canonical map[CommandID]ReleaseLifecycle, parents map[CommandID]CommandID) ReleaseLifecycle {
+	for current := target; current.present() && current != owner; current = parents[current] {
+		life = intersectReleaseLifecycles(scheme, life, canonical[current])
+	}
+	return life
+}
+
 func intersectReleaseLifecycles(scheme ReleaseScheme, left, right ReleaseLifecycle) ReleaseLifecycle {
 	if right == (ReleaseLifecycle{}) {
 		return left
@@ -366,17 +270,21 @@ func intersectReleaseLifecycles(scheme ReleaseScheme, left, right ReleaseLifecyc
 		return right
 	}
 	result := left
-	if result.IntroducedIn == "" ||
-		(right.IntroducedIn != "" && releaseAfter(scheme, right.IntroducedIn, result.IntroducedIn)) {
+	if result.IntroducedIn == "" {
+		result.IntroducedIn = right.IntroducedIn
+	} else if right.IntroducedIn != "" && releaseAfter(scheme, right.IntroducedIn, result.IntroducedIn) {
 		result.IntroducedIn = right.IntroducedIn
 	}
-	if result.RemovedIn == "" || (right.RemovedIn != "" && releaseBefore(scheme, right.RemovedIn, result.RemovedIn)) {
+	if result.RemovedIn == "" {
+		result.RemovedIn = right.RemovedIn
+	} else if right.RemovedIn != "" && releaseBefore(scheme, right.RemovedIn, result.RemovedIn) {
 		result.RemovedIn = right.RemovedIn
 	}
 	// Deprecation is presentation state, not active-interval ownership. Preserve
 	// the later applicable marker when both declarations carry one.
-	if result.DeprecatedIn == "" ||
-		(right.DeprecatedIn != "" && releaseAfter(scheme, right.DeprecatedIn, result.DeprecatedIn)) {
+	if result.DeprecatedIn == "" {
+		result.DeprecatedIn = right.DeprecatedIn
+	} else if right.DeprecatedIn != "" && releaseAfter(scheme, right.DeprecatedIn, result.DeprecatedIn) {
 		result.DeprecatedIn = right.DeprecatedIn
 	}
 	return result
@@ -406,47 +314,128 @@ var (
 
 const semVerCorePartCount = 3
 
-func validateLifecycle(scheme ReleaseScheme, lifecycle ReleaseLifecycle) error {
+func resolveLifecycle(scheme ReleaseScheme, lifecycle ReleaseLifecycle) (lifecycleOrder, error) {
 	if lifecycle == (ReleaseLifecycle{}) {
-		return nil
+		return lifecycleOrder{}, nil
 	}
 	if !scheme.valid() {
-		return errInvalidLifecycle
+		return lifecycleOrder{}, errInvalidLifecycle
 	}
-	for _, release := range []string{lifecycle.IntroducedIn, lifecycle.DeprecatedIn, lifecycle.RemovedIn} {
-		if release != "" && scheme.validate(release) != nil {
-			return errInvalidLifecycle
+	var order lifecycleOrder
+	if lifecycle.IntroducedIn != "" {
+		introduced, err := scheme.state.resolveOrder(lifecycle.IntroducedIn)
+		if err != nil {
+			return lifecycleOrder{}, errInvalidLifecycle
 		}
+		order.introduced = introduced
+	}
+	if lifecycle.DeprecatedIn != "" {
+		deprecated, err := scheme.state.resolveOrder(lifecycle.DeprecatedIn)
+		if err != nil {
+			return lifecycleOrder{}, errInvalidLifecycle
+		}
+		order.deprecated = deprecated
+	}
+	if lifecycle.RemovedIn != "" {
+		removed, err := scheme.state.resolveOrder(lifecycle.RemovedIn)
+		if err != nil {
+			return lifecycleOrder{}, errInvalidLifecycle
+		}
+		order.removed = removed
 	}
 	if lifecycle.IntroducedIn != "" && lifecycle.DeprecatedIn != "" {
-		cmp, _ := scheme.compare(lifecycle.IntroducedIn, lifecycle.DeprecatedIn)
-		if cmp > 0 {
-			return errInvalidLifecycle
+		if scheme.compareOrder(order.introduced, order.deprecated) > 0 {
+			return lifecycleOrder{}, errInvalidLifecycle
 		}
 	}
 	if lifecycle.IntroducedIn != "" && lifecycle.RemovedIn != "" {
-		cmp, _ := scheme.compare(lifecycle.IntroducedIn, lifecycle.RemovedIn)
-		if cmp >= 0 {
-			return errInvalidLifecycle
+		if scheme.compareOrder(order.introduced, order.removed) >= 0 {
+			return lifecycleOrder{}, errInvalidLifecycle
 		}
 	}
 	if lifecycle.DeprecatedIn != "" && lifecycle.RemovedIn != "" {
-		cmp, _ := scheme.compare(lifecycle.DeprecatedIn, lifecycle.RemovedIn)
-		if cmp >= 0 {
-			return errInvalidLifecycle
+		if scheme.compareOrder(order.deprecated, order.removed) >= 0 {
+			return lifecycleOrder{}, errInvalidLifecycle
 		}
 	}
-	return nil
+	return order, nil
 }
 
-type canonicalCommandPathStep struct {
-	Command CommandID
-	Entry   CommandEntryID
+func validateLifecycle(scheme ReleaseScheme, lifecycle ReleaseLifecycle) error {
+	_, err := resolveLifecycle(scheme, lifecycle)
+	return err
+}
+
+type commandPathStep struct {
+	command   CommandID
+	name      string
+	lifecycle ReleaseLifecycle
+	hidden    bool
+}
+
+type commandPath struct {
+	rootHidden bool
+	steps      []commandPathStep
+}
+
+func (p commandPath) lifecycle(scheme ReleaseScheme) ReleaseLifecycle {
+	var lifecycle ReleaseLifecycle
+	for _, step := range p.steps {
+		lifecycle = intersectEffectiveReleaseLifecycles(scheme, lifecycle, step.lifecycle)
+	}
+	return lifecycle
+}
+
+func (p commandPath) visible(visibility ReferenceVisibility) bool {
+	if visibility != ReferenceVisibilityPublic {
+		return true
+	}
+	if p.rootHidden {
+		return false
+	}
+	for _, step := range p.steps {
+		if step.hidden {
+			return false
+		}
+	}
+	return true
+}
+
+func (p commandPath) projectionState(scheme ReleaseScheme, visibility ReferenceVisibility) commandPathProjection {
+	lifecycle := p.lifecycle(scheme)
+	visible := p.visible(visibility)
+	state := commandPathProjection{
+		lifecycle: lifecycle,
+		visible:   visible,
+	}
+	return state
+}
+
+func (p commandPath) names() []string {
+	if len(p.steps) == 0 {
+		return nil
+	}
+	names := make([]string, len(p.steps))
+	for i, step := range p.steps {
+		names[i] = step.name
+	}
+	return names
+}
+
+func (p commandPath) commands() []CommandID {
+	if len(p.steps) == 0 {
+		return nil
+	}
+	commands := make([]CommandID, len(p.steps))
+	for i, step := range p.steps {
+		commands[i] = step.command
+	}
+	return commands
 }
 
 func canonicalGrammarEntry(grammar grammarView, parent, target CommandID) (commandEntryGrammar, bool) {
 	var canonical commandEntryGrammar
-	found := false
+	var found bool
 	for _, entry := range grammar.CommandEntries(parent) {
 		if entry.kind != CommandEntryCanonical || entry.target != target {
 			continue
@@ -460,71 +449,75 @@ func canonicalGrammarEntry(grammar grammarView, parent, target CommandID) (comma
 	return canonical, found
 }
 
-func reverseCanonicalCommandPath(reversed []canonicalCommandPathStep) []canonicalCommandPathStep {
-	path := make([]canonicalCommandPathStep, len(reversed))
-	for i := range reversed {
-		path[len(reversed)-1-i] = reversed[i]
+func walkCommandPath(ancestor, target CommandID, lookupCommand func(CommandID) (commandRecord, bool), lookupCanonical func(parent, target CommandID) (commandEntryGrammar, bool), lookupEntry func(CommandEntryID) (commandEntryRecord, bool)) (commandPath, error) {
+	if !ancestor.present() || !target.present() {
+		return commandPath{}, errInvalidModelTopology
 	}
-	return path
-}
-
-func canonicalCommandPath(model *effectiveModel, grammar grammarView, ancestor, target CommandID) ([]canonicalCommandPathStep, error) {
-	if model == nil || !model.Valid() || grammar == nil || !ancestor.present() || !target.present() {
-		return nil, errInvalidModelTopology
+	ancestorRecord, ok := lookupCommand(ancestor)
+	if !ok {
+		return commandPath{}, errInvalidModelTopology
 	}
-	if _, ok := model.Command(ancestor); !ok {
-		return nil, errInvalidModelTopology
+	path := commandPath{
+		rootHidden: ancestorRecord.presentation.hidden,
 	}
 	if ancestor == target {
-		return nil, nil
+		return path, nil
 	}
 
 	seen := make(map[CommandID]struct{})
-	var reversed []canonicalCommandPathStep
+	var steps []commandPathStep
 	current := target
 	for current != ancestor {
 		if _, duplicate := seen[current]; duplicate {
-			return nil, errInvalidModelTopology
+			return commandPath{}, errInvalidModelTopology
 		}
 		seen[current] = struct{}{}
 
-		command, ok := model.Command(current)
+		command, ok := lookupCommand(current)
 		if !ok {
-			return nil, errInvalidModelTopology
+			return commandPath{}, errInvalidModelTopology
 		}
 		parent, ok := command.Parent()
 		if !ok {
-			return nil, errInvalidModelTopology
+			return commandPath{}, errInvalidModelTopology
 		}
 
-		canonical, found := canonicalGrammarEntry(grammar, parent, current)
+		canonical, found := lookupCanonical(parent, current)
 		if !found {
-			return nil, errInvalidModelTopology
+			return commandPath{}, errInvalidModelTopology
 		}
-		if _, ok := model.CommandEntry(canonical.id); !ok {
-			return nil, errInvalidModelTopology
+		entry, ok := lookupEntry(canonical.id)
+		if !ok {
+			return commandPath{}, errInvalidModelTopology
 		}
-		step := canonicalCommandPathStep{
-			Command: current,
-			Entry:   canonical.id,
+		step := commandPathStep{
+			command:   current,
+			name:      canonical.name,
+			lifecycle: entry.lifecycle,
+			hidden:    command.presentation.hidden,
 		}
-		reversed = append(reversed, step)
+		steps = append(steps, step)
 		current = parent
 	}
-
-	return reverseCanonicalCommandPath(reversed), nil
+	slices.Reverse(steps)
+	path.steps = steps
+	return path, nil
 }
 
-func intersectCanonicalCommandPathLifecycle(model *effectiveModel, scheme ReleaseScheme, path []canonicalCommandPathStep) (ReleaseLifecycle, error) {
-	lifecycle := ReleaseLifecycle{}
-	for _, step := range path {
-		record, ok := model.CommandEntry(step.Entry)
-		if !ok {
-			return ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		lifecycle = intersectEffectiveReleaseLifecycles(scheme, lifecycle, record.lifecycle)
+func (m *model) commandPath(grammar grammarView, ancestor, target CommandID) (commandPath, error) {
+	if m == nil {
+		return commandPath{}, errInvalidModelTopology
 	}
-	return lifecycle, nil
+	if !m.Valid() {
+		return commandPath{}, errInvalidModelTopology
+	}
+	if grammar == nil {
+		return commandPath{}, errInvalidModelTopology
+	}
+	lookupCanonical := func(parent, target CommandID) (commandEntryGrammar, bool) {
+		return canonicalGrammarEntry(grammar, parent, target)
+	}
+	return walkCommandPath(ancestor, target, m.Command, lookupCanonical, m.CommandEntry)
 }
 
 func intersectEffectiveReleaseLifecycles(scheme ReleaseScheme, left, right ReleaseLifecycle) ReleaseLifecycle {
@@ -567,40 +560,43 @@ func earlierReleaseEndBoundary(scheme ReleaseScheme, left, right string) string 
 }
 
 func evaluateLifecycle(scheme ReleaseScheme, lifecycle ReleaseLifecycle, release string) (LifecycleState, error) {
-	if err := validateLifecycle(scheme, lifecycle); err != nil {
+	boundaries, err := resolveLifecycle(scheme, lifecycle)
+	if err != nil {
 		return LifecycleStateUnknown, err
 	}
+	valid := scheme.valid()
 	if release == "" {
 		switch {
-		case scheme.valid():
-			release = scheme.current()
+		case valid:
+			release = scheme.state.current
 		case lifecycle == (ReleaseLifecycle{}):
 			return LifecycleStateCurrent, nil
 		default:
 			return LifecycleStateUnknown, errInvalidLifecycle
 		}
 	}
-	if !scheme.valid() {
+	if !valid {
 		return LifecycleStateUnknown, errInvalidReleaseScheme
 	}
-	if err := scheme.validate(release); err != nil {
+	resolved, err := scheme.state.resolveOrder(release)
+	if err != nil {
 		return LifecycleStateUnknown, err
 	}
 	if lifecycle.IntroducedIn != "" {
-		cmp, _ := scheme.compare(release, lifecycle.IntroducedIn)
-		if cmp < 0 {
+		comparison := scheme.compareOrder(resolved, boundaries.introduced)
+		if comparison < 0 {
 			return LifecycleStateNotIntroduced, nil
 		}
 	}
 	if lifecycle.RemovedIn != "" {
-		cmp, _ := scheme.compare(release, lifecycle.RemovedIn)
-		if cmp >= 0 {
+		comparison := scheme.compareOrder(resolved, boundaries.removed)
+		if comparison >= 0 {
 			return LifecycleStateRemoved, nil
 		}
 	}
 	if lifecycle.DeprecatedIn != "" {
-		cmp, _ := scheme.compare(release, lifecycle.DeprecatedIn)
-		if cmp >= 0 {
+		comparison := scheme.compareOrder(resolved, boundaries.deprecated)
+		if comparison >= 0 {
 			return LifecycleStateDeprecated, nil
 		}
 	}
@@ -625,22 +621,15 @@ func parseSemVer(value string) (semVer, bool) {
 	if value == "" || strings.HasPrefix(value, "v") {
 		return result, false
 	}
-	coreAndPre := value
-	if plus := strings.IndexByte(coreAndPre, '+'); plus >= 0 {
-		build := coreAndPre[plus+1:]
+	coreAndPre, build, hasBuild := strings.Cut(value, "+")
+	if hasBuild {
 		if build == "" || !validDotIdentifiers(build) {
 			return result, false
 		}
-		coreAndPre = coreAndPre[:plus]
 	}
-	core := coreAndPre
-	pre := ""
-	if dash := strings.IndexByte(coreAndPre, '-'); dash >= 0 {
-		pre = coreAndPre[dash+1:]
-		core = coreAndPre[:dash]
-		if pre == "" {
-			return result, false
-		}
+	core, pre, hasPre := strings.Cut(coreAndPre, "-")
+	if hasPre && pre == "" {
+		return result, false
 	}
 	parts := strings.Split(core, ".")
 	if len(parts) != semVerCorePartCount {
@@ -683,7 +672,13 @@ func parseSemVer(value string) (semVer, bool) {
 }
 
 func parseCoreNumber(value string) (uint64, bool) {
-	if value == "" || (len(value) > 1 && value[0] == '0') || !allDigits(value) {
+	if value == "" {
+		return 0, false
+	}
+	if len(value) > 1 && value[0] == '0' {
+		return 0, false
+	}
+	if !allDigits(value) {
 		return 0, false
 	}
 	n, err := strconv.ParseUint(value, 10, 64)
@@ -702,7 +697,10 @@ func validDotIdentifiers(value string) bool {
 func validIdentifier(value string) bool {
 	for i := range len(value) {
 		b := value[i]
-		if (b < '0' || b > '9') && (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && b != '-' {
+		digit := b >= '0' && b <= '9'
+		upper := b >= 'A' && b <= 'Z'
+		lower := b >= 'a' && b <= 'z'
+		if !digit && !upper && !lower && b != '-' {
 			return false
 		}
 	}
@@ -763,18 +761,6 @@ func compareSemVer(left, right semVer) int {
 		}
 	}
 	return cmp.Compare(len(left.pre), len(right.pre))
-}
-
-func intersectStaticCommandPathLifecycle(model staticProgram, scheme ReleaseScheme, path []canonicalCommandPathStep) (ReleaseLifecycle, error) {
-	lifecycle := ReleaseLifecycle{}
-	for _, step := range path {
-		record, ok := model.CommandEntry(step.Entry)
-		if !ok {
-			return ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		lifecycle = intersectEffectiveReleaseLifecycles(scheme, lifecycle, record.lifecycle)
-	}
-	return lifecycle, nil
 }
 
 // targetDeprecatedDuringMigration classifies one shared release-lifecycle

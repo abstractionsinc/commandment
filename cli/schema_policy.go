@@ -5,46 +5,48 @@ import (
 	"strconv"
 )
 
-func effectiveDestinationSensitive(model *effectiveModel, destination ValueID) (bool, error) {
-	record, ok := model.Destination(destination)
+func (m *model) destinationSensitive(destination ValueID) (bool, error) {
+	record, ok := m.Destination(destination)
 	if !ok {
 		return false, errInvalidModelTopology
 	}
 	return record.sensitive, nil
 }
 
-func projectEffectiveValueOperand(model *effectiveModel, destination ValueID, operand any) (ValueOperand, error) {
-	record, ok := model.Destination(destination)
-	if !ok {
-		return ValueOperand{}, errInvalidModelTopology
-	}
-	return projectValueOperandRecord(record, operand)
-}
-
-func projectEffectiveRuleFailure(model *effectiveModel, id RuleID, definition ruleDefinition) (RuleFailure, error) {
+func (m *model) projectRuleFailure(id RuleID, definition ruleDefinition) (RuleFailure, error) {
 	kind := definition.Kind()
-	if !kind.valid() || !id.present() {
+	if !kind.valid() {
 		return RuleFailure{}, errInvalidModelTopology
 	}
-	result := RuleFailure{
-		RuleID:   RuleID(id.uint32()),
-		RuleKind: kind,
-		RuleCode: RuleCode(definition.Code()),
-		Subjects: destinationValueIDs(definition.Subjects()),
+	if !id.present() {
+		return RuleFailure{}, errInvalidModelTopology
 	}
-	if definition.Kind() == RuleMatch {
+	code := definition.Code()
+	subjects := append([]ValueID(nil), definition.subjects...)
+	result := RuleFailure{
+		RuleID:   id,
+		RuleKind: kind,
+		RuleCode: RuleCode(code),
+		Subjects: subjects,
+	}
+	if kind == RuleMatch {
 		result.Pattern = definition.Pattern()
 	}
-	if definition.Kind() == RuleItemCount || definition.Kind() == RuleEntryCount {
-		result.Count = countRange(definition.Count())
+	if kind == RuleItemCount || kind == RuleEntryCount {
+		count := definition.Count()
+		result.Count = countRange(count)
 	}
-	subjects := definition.Subjects()
-	if len(definition.Operands()) != 0 {
+	operands := definition.operands()
+	if len(operands) != 0 {
 		if len(subjects) == 0 {
 			return RuleFailure{}, errInvalidModelTopology
 		}
-		for _, operand := range definition.Operands() {
-			projected, err := projectEffectiveValueOperand(model, subjects[0], operand)
+		record, ok := m.Destination(subjects[0])
+		if !ok {
+			return RuleFailure{}, errInvalidModelTopology
+		}
+		for _, operand := range operands {
+			projected, err := projectValueOperandRecord(record, operand)
 			if err != nil {
 				return RuleFailure{}, err
 			}
@@ -70,12 +72,13 @@ func projectConditionEffect(effect ConditionEffect) (ConditionEffect, bool) {
 	}
 }
 
-func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bool, error), projectOperand func(ValueID, any) (ValueOperand, error), projectChild func(condition) (ConditionExpression, error)) (ConditionExpression, error) {
+func (p *projectionSource) projectConditionExpression(value condition) (ConditionExpression, error) {
 	if !value.Valid() {
 		return ConditionExpression{}, errInvalidModelTopology
 	}
+	destination := value.Destination()
 	result := ConditionExpression{
-		Destination: value.Destination(),
+		Destination: destination,
 	}
 	switch value.Kind() {
 	case conditionKindResolved:
@@ -111,14 +114,14 @@ func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bo
 	default:
 		return ConditionExpression{}, errInvalidModelTopology
 	}
-	if value.Destination().present() {
-		sensitiveValue, err := sensitive(value.Destination())
-		if err != nil {
-			return ConditionExpression{}, err
+	if destination.present() {
+		record, ok := p.destination(destination)
+		if !ok {
+			return ConditionExpression{}, errInvalidModelTopology
 		}
-		result.Sensitive = sensitiveValue
+		result.Sensitive = record.sensitive
 		for _, operand := range value.Operands() {
-			projected, err := projectOperand(value.Destination(), operand)
+			projected, err := projectValueOperandRecord(record, operand)
 			if err != nil {
 				return ConditionExpression{}, err
 			}
@@ -126,7 +129,7 @@ func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bo
 		}
 	}
 	for _, child := range value.Children() {
-		projected, err := projectChild(child)
+		projected, err := p.projectConditionExpression(child)
 		if err != nil {
 			return ConditionExpression{}, err
 		}
@@ -136,74 +139,41 @@ func projectConditionExpressionWith(value condition, sensitive func(ValueID) (bo
 	return result, nil
 }
 
-func projectPolicyConditionExpressionWith(value policyCondition, sensitive func(ValueID) (bool, error), projectOperand func(ValueID, any) (ValueOperand, error), projectChild func(policyCondition) (ConditionExpression, error)) (ConditionExpression, error) {
+func (p *projectionSource) projectPolicyConditionExpression(value policyCondition) (ConditionExpression, error) {
 	if !value.Valid() {
 		return ConditionExpression{}, errInvalidModelTopology
 	}
-	result := ConditionExpression{
-		Destination: value.Destination(),
-	}
-	switch value.Kind() {
-	case policyConditionResolved:
-		result.Kind = ConditionExpressionResolved
-	case policyConditionEqual:
-		result.Kind = ConditionExpressionEqual
-	case policyConditionNotEqual:
-		result.Kind = ConditionExpressionNotEqual
-	case policyConditionIn:
-		result.Kind = ConditionExpressionIn
-	case policyConditionNotIn:
-		result.Kind = ConditionExpressionNotIn
-	case policyConditionGreaterThan:
-		result.Kind = ConditionExpressionGreaterThan
-	case policyConditionAtLeast:
-		result.Kind = ConditionExpressionAtLeast
-	case policyConditionLessThan:
-		result.Kind = ConditionExpressionLessThan
-	case policyConditionAtMost:
-		result.Kind = ConditionExpressionAtMost
-	case policyConditionMatches:
-		result.Kind = ConditionExpressionMatch
-		result.Pattern = value.Pattern()
-	case policyConditionCommandSelected:
+	var result ConditionExpression
+	var children []policyCondition
+	switch variant := value.value.(type) {
+	case policyStructuralCondition:
+		return p.projectConditionExpression(variant.structural)
+	case policySelectedCondition:
 		result.Kind = ConditionExpressionCommandSelected
-		result.Destination = 0
-	case policyConditionContributedBy:
+	case policyProvenanceCondition:
 		result.Kind = ConditionExpressionContributedBy
-		for _, producerKind := range value.ProducerKinds() {
-			if !producerKind.valid() {
-				return ConditionExpression{}, errInvalidModelTopology
-			}
-			result.ProducerKinds = append(result.ProducerKinds, producerKind)
+		result.Destination = variant.destination
+		record, ok := p.destination(variant.destination)
+		if !ok {
+			return ConditionExpression{}, errInvalidModelTopology
 		}
-	case policyConditionAll:
-		result.Kind = ConditionExpressionAll
-		result.Destination = 0
-	case policyConditionAny:
-		result.Kind = ConditionExpressionAny
-		result.Destination = 0
-	case policyConditionNot:
+		result.Sensitive = record.sensitive
+		result.ProducerKinds = slices.Clone(variant.producerKinds)
+	case policyGroupCondition:
+		if variant.kind == policyConditionAll {
+			result.Kind = ConditionExpressionAll
+		} else {
+			result.Kind = ConditionExpressionAny
+		}
+		children = variant.children
+	case policyNegatedCondition:
 		result.Kind = ConditionExpressionNot
-		result.Destination = 0
+		children = []policyCondition{variant.child}
 	default:
 		return ConditionExpression{}, errInvalidModelTopology
 	}
-	if value.Destination().present() {
-		sensitiveValue, err := sensitive(value.Destination())
-		if err != nil {
-			return ConditionExpression{}, err
-		}
-		result.Sensitive = sensitiveValue
-		for _, operand := range value.Operands() {
-			projected, err := projectOperand(value.Destination(), operand)
-			if err != nil {
-				return ConditionExpression{}, err
-			}
-			result.Operands = append(result.Operands, projected)
-		}
-	}
-	for _, child := range value.Children() {
-		projected, err := projectChild(child)
+	for _, child := range children {
+		projected, err := p.projectPolicyConditionExpression(child)
 		if err != nil {
 			return ConditionExpression{}, err
 		}
@@ -224,20 +194,19 @@ func projectValueOperandRecord(record destinationRecord, operand any) (ValueOper
 	}
 
 	if valueType, ok := definition.ValueType(); ok && valueType.Kind == ValueKindCount {
+		value, ok := operand.(int)
+		if !ok {
+			return ValueOperand{}, errInvalidModelTopology
+		}
 		literal := ValueLiteral{
 			Type: valueType,
 		}
 		if sensitive {
 			literal.Sensitive = true
 			literal.Redacted = true
-			result.Literal = &literal
-			return result, nil
+		} else {
+			literal.Text = strconv.Itoa(value)
 		}
-		value, ok := operand.(int)
-		if !ok {
-			return ValueOperand{}, errInvalidModelTopology
-		}
-		literal.Text = strconv.Itoa(value)
 		result.Literal = &literal
 		return result, nil
 	}
@@ -253,16 +222,29 @@ func projectValueOperandRecord(record destinationRecord, operand any) (ValueOper
 		Type: valueType,
 	}
 	if sensitive {
+		// A protected operand is never formatted to discover representation.
+		// A finite canonical domain still decides exact membership through its
+		// captured typed equality, so a nonmember remains a valid absent literal.
+		if language.kind == valueLanguageKindDomain && !language.DynamicDomain() {
+			if _, member := language.canonicalRepresentation(operand); !member {
+				return result, nil
+			}
+		}
 		literal.Sensitive = true
 		literal.Redacted = true
 		result.Literal = &literal
 		return result, nil
 	}
-	text, err := language.Format(operand)
-	if err != nil {
-		return ValueOperand{}, errInvalidModelTopology
+	formatted, represented := language.canonicalRepresentation(operand)
+	if !represented {
+		if language.kind == valueLanguageKindDomain && !language.DynamicDomain() {
+			// A nonmember has no canonical literal but remains a legal semantic
+			// operand; it is not a topology failure.
+			return result, nil
+		}
+		return ValueOperand{}, errValueLanguageTypeMismatch
 	}
-	literal.Text = text
+	literal.Text = formatted.text
 	result.Literal = &literal
 	return result, nil
 }
@@ -270,9 +252,9 @@ func projectValueOperandRecord(record destinationRecord, operand any) (ValueOper
 func valueOperandLanguage(definition destinationDefinition) (valueLanguage, ValueType, bool, error) {
 	switch definition.Kind() {
 	case destinationKindScalar:
-		language, languageOK := definition.Language()
+		language, _ := definition.Language()
 		valueType, typeOK := definition.ValueType()
-		if !languageOK || !typeOK {
+		if !typeOK {
 			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
 		}
 		if language.DynamicDomain() {
@@ -280,9 +262,9 @@ func valueOperandLanguage(definition destinationDefinition) (valueLanguage, Valu
 		}
 		return language, valueType, true, nil
 	case destinationKindSequence:
-		language, languageOK := definition.Language()
+		language, _ := definition.Language()
 		valueType, typeOK := definition.ElementType()
-		if !languageOK || !typeOK {
+		if !typeOK {
 			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
 		}
 		if language.DynamicDomain() {
@@ -290,12 +272,12 @@ func valueOperandLanguage(definition destinationDefinition) (valueLanguage, Valu
 		}
 		return language, valueType, true, nil
 	case destinationKindKeyed:
-		language, languageOK := definition.KeyedLanguage()
+		language, _ := definition.KeyedLanguage()
 		valueType, typeOK := definition.KeyType()
-		if !languageOK || !typeOK {
+		if !typeOK {
 			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
 		}
-		return language.Key(), valueType, true, nil
+		return language.key, valueType, true, nil
 	case destinationKindOpaque,
 		destinationKindDerived,
 		destinationKindOptionalDerived,
@@ -337,8 +319,4 @@ func projectNoticeMatch(match noticeMatch) (NoticeMatch, bool) {
 		AdvisoryCode: AdvisoryCode(match.AdvisoryCode),
 	}
 	return result, true
-}
-
-func destinationValueIDs(values []ValueID) []ValueID {
-	return slices.Clone(values)
 }

@@ -1,35 +1,15 @@
 package cli
 
 import (
-	"errors"
 	"unicode"
 	"unicode/utf8"
 )
-
-// errInvalidShellCompletion reports an invalid compiled shell-completion catalog.
-var errInvalidShellCompletion = errors.New("application: invalid shell completion catalog")
 
 // shellCompletionProvider is one snapshotted provider in the compiled catalog.
 type shellCompletionProvider struct {
 	name      string
 	generator ShellCompletionGenerator
 	family    ShellFamily
-}
-
-// Name returns the provider catalog name.
-func (provider shellCompletionProvider) Name() string { return provider.name }
-
-// Valid reports whether the provider is structurally usable.
-func (provider shellCompletionProvider) Valid() bool {
-	return provider.name != "" && provider.generator != nil
-}
-
-// Generate renders an artifact from the snapshotted provider.
-func (provider shellCompletionProvider) Generate(generation ShellCompletionGeneration) (string, error) {
-	if !provider.Valid() {
-		return "", errInvalidShellCompletion
-	}
-	return provider.generator(generation)
 }
 
 // shellCompletionIdentity is the accepted identity of the synthesized shell-completion declarations.
@@ -50,39 +30,15 @@ type shellCompletionCatalog struct {
 	accepted shellCompletionIdentity
 }
 
-// freezeShellCompletionCatalog snapshots a non-empty provider catalog.
-func freezeShellCompletionCatalog(providers []shellCompletionProvider) shellCompletionCatalog {
-	copyProviders := append([]shellCompletionProvider(nil), providers...)
-	if len(copyProviders) == 0 {
-		panic("application: shell completion catalog requires providers")
-	}
-	for _, provider := range copyProviders {
-		if !provider.Valid() {
-			panic("application: invalid shell completion provider")
-		}
-	}
-	catalog := shellCompletionCatalog{
-		valid:     true,
-		providers: copyProviders,
-		identity:  &shellCompletionIdentity{},
-	}
-	return catalog
-}
-
 // Valid reports whether the catalog was constructed successfully.
-func (catalog shellCompletionCatalog) Valid() bool { return catalog.valid }
+func (c shellCompletionCatalog) Valid() bool { return c.valid }
 
 // Disabled reports whether the intrinsic is intentionally absent.
-func (catalog shellCompletionCatalog) Disabled() bool { return catalog.valid && catalog.disabled }
-
-// Providers returns a defensive copy of the compiled provider order.
-func (catalog shellCompletionCatalog) Providers() []shellCompletionProvider {
-	return append([]shellCompletionProvider(nil), catalog.providers...)
-}
+func (c shellCompletionCatalog) Disabled() bool { return c.valid && c.disabled }
 
 // Provider resolves one compiled provider by its exact catalog name.
-func (catalog shellCompletionCatalog) Provider(name string) (shellCompletionProvider, bool) {
-	for _, provider := range catalog.providers {
+func (c shellCompletionCatalog) Provider(name string) (shellCompletionProvider, bool) {
+	for _, provider := range c.providers {
 		if provider.name == name {
 			return provider, true
 		}
@@ -91,49 +47,67 @@ func (catalog shellCompletionCatalog) Provider(name string) (shellCompletionProv
 }
 
 // Selected reports whether command is the synthesized shell-completion intrinsic.
-func (catalog shellCompletionCatalog) Selected(command CommandID) bool {
-	identity := catalog.publishedIdentity()
-	return catalog.valid && !catalog.disabled && identity.command.present() && identity.command == command
+func (c shellCompletionCatalog) Selected(command CommandID) bool {
+	identity := c.publishedIdentity()
+	return c.valid && !c.disabled && identity.command.present() && identity.command == command
 }
 
 // ShellDestination returns the synthesized shell-provider destination.
-func (catalog shellCompletionCatalog) ShellDestination() ValueID {
-	return catalog.publishedIdentity().shell
+func (c shellCompletionCatalog) ShellDestination() ValueID {
+	identity := c.publishedIdentity()
+	return identity.shell
 }
 
 // VersionDestination returns the synthesized target-version destination.
-func (catalog shellCompletionCatalog) VersionDestination() ValueID {
-	return catalog.publishedIdentity().version
+func (c shellCompletionCatalog) VersionDestination() ValueID {
+	identity := c.publishedIdentity()
+	return identity.version
 }
 
 // VersionFlag returns the synthesized target-version flag.
-func (catalog shellCompletionCatalog) VersionFlag() FlagID {
-	return catalog.publishedIdentity().versionFlag
+func (c shellCompletionCatalog) VersionFlag() FlagID {
+	identity := c.publishedIdentity()
+	return identity.versionFlag
 }
 
-func (catalog shellCompletionCatalog) publishedIdentity() shellCompletionIdentity {
-	if catalog.identity == nil {
+func (c shellCompletionCatalog) publishedIdentity() shellCompletionIdentity {
+	if c.identity == nil {
 		return shellCompletionIdentity{}
 	}
 
-	return *catalog.identity
+	return *c.identity
 }
 
-func (catalog shellCompletionCatalog) publishIdentity() {
-	if !catalog.valid || catalog.disabled {
+func (c shellCompletionCatalog) publishIdentity() {
+	if !c.valid {
 		return
 	}
-	if catalog.identity == nil {
+	if c.disabled {
+		return
+	}
+	if c.identity == nil {
 		panic("cli: shell completion identity has no publication cell")
 	}
-	if catalog.identity.command.present() {
+	if c.identity.command.present() {
 		panic("cli: shell completion identity already published")
 	}
-	if !catalog.accepted.command.present() || !catalog.accepted.shell.present() || !catalog.accepted.shellTerm.present() || !catalog.accepted.version.present() || !catalog.accepted.versionFlag.present() {
+	if !c.accepted.command.present() {
+		panic("cli: shell completion identity is incomplete")
+	}
+	if !c.accepted.shell.present() {
+		panic("cli: shell completion identity is incomplete")
+	}
+	if !c.accepted.shellTerm.present() {
+		panic("cli: shell completion identity is incomplete")
+	}
+	if !c.accepted.version.present() {
+		panic("cli: shell completion identity is incomplete")
+	}
+	if !c.accepted.versionFlag.present() {
 		panic("cli: shell completion identity is incomplete")
 	}
 
-	*catalog.identity = catalog.accepted
+	*c.identity = c.accepted
 }
 
 type shellCompletionDraft struct {
@@ -148,7 +122,13 @@ type shellCompletionDraft struct {
 }
 
 func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shellCompletionCatalog) error {
-	if draft == nil || !catalog.Valid() || draft.shellCompletion.valid {
+	if draft == nil {
+		return errInvalidAuthoringTransaction
+	}
+	if !catalog.Valid() {
+		return errInvalidAuthoringTransaction
+	}
+	if draft.shellCompletion.valid {
 		return errInvalidAuthoringTransaction
 	}
 	if _, ok := draft.commands.resolve(draft, root); !ok {
@@ -162,7 +142,7 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 		draft.shellCompletion = staged
 		return nil
 	}
-	providers := catalog.Providers()
+	providers := catalog.providers
 	if len(providers) == 0 {
 		return errInvalidAuthoringTransaction
 	}
@@ -170,8 +150,8 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	commandPosition := draft.nextPosition()
 	command := commandDraft{
 		position: commandPosition,
-		parent: stagedCommandParent{
-			command: root,
+		parent: commandParent{
+			staged: root,
 		},
 		name: "completion",
 		description: Description{
@@ -181,8 +161,9 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	}
 	commandRef := draft.commands.append(draft, command)
 
+	position := draft.nextPosition()
 	dialect := dialectDirectiveDraft{
-		position:  draft.nextPosition(),
+		position:  position,
 		command:   commandRef,
 		kind:      dialectDirectiveFlagOrder,
 		flagOrder: FlagOrderInterspersed,
@@ -190,12 +171,17 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	}
 	draft.dialectDirectives.append(draft, dialect)
 
-	domain := Value.Domain(Value.Assign[string](), func(builder *ValueDomainBuilder[string]) {
+	assignment := Value.Assign[string]()
+	domain := Value.Domain(assignment, func(builder *ValueDomainBuilder[string]) {
 		for _, provider := range providers {
-			builder.Value(provider.Name(), provider.Name())
+			builder.Value(provider.name, provider.name)
 		}
 	})
-	shellDefinition, shellDefinitionComplete, shellUses := scalarDestinationDefinition[string](domain)
+	shellNormalized, err := normalizeValueLanguage[string](domain)
+	if err != nil {
+		return errInvalidAuthoringTransaction
+	}
+	shellDefinition, shellDefinitionComplete, shellUses := shellNormalized.scalarDefinition()
 	if !shellDefinitionComplete || !shellDefinition.Valid() {
 		return errInvalidAuthoringTransaction
 	}
@@ -213,12 +199,14 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	shellRef := draft.destinations.append(draft, shellDestination)
 
 	formPosition := draft.nextPosition()
-	formRef := draft.argumentForms.append(draft, argumentFormDraft{
+	formDraft := argumentFormDraft{
 		position: formPosition,
 		command:  commandRef,
 		valid:    true,
-	})
+	}
+	formRef := draft.argumentForms.append(draft, formDraft)
 	termPosition := draft.nextPosition()
+	count := Count.Exactly(1)
 	shellTerm := argumentTermDraft{
 		position:       termPosition,
 		command:        commandRef,
@@ -226,15 +214,26 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 		destination:    shellRef,
 		kind:           argumentTermValue,
 		name:           "shell",
-		count:          Count.Exactly(1),
+		count:          count,
 		description:    "Shell completion provider",
 		descriptionSet: true,
 		valid:          true,
 	}
 	termRef := draft.argumentTerms.append(draft, shellTerm)
 
-	versionDefinition, versionDefinitionComplete, versionUses := scalarDestinationDefinition[string](Value.String())
-	if !versionDefinitionComplete || !versionDefinition.Valid() || len(versionUses) != 0 {
+	versionText := Value.String()
+	versionNormalized, err := normalizeValueLanguage[string](versionText)
+	if err != nil {
+		return errInvalidAuthoringTransaction
+	}
+	versionDefinition, versionDefinitionComplete, versionUses := versionNormalized.scalarDefinition()
+	if !versionDefinitionComplete {
+		return errInvalidAuthoringTransaction
+	}
+	if !versionDefinition.Valid() {
+		return errInvalidAuthoringTransaction
+	}
+	if len(versionUses) != 0 {
 		return errInvalidAuthoringTransaction
 	}
 	versionPosition := draft.nextPosition()
@@ -250,12 +249,13 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	versionRef := draft.destinations.append(draft, versionDestination)
 
 	flagPosition := draft.nextPosition()
+	occurrences := Count.Optional()
 	versionFlag := flagDraft{
 		position:       flagPosition,
 		command:        commandRef,
 		destination:    versionRef,
 		producer:       flagProducerScalar,
-		occurrences:    Count.Optional(),
+		occurrences:    occurrences,
 		occurrencesSet: true,
 		placement:      FlagPlacementCommand,
 		placementSet:   true,
@@ -285,38 +285,78 @@ func stageShellCompletion(draft *declarationDraft, root commandRef, catalog shel
 	return nil
 }
 
-func acceptedShellCompletion(input declarationPlan, source *declarationDraft, state *staticAcceptanceState) (shellCompletionCatalog, bool) {
-	if source == nil || state == nil || !source.shellCompletion.valid || !source.shellCompletion.catalog.Valid() {
+func (s *staticAcceptance) shellCompletion() (shellCompletionCatalog, bool) {
+	if s == nil {
 		return shellCompletionCatalog{}, false
 	}
-	staged := source.shellCompletion
+	if s.plan.draft == nil {
+		return shellCompletionCatalog{}, false
+	}
+	if !s.plan.draft.shellCompletion.valid {
+		return shellCompletionCatalog{}, false
+	}
+	if !s.plan.draft.shellCompletion.catalog.Valid() {
+		return shellCompletionCatalog{}, false
+	}
+	staged := s.plan.draft.shellCompletion
 	catalog := staged.catalog
 	if catalog.Disabled() {
 		return catalog, true
 	}
-	commandIndex, commandOK := input.indexes.commands[staged.command]
-	shellIndex, shellOK := input.indexes.destinations[staged.shell]
-	termIndex, termOK := input.indexes.argumentTerms[staged.shellTerm]
-	versionIndex, versionOK := input.indexes.destinations[staged.version]
-	flagIndex, flagOK := input.indexes.flags[staged.versionFlag]
-	if !commandOK || !shellOK || !termOK || !versionOK || !flagOK {
+	commandIndex, commandOK := s.plan.indexes.commands[staged.command]
+	shellIndex, shellOK := s.plan.indexes.destinations[staged.shell]
+	termIndex, termOK := s.plan.indexes.argumentTerms[staged.shellTerm]
+	versionIndex, versionOK := s.plan.indexes.destinations[staged.version]
+	flagIndex, flagOK := s.plan.indexes.flags[staged.versionFlag]
+	if !commandOK {
 		return shellCompletionCatalog{}, false
 	}
-	command, commandOK := state.command(commandIndex)
-	shell, shellOK := state.destination(shellIndex)
-	termSlot, termOK := state.slot(termIndex)
-	version, versionOK := state.destination(versionIndex)
-	flagSlot, flagOK := state.slot(flagIndex)
-	if !commandOK || !shellOK || !termOK || !versionOK || !flagOK ||
-		!termSlot.argumentTerm.ID().present() || !flagSlot.flag.ID().present() {
+	if !shellOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !termOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !versionOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !flagOK {
+		return shellCompletionCatalog{}, false
+	}
+	command, commandOK := s.command(commandIndex)
+	shell, shellOK := s.destination(shellIndex)
+	termSlot, termOK := s.slot(termIndex)
+	version, versionOK := s.destination(versionIndex)
+	flagSlot, flagOK := s.slot(flagIndex)
+	if !commandOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !shellOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !termOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !versionOK {
+		return shellCompletionCatalog{}, false
+	}
+	if !flagOK {
+		return shellCompletionCatalog{}, false
+	}
+	shellTermID := termSlot.argumentTerm.id
+	if !shellTermID.present() {
+		return shellCompletionCatalog{}, false
+	}
+	versionFlagID := flagSlot.flag.id
+	if !versionFlagID.present() {
 		return shellCompletionCatalog{}, false
 	}
 	catalog.accepted = shellCompletionIdentity{
-		command:     command.ID(),
-		shell:       shell.ID(),
-		shellTerm:   termSlot.argumentTerm.ID(),
-		version:     version.ID(),
-		versionFlag: flagSlot.flag.ID(),
+		command:     command.id,
+		shell:       shell.id,
+		shellTerm:   shellTermID,
+		version:     version.id,
+		versionFlag: versionFlagID,
 	}
 	return catalog, true
 }
@@ -380,8 +420,8 @@ type shellCompletionDescriptor struct {
 	versionSensitive bool
 }
 
-func (descriptor shellCompletionDescriptor) valid() bool {
-	return validShellCompletionProviderName(descriptor.name) && descriptor.generator != nil
+func (d shellCompletionDescriptor) valid() bool {
+	return validShellCompletionProviderName(d.name) && d.generator != nil
 }
 
 type shellNamespace struct {
@@ -421,7 +461,10 @@ func (shellNamespace) Nushell() shellCompletionDescriptor {
 // case-folded nor Unicode-normalized. An invalid name or nil generator produces an
 // invalid provider that Compile and direct generation reject.
 func (shellNamespace) Custom(name string, generator ShellCompletionGenerator) ShellCompletionProvider {
-	if !validShellCompletionProviderName(name) || generator == nil {
+	if !validShellCompletionProviderName(name) {
+		return func() shellCompletionDescriptor { return shellCompletionDescriptor{} }
+	}
+	if generator == nil {
 		return func() shellCompletionDescriptor { return shellCompletionDescriptor{} }
 	}
 	return func() shellCompletionDescriptor {
@@ -446,7 +489,13 @@ func builtInShellCompletionDescriptor(family ShellFamily, versionSensitive bool)
 }
 
 func validShellCompletionProviderName(name string) bool {
-	if name == "" || !utf8.ValidString(name) || name[0] == '-' {
+	if name == "" {
+		return false
+	}
+	if !utf8.ValidString(name) {
+		return false
+	}
+	if name[0] == '-' {
 		return false
 	}
 	for _, r := range name {
@@ -482,9 +531,9 @@ func snapshotShellCompletion(config ShellCompletion) (shellCompletionCatalog, er
 	} else if len(providers) == 0 {
 		return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 	}
-	compiled := make([]shellCompletionProvider, 0, len(providers))
+	compiled := make([]shellCompletionProvider, len(providers))
 	seen := make(map[string]struct{}, len(providers))
-	for _, provider := range providers {
+	for i, provider := range providers {
 		if provider == nil {
 			return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 		}
@@ -496,11 +545,16 @@ func snapshotShellCompletion(config ShellCompletion) (shellCompletionCatalog, er
 			return shellCompletionCatalog{}, errInvalidShellCompletionProvider
 		}
 		seen[descriptor.name] = struct{}{}
-		compiled = append(compiled, shellCompletionProvider{
+		compiled[i] = shellCompletionProvider{
 			name:      descriptor.name,
 			generator: descriptor.generator,
 			family:    descriptor.family,
-		})
+		}
 	}
-	return freezeShellCompletionCatalog(compiled), nil
+	catalog := shellCompletionCatalog{
+		valid:     true,
+		providers: compiled,
+		identity:  &shellCompletionIdentity{},
+	}
+	return catalog, nil
 }

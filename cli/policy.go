@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,9 +25,10 @@ func prepareCondition(authored Condition, resolver destinationAcceptanceResolver
 	}
 	children := make([]condition, len(state.children))
 	for index, child := range state.children {
-		acceptedCondition, ok := prepareCondition(Condition{
+		draft := Condition{
 			state: child,
-		}, resolver)
+		}
+		acceptedCondition, ok := prepareCondition(draft, resolver)
 		if !ok {
 			return condition{}, false
 		}
@@ -41,52 +41,31 @@ func prepareCondition(authored Condition, resolver destinationAcceptanceResolver
 	}
 	switch kind {
 	case conditionKindResolved:
-		input := resolvedConditionInput{
-			Destination: destination,
-			Predicate:   state.predicate,
+		if state.predicate != nil {
+			return condition{}, false
 		}
-		return acceptResolvedCondition(input), true
+		accepted := acceptResolvedCondition(destination)
+		return accepted, true
 	case conditionKindEqual,
 		conditionKindNotEqual,
 		conditionKindGreaterThan,
 		conditionKindAtLeast,
 		conditionKindLessThan,
 		conditionKindAtMost:
-		input := comparisonConditionInput{
-			Kind:        kind,
-			Destination: destination,
-			Operands:    state.operands,
-			Predicate:   state.predicate,
-		}
-		return acceptComparisonCondition(input), true
+		accepted := acceptComparisonCondition(kind, destination, state.operands, state.predicate, state.ordered)
+		return accepted, true
 	case conditionKindIn, conditionKindNotIn:
-		input := membershipConditionInput{
-			Kind:        kind,
-			Destination: destination,
-			Operands:    state.operands,
-			Predicate:   state.predicate,
-		}
-		return acceptMembershipCondition(input), true
+		accepted := acceptMembershipCondition(kind, destination, state.operands, state.predicate, state.ordered)
+		return accepted, true
 	case conditionKindMatches:
-		input := patternConditionInput{
-			Destination: destination,
-			Pattern:     state.pattern,
-			Predicate:   state.predicate,
-		}
-		return acceptPatternCondition(input), true
+		accepted := acceptPatternCondition(destination, state.pattern, state.predicate)
+		return accepted, true
 	case conditionKindAll, conditionKindAny:
-		input := conditionGroupInput{
-			Kind:      kind,
-			Children:  children,
-			Predicate: state.predicate,
-		}
-		return acceptConditionGroup(input), true
+		accepted := acceptConditionGroup(kind, children)
+		return accepted, true
 	case conditionKindNot:
-		input := negatedConditionInput{
-			Children:  children,
-			Predicate: state.predicate,
-		}
-		return acceptNegatedCondition(input), true
+		accepted := acceptNegatedCondition(children)
+		return accepted, true
 	default:
 		return condition{}, false
 	}
@@ -134,11 +113,11 @@ func appendUniqueDestination(values []ValueID, value ValueID) []ValueID {
 
 func appendUniqueDependency(values []dependencyRequirement, value dependencyRequirement) []dependencyRequirement {
 	for index, existing := range values {
-		if existing.Destination() != value.Destination() {
+		if existing.destination != value.destination {
 			continue
 		}
 		// A required contribution replaces an optional edge at its original position.
-		if existing.Optional() && !value.Optional() {
+		if existing.optional && !value.optional {
 			values[index] = value
 		}
 		return values
@@ -153,16 +132,22 @@ func prepareRuleCondition(condition RuleCondition, resolver destinationAcceptanc
 	}
 	switch state.kind {
 	case ruleConditionStructural:
-		structural, valid := prepareCondition(Condition{
+		structuralInput := Condition{
 			state: state.structural,
-		}, resolver)
+		}
+		structural, valid := prepareCondition(structuralInput, resolver)
 		if !valid {
 			return policyCondition{}, false
 		}
-		return policyConditionFromStructural(structural), true
+		candidate := policyCondition{
+			value: policyStructuralCondition{
+				structural: structural,
+			},
+		}
+		return mustPolicyCondition(candidate), true
 	case ruleConditionCommandSelected:
 		prepared := policyCondition{
-			kind: policyConditionCommandSelected,
+			value: policySelectedCondition{},
 		}
 		return mustPolicyCondition(prepared), true
 	case ruleConditionContributedBy:
@@ -172,23 +157,25 @@ func prepareRuleCondition(condition RuleCondition, resolver destinationAcceptanc
 		}
 		producerKinds := make([]ValueProducerKind, len(state.producerKinds))
 		for i, producerKind := range state.producerKinds {
-			mapped, valid := semanticValueProducerKind(producerKind)
-			if !valid {
+			if !producerKind.valid() {
 				return policyCondition{}, false
 			}
-			producerKinds[i] = mapped
+			producerKinds[i] = producerKind
 		}
-		input := contributedByPolicyConditionInput{
-			Destination:   id,
-			ProducerKinds: producerKinds,
+		candidate := policyCondition{
+			value: policyProvenanceCondition{
+				destination:   id,
+				producerKinds: producerKinds,
+			},
 		}
-		return acceptContributedByPolicyCondition(input), true
+		return mustPolicyCondition(candidate), true
 	case ruleConditionAll, ruleConditionAny, ruleConditionNot:
 		children := make([]policyCondition, len(state.children))
 		for i, child := range state.children {
-			acceptedCondition, valid := prepareRuleCondition(validationRuleCondition{
+			childCondition := validationRuleCondition{
 				state: child,
-			}, resolver)
+			}
+			acceptedCondition, valid := prepareRuleCondition(childCondition, resolver)
 			if !valid {
 				return policyCondition{}, false
 			}
@@ -204,140 +191,15 @@ func prepareRuleCondition(condition RuleCondition, resolver destinationAcceptanc
 		default:
 			return policyCondition{}, false
 		}
-		if kind == policyConditionNot {
-			input := negatedPolicyConditionInput{
-				Children: children,
-			}
-			return acceptNegatedPolicyCondition(input), true
-		}
-		input := policyConditionGroupInput{
-			Kind:     kind,
-			Children: children,
-		}
-		return acceptPolicyConditionGroup(input), true
+		candidate := policyConditionFromChildren(kind, children)
+		return mustPolicyCondition(candidate), true
 	default:
 		return policyCondition{}, false
 	}
 }
 
-func policyConditionFromStructural(condition condition) policyCondition {
-	children := condition.Children()
-	policyChildren := make([]policyCondition, len(children))
-	for i, child := range children {
-		policyChildren[i] = policyConditionFromStructural(child)
-	}
-	predicate := func(value any) bool {
-		matched, ok := condition.TestResolvedValue(value)
-		return ok && matched
-	}
-	switch condition.Kind() {
-	case conditionKindResolved:
-		input := resolvedPolicyConditionInput{
-			Destination: condition.Destination(),
-		}
-		return acceptResolvedPolicyCondition(input)
-	case conditionKindEqual,
-		conditionKindNotEqual,
-		conditionKindGreaterThan,
-		conditionKindAtLeast,
-		conditionKindLessThan,
-		conditionKindAtMost:
-		kind := policyConditionEqual
-		conditionKind := condition.Kind()
-		switch conditionKind {
-		case conditionKindNotEqual:
-			kind = policyConditionNotEqual
-		case conditionKindGreaterThan:
-			kind = policyConditionGreaterThan
-		case conditionKindAtLeast:
-			kind = policyConditionAtLeast
-		case conditionKindLessThan:
-			kind = policyConditionLessThan
-		case conditionKindAtMost:
-			kind = policyConditionAtMost
-		default:
-		}
-		input := comparisonPolicyConditionInput{
-			Kind:        kind,
-			Destination: condition.Destination(),
-			Operands:    condition.Operands(),
-			Predicate:   predicate,
-		}
-		return acceptComparisonPolicyCondition(input)
-	case conditionKindIn, conditionKindNotIn:
-		kind := policyConditionIn
-		if condition.Kind() == conditionKindNotIn {
-			kind = policyConditionNotIn
-		}
-		input := membershipPolicyConditionInput{
-			Kind:        kind,
-			Destination: condition.Destination(),
-			Operands:    condition.Operands(),
-			Predicate:   predicate,
-		}
-		return acceptMembershipPolicyCondition(input)
-	case conditionKindMatches:
-		input := patternPolicyConditionInput{
-			Destination: condition.Destination(),
-			Pattern:     condition.Pattern(),
-			Predicate:   predicate,
-		}
-		return acceptPatternPolicyCondition(input)
-	case conditionKindAll, conditionKindAny:
-		kind := policyConditionAll
-		if condition.Kind() == conditionKindAny {
-			kind = policyConditionAny
-		}
-		input := policyConditionGroupInput{
-			Kind:     kind,
-			Children: policyChildren,
-		}
-		return acceptPolicyConditionGroup(input)
-	case conditionKindNot:
-		input := negatedPolicyConditionInput{
-			Children: policyChildren,
-		}
-		return acceptNegatedPolicyCondition(input)
-	default:
-		panic("semantic: invalid structural condition")
-	}
-}
-
-func semanticValueProducerKind(producerKind ValueProducerKind) (ValueProducerKind, bool) {
-	switch producerKind {
-	case ValueProducerKindFlag:
-		return ValueProducerKindFlag, true
-	case ValueProducerKindArgument:
-		return ValueProducerKindArgument, true
-	case ValueProducerKindRemainder:
-		return ValueProducerKindRemainder, true
-	case ValueProducerKindPassThrough:
-		return ValueProducerKindPassThrough, true
-	case ValueProducerKindShortcutDefault:
-		return ValueProducerKindShortcutDefault, true
-	case ValueProducerKindEnvironment:
-		return ValueProducerKindEnvironment, true
-	case ValueProducerKindInvocationDefault:
-		return ValueProducerKindInvocationDefault, true
-	case ValueProducerKindComputedDefault:
-		return ValueProducerKindComputedDefault, true
-	case ValueProducerKindStaticDefault:
-		return ValueProducerKindStaticDefault, true
-	case ValueProducerKindInitial:
-		return ValueProducerKindInitial, true
-	case ValueProducerKindSuppliedFact:
-		return ValueProducerKindSuppliedFact, true
-	case ValueProducerKindResolvedFact:
-		return ValueProducerKindResolvedFact, true
-	case ValueProducerKindDerived:
-		return ValueProducerKindDerived, true
-	default:
-		return ValueProducerKindUnknown, false
-	}
-}
-
 func prepareNoticeMatch(match NoticeMatch) (noticeMatch, bool) {
-	if !validNoticeMatch(match) {
+	if !match.valid() {
 		return noticeMatch{}, false
 	}
 	result := noticeMatch{
@@ -349,56 +211,75 @@ func prepareNoticeMatch(match NoticeMatch) (noticeMatch, bool) {
 	return result, true
 }
 
-func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, source *declarationDraft, state *staticAcceptanceState) error {
-	if draft == nil || state == nil {
+func (s *staticAcceptance) stagePolicies() error {
+	if s == nil {
 		panic("cli: invalid static policy acceptance state")
 	}
-	ruleSubjects := make([][]ValueID, len(input.records))
-	ruleDependencies := make([][]dependencyRequirement, len(input.records))
-	ruleLookups := make([]resolvedDestinationDependencies, len(input.records))
-	advisorySubjects := make([][]ValueID, len(input.records))
-	advisoryDependencies := make([][]dependencyRequirement, len(input.records))
-	advisoryLookups := make([]resolvedDestinationDependencies, len(input.records))
+	if s.candidate == nil {
+		panic("cli: invalid static policy acceptance state")
+	}
+	ruleSubjects := make([][]ValueID, len(s.plan.records))
+	ruleDependencies := make([][]dependencyRequirement, len(s.plan.records))
 
-	for index := range len(input.records) {
-		record := input.records[index]
-		kind := record.kind
-		switch kind {
+	advisorySubjects := make([][]ValueID, len(s.plan.records))
+	advisoryDependencies := make([][]dependencyRequirement, len(s.plan.records))
+
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		switch record.kind {
 		case declarationRecordRuleDirective:
-			directive := source.ruleDirectives.entries[record.familyIndex].value
-			ruleIndex, indexed := input.indexes.rules[directive.rule]
-			if !indexed || ruleIndex >= index || input.records[ruleIndex].commandIndex != record.commandIndex ||
-				input.records[ruleIndex].profileIndex != record.profileIndex {
+			directive := s.plan.draft.ruleDirectives.entries[record.familyIndex].value
+			ruleIndex, indexed := s.plan.indexes.rules[directive.rule]
+			if !indexed {
 				return errStaticDeclarationRejected
 			}
-			id := state.mustValueID(directive.destination)
-			addDestinationRelationLookup(&ruleLookups[ruleIndex], directive.destination, id)
+			if ruleIndex >= index {
+				return errStaticDeclarationRejected
+			}
+			if s.plan.records[ruleIndex].commandIndex != record.commandIndex {
+				return errStaticDeclarationRejected
+			}
+			if s.plan.records[ruleIndex].profileIndex != record.profileIndex {
+				return errStaticDeclarationRejected
+			}
+			id := s.mustValueID(directive.destination)
+
 			switch directive.kind {
 			case ruleDirectiveSubject:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
 			case ruleDirectiveDependency:
-				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, directive.optional))
+				requirement := acceptDependencyRequirement(id, directive.optional)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], requirement)
 			case ruleDirectiveGroupDependency:
 				ruleSubjects[ruleIndex] = appendUniqueDestination(ruleSubjects[ruleIndex], id)
-				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], acceptDependencyRequirement(id, directive.optional))
+				requirement := acceptDependencyRequirement(id, directive.optional)
+				ruleDependencies[ruleIndex] = appendUniqueDependency(ruleDependencies[ruleIndex], requirement)
 			default:
 				return errStaticDeclarationRejected
 			}
 		case declarationRecordAdvisoryDirective:
-			directive := source.advisoryDirectives.entries[record.familyIndex].value
-			advisoryIndex, indexed := input.indexes.advisories[directive.advisory]
-			if !indexed || advisoryIndex >= index ||
-				input.records[advisoryIndex].commandIndex != record.commandIndex ||
-				input.records[advisoryIndex].profileIndex != record.profileIndex {
+			directive := s.plan.draft.advisoryDirectives.entries[record.familyIndex].value
+			advisoryIndex, indexed := s.plan.indexes.advisories[directive.advisory]
+			if !indexed {
 				return errStaticDeclarationRejected
 			}
-			id := state.mustValueID(directive.destination)
-			addDestinationRelationLookup(&advisoryLookups[advisoryIndex], directive.destination, id)
+			if advisoryIndex >= index {
+				return errStaticDeclarationRejected
+			}
+			if s.plan.records[advisoryIndex].commandIndex != record.commandIndex {
+				return errStaticDeclarationRejected
+			}
+			if s.plan.records[advisoryIndex].profileIndex != record.profileIndex {
+				return errStaticDeclarationRejected
+			}
+			id := s.mustValueID(directive.destination)
+
 			switch directive.kind {
 			case advisoryDirectiveSubject:
 				advisorySubjects[advisoryIndex] = appendUniqueDestination(advisorySubjects[advisoryIndex], id)
 			case advisoryDirectiveDependency:
-				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], acceptDependencyRequirement(id, directive.optional))
+				requirement := acceptDependencyRequirement(id, directive.optional)
+				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], requirement)
 			default:
 				return errStaticDeclarationRejected
 			}
@@ -407,36 +288,36 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 		}
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
-		position := input.positionFor(index)
-		kind := record.kind
-		switch kind {
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		position := s.plan.positionFor(index)
+		switch record.kind {
 		case declarationRecordRule:
-			ref := state.slots[index].rule
-			if !ref.ID().present() {
+			ref := s.slots[index].rule
+			if !ref.id.present() {
 				panic("cli: accepted rule identity is unavailable")
 			}
-			ruleValue := source.rules.entries[record.familyIndex].value
+			ruleValue := s.plan.draft.rules.entries[record.familyIndex].value
 			if !validRuleDraft(ruleValue) {
 				return errStaticDeclarationRejected
 			}
-			subjects := append([]ValueID(nil), ruleSubjects[index]...)
-			dependencies := append([]dependencyRequirement(nil), ruleDependencies[index]...)
-			lookup := &ruleLookups[index]
+			subjects := ruleSubjects[index]
+			dependencies := ruleDependencies[index]
+
 			for _, relation := range ruleValue.destinations {
-				id := state.mustValueID(relation)
-				addDestinationRelationLookup(lookup, relation, id)
+				id := s.mustValueID(relation)
+
 				subjects = appendUniqueDestination(subjects, id)
-				dependencies = appendUniqueDependency(dependencies, acceptDependencyRequirement(id, false))
+				requirement := acceptDependencyRequirement(id, false)
+				dependencies = appendUniqueDependency(dependencies, requirement)
 			}
 			var activation *policyCondition
 			if ruleValue.activation != nil {
-				condition, valid := prepareRuleCondition(ruleValue.activation, state)
+				condition, valid := prepareRuleCondition(ruleValue.activation, s)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				activation = &condition
+				activation = new(condition)
 			}
 			var callback ruleCallback
 			if ruleValue.callback != nil {
@@ -445,12 +326,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 				default:
 					panic("cli: validated custom rule has invalid callback kind")
 				}
-				erased := ruleValue.callback
-				frozen := freezeResolvedDestinationDependencies(ruleLookups[index])
-				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (ruleCallbackResult, error) {
-					dependencies = dependencies.withStateAliases(frozen.keys)
-					return erased(ctx, configuration, dependencies)
-				}
+				callback = ruleCallback(ruleValue.callback)
 			}
 			count := semanticCountRange{}
 			if ruleValue.count.valid {
@@ -460,105 +336,76 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 					count = boundedCount(ruleValue.count.minimum, ruleValue.count.maximum)
 				}
 			}
-			var builtinPredicate ruleBuiltinPredicate
-			if ruleValue.builtinPredicate != nil {
-				erased := ruleValue.builtinPredicate
-				builtinPredicate = func(values []any) bool { return erased(values) }
-			}
-			var definition ruleDefinition
+			builtinPredicate := ruleBuiltinPredicate(ruleValue.builtinPredicate)
+			var payload ruleDefinitionPayload
 			if ruleValue.kind == RuleCustom {
-				input := customRuleDefinitionInput{
-					Subjects:     subjects,
-					Dependencies: dependencies,
-					Activation:   activation,
-					Payload:      prepareCustomRulePayload(string(ruleValue.code), ruleValue.callbackKind, callback),
-				}
-				definition = acceptCustomRuleDefinition(input)
+				payload = prepareCustomRulePayload(string(ruleValue.code), ruleValue.callbackKind, callback)
 			} else {
-				input := builtinRuleDefinitionInput{
-					Subjects:     subjects,
-					Dependencies: dependencies,
-					Activation:   activation,
-					Payload:      prepareBuiltinRulePayload(ruleValue.kind, ruleValue.operands, count, ruleValue.pattern, builtinPredicate),
-				}
-				definition = acceptBuiltinRuleDefinition(input)
+				payload = prepareBuiltinRulePayload(ruleValue.kind, ruleValue.operands, count, ruleValue.pattern, builtinPredicate)
 			}
-			draft.RuleDefinition(ref, definition, position)
+			definition := ruleDefinition{
+				subjects:     subjects,
+				dependencies: dependencies,
+				activation:   activation,
+				payload:      payload,
+			}
+			accepted := acceptRule(definition)
+			s.candidate.RuleDefinition(ref, accepted, position)
 		case declarationRecordAdvisory:
-			ref := state.slots[index].advisory
-			if !ref.ID().present() {
+			ref := s.slots[index].advisory
+			if !ref.id.present() {
 				panic("cli: accepted advisory identity is unavailable")
 			}
-			advisoryValue := source.advisories.entries[record.familyIndex].value
+			advisoryValue := s.plan.draft.advisories.entries[record.familyIndex].value
 			if !validAdvisoryDraft(advisoryValue) {
 				return errStaticDeclarationRejected
 			}
-			dependencies := append([]dependencyRequirement(nil), advisoryDependencies[index]...)
+			dependencies := advisoryDependencies[index]
 			if advisoryValue.kind != AdvisoryKindDetector && len(dependencies) != 0 {
 				return errStaticDeclarationRejected
 			}
-			var activation *condition
-			if advisoryValue.kind == AdvisoryKindConditional {
-				condition, valid := prepareCondition(advisoryValue.condition, state)
+			var payload advisoryPayload
+			switch advisoryValue.kind {
+			case AdvisoryKindAlways:
+				if advisoryValue.callback != nil {
+					panic("semantic: invalid Advisory definition")
+				}
+				payload = advisoryAlways{}
+			case AdvisoryKindConditional:
+				activation, valid := prepareCondition(advisoryValue.condition, s)
 				if !valid {
 					return errStaticDeclarationRejected
 				}
-				activation = &condition
-			}
-			var callback advisoryCallback
-			if advisoryValue.callback != nil {
-				erased := advisoryValue.callback
-				frozen := freezeResolvedDestinationDependencies(advisoryLookups[index])
-				callback = func(ctx context.Context, configuration any, dependencies Dependencies) (bool, error) {
-					dependencies = dependencies.withStateAliases(frozen.keys)
-					return erased(ctx, configuration, dependencies)
-				}
-			}
-			content := advisoryContent{
-				Code:     string(advisoryValue.advisory.Code),
-				Severity: uint8(advisoryValue.advisory.Severity),
-				Message:  advisoryValue.advisory.Message,
-				Reason:   advisoryValue.advisory.Reason,
-				Hint:     advisoryValue.advisory.Hint,
-			}
-			var definition advisoryDefinition
-			switch advisoryValue.kind {
-			case AdvisoryKindAlways:
-				if activation != nil || len(dependencies) != 0 || callback != nil {
+				if advisoryValue.callback != nil {
 					panic("semantic: invalid Advisory definition")
 				}
-				definition = acceptAlwaysAdvisoryDefinition(content, advisorySubjects[index])
-			case AdvisoryKindConditional:
-				condition := condition{}
-				if activation != nil {
-					condition = *activation
+				payload = advisoryConditional{
+					activation: activation,
 				}
-				if len(dependencies) != 0 || callback != nil {
-					panic("semantic: invalid Advisory definition")
-				}
-				definition = acceptConditionalAdvisoryDefinition(content, condition, advisorySubjects[index])
 			case AdvisoryKindDetector:
-				if activation != nil {
-					panic("semantic: invalid Advisory definition")
+				payload = advisoryDetector{
+					dependencies: dependencies,
+					callback:     advisoryCallback(advisoryValue.callback),
 				}
-				definition = acceptDetectorAdvisoryDefinition(content, advisorySubjects[index], dependencies, callback)
 			default:
 				panic("semantic: invalid Advisory definition")
 			}
-			draft.AdvisoryDefinition(ref, definition, position)
+			definition := acceptAdvisory(advisoryValue.advisory, advisorySubjects[index], payload)
+			s.candidate.AdvisoryDefinition(ref, definition, position)
 		case declarationRecordNoticeSuppression:
-			owner := state.mustCommand(record.commandIndex)
-			condition, valid := prepareCondition(source.noticeSuppressions.entries[record.familyIndex].value.condition, state)
+			owner := s.mustCommand(record.commandIndex)
+			condition, valid := prepareCondition(s.plan.draft.noticeSuppressions.entries[record.familyIndex].value.condition, s)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			match, valid := prepareNoticeMatch(source.noticeSuppressions.entries[record.familyIndex].value.match)
+			match, valid := prepareNoticeMatch(s.plan.draft.noticeSuppressions.entries[record.familyIndex].value.match)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			suppressionIndex := draft.NoticeSuppression(owner, match, condition, position)
+			suppressionIndex := s.candidate.NoticeSuppression(owner, match, condition, position)
 			if record.profileIndex >= 0 {
-				draft.NoticeSuppressionProfile(suppressionIndex, state.mustProfile(record.profileIndex), position)
+				profile := s.mustProfile(record.profileIndex)
+				s.candidate.NoticeSuppressionProfile(suppressionIndex, profile, position)
 			}
 		default:
 			continue
@@ -567,7 +414,7 @@ func stageStaticPolicies(draft *declarationCandidate, input declarationPlan, sou
 	return nil
 }
 
-func (draft *declarationCandidate) validatePolicyReferences(index referenceValidationIndex, rejections []rejection) []rejection {
+func (c *declarationCandidate) validatePolicyReferences(index referenceValidationIndex, rejections []rejection) []rejection {
 	commands := index.commands
 	destinations := index.destinations
 	flags := index.flags
@@ -577,9 +424,9 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 		effect ConditionEffect
 	}
 	seenConditionPolicies := make(map[conditionPolicyKey][]GrammarProfileID)
-	for _, record := range draft.input.ConditionPolicies {
+	for _, record := range c.input.ConditionPolicies {
 		target := record.target
-		validTarget := false
+		var validTarget bool
 		switch target.Kind() {
 		case conditionTargetCommand:
 			_, validTarget = commands[target.Command()]
@@ -588,7 +435,7 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 		case conditionTargetArgumentForm:
 			_, validTarget = forms[target.ArgumentForm()]
 		case conditionTargetArgumentTerm:
-			for _, term := range draft.input.ArgumentTerms {
+			for _, term := range c.input.ArgumentTerms {
 				if term.meta.id == target.ArgumentTerm() {
 					validTarget = true
 					break
@@ -597,7 +444,8 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 		case conditionTargetUnknown:
 		}
 		if !validTarget {
-			rejections = append(rejections, semanticRejection(record.position))
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		key := conditionPolicyKey{
@@ -606,132 +454,163 @@ func (draft *declarationCandidate) validatePolicyReferences(index referenceValid
 		}
 		for _, priorProfile := range seenConditionPolicies[key] {
 			if grammarProfilesOverlap(priorProfile, record.profile) {
-				rejections = append(rejections, semanticRejection(record.position))
+				rejected := semanticRejection(record.position)
+				rejections = append(rejections, rejected)
 				break
 			}
 		}
 		seenConditionPolicies[key] = append(seenConditionPolicies[key], record.profile)
 		for _, dependency := range record.condition.Dependencies() {
 			if _, ok := destinations[dependency]; !ok {
-				rejections = append(rejections, semanticRejection(record.position))
+				rejected := semanticRejection(record.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		if !structuralAvailabilityPhaseLegal(record, commands, destinations, flags, forms, draft.input.ArgumentTerms) {
-			rejections = append(rejections, semanticRejection(record.position))
+		if !structuralAvailabilityPhaseLegal(record, commands, destinations, flags, forms, c.input.ArgumentTerms) {
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
 		}
 	}
-	for _, record := range draft.input.Providers {
+	for _, record := range c.input.Providers {
 		if _, ok := commands[record.parent]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 		}
 		definition := record.definition
 		if !definition.Valid() {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		seen := make(map[ValueID]struct{})
-		for _, dependency := range definition.Dependencies() {
-			destination, ok := destinations[dependency.Destination()]
-			if !ok || !commandSameOrAncestor(commands, destination.command, record.parent) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, dependency := range definition.dependencies {
+			if !index.destinationInScope(record.parent, dependency.destination) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
-			if _, duplicate := seen[dependency.Destination()]; duplicate {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+			if _, duplicate := seen[dependency.destination]; duplicate {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
-			seen[dependency.Destination()] = struct{}{}
+			seen[dependency.destination] = struct{}{}
 		}
 	}
-	for _, record := range draft.input.Rules {
-		if _, ok := commands[record.command]; !ok || !record.definition.Valid() {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+	for _, record := range c.input.Rules {
+		if _, ok := commands[record.command]; !ok {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
+			continue
+		}
+		if !record.definition.Valid() {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		definition := record.definition
-		if definition.Kind() == RuleCustom && !validPolicyCode(definition.Code()) {
-			rejections = append(rejections, semanticRejection(record.meta.position))
-		}
-		for _, subject := range definition.Subjects() {
-			destination, ok := destinations[subject]
-			if !ok || !commandSameOrAncestor(commands, destination.command, record.command) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		if definition.Kind() == RuleCustom {
+			code := definition.Code()
+			if !validPolicyCode(code) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		for _, dependency := range definition.Dependencies() {
-			destination, ok := destinations[dependency.Destination()]
-			if !ok || !commandSameOrAncestor(commands, destination.command, record.command) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, subject := range definition.subjects {
+			if !index.destinationInScope(record.command, subject) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
+			}
+		}
+		for _, dependency := range definition.dependencies {
+			if !index.destinationInScope(record.command, dependency.destination) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 		if activation, ok := definition.Activation(); ok {
 			for _, dependency := range activation.Dependencies() {
-				destination, exists := destinations[dependency]
-				if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+				if !index.destinationInScope(record.command, dependency) {
+					rejected := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejected)
 				}
 			}
 		}
 	}
 	advisoryCodes := make(map[CommandID]map[string]struct{})
-	for _, record := range draft.input.Advisories {
-		if _, ok := commands[record.command]; !ok || !record.definition.Valid() {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+	for _, record := range c.input.Advisories {
+		if _, ok := commands[record.command]; !ok {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
+			continue
+		}
+		if !record.definition.Valid() {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		definition := record.definition
 		severity := NoticeSeverityUnknown
-		switch declaredSeverity := NoticeSeverity(definition.Severity()); declaredSeverity {
+		switch declaredSeverity := NoticeSeverity(definition.severity); declaredSeverity {
 		case NoticeSeverityUnknown:
 		case NoticeSeverityInformation, NoticeSeverityWarning:
 			severity = declaredSeverity
 		}
-		advisoryDeclarationValue := advisoryDeclaration{
-			Code:     definition.Code(),
-			Severity: severity,
-			Message:  definition.Message(),
-		}
-		if !validateAdvisoryDeclaration(advisoryDeclarationValue) {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+		declaredCode := definition.code
+		if !validAdvisoryContent(declaredCode, severity, definition.message) {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 		}
 		codes := advisoryCodes[record.command]
 		if codes == nil {
 			codes = make(map[string]struct{})
 			advisoryCodes[record.command] = codes
 		}
-		if _, duplicate := codes[definition.Code()]; duplicate {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+		if _, duplicate := codes[declaredCode]; duplicate {
+			rejected := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejected)
 		} else {
-			codes[definition.Code()] = struct{}{}
+			codes[declaredCode] = struct{}{}
 		}
-		for _, subject := range definition.Subjects() {
-			destination, ok := destinations[subject]
-			if !ok || !commandSameOrAncestor(commands, destination.command, record.command) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, subject := range definition.subjects {
+			if !index.destinationInScope(record.command, subject) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
-		for _, dependency := range definition.Dependencies() {
-			destination, ok := destinations[dependency.Destination()]
-			if !ok || !commandSameOrAncestor(commands, destination.command, record.command) {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, dependency := range definition.dependencies() {
+			if !index.destinationInScope(record.command, dependency.destination) {
+				rejected := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 		if activation, ok := definition.Activation(); ok {
 			for _, dependency := range activation.Dependencies() {
-				destination, exists := destinations[dependency]
-				if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+				if !index.destinationInScope(record.command, dependency) {
+					rejected := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejected)
 				}
 			}
 		}
 	}
-	for _, record := range draft.input.NoticeSuppressions {
-		if _, ok := commands[record.command]; !ok || !record.match.Valid() || !record.condition.Valid() {
-			rejections = append(rejections, semanticRejection(record.position))
+	for _, record := range c.input.NoticeSuppressions {
+		if _, ok := commands[record.command]; !ok {
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
+			continue
+		}
+		if !record.match.Valid() {
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
+			continue
+		}
+		if !record.condition.Valid() {
+			rejected := semanticRejection(record.position)
+			rejections = append(rejections, rejected)
 			continue
 		}
 		for _, dependency := range record.condition.Dependencies() {
-			destination, exists := destinations[dependency]
-			if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-				rejections = append(rejections, semanticRejection(record.position))
+			if !index.destinationInScope(record.command, dependency) {
+				rejected := semanticRejection(record.position)
+				rejections = append(rejections, rejected)
 			}
 		}
 	}
@@ -761,177 +640,89 @@ const (
 	policyConditionNot
 )
 
+// Structural Conditions remain the single accepted authority for their
+// predicates, metadata and child trees. Policy-only alternatives and mixed
+// groups have separate semantics; authoring and public detached expressions
+// likewise retain their distinct lifetimes.
 type policyCondition struct {
-	kind          policyConditionKind
+	value policyConditionVariant
+}
+
+type policyConditionVariant interface{ policyConditionVariant() }
+
+type policyStructuralCondition struct {
+	structural condition
+}
+
+type policySelectedCondition struct{}
+
+type policyProvenanceCondition struct {
 	destination   ValueID
-	operands      []any
-	pattern       string
 	producerKinds []ValueProducerKind
-	children      []policyCondition
-	predicate     func(any) bool
 }
 
-// resolvedPolicyConditionInput is the payload of one resolved policy condition.
-type resolvedPolicyConditionInput struct {
-	Destination ValueID
-	Predicate   func(any) bool
+type policyGroupCondition struct {
+	kind     policyConditionKind
+	children []policyCondition
 }
 
-// comparisonPolicyConditionInput is the payload shared by single-operand
-// comparison policy-condition variants.
-type comparisonPolicyConditionInput struct {
-	Kind        policyConditionKind
-	Destination ValueID
-	Operands    []any
-	Predicate   func(any) bool
+type policyNegatedCondition struct {
+	child policyCondition
 }
 
-// membershipPolicyConditionInput is the payload shared by set-membership
-// policy-condition variants.
-type membershipPolicyConditionInput struct {
-	Kind        policyConditionKind
-	Destination ValueID
-	Operands    []any
-	Predicate   func(any) bool
-}
+func (policyStructuralCondition) policyConditionVariant() {}
+func (policySelectedCondition) policyConditionVariant()   {}
+func (policyProvenanceCondition) policyConditionVariant() {}
+func (policyGroupCondition) policyConditionVariant()      {}
+func (policyNegatedCondition) policyConditionVariant()    {}
 
-// patternPolicyConditionInput is the payload of a pattern-match policy condition.
-type patternPolicyConditionInput struct {
-	Destination ValueID
-	Pattern     string
-	Predicate   func(any) bool
-}
-
-// contributedByPolicyConditionInput is the payload of a producer-kind membership condition.
-type contributedByPolicyConditionInput struct {
-	Destination   ValueID
-	ProducerKinds []ValueProducerKind
-	Predicate     func(any) bool
-}
-
-// policyConditionGroupInput is the payload shared by all/any policy composition.
-type policyConditionGroupInput struct {
-	Kind      policyConditionKind
-	Children  []policyCondition
-	Predicate func(any) bool
-}
-
-// negatedPolicyConditionInput is the payload of a not policy condition.
-type negatedPolicyConditionInput struct {
-	Children  []policyCondition
-	Predicate func(any) bool
-}
-
-func acceptResolvedPolicyCondition(input resolvedPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:        policyConditionResolved,
-		destination: input.Destination,
-		predicate:   input.Predicate,
+func policyConditionFromChildren(kind policyConditionKind, children []policyCondition) policyCondition {
+	var variant policyConditionVariant
+	if kind == policyConditionNot {
+		if len(children) != 1 {
+			panic("semantic: invalid policy negation")
+		}
+		variant = policyNegatedCondition{
+			child: children[0],
+		}
+	} else {
+		variant = policyGroupCondition{
+			kind:     kind,
+			children: append([]policyCondition(nil), children...),
+		}
 	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptComparisonPolicyCondition(input comparisonPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:        input.Kind,
-		destination: input.Destination,
-		operands:    input.Operands,
-		predicate:   input.Predicate,
+	accepted := policyCondition{
+		value: variant,
 	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptMembershipPolicyCondition(input membershipPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:        input.Kind,
-		destination: input.Destination,
-		operands:    input.Operands,
-		predicate:   input.Predicate,
-	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptPatternPolicyCondition(input patternPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:        policyConditionMatches,
-		destination: input.Destination,
-		pattern:     input.Pattern,
-		predicate:   input.Predicate,
-	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptContributedByPolicyCondition(input contributedByPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:          policyConditionContributedBy,
-		destination:   input.Destination,
-		producerKinds: input.ProducerKinds,
-		predicate:     input.Predicate,
-	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptPolicyConditionGroup(input policyConditionGroupInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:      input.Kind,
-		children:  input.Children,
-		predicate: input.Predicate,
-	}
-	return mustPolicyCondition(policyConditionValue)
-}
-
-func acceptNegatedPolicyCondition(input negatedPolicyConditionInput) policyCondition {
-	policyConditionValue := policyCondition{
-		kind:      policyConditionNot,
-		children:  input.Children,
-		predicate: input.Predicate,
-	}
-	return mustPolicyCondition(policyConditionValue)
+	return accepted
 }
 
 func mustPolicyCondition(condition policyCondition) policyCondition {
-	condition.operands = append([]any(nil), condition.operands...)
-	condition.producerKinds = append([]ValueProducerKind(nil), condition.producerKinds...)
-	condition.children = append([]policyCondition(nil), condition.children...)
+	if variant, ok := condition.value.(policyProvenanceCondition); ok {
+		variant.producerKinds = append([]ValueProducerKind(nil), variant.producerKinds...)
+		condition.value = variant
+	}
 	if !condition.Valid() {
 		panic("semantic: invalid policy condition")
 	}
 	return condition
 }
 
-func (condition policyCondition) Valid() bool {
-	simple := func(operandCount int) bool {
-		return condition.destination.present() && len(condition.operands) == operandCount && condition.pattern == "" &&
-			len(condition.producerKinds) == 0 &&
-			len(condition.children) == 0
-	}
-	switch condition.kind {
-	case policyConditionResolved:
-		return simple(0)
-	case policyConditionEqual,
-		policyConditionNotEqual,
-		policyConditionGreaterThan,
-		policyConditionAtLeast,
-		policyConditionLessThan,
-		policyConditionAtMost:
-		return simple(1)
-	case policyConditionIn, policyConditionNotIn:
-		return condition.destination.present() && condition.pattern == "" && len(condition.producerKinds) == 0 &&
-			len(condition.children) == 0
-	case policyConditionMatches:
-		return condition.destination.present() && len(condition.operands) == 0 && len(condition.producerKinds) == 0 &&
-			len(condition.children) == 0
-	case policyConditionCommandSelected:
-		return !condition.destination.present() && len(condition.operands) == 0 && condition.pattern == "" &&
-			len(condition.producerKinds) == 0 && len(condition.children) == 0
-	case policyConditionContributedBy:
-		if !condition.destination.present() || len(condition.operands) != 0 || condition.pattern != "" ||
-			len(condition.producerKinds) == 0 ||
-			len(condition.children) != 0 {
+func (c policyCondition) Valid() bool {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		return variant.structural.Valid()
+	case policySelectedCondition:
+		return true
+	case policyProvenanceCondition:
+		if !variant.destination.present() {
 			return false
 		}
-		seen := make(map[ValueProducerKind]struct{}, len(condition.producerKinds))
-		for _, producerKind := range condition.producerKinds {
+		if len(variant.producerKinds) == 0 {
+			return false
+		}
+		seen := make(map[ValueProducerKind]struct{}, len(variant.producerKinds))
+		for _, producerKind := range variant.producerKinds {
 			if !producerKind.valid() {
 				return false
 			}
@@ -941,113 +732,176 @@ func (condition policyCondition) Valid() bool {
 			seen[producerKind] = struct{}{}
 		}
 		return true
-	case policyConditionAll, policyConditionAny:
-		if condition.destination.present() || len(condition.operands) != 0 || condition.pattern != "" ||
-			len(condition.producerKinds) != 0 ||
-			len(condition.children) == 0 {
+	case policyGroupCondition:
+		if variant.kind != policyConditionAll && variant.kind != policyConditionAny {
 			return false
 		}
-		for _, child := range condition.children {
+		if len(variant.children) == 0 {
+			return false
+		}
+		for _, child := range variant.children {
 			if !child.Valid() {
 				return false
 			}
 		}
 		return true
-	case policyConditionNot:
-		return !condition.destination.present() && len(condition.operands) == 0 && condition.pattern == "" &&
-			len(condition.producerKinds) == 0 &&
-			len(condition.children) == 1 &&
-			condition.children[0].Valid()
+	case policyNegatedCondition:
+		return variant.child.Valid()
 	default:
 		return false
 	}
 }
 
-func (condition policyCondition) Kind() policyConditionKind { return condition.kind }
-
-func (condition policyCondition) Destination() ValueID { return condition.destination }
-
-func (condition policyCondition) Operands() []any { return append([]any(nil), condition.operands...) }
-
-func (condition policyCondition) Pattern() string { return condition.pattern }
-
-func (condition policyCondition) ProducerKinds() []ValueProducerKind {
-	return append([]ValueProducerKind(nil), condition.producerKinds...)
+func (c policyCondition) Kind() policyConditionKind {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		switch variant.structural.Kind() {
+		case conditionKindResolved:
+			return policyConditionResolved
+		case conditionKindEqual:
+			return policyConditionEqual
+		case conditionKindNotEqual:
+			return policyConditionNotEqual
+		case conditionKindIn:
+			return policyConditionIn
+		case conditionKindNotIn:
+			return policyConditionNotIn
+		case conditionKindGreaterThan:
+			return policyConditionGreaterThan
+		case conditionKindAtLeast:
+			return policyConditionAtLeast
+		case conditionKindLessThan:
+			return policyConditionLessThan
+		case conditionKindAtMost:
+			return policyConditionAtMost
+		case conditionKindMatches:
+			return policyConditionMatches
+		case conditionKindAll:
+			return policyConditionAll
+		case conditionKindAny:
+			return policyConditionAny
+		case conditionKindNot:
+			return policyConditionNot
+		default:
+			return policyConditionUnknown
+		}
+	case policySelectedCondition:
+		return policyConditionCommandSelected
+	case policyProvenanceCondition:
+		return policyConditionContributedBy
+	case policyGroupCondition:
+		return variant.kind
+	case policyNegatedCondition:
+		return policyConditionNot
+	default:
+		return policyConditionUnknown
+	}
 }
 
-func (condition policyCondition) Children() []policyCondition {
-	return append([]policyCondition(nil), condition.children...)
+func (c policyCondition) Destination() ValueID {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		return variant.structural.Destination()
+	case policyProvenanceCondition:
+		return variant.destination
+	default:
+		return ValueID(0)
+	}
 }
 
-func (condition policyCondition) CanEvaluate() bool {
-	if !condition.Valid() {
+func (c policyCondition) Operands() []any {
+	if variant, ok := c.value.(policyStructuralCondition); ok {
+		return variant.structural.Operands()
+	}
+	return nil
+}
+
+func (c policyCondition) Pattern() string {
+	if variant, ok := c.value.(policyStructuralCondition); ok {
+		return variant.structural.Pattern()
+	}
+	return ""
+}
+
+func (c policyCondition) ProducerKinds() []ValueProducerKind {
+	if variant, ok := c.value.(policyProvenanceCondition); ok {
+		return append([]ValueProducerKind(nil), variant.producerKinds...)
+	}
+	return nil
+}
+
+func (c policyCondition) Children() []policyCondition {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		children := variant.structural.Children()
+		result := make([]policyCondition, len(children))
+		for index, child := range children {
+			result[index] = policyCondition{
+				value: policyStructuralCondition{
+					structural: child,
+				},
+			}
+		}
+		return result
+	case policyGroupCondition:
+		return append([]policyCondition(nil), variant.children...)
+	case policyNegatedCondition:
+		return []policyCondition{variant.child}
+	default:
+		return nil
+	}
+}
+
+func (c policyCondition) CanEvaluate() bool {
+	if !c.Valid() {
 		return false
 	}
-	switch condition.kind {
-	case policyConditionResolved, policyConditionCommandSelected, policyConditionContributedBy:
+	return c.canEvaluateAdmitted()
+}
+
+func (c policyCondition) canEvaluateAdmitted() bool {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		return variant.structural.canEvaluateAdmitted()
+	case policySelectedCondition, policyProvenanceCondition:
 		return true
-	case policyConditionEqual, policyConditionNotEqual, policyConditionIn, policyConditionNotIn,
-		policyConditionGreaterThan, policyConditionAtLeast, policyConditionLessThan, policyConditionAtMost, policyConditionMatches:
-		return condition.predicate != nil
-	case policyConditionAll, policyConditionAny, policyConditionNot:
-		for _, child := range condition.children {
-			if !child.CanEvaluate() {
+	case policyGroupCondition:
+		for _, child := range variant.children {
+			if !child.canEvaluateAdmitted() {
 				return false
 			}
 		}
 		return true
+	case policyNegatedCondition:
+		return variant.child.canEvaluateAdmitted()
 	default:
 		return false
 	}
 }
 
-func (condition policyCondition) TestResolvedValue(value any) (bool, bool) {
-	if !condition.CanEvaluate() || condition.predicate == nil {
-		return false, false
+func (c policyCondition) Dependencies() []ValueID {
+	if variant, ok := c.value.(policyStructuralCondition); ok {
+		return variant.structural.Dependencies()
 	}
-	return condition.predicate(value), true
-}
-
-func (condition policyCondition) Dependencies() []ValueID {
-	if !condition.Valid() {
+	if !c.Valid() {
 		return nil
 	}
 	seen := make(map[ValueID]struct{})
 	var result []ValueID
 	var visit func(policyCondition)
 	visit = func(current policyCondition) {
-		if current.destination.present() {
-			if _, exists := seen[current.destination]; !exists {
-				seen[current.destination] = struct{}{}
-				result = append(result, current.destination)
+		if id := current.Destination(); id.present() {
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				result = append(result, id)
 			}
 		}
-		for _, child := range current.children {
+		for _, child := range current.Children() {
 			visit(child)
 		}
 	}
-	visit(condition)
+	visit(c)
 	return result
-}
-
-// NoticeSeverity is the private acceptance vocabulary for application Advisory
-// declaration validation. The public projection is adapted at the cli boundary.
-
-// advisoryDeclaration is the static subset needed to validate one application
-// Advisory before it enters the canonical semantic model.
-type advisoryDeclaration struct {
-	Code     string
-	Severity NoticeSeverity
-	Message  string
-}
-
-// noticeMatchDeclaration is the static subset needed to validate Notice
-// suppression shape. A nonzero narrow match is conjunctive; All is exclusive.
-type noticeMatchDeclaration struct {
-	All           bool
-	Severity      NoticeSeverity
-	FrameworkCode string
-	AdvisoryCode  string
 }
 
 func validPolicyCode(code string) bool {
@@ -1072,26 +926,50 @@ func validPolicyCode(code string) bool {
 	return !segmentStart
 }
 
-func validateAdvisoryDeclaration(advisory advisoryDeclaration) bool {
-	return validPolicyCode(advisory.Code) &&
-		(advisory.Severity == NoticeSeverityInformation || advisory.Severity == NoticeSeverityWarning) &&
-		strings.TrimSpace(advisory.Message) != ""
+func validAdvisoryContent(code string, severity NoticeSeverity, message string) bool {
+	if !validPolicyCode(code) {
+		return false
+	}
+	if !severity.valid() {
+		return false
+	}
+	return strings.TrimSpace(message) != ""
 }
 
-func validateNoticeMatch(match noticeMatchDeclaration) bool {
-	narrow := match.Severity != NoticeSeverityUnknown || match.FrameworkCode != "" || match.AdvisoryCode != ""
-	if match.All {
+func (m NoticeMatch) valid() bool {
+	narrow := m.Severity != NoticeSeverityUnknown || string(m.Code) != "" || string(m.AdvisoryCode) != ""
+	if m.All {
 		return !narrow
 	}
 	if !narrow {
 		return false
 	}
-	if match.Severity != NoticeSeverityUnknown && match.Severity != NoticeSeverityInformation &&
-		match.Severity != NoticeSeverityWarning {
+	if m.Severity != NoticeSeverityUnknown && !m.Severity.valid() {
 		return false
 	}
-	if match.AdvisoryCode != "" && !validPolicyCode(match.AdvisoryCode) {
+	if string(m.AdvisoryCode) != "" && !validPolicyCode(string(m.AdvisoryCode)) {
 		return false
 	}
 	return true
+}
+
+func (c policyCondition) snapshot() policyCondition {
+	switch variant := c.value.(type) {
+	case policyStructuralCondition:
+		variant.structural = variant.structural.snapshot()
+		c.value = variant
+	case policyProvenanceCondition:
+		variant.producerKinds = append([]ValueProducerKind(nil), variant.producerKinds...)
+		c.value = variant
+	case policyGroupCondition:
+		variant.children = append([]policyCondition(nil), variant.children...)
+		for i := range variant.children {
+			variant.children[i] = variant.children[i].snapshot()
+		}
+		c.value = variant
+	case policyNegatedCondition:
+		variant.child = variant.child.snapshot()
+		c.value = variant
+	}
+	return c
 }

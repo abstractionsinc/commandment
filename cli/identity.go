@@ -13,16 +13,16 @@ type identityScope struct {
 	operation   *operationIdentity
 }
 
-func (scope identityScope) valid() bool {
-	return scope.application != nil
+func (s identityScope) valid() bool {
+	return s.application != nil
 }
 
-func (scope identityScope) includes(other identityScope) bool {
-	if !scope.valid() || !other.valid() || other.application != scope.application {
+func (s identityScope) includes(other identityScope) bool {
+	if !s.valid() || !other.valid() || other.application != s.application {
 		return false
 	}
 	if other.operation == nil {
 		return true
 	}
-	return scope.operation == other.operation
+	return s.operation == other.operation
 }

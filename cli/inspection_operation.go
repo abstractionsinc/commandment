@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"slices"
 )
@@ -10,87 +9,127 @@ import (
 // When a downstream semantic fact cannot be established authoritatively, Inspection reports
 // InspectionStatusIncomplete rather than treating a zero or Unknown projection as Ready.
 func inspectApplication(ctx context.Context, app Application, request InspectionRequest) (Inspection, error) {
-	inspection, err := inspectApplicationUnpreserved(ctx, app, request)
-	return inspection, preserveIndependentCallerCancellation(ctx, err)
-}
-
-func inspectApplicationUnpreserved(ctx context.Context, app Application, request InspectionRequest) (Inspection, error) {
 	// Every rejected analysis path reports the same terminal inspection status.
 	rejected := Inspection{
 		Status: InspectionStatusRejected,
 	}
 	operation, err := beginInspection(app, request)
 	if err != nil {
-		return rejected, projectDiagnosticFailure(DiagnosticInvalidValue, "invalid inspection request", err)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticInvalidValue),
+				Message:          "invalid inspection request",
+				FrameworkMessage: true,
+			}},
+		}
+		failure := retainDiagnosticFailure(report, err)
+		return rejected, failure
 	}
 	operation.invocation.beginAnalysis()
 	defer func() {
-		finalizeOperationFrameworkPresentation(operation.invocation)
+		operation.invocation.finalizePresentation()
 	}()
 
 	grammar, err := analyzeCommittedGrammar(ctx, operation.invocation)
 	if err != nil {
-		return rejected, responseFileDiagnosticFailure(operation.invocation, err)
+		failure := acceptedResponseFailure(operation.invocation, err)
+		var acceptedGrammar *grammarResult
+		if prefix, ok := responseExpansionFailurePrefix(err); ok {
+			acceptedGrammar = &prefix.Grammar
+		}
+		return operation.earlyFailure(acceptedGrammar, failure)
 	}
-	if code, supplyErr := operation.invocation.supplyFailure(); supplyErr != nil {
-		return rejected, operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
+	if supplyErr := operation.invocation.supplyFailure(); supplyErr != nil {
+		grammarFailures := operation.invocation.establishedGrammarFailures(&grammar)
+		failure := joinOrdered(supplyErr, grammarFailures)
+		return operation.earlyFailure(&grammar, failure)
 	}
 
 	selector, err := settleInvocationLocaleSelector(ctx, operation.invocation, grammar)
 	if err != nil {
-		return rejected, err
+		return operation.earlyFailure(&grammar, err)
 	}
-	locale, err := selectEffectiveLocale(string(operation.invocation.input.locale), string(selector), operation.invocation.program.Application().localization.SourceLocale())
+	application := operation.invocation.program.Application()
+	locale, err := selectEffectiveLocale(string(operation.invocation.input.locale), string(selector), application.localization.source)
 	if err != nil {
-		return rejected, operationDiagnosticFailure(operation.invocation, DiagnosticInvalidValue, "invalid invocation locale", err)
+		presentation := operation.invocation.FrameworkPresentation()
+		localeReport := payload{
+			Presentation: presentation,
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticInvalidValue),
+				Message:          "invalid invocation locale",
+				FrameworkMessage: true,
+			}},
+		}
+		retained := retainDiagnosticFailure(localeReport, err)
+		grammarFailures := operation.invocation.establishedGrammarFailures(&grammar)
+		failure := joinOrdered(retained, grammarFailures)
+		return operation.earlyFailure(&grammar, failure)
 	}
 	operation.invocation.FinalizeFrameworkPresentationLocale(locale)
 
-	referenceOptionsValue := ReferenceOptions{
-		Locale:     Locale(locale),
-		Visibility: ReferenceVisibilityAll,
-		Order:      ReferenceOrderDeclaration,
+	providerNamespaces := operation.invocation.analysis.providers.outcomes()
+	materializationFailure := operation.invocation.materializationFailure(providerNamespaces)
+	var demandedDomains []int
+	var supplyFailure error
+	grammarComplete := !grammar.failed() && len(grammar.IncompleteNamespaces) == 0
+	if materializationFailure == nil && grammarComplete && !grammar.Selection.ActionSelected() {
+		demanded, _, err := operation.invocation.prepareValues(ctx, grammar)
+		if err != nil {
+			supplyFailure = err
+		} else {
+			demandedDomains = demanded
+			materializationFailure = operation.invocation.materializationFailure(providerNamespaces)
+		}
 	}
-	reference, err := projectOperationReference(operation.invocation, referenceOptionsValue)
+	// All declaration publication permitted by this inspection frontier has
+	// settled. Construct the catalog once from the effective model.
+	domainOutcomes := operation.invocation.analysis.domains.outcomes()
+
+	catalog, profiles, err := operation.invocation.inspectionCatalog(Locale(locale), &grammar)
 	if err != nil {
 		return Inspection{}, err
 	}
-	operation.result = inspectionFromReference(reference)
+	operation.result = catalog
+	operation.profileProjection = profiles
 	result := &operation.result
 	result.Locale = Locale(locale)
-	result.EvaluatedRelease = reference.EvaluatedRelease
-	result.Selection.Command = projectGrammarSelection(grammar.Selection)
-	result.Selection.Action = projectGrammarActionSelection(grammar, reference)
-	result.Sources = projectOperationSources(operation.invocation)
-	result.Origins = projectOperationOrigins(operation.invocation)
-	result.Tokens = projectGrammarTokens(operation.invocation, grammar, reference)
+	result.Selection.Command = grammar.Selection.public()
+	result.Selection.Action = projectGrammarActionSelection(grammar, result)
+	result.Sources = operation.invocation.sources()
+	result.Origins = operation.invocation.origins()
+	result.Tokens = projectGrammarTokens(operation.invocation, grammar, result)
 	result.Truncated = grammar.Truncated
 	applyGrammarPresence(result, grammar)
+	applySelectedGrammarProfiles(result, grammar)
 	applyDefaultCommandSelections(result, grammar)
 	applyArgumentFormSelection(result, grammar)
-	effectiveModel := operation.invocation.analysis.effectiveModel
+	effectiveModel := operation.invocation.analysis.model
 	applyStructuralConditionInspection(result, effectiveModel, grammar, valueAnalysis{}, false)
 
-	providerNamespaces := operation.invocation.providerNamespaces()
-	applyProviderMaterialization(result, providerNamespaces, operation.invocation.ProviderPublications())
-	providerDiagnostics, providerCause := providerMaterializationDiagnostics(providerNamespaces)
-	providerStart := len(result.Diagnostics)
-	result.Diagnostics = append(result.Diagnostics, providerDiagnostics...)
-	if len(providerDiagnostics) != 0 {
-		operation.block(providerStart, len(result.Diagnostics))
-		return operation.finish(false), providerDiagnosticFailure(operation.invocation, providerNamespaces, providerCause)
-	}
-
-	grammarStart := len(result.Diagnostics)
-	diagnostics, projectionTruncated := grammarDiagnostics(operation.invocation, grammar, result.Tokens)
-	result.Diagnostics = append(result.Diagnostics, diagnostics...)
-	result.Truncated = result.Truncated || projectionTruncated
-	if len(grammar.Issues) != 0 {
-		operation.block(grammarStart, len(result.Diagnostics))
-		return operation.finish(false), grammarDiagnosticFailure(operation.invocation, grammar, result.Diagnostics, result.Truncated)
+	publications := operation.invocation.ProviderPublications()
+	applyProviderMaterialization(result, providerNamespaces, publications)
+	if materializationFailure != nil || grammar.failed() {
+		dependencyValues := operation.invocation.analysis.dependencySnapshot()
+		projectValueAnalysis(result, effectiveModel, dependencyValues)
+		dependencyFailure := operation.invocation.analysis.settledValueFailures(operation.invocation, effectiveModel, dependencyValues)
+		grammarFailure := grammarResultFailure(operation.invocation, grammar)
+		// Grammar owns its failure order unless the materialization frontier
+		// established a separate failure first.
+		failure := joinOrdered(grammarFailure, dependencyFailure)
+		blocked := func(issue grammarIssue) bool {
+			return len(issue.blockedBy) != 0
+		}
+		if materializationFailure != nil || slices.ContainsFunc(grammar.Issues, blocked) {
+			failure = joinOrdered(materializationFailure, dependencyFailure, grammarFailure)
+		}
+		failure = operation.publishAcceptedFailure(failure, dependencyValues)
+		return operation.finish(false), failure
 	}
 	if len(grammar.IncompleteNamespaces) != 0 {
-		return operation.finish(false), nil
+		dependencyValues := operation.invocation.analysis.dependencySnapshot()
+		_, err := operation.projectSettledValues(effectiveModel, dependencyValues)
+		return operation.finish(false), err
 	}
 
 	switch result.Selection.Action.Selected {
@@ -104,41 +143,31 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 		panic("cli: invalid Inspection action selection")
 	}
 
-	if code, supplyErr := operation.invocation.finalizeSupplies(ctx, grammar.Selection); supplyErr != nil {
-		return operation.finish(false), operationDiagnosticFailure(operation.invocation, code, "invocation value supply failed", supplyErr)
+	if supplyFailure != nil {
+		failure := operation.publishAcceptedFailure(supplyFailure, valueAnalysis{})
+		return operation.finish(false), failure
 	}
 
-	demandedDomains := demandedDynamicDomainsForValueAnalysis(operation.invocation, grammar)
-	domainOutcomes := operation.invocation.materializeDynamicDomains(ctx, grammar, demandedDomains)
-	applyDynamicDomainMaterialization(result, operation.invocation, effectiveModel, Locale(locale), domainOutcomes)
-	domainDiagnostics, domainCause := dynamicDomainMaterializationDiagnostics(domainOutcomes)
-	domainStart := len(result.Diagnostics)
-	result.Diagnostics = append(result.Diagnostics, domainDiagnostics...)
-	if len(domainDiagnostics) != 0 {
-		operation.block(domainStart, len(result.Diagnostics))
-		return operation.finish(false), dynamicDomainDiagnosticFailure(operation.invocation, domainOutcomes, domainCause)
-	}
 	if !dynamicDomainOutcomesComplete(domainOutcomes, demandedDomains) {
-		return operation.finish(false), nil
+		dependencyValues := operation.invocation.analysis.dependencySnapshot()
+		_, err := operation.projectSettledValues(effectiveModel, dependencyValues)
+		return operation.finish(false), err
 	}
 
-	valueAnalysis := analyzeValues(ctx, operation.invocation, grammar)
-	enforceEffectiveDomainMembership(effectiveModel, &valueAnalysis)
-	valuesComplete := projectValueAnalysis(result, effectiveModel, valueAnalysis) && !valueAnalysisIncomplete(valueAnalysis)
-	valueStart := len(result.Diagnostics)
-	valueDiagnostics, valueProjectionTruncated := applyValueDiagnostics(result, operation.invocation, effectiveModel, valueAnalysis)
-	result.Diagnostics = append(result.Diagnostics, valueDiagnostics...)
-	result.Truncated = result.Truncated || valueProjectionTruncated
-	if len(valueDiagnostics) != 0 {
-		operation.block(valueStart, len(result.Diagnostics))
-		return operation.finish(false), valueDiagnosticFailure(operation.invocation, effectiveModel, valueAnalysis, valueDiagnostics, result.Truncated)
+	valueAnalysis := operation.invocation.analysis.resolveValues(ctx, operation.invocation, grammar)
+	valuesComplete, err := operation.projectSettledValues(effectiveModel, valueAnalysis)
+	if err != nil {
+		return operation.finish(false), err
 	}
 	if !valuesComplete {
 		return operation.finish(false), nil
 	}
 
 	structuralComplete := applyStructuralConditionInspection(result, effectiveModel, grammar, valueAnalysis, true)
-	if !structuralComplete || !inspectionPostValueComplete(effectiveModel, grammar) {
+	if !structuralComplete {
+		return operation.finish(false), nil
+	}
+	if !inspectionPostValueComplete(effectiveModel, grammar) {
 		return operation.finish(false), nil
 	}
 
@@ -146,14 +175,19 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 	policyStart := len(result.Diagnostics)
 	policyDiagnostics, policyCause := applyPolicyAnalysis(result, operation.invocation, Locale(locale), valueAnalysis, policyAnalysis)
 	result.Diagnostics = append(result.Diagnostics, policyDiagnostics...)
-	result.Notices = append(result.Notices, projectLifecycleNoticeInspections(effectiveModel, grammar, valueAnalysis, policyAnalysis)...)
+	lifecycleNotices := projectLifecycleNoticeInspections(operation.invocation, Locale(locale), grammar, valueAnalysis, policyAnalysis)
+	result.Notices = append(result.Notices, lifecycleNotices...)
 	result.Truncated = result.Truncated || policyAnalysis.Truncated
 	if policyAnalysis.Unsupported {
 		return operation.finish(false), nil
 	}
 	if policyAnalysis.Blocked || len(policyDiagnostics) != 0 {
 		operation.block(policyStart, len(result.Diagnostics))
-		return operation.finish(false), policyDiagnosticFailure(operation.invocation, effectiveModel, policyDiagnostics, policyAnalysis.Truncated, policyCause)
+		return operation.finish(false), policyDiagnosticFailure(operation.invocation, policyDiagnostics, policyAnalysis.Truncated, policyCause)
+	}
+
+	if ctx.Err() != nil {
+		return operation.finish(false), nil
 	}
 
 	signalStart := len(result.Diagnostics)
@@ -171,34 +205,88 @@ func inspectApplicationUnpreserved(ctx context.Context, app Application, request
 	return operation.finish(true), nil
 }
 
-func (operation *inspectionOperation) block(start, end int) {
-	if operation == nil || operation.blocked || end <= start {
-		return
+// Project the value facts already settled at the current invocation frontier.
+func (o *inspectionOperation) projectSettledValues(model *model, analysis valueAnalysis) (bool, error) {
+	result := &o.result
+	complete := projectValueAnalysis(result, model, analysis) && !valueAnalysisIncomplete(analysis)
+	// This phase owns one bulk value payload. No earlier diagnostic can
+	// coexist with the successful grammar/materialization frontier.
+	if len(result.Diagnostics) != 0 {
+		panic("cli: ordinary value projection follows published failure diagnostics")
 	}
-	operation.blocked = true
-	operation.blockingStart = start
-	operation.blockingEnd = end
+	diagnostics, truncated := applyValueDiagnostics(result, o.invocation, model, analysis)
+	result.Truncated = result.Truncated || truncated
+	if len(diagnostics) != 0 || truncated {
+		diagnosticValues := o.invocation.analysis.diagnosticPayload(o.invocation, result.Truncated)
+		failure := valueDiagnosticFailure(diagnosticValues, model, analysis, diagnostics)
+		return false, o.publishAcceptedFailure(failure, valueAnalysis{})
+	}
+	return complete, nil
 }
 
-func (operation *inspectionOperation) finish(ready bool) Inspection {
-	if operation == nil {
+// Publish exact retained diagnostics and their participant relationships in
+// the accepted input namespace, after one ordered budget selection.
+func (o *inspectionOperation) publishAcceptedFailure(failure error, values valueAnalysis) error {
+	owner := o.invocation.FrameworkPresentation()
+	limit := o.invocation.DiagnosticLimit()
+	budget := diagnosticBudget{
+		owner: owner,
+		limit: limit,
+	}
+	failure = budget.retain(failure)
+	result := &o.result
+	sources := o.invocation.sources()
+	origins := o.invocation.origins()
+	report := budget.reportAfter(o.invocation, sources, origins)
+	result.Diagnostics = report.Diagnostics
+	result.Repairs = report.Repairs
+	result.Truncated = result.Truncated || report.Truncated
+	result.Sources, result.Origins = report.Sources, report.Origins
+	attachValueDiagnostics(result, o.invocation.analysis, values, budget.admission.ranges)
+	o.blocked = false
+	o.block(0, len(result.Diagnostics))
+	return failure
+}
+
+func (o *inspectionOperation) block(start, end int) {
+	if o == nil || end <= start {
+		return
+	}
+	if o.blocked {
+		if start != o.blockingEnd {
+			panic("cli: noncontiguous inspection blocking diagnostics")
+		}
+		o.blockingEnd = end
+		return
+	}
+	o.blocked = true
+	o.blockingStart = start
+	o.blockingEnd = end
+}
+
+func (o *inspectionOperation) finish(ready bool) Inspection {
+	if o == nil {
 		panic("cli: nil inspection operation")
 	}
-	if operation.blocked {
-		operation.result.Status = InspectionStatusRejected
-		operation.result.ExecutionAdmission.Status = ExecutionAdmissionBlocked
-		operation.result.ExecutionAdmission.BlockingDiagnosticIndexes = operation.result.ExecutionAdmission.BlockingDiagnosticIndexes[:0]
-		for index := operation.blockingStart; index < operation.blockingEnd; index++ {
-			operation.result.ExecutionAdmission.BlockingDiagnosticIndexes = append(operation.result.ExecutionAdmission.BlockingDiagnosticIndexes, index)
+	if o.profileProjection {
+		finishInspectionDomainCatalog(&o.result)
+	}
+	completeInspectionEligibility(&o.result)
+	if o.blocked {
+		o.result.Status = InspectionStatusRejected
+		o.result.ExecutionAdmission.Status = ExecutionAdmissionBlocked
+		o.result.ExecutionAdmission.BlockingDiagnosticIndexes = o.result.ExecutionAdmission.BlockingDiagnosticIndexes[:0]
+		for index := o.blockingStart; index < o.blockingEnd; index++ {
+			o.result.ExecutionAdmission.BlockingDiagnosticIndexes = append(o.result.ExecutionAdmission.BlockingDiagnosticIndexes, index)
 		}
-		return operation.result
+		return o.result
 	}
 	if ready {
-		operation.result.Status = InspectionStatusReady
-		return operation.result
+		o.result.Status = InspectionStatusReady
+		return o.result
 	}
-	operation.result.Status = InspectionStatusIncomplete
-	return operation.result
+	o.result.Status = InspectionStatusIncomplete
+	return o.result
 }
 
 func dynamicDomainOutcomesComplete(outcomes map[int]dynamicDomainOutcome, demanded []int) bool {
@@ -211,87 +299,20 @@ func dynamicDomainOutcomesComplete(outcomes map[int]dynamicDomainOutcome, demand
 	return true
 }
 
-func providerMaterializationDiagnosticCode(status providerOutcomeStatus) (DiagnosticCode, bool) {
-	switch status {
-	case providerOutcomeBuilderMisuse:
-		return DiagnosticBuilderMisuse, true
-	case providerOutcomeRejected:
-		return DiagnosticInvalidCommandBatch, true
-	case providerOutcomeFailed:
-		return DiagnosticCommandProviderFailure, true
-	case providerOutcomeCanceled:
-		return DiagnosticCommandProviderCancellation, true
-	default:
-		return "", false
-	}
-}
-
-func providerMaterializationDiagnostics(namespaces map[CommandID]providerNamespaceOutcome) ([]Diagnostic, error) {
-	owners := make([]CommandID, 0, len(namespaces))
-	for owner := range namespaces {
-		owners = append(owners, owner)
-	}
-	slices.SortFunc(owners, func(left, right CommandID) int { return cmp.Compare(left.uint32(), right.uint32()) })
-	var diagnostics []Diagnostic
-	var causes []error
-	for _, owner := range owners {
-		for _, outcome := range namespaces[owner].results {
-			code, ok := providerMaterializationDiagnosticCode(outcome.status)
-			if !ok {
-				continue
-			}
-			diagnosticValue := Diagnostic{
-				Code:     code,
-				Command:  CommandID(owner.uint32()),
-				Provider: CommandProviderID(outcome.provider.uint32()),
-			}
-			diagnostics = append(diagnostics, diagnosticValue)
-			causes = appendError(causes, outcome.err)
-		}
-	}
-	return diagnostics, joinOrdered(causes...)
-}
-
-func providerDiagnosticFailure(operation *invocation, namespaces map[CommandID]providerNamespaceOutcome, cause error) error {
-	owners := make([]CommandID, 0, len(namespaces))
-	for owner := range namespaces {
-		owners = append(owners, owner)
-	}
-	slices.SortFunc(owners, func(left, right CommandID) int { return cmp.Compare(left.uint32(), right.uint32()) })
-	payload := operationDiagnosticPayload(operation, false)
-	for _, owner := range owners {
-		for _, outcome := range namespaces[owner].results {
-			code, ok := providerMaterializationDiagnosticCode(outcome.status)
-			if !ok {
-				continue
-			}
-			diagnosticValue := diagnostic{
-				Code:     string(code),
-				Command:  owner,
-				Provider: outcome.provider,
-			}
-			payload.Diagnostics = append(payload.Diagnostics, diagnosticValue)
-		}
-	}
-	return retainDiagnosticFailure(payload, cause)
-}
-
 func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]providerNamespaceOutcome, publications []providerPublication) {
 	providerCommands := make(map[CommandID]struct{})
 	acceptedEntries := acceptedProviderEntries(publications)
 	for owner, materialized := range namespaces {
-		publicOwner := CommandID(owner.uint32())
-		if command, ok := result.Commands[publicOwner]; ok {
+		if command, ok := result.Commands[owner]; ok {
 			if materialized.complete {
 				command.NamespaceCompleteness = CommandNamespaceComplete
 			} else {
 				command.NamespaceCompleteness = CommandNamespaceIncomplete
 			}
-			result.Commands[publicOwner] = command
+			result.Commands[owner] = command
 		}
 		for _, outcome := range materialized.results {
-			id := CommandProviderID(outcome.provider.uint32())
-			provider, ok := result.CommandProviders[id]
+			provider, ok := result.CommandProviders[outcome.provider]
 			if !ok {
 				continue
 			}
@@ -300,6 +321,8 @@ func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]p
 				provider.Outcome = CommandProviderOutcomeAccepted
 			case providerOutcomeBuilderMisuse, providerOutcomeRejected:
 				provider.Outcome = CommandProviderOutcomeRejected
+			case providerOutcomeInvalid:
+				provider.Outcome = CommandProviderOutcomeInvalid
 			case providerOutcomeFailed:
 				provider.Outcome = CommandProviderOutcomeFailed
 			case providerOutcomeCanceled:
@@ -317,20 +340,19 @@ func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]p
 			if outcome.status != providerOutcomeReady {
 				entries = nil
 			}
-			provider.CommandEntries = make([]CommandEntryID, len(entries))
-			for index, entry := range entries {
-				publicEntry := CommandEntryID(entry.uint32())
-				provider.CommandEntries[index] = publicEntry
-				if projected, exists := result.CommandEntries[publicEntry]; exists {
-					projected.Provider = id
+			provider.CommandEntries = nil
+			for _, entry := range entries {
+				if projected, exists := result.CommandEntries[entry]; exists {
+					provider.CommandEntries = append(provider.CommandEntries, entry)
+					projected.Provider = outcome.provider
 					projected.Origin = DeclarationOriginProvider
-					result.CommandEntries[publicEntry] = projected
+					result.CommandEntries[entry] = projected
 					if projected.Kind == CommandEntryCanonical && len(projected.TargetPath) != 0 {
 						providerCommands[projected.TargetPath[len(projected.TargetPath)-1]] = struct{}{}
 					}
 				}
 			}
-			result.CommandProviders[id] = provider
+			result.CommandProviders[outcome.provider] = provider
 		}
 	}
 	markProviderDeclarationOrigins(result, providerCommands)
@@ -423,8 +445,7 @@ func cloneValueOperands(input []ValueOperand) []ValueOperand {
 	for i, operand := range input {
 		result[i].Sensitive = operand.Sensitive
 		if operand.Literal != nil {
-			literal := *operand.Literal
-			result[i].Literal = &literal
+			result[i].Literal = new(*operand.Literal)
 		}
 	}
 	return result
@@ -436,7 +457,8 @@ type inspectionOperation struct {
 
 	signalCapabilities SignalHostCapabilities
 
-	result Inspection
+	result            Inspection
+	profileProjection bool
 
 	blocked       bool
 	blockingStart int
@@ -445,8 +467,8 @@ type inspectionOperation struct {
 
 func beginInspection(app Application, request InspectionRequest) (*inspectionOperation, error) {
 	model := app.mustStaticProgram()
-	signalSources := app.signalCatalog().available(false)
-	input, err := snapshotInvocationInput(invocationInput{
+	signalSources := app.availableSignalSources(false)
+	requestInput := invocationInput{
 		args:             request.Args,
 		environment:      request.Env,
 		workingDirectory: request.WorkingDirectory,
@@ -455,11 +477,12 @@ func beginInspection(app Application, request InspectionRequest) (*inspectionOpe
 		facts:            request.Facts,
 		locale:           request.Locale,
 		limits:           request.Limits,
-	})
+	}
+	input, err := snapshotInvocationInput(requestInput)
 	if err != nil {
 		return nil, err
 	}
-	description, err := signalSourceDescription(signalSources)
+	description, err := describeSignalSources(signalSources)
 	if err != nil {
 		return nil, err
 	}
@@ -473,4 +496,71 @@ func beginInspection(app Application, request InspectionRequest) (*inspectionOpe
 		signalCapabilities: request.SignalHostCapabilities,
 	}
 	return operation, nil
+}
+
+// inspectionAfterEarlyFailure projects accepted facts at an early analysis
+// failure, before the normal Inspection catalog has been constructed. It does
+// not restart grammar analysis or redemand callbacks. A supplied grammar must
+// describe the accepted frontier, never a rejected response child.
+// Presentation uses source text because locale selection may not have settled.
+func (o *inspectionOperation) earlyFailure(grammar *grammarResult, failure error) (Inspection, error) {
+	invocation := o.invocation
+	sources := invocation.sources()
+	origins := invocation.origins()
+	result := Inspection{
+		Status:  InspectionStatusRejected,
+		Sources: sources,
+		Origins: origins,
+	}
+	var values valueAnalysis
+	catalog, profiles, err := invocation.inspectionCatalog(Locale("C"), grammar)
+	if err == nil {
+		result = catalog
+		result.Status = InspectionStatusRejected
+		result.Sources = invocation.sources()
+		result.Origins = invocation.origins()
+		if grammar != nil {
+			result.Selection.Command = grammar.Selection.public()
+			result.Selection.Action = projectGrammarActionSelection(*grammar, &result)
+			result.Tokens = projectGrammarTokens(invocation, *grammar, &result)
+			result.Truncated = grammar.Truncated
+			applyGrammarPresence(&result, *grammar)
+			applySelectedGrammarProfiles(&result, *grammar)
+			applyDefaultCommandSelections(&result, *grammar)
+			applyArgumentFormSelection(&result, *grammar)
+			applyStructuralConditionInspection(&result, invocation.analysis.model, *grammar, valueAnalysis{}, false)
+		}
+		providerNamespaces := invocation.analysis.providers.outcomes()
+		publications := invocation.ProviderPublications()
+		applyProviderMaterialization(&result, providerNamespaces, publications)
+		values = invocation.analysis.dependencySnapshot()
+		projectValueAnalysis(&result, invocation.analysis.model, values)
+	}
+	// Merge failure provenance into the accepted artifact namespace without
+	// discarding spans or confusing a rejected source with accepted input.
+	owner := invocation.FrameworkPresentation()
+	limit := invocation.DiagnosticLimit()
+	budget := diagnosticBudget{
+		owner: owner,
+		limit: limit,
+	}
+	failure = budget.retain(failure)
+	if len(result.Repairs) != 0 || len(result.Diagnostics) != 0 {
+		panic("cli: failure report requires an empty diagnostic publication")
+	}
+	report := budget.reportAfter(invocation, result.Sources, result.Origins)
+	result.Sources, result.Origins = report.Sources, report.Origins
+	result.Repairs, result.Diagnostics = report.Repairs, report.Diagnostics
+	result.Truncated = result.Truncated || report.Truncated
+	attachValueDiagnostics(&result, invocation.analysis, values, budget.admission.ranges)
+	if err == nil && profiles {
+		finishInspectionDomainCatalog(&result)
+	}
+	completeInspectionEligibility(&result)
+	result.ExecutionAdmission.Status = ExecutionAdmissionBlocked
+	for index := range result.Diagnostics {
+		result.ExecutionAdmission.BlockingDiagnosticIndexes = append(result.ExecutionAdmission.BlockingDiagnosticIndexes, index)
+	}
+
+	return result, failure
 }

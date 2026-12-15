@@ -20,46 +20,57 @@ func deliverNotices(ctx context.Context, operation *invocation, handler NoticeHa
 
 	prepared := make([]noticeDeliveryAttempt, len(attempts))
 	for i, attempt := range attempts {
-		if attempt.Index < 0 || !validNoticePhase(attempt.Phase) || attempt.Notice.Code == "" {
+		if attempt.Index < 0 {
 			panic("cli: invalid accepted Notice delivery attempt")
 		}
+		if !attempt.Phase.valid() {
+			panic("cli: invalid accepted Notice delivery attempt")
+		}
+		if attempt.Notice.Code == "" {
+			panic("cli: invalid accepted Notice delivery attempt")
+		}
+		clonedNotice := cloneNotice(attempt.Notice)
 		prepared[i] = noticeDeliveryAttempt{
 			Index:  attempt.Index,
 			Phase:  attempt.Phase,
-			Notice: cloneNotice(attempt.Notice),
+			Notice: clonedNotice,
 		}
 	}
 
 	var failures []error
 	for _, attempt := range prepared {
-		if err := handler(ctx, cloneNotice(attempt.Notice)); err != nil {
-			failures = append(failures, wrapNoticeDeliveryFailure(operation, attempt, err))
+		deliveredNotice := cloneNotice(attempt.Notice)
+		if err := handler(ctx, deliveredNotice); err != nil {
+			failure := wrapNoticeDeliveryFailure(operation, attempt, err)
+			failures = append(failures, failure)
 		}
 	}
 	return failures
 }
 
 func wrapNoticeDeliveryFailure(operation *invocation, attempt noticeDeliveryAttempt, err error) error {
+	message := noticeDeliveryErrorText(attempt.Index)
 	wrapped := &integrationFailureError{
-		message: noticeDeliveryErrorText(attempt.Index),
+		message: message,
 		err:     err,
-		policy:  integrationExitPolicyGenericFailure,
 	}
 
 	notice := attempt.Notice
+	phase := diagnosticNoticePhase(attempt.Phase)
 	detail := diagnosticNoticeDeliveryFailure{
 		Index:       attempt.Index,
-		Phase:       diagnosticNoticePhase(attempt.Phase),
+		Phase:       phase,
 		Code:        string(notice.Code),
 		CommandPath: append([]string(nil), notice.CommandPath...),
 	}
+	presentation := operation.FrameworkPresentation()
 	failurePayload := payload{
 		Diagnostics: []diagnostic{{
 			Code:           string(DiagnosticNoticeDeliveryFailure),
 			CommandPath:    append([]string(nil), notice.CommandPath...),
 			NoticeDelivery: &detail,
 		}},
-		Presentation: operation.FrameworkPresentation(),
+		Presentation: presentation,
 	}
 	return retainDiagnosticFailure(failurePayload, wrapped)
 }
@@ -77,8 +88,8 @@ func diagnosticNoticePhase(phase NoticePhase) analysisDiagnosticNoticePhase {
 	}
 }
 
-func validNoticePhase(phase NoticePhase) bool {
-	switch phase {
+func (p NoticePhase) valid() bool {
+	switch p {
 	case NoticePhaseAnalysis, NoticePhaseExecution, NoticePhaseCleanup:
 		return true
 	default:
@@ -91,14 +102,13 @@ func cloneNotice(notice Notice) Notice {
 	cloned.CommandPath = append([]string(nil), notice.CommandPath...)
 	cloned.AdvisorySubjects = append([]AdvisorySubject(nil), notice.AdvisorySubjects...)
 	if notice.Replacement != nil {
-		replacement := *notice.Replacement
-		cloned.Replacement = &replacement
+		cloned.Replacement = new(*notice.Replacement)
 	}
 	return cloned
 }
 
-func buildAdvisoryNoticeDeliveryAttempts(operation *invocation, locale Locale, values valueAnalysis, analysis policyAnalysis) ([]noticeDeliveryAttempt, error) {
-	model := operation.analysis.effectiveModel
+func (op *invocation) advisoryAttempts(locale Locale, values valueAnalysis, analysis policyAnalysis) ([]noticeDeliveryAttempt, error) {
+	model := op.analysis.model
 	if len(analysis.Notices) == 0 {
 		return nil, nil
 	}
@@ -111,37 +121,44 @@ func buildAdvisoryNoticeDeliveryAttempts(operation *invocation, locale Locale, v
 		if !ok {
 			return nil, errInvalidModelTopology
 		}
-		path := commandPathNames(model, record.command)
-		noticeDeliveryAttemptValue := noticeDeliveryAttempt{
+		path := model.pathNames(record.command)
+		projectedNotice := projectAdvisoryNotice(op, locale, values, record, notice, path)
+		attempt := noticeDeliveryAttempt{
 			Index:  index,
 			Phase:  NoticePhaseAnalysis,
-			Notice: projectAdvisoryNotice(operation, locale, values, record, notice, path),
+			Notice: projectedNotice,
 		}
-		attempts = append(attempts, noticeDeliveryAttemptValue)
+		attempts = append(attempts, attempt)
 	}
 	return attempts, nil
 }
 
 func projectAdvisoryNotice(operation *invocation, locale Locale, values valueAnalysis, record advisoryRecord, notice advisoryNotice, path []string) Notice {
-	model := operation.analysis.effectiveModel
+	model := operation.analysis.model
 	severity, _ := projectNoticeSeverity(notice.Severity)
 	localization := operation.LocalizationForCommand(record.command)
+	localeText := string(locale)
+	message := referenceText(localization, localeText, notice.Message)
+	reason := referenceText(localization, localeText, notice.Reason)
+	hint := referenceText(localization, localeText, notice.Hint)
 	result := Notice{
 		Code:         NoticeAdvisory,
 		AdvisoryCode: AdvisoryCode(notice.AdvisoryCode),
 		Severity:     severity,
-		Message:      referenceText(localization, string(locale), notice.Message),
-		Reason:       referenceText(localization, string(locale), notice.Reason),
-		Hint:         referenceText(localization, string(locale), notice.Hint),
+		Message:      message,
+		Reason:       reason,
+		Hint:         hint,
 		Command:      record.command,
 		CommandPath:  append([]string(nil), path...),
 	}
-	for _, destination := range record.definition.Subjects() {
+	for _, destination := range record.definition.subjects {
 		subject := AdvisorySubject{
 			Destination: destination,
 		}
-		if state, ok := prepareValueState(model, values, destination); ok {
-			subject.State = state
+		if record, ok := model.Destination(destination); ok {
+			if state, ok := prepareValueState(record, values); ok {
+				subject.State = state
+			}
 		}
 		result.AdvisorySubjects = append(result.AdvisorySubjects, subject)
 	}

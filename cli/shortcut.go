@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"context"
 	"errors"
+	"slices"
 )
 
 var (
@@ -16,259 +16,116 @@ var (
 type selectedShortcut struct {
 	entry         CommandEntryID
 	target        CommandID
-	definition    shortcutDefinition
+	definition    *shortcutDefinition
 	input         InputOriginID
 	selectorIndex int
+	occurrence    inputOccurrenceIdentity
 }
 
-func shortcutSettlementPossible(operation *invocation) bool {
-	if operation == nil || operation.analysis == nil {
-		return false
-	}
-	model := operation.analysis.effectiveModel
-	if len(model.Providers()) != 0 {
-		return true
-	}
-	for _, record := range model.CommandEntries() {
-		if _, ok := record.Shortcut(); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func selectedShortcutFromPrefix(operation *invocation, prefix grammarPrefixResult, expanded map[InputOriginID]struct{}, boundary, limit int) (selectedShortcut, bool) {
-	if operation == nil || operation.analysis == nil {
+// selectedShortcut reads only the steps established by the latest scanner
+// advance. No input beyond the selecting occurrence may settle before the
+// shortcut's fixed prefix is available.
+func (s *grammarScanner) selectedShortcut(before int) (selectedShortcut, bool) {
+	selection := s.result.Selection
+	if selection.ActionKind == intrinsicActionHelp {
 		return selectedShortcut{}, false
 	}
-	// Help-path shortcut selection identifies a presentation subject; shortcut input remains
-	// ordinary invocation input and is not expanded for Help lookup.
-	if prefix.Grammar.Selection.ActionKind == intrinsicActionHelp {
-		return selectedShortcut{}, false
-	}
-	for _, step := range prefix.Grammar.Selection.Steps {
-		if !step.Entry.present() || !step.Input.present() {
+	for _, step := range selection.Steps[before:] {
+		if !step.Entry.present() {
 			continue
 		}
-		if _, ok := expanded[step.Input]; ok {
+		if !step.Input.present() {
 			continue
 		}
-		record, ok := operation.analysis.effectiveModel.CommandEntry(step.Entry)
+		record, ok := s.analysis.model.CommandEntry(step.Entry)
 		if !ok {
 			panic("cli: accepted shortcut selection has no command entry")
 		}
-		definition, ok := record.Shortcut()
-		if !ok {
+		if record.shortcut == nil {
 			continue
 		}
-		selectorIndex := argumentIndexForOrigin(operation, step.Input)
-		if selectorIndex < 0 || selectorIndex >= boundary || selectorIndex >= limit {
-			panic("cli: accepted shortcut selection has invalid input origin")
+		index := len(s.args) - 1
+		if index < 0 {
+			panic("cli: shortcut selection escaped its input frontier")
 		}
-		selection := selectedShortcut{
-			entry:         step.Entry,
+		if s.bindings[index].origin.id != step.Input {
+			panic("cli: shortcut selection escaped its input frontier")
+		}
+		selected := selectedShortcut{
+			entry:         record.meta.id,
 			target:        record.target,
-			definition:    definition,
+			definition:    record.shortcut,
 			input:         step.Input,
-			selectorIndex: selectorIndex,
+			selectorIndex: index,
+			occurrence:    s.bindings[index].occurrence,
 		}
-		return selection, true
+		return selected, true
 	}
 	return selectedShortcut{}, false
 }
 
-// settleCommittedShortcuts applies selected shortcuts in lexical order before
-// ordinary invocation grammar is allowed to settle beyond each selecting token.
-// This keeps fixed input on the same grammar path as user input and preserves
-// enclosing shortcut append suffixes while nested shortcuts are expanded.
-func settleCommittedShortcuts(ctx context.Context, operation *invocation) error {
-	if operation == nil || operation.analysis == nil {
-		return errInvalidShortcut
-	}
-	if !shortcutSettlementPossible(operation) {
-		return nil
-	}
-	expanded := make(map[InputOriginID]struct{})
-	trailingAppend := 0
-	for {
-		settled, nextTrailingAppend, err := settleNextCommittedShortcut(ctx, operation, expanded, trailingAppend)
-		if err != nil {
-			return err
-		}
-		trailingAppend = nextTrailingAppend
-		if !settled {
-			return nil
-		}
-	}
+// shortcutInput retains generated argv with its established source origins.
+// It is not yet recognized; the logical frontier consumes it in order.
+type shortcutInput struct {
+	args     []string
+	bindings []scannerInputBinding
 }
 
-func settleNextCommittedShortcut(ctx context.Context, operation *invocation, expanded map[InputOriginID]struct{}, trailingAppend int) (bool, int, error) {
-	residualEnd := len(operation.Args()) - trailingAppend
-	if residualEnd < 0 {
-		return false, trailingAppend, errInvalidShortcutArgumentSplice
-	}
-	for boundary := 1; boundary <= residualEnd; boundary++ {
-		prefix := analyzeGrammarPrefix(ctx, operation, boundary, standardGrammarDemands)
-		if _, supplyErr := operation.supplyFailure(); supplyErr != nil {
-			// The caller owns the already-recorded supply failure; shortcut settlement
-			// only stops before adding further semantic transitions.
-			return false, trailingAppend, nil //nolint:nilerr
-		}
-		selection, ok := selectedShortcutFromPrefix(operation, prefix, expanded, boundary, residualEnd)
-		if !ok {
-			continue
-		}
-		if shortcutResidualSelectsHelp(ctx, operation, prefix, selection.selectorIndex+1, residualEnd) {
-			return false, trailingAppend, nil
-		}
-		prepend := selection.definition.Args()
-		appendArgs := selection.definition.AppendArgs()
-		_, err := operation.ApplyShortcut(selection, residualEnd)
-		if err != nil {
-			return false, trailingAppend, err
-		}
-		expanded[selection.input] = struct{}{}
-
-		prependStart := selection.selectorIndex + 1
-		prependStop := prependStart + len(prepend)
-		settledPrependStop, err := settleResponseRange(ctx, operation, operation.analysis, prependStart, prependStop, grammarTokenIndex{})
-		if err != nil {
-			return false, trailingAppend, err
-		}
-		prependDelta := settledPrependStop - prependStop
-		appendStart := residualEnd + len(prepend) + prependDelta
-		appendStop := appendStart + len(appendArgs)
-		settledAppendStop, err := settleResponseRange(ctx, operation, operation.analysis, appendStart, appendStop, grammarTokenIndex{})
-		if err != nil {
-			return false, trailingAppend, err
-		}
-		return true, trailingAppend + settledAppendStop - appendStart, nil
-	}
-	return false, trailingAppend, nil
-}
-
-// shortcutResidualSelectsHelp lets terminal Help selection observe a shortcut's target identity
-// before ordinary shortcut partial application mutates invocation input.
-func shortcutResidualSelectsHelp(ctx context.Context, operation *invocation, prefix grammarPrefixResult, start, stop int) bool {
-	if !shortcutResidualMayContainHelpFlag(operation, prefix, start, stop) {
-		return false
-	}
-	priorCode, priorErr := operation.supplyFailure()
-	defer func() {
-		operation.analysis.supplyCode = priorCode
-		operation.analysis.supplyErr = priorErr
-	}()
-	args := operation.Args()
-	resolved := analyzeGrammarArgumentsPrefix(ctx, operation, args[:stop], grammarTokenIndex{}, standardGrammarDemands)
-	return resolved.Grammar.Selection.ActionKind == intrinsicActionHelp
-}
-
-func shortcutResidualMayContainHelpFlag(operation *invocation, prefix grammarPrefixResult, start, stop int) bool {
-	if start >= stop {
-		return false
-	}
-	helpActions, dialect, ok := shortcutHelpActionFlags(operation, prefix)
-	if !ok {
-		return false
-	}
-	args := operation.Args()
-	if start < 0 || stop > len(args) {
-		panic("cli: shortcut Help residual range out of bounds")
-	}
-	for _, token := range args[start:stop] {
-		if match := matchActionFlags(helpActions, dialect, token); match.found {
-			return true
-		}
-	}
-	return false
-}
-
-func shortcutHelpActionFlags(operation *invocation, prefix grammarPrefixResult) ([]semanticActionFlagGrammar, dialect, bool) {
-	if operation == nil || operation.analysis == nil {
-		return nil, dialect{}, false
-	}
-	base, ok := operation.analysis.effectiveModel.EffectiveGrammar()
-	if !ok {
-		return nil, dialect{}, false
-	}
-	view := effectiveGrammarScope(operation, operation.analysis, base, prefix.Grammar.SelectedProfiles)
-	selectedDialect, ok := view.Dialect(prefix.Current)
-	if !ok {
-		return nil, dialect{}, false
-	}
-	actions := activeActionFlags(view, prefix.Grammar.Selection.Path)
-	helpActions := make([]semanticActionFlagGrammar, 0, len(actions))
-	for _, action := range actions {
-		if action.action == intrinsicActionHelp && action.enabled {
-			helpActions = append(helpActions, action)
-		}
-	}
-	return helpActions, selectedDialect, len(helpActions) != 0
-}
-
-func argumentIndexForOrigin(operation *invocation, origin InputOriginID) int {
-	if operation == nil {
-		return -1
-	}
-	for index := range operation.Args() {
-		ref, ok := operation.ArgumentOrigin(index)
-		if ok && ref.ID() == origin {
-			return index
-		}
-	}
-	return -1
-}
-
-// ApplyShortcut commits one selected shortcut as a single operation transition:
-// generated argv/provenance and its fallback defaults cannot be published
-// independently.
-func (operation *invocation) ApplyShortcut(selection selectedShortcut, residualEnd int) (int, error) {
+func (b *branch) shortcutInput(operation *invocation, selection selectedShortcut) (shortcutInput, shortcutInput, error) {
 	entry := selection.entry
 	target := selection.target
-	if operation == nil || !entry.present() || !target.present() {
-		return 0, errInvalidShortcut
+	if !entry.present() {
+		return shortcutInput{}, shortcutInput{}, errInvalidShortcut
 	}
-	if _, ok := operation.analysis.effectiveModel.CommandEntry(entry); !ok {
-		return 0, errUnknownShortcutEntry
+	if !target.present() {
+		return shortcutInput{}, shortcutInput{}, errInvalidShortcut
 	}
-	if _, ok := operation.analysis.effectiveModel.Command(target); !ok {
-		return 0, errUnknownShortcutTarget
+	if selection.definition == nil {
+		return shortcutInput{}, shortcutInput{}, errInvalidShortcut
 	}
-	defaults := selection.definition.Defaults()
+	if _, ok := b.model.CommandEntry(entry); !ok {
+		return shortcutInput{}, shortcutInput{}, errUnknownShortcutEntry
+	}
+	if _, ok := b.model.Command(target); !ok {
+		return shortcutInput{}, shortcutInput{}, errUnknownShortcutTarget
+	}
+	defaults := selection.definition.defaults
 	for _, value := range defaults {
 		if !value.Valid() {
-			return 0, errInvalidShortcutDefault
+			return shortcutInput{}, shortcutInput{}, errInvalidShortcutDefault
 		}
 	}
-	inserted, err := operation.spliceShortcutArguments(selection.selectorIndex, residualEnd, entry, selection.definition.Args(), selection.definition.AppendArgs(), selection.definition.Source().Sensitive())
-	if err != nil {
-		return 0, err
+	parent, ok := b.argumentOrigin(selection.selectorIndex)
+	if !ok || parent.id != selection.input {
+		return shortcutInput{}, shortcutInput{}, errInvalidShortcutArgumentSplice
 	}
-	operation.addShortcutDefaults(entry, target, defaults)
-	return inserted, nil
-}
-
-// spliceShortcutArguments applies one selected shortcut's fixed decoded input
-// to the operation-local grammar view. Prepend tokens follow the selecting
-// shortcut token. Append tokens are inserted at residualEnd, after the complete
-// residual user-input slice and before any already-settled enclosing shortcut
-// append suffix. Every fixed token is generated from one shortcut-owned source
-// and retains the selecting token as its parent origin.
-func (operation *invocation) spliceShortcutArguments(selectorIndex, residualEnd int, entry CommandEntryID, prepend, appendArgs []string, sensitive bool) (int, error) {
-	if operation == nil || selectorIndex < 0 || selectorIndex >= len(operation.analysis.args) || residualEnd < selectorIndex+1 ||
-		residualEnd > len(operation.analysis.args) ||
-		!entry.present() {
-		return 0, errInvalidShortcutArgumentSplice
+	if !selection.occurrence.valid() {
+		panic("invocation: unknown shortcut default entry or occurrence")
 	}
+	for index, value := range defaults {
+		owned := value.snapshot()
+		contribution := shortcutDefaultContribution{
+			occurrence: shortcutDefaultOccurrence{
+				definition: selection.definition,
+				selector:   selection.occurrence,
+				index:      index,
+			},
+			Entry:   entry,
+			Target:  target,
+			Default: owned,
+			Order:   uint64(len(b.shortcuts.defaults) + 1),
+		}
+		b.shortcuts.defaults = append(b.shortcuts.defaults, contribution)
+	}
+	prepend := selection.definition.args
+	appendArgs := selection.definition.appendArgs
 	if len(prepend) == 0 && len(appendArgs) == 0 {
-		return 0, nil
+		return shortcutInput{}, shortcutInput{}, nil
 	}
-	parent := operation.analysis.provenance.argumentOrigins[selectorIndex]
-	tokens := make([]string, 0, len(prepend)+len(appendArgs))
-	tokens = append(tokens, prepend...)
-	tokens = append(tokens, appendArgs...)
-	source := operation.addShortcutSource(entry, tokens, sensitive)
-	origins := make([]originRef, len(tokens))
+	tokens := slices.Concat(prepend, appendArgs)
+	sensitive := selection.definition.sensitive
+	source := b.addShortcutSource(operation, entry, tokens, sensitive)
+	bindings := make([]scannerInputBinding, len(tokens))
 	for i, token := range tokens {
 		span := spanRef{
 			Source: source,
@@ -276,47 +133,89 @@ func (operation *invocation) spliceShortcutArguments(selectorIndex, residualEnd 
 			Start:  0,
 			End:    len(token),
 		}
-		origins[i] = operation.addOrigin(span, []originRef{parent}, sensitive)
+		origin := b.addOrigin(operation, span, []originRef{parent}, sensitive)
+		bindings[i] = admittedScannerBinding(origin)
 	}
-
-	prependOrigins := origins[:len(prepend)]
-	appendOrigins := origins[len(prepend):]
-	args := make([]string, 0, len(operation.analysis.args)+len(tokens))
-	args = append(args, operation.analysis.args[:selectorIndex+1]...)
-	args = append(args, prepend...)
-	args = append(args, operation.analysis.args[selectorIndex+1:residualEnd]...)
-	args = append(args, appendArgs...)
-	args = append(args, operation.analysis.args[residualEnd:]...)
-	argumentOrigins := make([]originRef, 0, len(operation.analysis.provenance.argumentOrigins)+len(origins))
-	argumentOrigins = append(argumentOrigins, operation.analysis.provenance.argumentOrigins[:selectorIndex+1]...)
-	argumentOrigins = append(argumentOrigins, prependOrigins...)
-	argumentOrigins = append(argumentOrigins, operation.analysis.provenance.argumentOrigins[selectorIndex+1:residualEnd]...)
-	argumentOrigins = append(argumentOrigins, appendOrigins...)
-	argumentOrigins = append(argumentOrigins, operation.analysis.provenance.argumentOrigins[residualEnd:]...)
-
-	for i := range operation.analysis.provenance.responseIncludes {
-		position := operation.analysis.provenance.responseIncludes[i].BeforeArgument
-		if position >= selectorIndex+1 {
-			position += len(prepend)
-		}
-		adjustedResidualEnd := residualEnd + len(prepend)
-		if position >= adjustedResidualEnd {
-			position += len(appendArgs)
-		}
-		operation.analysis.provenance.responseIncludes[i].BeforeArgument = position
+	prefixArgs := slices.Clone(prepend)
+	prefix := shortcutInput{
+		args:     prefixArgs,
+		bindings: bindings[:len(prepend)],
 	}
-	operation.analysis.args = args
-	operation.analysis.provenance.argumentOrigins = argumentOrigins
-	return len(tokens), nil
+	suffixArgs := slices.Clone(appendArgs)
+	suffix := shortcutInput{
+		args:     suffixArgs,
+		bindings: bindings[len(prepend):],
+	}
+	return prefix, suffix, nil
+}
+
+// spliceShortcutInput preserves the consumed prefix. The enclosing append
+// suffix stays after the new shortcut's residual input and append suffix.
+func (b *branch) spliceShortcutInput(index, residualEnd int, prepend, suffix shortcutInput) {
+	b.args = slices.Insert(b.args, index, prepend.args...)
+	b.provenance.argumentBindings = slices.Insert(b.provenance.argumentBindings, index, prepend.bindings...)
+	end := residualEnd + len(prepend.args)
+	b.args = slices.Insert(b.args, end, suffix.args...)
+	b.provenance.argumentBindings = slices.Insert(b.provenance.argumentBindings, end, suffix.bindings...)
+}
+
+// shortcutHelpPreview uses the canonical scanner with established facts only.
+// It never admits an input occurrence, settles an unresolved dependency, or
+// opens a response source. Lexical escape intent is retained for decoded text.
+func (s *grammarScanner) shortcutHelpPreview() *grammarScanner {
+	preview := s.clone()
+	preview.establishedOnly = true
+	return preview
+}
+
+func (s *grammarScanner) previewHelpToken(text string) bool {
+	_, literal, include := s.recognizeResponseInput(text, false, false)
+	if include {
+		return false
+	}
+	return s.advanceHelpPreview(literal)
+}
+
+func (s *grammarScanner) advanceHelpPreview(text string) bool {
+	if !s.ready() {
+		return false
+	}
+	// The preview has no input admission or conversion authority. It needs
+	// neither a physical origin nor an allocated synthetic occurrence.
+	s.append(text, scannerInputBinding{})
+	return s.ready()
+}
+
+func (s *grammarScanner) helpSelected() bool {
+	if !s.ready() || s.route != grammarRouteTerminalAction {
+		return false
+	}
+	return s.result.Selection.ActionKind == intrinsicActionHelp
+}
+
+func (s *grammarScanner) residualSelectsHelp(residual []string) bool {
+	if len(residual) == 0 {
+		return false
+	}
+	preview := s.shortcutHelpPreview()
+	for _, token := range residual {
+		if !preview.previewHelpToken(token) {
+			return false
+		}
+		if preview.helpSelected() {
+			return true
+		}
+	}
+	return false
 }
 
 // ShortcutInputEntries returns the detached fixed-token snapshot for one
 // shortcut source. Other source kinds have no entries here.
-func (operation *invocation) ShortcutInputEntries(id InputSourceID) []string {
-	if operation == nil || operation.analysis.provenance.shortcutInputEntries == nil {
+func (op *invocation) ShortcutInputEntries(id InputSourceID) []string {
+	if op == nil || op.analysis.provenance.shortcutInputEntries == nil {
 		return nil
 	}
-	return append([]string(nil), operation.analysis.provenance.shortcutInputEntries[id]...)
+	return append([]string(nil), op.analysis.provenance.shortcutInputEntries[id]...)
 }
 
 // CommandShortcutDeclaration identifies one staged static command shortcut. It supports typed
@@ -330,14 +229,14 @@ type CommandShortcutDeclaration[C any] struct {
 
 // Default adds a typed default for destination to this statically declared shortcut and returns
 // the same shortcut declaration for further authoring.
-func (shortcut CommandShortcutDeclaration[C]) Default[O, T any](destination destinationLike[O, T], value T, options ...SourceOption) CommandShortcutDeclaration[C] {
-	return commandShortcutDefault(shortcut, destination, value, options)
+func (s CommandShortcutDeclaration[C]) Default[O, T any](destination destinationLike[O, T], value T, options ...SourceOption) CommandShortcutDeclaration[C] {
+	return commandShortcutDefault(s, destination, value, options)
 }
 
 // ReplacedBy declares that this shortcut is replaced by target within the same authoring scope.
-func (shortcut CommandShortcutDeclaration[C]) ReplacedBy(target CommandShortcutDeclaration[C]) CommandShortcutDeclaration[C] {
-	commandShortcutReplacement(shortcut, target)
-	return shortcut
+func (s CommandShortcutDeclaration[C]) ReplacedBy(target CommandShortcutDeclaration[C]) CommandShortcutDeclaration[C] {
+	commandShortcutReplacement(s, target)
+	return s
 }
 
 type commandShortcutDirectiveKind uint8
@@ -375,21 +274,21 @@ type CommandShortcutBinding struct {
 
 // Default adds a typed destination default to the provider-contributed shortcut and returns the
 // binding for further batch authoring.
-func (binding CommandShortcutBinding) Default[O, T any](destination destinationLike[O, T], value T, options ...SourceOption) CommandShortcutBinding {
-	return providerShortcutTypedDefault(binding, destination, value, options)
+func (b CommandShortcutBinding) Default[O, T any](destination destinationLike[O, T], value T, options ...SourceOption) CommandShortcutBinding {
+	return providerShortcutTypedDefault(b, destination, value, options)
 }
 
 // DefaultFlag adds raw values for the named flag spelling to the provider-contributed shortcut and
 // returns the binding for further batch authoring.
-func (binding CommandShortcutBinding) DefaultFlag(spelling string, values []string, options ...SourceOption) CommandShortcutBinding {
-	return providerShortcutFlagDefault(binding, spelling, values, options)
+func (b CommandShortcutBinding) DefaultFlag(spelling string, values []string, options ...SourceOption) CommandShortcutBinding {
+	return providerShortcutFlagDefault(b, spelling, values, options)
 }
 
 // ReplacedBy declares that this provider-contributed shortcut is replaced by target. Both bindings
 // must belong to the same active provider batch.
-func (binding CommandShortcutBinding) ReplacedBy(target CommandShortcutBinding) CommandShortcutBinding {
-	providerShortcutReplacedBy(binding, target)
-	return binding
+func (b CommandShortcutBinding) ReplacedBy(target CommandShortcutBinding) CommandShortcutBinding {
+	providerShortcutReplacedBy(b, target)
+	return b
 }
 
 func declareCommandShortcut[C any](command *CommandBuilder[C], shortcut CommandShortcut) CommandShortcutDeclaration[C] {
@@ -421,7 +320,8 @@ func commandShortcutDefault[C, O, T any](shortcut CommandShortcutDeclaration[C],
 	if destination == nil {
 		return shortcut
 	}
-	stageCommandShortcutDefault(shortcut.state, shortcut.shortcut, destination.destinationHandle(), value, options)
+	handle := destination.destinationHandle()
+	stageCommandShortcutDefault(shortcut.state, shortcut.shortcut, handle, value, options)
 	return shortcut
 }
 
@@ -442,8 +342,9 @@ func stageCommandShortcut(session *declarationSession, profile grammarProfileCas
 
 	var ref shortcutDraftRef
 	session.use(func(draft *declarationDraft, command commandRef) {
+		position := draft.nextPosition()
 		record := shortcutDraft{
-			position:    draft.nextPosition(),
+			position:    position,
 			command:     command,
 			profile:     profile,
 			name:        shortcut.name,
@@ -469,20 +370,22 @@ func stageCommandShortcutDefault(session *declarationSession, shortcut shortcutD
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
-		relation, relationOK := captureAuthoringDestinationIdentity(draft, destination)
+		relation, relationOK := draft.captureDestination(destination)
 		owner, ownerOK := draft.shortcuts.resolve(draft, shortcut)
 		profile := grammarProfileCaseRef{}
 		if ownerOK {
 			profile = owner.profile
 		}
+		position := draft.nextPosition()
+		snapshotValue := snapshotMutableValue(value)
 		record := shortcutDirectiveDraft{
-			position:      draft.nextPosition(),
+			position:      position,
 			command:       command,
 			profile:       profile,
 			shortcut:      shortcut,
 			kind:          commandShortcutDirectiveDefault,
 			destination:   relation,
-			value:         snapshotMutableValue(value),
+			value:         snapshotValue,
 			sourceOptions: append([]SourceOption(nil), options...),
 			valid:         ownerOK && relationOK,
 		}
@@ -505,8 +408,9 @@ func stageCommandShortcutReplacement(session *declarationSession, shortcut, repl
 		if ownerOK {
 			profile = owner.profile
 		}
+		position := draft.nextPosition()
 		record := shortcutDirectiveDraft{
-			position:    draft.nextPosition(),
+			position:    position,
 			command:     command,
 			profile:     profile,
 			shortcut:    shortcut,
@@ -518,45 +422,55 @@ func stageCommandShortcutReplacement(session *declarationSession, shortcut, repl
 	})
 }
 
-func stageStaticShortcuts(draft *declarationCandidate, input declarationPlan, source *declarationDraft, state *staticAcceptanceState) error {
-	defaults := make([][]shortcutDefault, len(input.records))
-	replacements := make([]int, len(input.records))
+func (s *staticAcceptance) stageShortcuts() error {
+	defaults := make([][]shortcutDefault, len(s.plan.records))
+	replacements := make([]int, len(s.plan.records))
 	for index := range replacements {
 		replacements[index] = -1
 	}
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordShortcutDirective {
 			continue
 		}
-		directive := source.shortcutDirectives.entries[record.familyIndex].value
-		shortcutIndex, indexed := input.indexes.shortcuts[directive.shortcut]
+		directive := s.plan.draft.shortcutDirectives.entries[record.familyIndex].value
+		shortcutIndex, indexed := s.plan.indexes.shortcuts[directive.shortcut]
 		if !indexed {
 			panic("cli: validated shortcut directive has no shortcut record")
 		}
-		slot := state.mustSlot(shortcutIndex)
-		if !slot.shortcutEntry.ID().present() {
+		slot := s.mustSlot(shortcutIndex)
+		if !slot.shortcutEntry.id.present() {
 			panic("cli: accepted shortcut entry identity is unavailable")
 		}
 		switch directive.kind {
 		case commandShortcutDirectiveDefault:
-			id := state.mustValueID(directive.destination)
-			definition, defined := draft.ExistingDestinationDefinition(id)
-			if !defined || !validEffectiveDomainContribution(definition, directive.value) {
+			id := s.mustValueID(directive.destination)
+			definition, defined := s.candidate.ExistingDestinationDefinition(id)
+			if !defined {
 				return errStaticDeclarationRejected
 			}
-			source, ok := producerSource(directive.sourceOptions)
+			if !validDeclaredContribution(definition, directive.value) {
+				return errStaticDeclarationRejected
+			}
+			sensitive, ok := producerSensitivity(directive.sourceOptions)
 			if !ok {
 				return errStaticDeclarationRejected
 			}
-			defaults[shortcutIndex] = append(defaults[shortcutIndex], acceptShortcutDestinationDefault(id, directive.value, source))
+			defaultValue := shortcutDefault{
+				payload: shortcutDestinationDefault{
+					destination: id,
+					value:       directive.value,
+				},
+				sensitive: sensitive,
+			}
+			defaults[shortcutIndex] = append(defaults[shortcutIndex], defaultValue)
 		case commandShortcutDirectiveReplacement:
-			targetIndex, indexed := input.indexes.shortcuts[directive.replacement]
+			targetIndex, indexed := s.plan.indexes.shortcuts[directive.replacement]
 			if !indexed {
 				panic("cli: validated shortcut replacement has no target record")
 			}
-			target := state.mustSlot(targetIndex)
-			if !target.shortcutEntry.ID().present() {
+			target := s.mustSlot(targetIndex)
+			if !target.shortcutEntry.id.present() {
 				panic("cli: accepted shortcut replacement identity is unavailable")
 			}
 			if replacements[shortcutIndex] >= 0 {
@@ -568,41 +482,38 @@ func stageStaticShortcuts(draft *declarationCandidate, input declarationPlan, so
 		}
 	}
 
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordShortcut {
 			continue
 		}
-		entry := state.slots[index].shortcutEntry
-		if !entry.ID().present() {
+		entry := s.slots[index].shortcutEntry
+		if !entry.id.present() {
 			panic("cli: accepted shortcut entry identity is unavailable")
 		}
-		definition := acceptShortcutDefinition(source.shortcuts.entries[record.familyIndex].value.args, source.shortcuts.entries[record.familyIndex].value.appendArgs, defaults[index], snapshotProducerSource(nil, false))
+		shortcutDraft := s.plan.draft.shortcuts.entries[record.familyIndex].value
+		definition := shortcutDefinition{
+			args:       shortcutDraft.args,
+			appendArgs: shortcutDraft.appendArgs,
+			defaults:   defaults[index],
+		}
 		if !definition.HasContribution() {
 			return errStaticDeclarationRejected
 		}
-		position := input.positionFor(index)
-		draft.CommandEntryShortcut(entry, definition, position)
+		position := s.plan.positionFor(index)
+		s.candidate.CommandEntryShortcut(entry, definition, position)
 		if targetIndex := replacements[index]; targetIndex >= 0 {
-			target := state.slots[targetIndex].shortcutEntry
-			if !target.ID().present() {
+			target := s.slots[targetIndex].shortcutEntry
+			if !target.id.present() {
 				panic("cli: accepted shortcut replacement identity is unavailable")
 			}
-			draft.CommandEntryReplacement(entry, target, position)
+			s.candidate.CommandEntryReplacement(entry, target, position)
 		}
 	}
 	return nil
 }
 
-type shortcutDefaultKind uint8
-
-const (
-	shortcutDefaultKindUnknown shortcutDefaultKind = iota
-	shortcutDefaultKindDestination
-	shortcutDefaultKindFlag
-)
-
-type shortcutDefaultPayload interface{ isShortcutDefault() }
+type shortcutDefaultPayload interface{ shortcutDefault() }
 
 type shortcutDestinationDefault struct {
 	destination ValueID
@@ -613,44 +524,16 @@ type shortcutFlagDefault struct {
 	values   []string
 }
 
-func (shortcutDestinationDefault) isShortcutDefault() {}
-func (shortcutFlagDefault) isShortcutDefault()        {}
+func (shortcutDestinationDefault) shortcutDefault() {}
+func (shortcutFlagDefault) shortcutDefault()        {}
 
 type shortcutDefault struct {
-	payload shortcutDefaultPayload
-	source  semanticProducerSource
+	payload   shortcutDefaultPayload
+	sensitive bool
 }
 
-func acceptShortcutDestinationDefault(destination ValueID, value any, source semanticProducerSource) shortcutDefault {
-	mustDestination(destination)
-	payload := shortcutDestinationDefault{
-		destination: destination,
-		value:       value,
-	}
-	result := shortcutDefault{
-		payload: payload,
-		source:  source,
-	}
-	return result
-}
-
-func acceptShortcutFlagDefault(spelling string, values []string, source semanticProducerSource) shortcutDefault {
-	if spelling == "" || len(values) == 0 {
-		panic("semantic: invalid shortcut flag default")
-	}
-	payload := shortcutFlagDefault{
-		spelling: spelling,
-		values:   append([]string(nil), values...),
-	}
-	result := shortcutDefault{
-		payload: payload,
-		source:  source,
-	}
-	return result
-}
-
-func (value shortcutDefault) Valid() bool {
-	switch payload := value.payload.(type) {
+func (v shortcutDefault) Valid() bool {
+	switch payload := v.payload.(type) {
 	case shortcutDestinationDefault:
 		return payload.destination.present()
 	case shortcutFlagDefault:
@@ -660,91 +543,35 @@ func (value shortcutDefault) Valid() bool {
 	}
 }
 
-func (value shortcutDefault) Kind() shortcutDefaultKind {
-	switch value.payload.(type) {
-	case shortcutDestinationDefault:
-		return shortcutDefaultKindDestination
-	case shortcutFlagDefault:
-		return shortcutDefaultKindFlag
-	default:
-		return shortcutDefaultKindUnknown
-	}
-}
-
-func (value shortcutDefault) Destination() ValueID {
-	payload, _ := value.payload.(shortcutDestinationDefault)
-	return payload.destination
-}
-
-func (value shortcutDefault) Value() any {
-	payload, _ := value.payload.(shortcutDestinationDefault)
-	return payload.value
-}
-
-func (value shortcutDefault) Spelling() string {
-	payload, _ := value.payload.(shortcutFlagDefault)
-	return payload.spelling
-}
-
-func (value shortcutDefault) Values() []string {
-	payload, _ := value.payload.(shortcutFlagDefault)
-	return append([]string(nil), payload.values...)
-}
-
-func (value shortcutDefault) snapshot() shortcutDefault {
-	switch payload := value.payload.(type) {
+func (v shortcutDefault) snapshot() shortcutDefault {
+	switch payload := v.payload.(type) {
 	case shortcutDestinationDefault:
 		payload.value = snapshotMutableValue(payload.value)
-		value.payload = payload
+		v.payload = payload
 	case shortcutFlagDefault:
 		payload.values = append([]string(nil), payload.values...)
-		value.payload = payload
+		v.payload = payload
 	}
-	return value
-}
-
-func (value shortcutDefault) Source() semanticProducerSource {
-	return snapshotProducerSource(value.source.Annotations(), value.source.Sensitive())
+	return v
 }
 
 type shortcutDefinition struct {
 	args       []string
 	appendArgs []string
 	defaults   []shortcutDefault
-	source     semanticProducerSource
+	sensitive  bool
 }
 
-func acceptShortcutDefinition(args, appendArgs []string, defaults []shortcutDefault, source semanticProducerSource) shortcutDefinition {
-	definition := shortcutDefinition{
-		args:       append([]string(nil), args...),
-		appendArgs: append([]string(nil), appendArgs...),
-		defaults:   append([]shortcutDefault(nil), defaults...),
-		source:     snapshotProducerSource(source.Annotations(), source.Sensitive()),
+func (d shortcutDefinition) snapshot() shortcutDefinition {
+	d.args = append([]string(nil), d.args...)
+	d.appendArgs = append([]string(nil), d.appendArgs...)
+	d.defaults = append([]shortcutDefault(nil), d.defaults...)
+	for i := range d.defaults {
+		d.defaults[i] = d.defaults[i].snapshot()
 	}
-	for _, value := range definition.defaults {
-		if !value.Valid() {
-			panic("semantic: invalid shortcut definition")
-		}
-	}
-	return definition
+	return d
 }
 
-func (definition shortcutDefinition) Args() []string {
-	return append([]string(nil), definition.args...)
-}
-
-func (definition shortcutDefinition) AppendArgs() []string {
-	return append([]string(nil), definition.appendArgs...)
-}
-
-func (definition shortcutDefinition) Defaults() []shortcutDefault {
-	return append([]shortcutDefault(nil), definition.defaults...)
-}
-
-func (definition shortcutDefinition) Source() semanticProducerSource {
-	return snapshotProducerSource(definition.source.Annotations(), definition.source.Sensitive())
-}
-
-func (definition shortcutDefinition) HasContribution() bool {
-	return len(definition.args) != 0 || len(definition.appendArgs) != 0 || len(definition.defaults) != 0
+func (d shortcutDefinition) HasContribution() bool {
+	return len(d.args) != 0 || len(d.appendArgs) != 0 || len(d.defaults) != 0
 }

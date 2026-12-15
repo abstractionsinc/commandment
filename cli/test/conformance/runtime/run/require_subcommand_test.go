@@ -13,6 +13,7 @@ import (
 func TestRequireSubcommandRendersIntrinsicHelpAndFailsWithoutDuplicateError(t *testing.T) {
 	t.Parallel()
 
+	handlerCalled := false
 	definition := cli.Definition[struct{}]{
 		Name:              "tool",
 		RequireSubcommand: true,
@@ -22,7 +23,7 @@ func TestRequireSubcommandRendersIntrinsicHelpAndFailsWithoutDuplicateError(t *t
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			status := cli.Command[struct{}]{
 				Name: "status",
-				Run:  func(context.Context, *struct{}) error { return nil },
+				Run:  func(context.Context, *struct{}) error { handlerCalled = true; return nil },
 			}
 			root.Subcommands.Command(status)
 		},
@@ -36,6 +37,9 @@ func TestRequireSubcommandRendersIntrinsicHelpAndFailsWithoutDuplicateError(t *t
 	err := app.Run(t.Context(), request)
 	if err == nil {
 		t.Fatal("Run() error = nil, want subcommand-required failure")
+	}
+	if handlerCalled {
+		t.Fatal("Run() executed child handler on required-subcommand failure")
 	}
 	if got := stdout.String(); got != "root help\n" {
 		t.Fatalf("stdout = %q, want %q", got, "root help\\n")
@@ -299,4 +303,10 @@ func TestRequireSubcommandPreservesHelpRenderingFailure(t *testing.T) {
 	if !errors.Is(err, renderFailure) {
 		t.Fatalf("Run() error = %v, want rendering cause %v", err, renderFailure)
 	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want no partial help output", stdout.String())
+	}
+	clitest.Diagnostics(err).Require(t,
+		clitest.Diagnostic(cli.DiagnosticSubcommandRequired).Absent(),
+	)
 }

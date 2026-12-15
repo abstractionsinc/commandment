@@ -2,7 +2,6 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -47,7 +46,7 @@ func TestFlagAuthoringStagesExactDestinationSpellingAndModifierRelationships(t *
 	type config = authoringAcceptanceNameVerboseConfig
 	forms := []cli.FlagValueForm{cli.FlagValueFormAssigned}
 	sources := []cli.SourceOption{cli.Source.Key("fixed")}
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "flag-relationships",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -56,7 +55,8 @@ func TestFlagAuthoringStagesExactDestinationSpellingAndModifierRelationships(t *
 			forms[0] = cli.FlagValueFormSeparate
 			sources[0] = cli.Source.Key("mutated")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	name := root.Flag("--name").Spelling("--name")
 	verbose := root.Flag("-v").Spelling("-v")
@@ -116,13 +116,14 @@ func TestFlagAuthoringRejectsMalformedSpellings(t *testing.T) {
 func TestAcceptanceRetainsLiteralDefaultAndDoesNotGuessRootDialect(t *testing.T) {
 	t.Parallel()
 	type config = authoringAcceptanceValueConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "default",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			d := root.Values.String(&root.Config.Value)
 			root.Values.Default(d, "literal")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	clitest.Schema(app).Require(t,
 		root.EffectiveDialect(cli.CommandDialect{
@@ -142,7 +143,7 @@ func TestAcceptanceRetainsLiteralDefaultAndDoesNotGuessRootDialect(t *testing.T)
 func TestArgumentAuthoringLowersFormsTermsAndExactDestinations(t *testing.T) {
 	t.Parallel()
 	type config = authoringAcceptanceNameRestConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "args",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -152,7 +153,8 @@ func TestArgumentAuthoringLowersFormsTermsAndExactDestinations(t *testing.T) {
 				form.Remainder(rest, "rest", cli.Count.ZeroOrMore())
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	form := root.ArgumentFormAt(0)
 	name := form.Term("name")
@@ -177,9 +179,10 @@ func TestAuthoringAcceptanceRetainsTypedNegativeNumberOwnership(t *testing.T) {
 		Run: func(_ context.Context, c *config) error { got = c.Number; return nil },
 	}
 	app := compileMustCompilePublic(t, definition)
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--number", "-7"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if got != -7 {
@@ -190,7 +193,7 @@ func TestAuthoringAcceptanceRetainsTypedNegativeNumberOwnership(t *testing.T) {
 func TestHyphenNegativeNumbersLowerOnlyForBuiltinSignedIntegerLanguage(t *testing.T) {
 	t.Parallel()
 	type intConfig = authoringAcceptanceFlagArgIntConfig
-	clitest.Compile(t, cli.Definition[intConfig]{
+	definition := cli.Definition[intConfig]{
 		Name: "signed",
 		Declare: func(root *cli.CommandBuilder[intConfig]) {
 			root.Flags.Int(&root.Config.Flag).HyphenValues(cli.HyphenValueNegativeNumbers).Long("number")
@@ -198,7 +201,8 @@ func TestHyphenNegativeNumbersLowerOnlyForBuiltinSignedIntegerLanguage(t *testin
 				form.Int(&form.Config.Arg, "number").HyphenValues(cli.HyphenValueNegativeNumbers)
 			})
 		},
-	})
+	}
+	clitest.Compile(t, definition)
 	type stringConfig = authoringAcceptanceValueStringConfig
 	clitest.CompileFails(t, cli.Definition[stringConfig]{
 		Name: "string-hyphen",
@@ -250,8 +254,6 @@ func TestAuthoringAcceptanceRetainsBuiltinAndCodecDestinationLanguages(t *testin
 		name.Text("mixed"),
 	)
 }
-
-var _ = errors.Is
 
 func TestArgumentsRejectMixingDirectAndExplicitFormsAcrossFacetCopies(t *testing.T) {
 	t.Parallel()
@@ -308,7 +310,7 @@ func TestSubcommandAuthoringRejectsMalformedCommandAtomically(t *testing.T) {
 
 func TestHelpEntriesDeclareFlagSpellings(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "actions",
 		Help: cli.HelpConfig{
 			ReplaceEntries: func(entries *cli.HelpActionEntries) {
@@ -317,7 +319,8 @@ func TestHelpEntriesDeclareFlagSpellings(t *testing.T) {
 				entries.Literal("/?")
 			},
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	help := clitest.RootCommand().ActionEntries(cli.InvocationActionHelp)
 	long := help.Long("--assist")
 	short := help.Short('h')
@@ -351,7 +354,7 @@ func TestVersionEntriesDeclareFlagAndCommand(t *testing.T) {
 
 func TestHelpEntryFluentMetadataPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "actions",
 		Help: cli.HelpConfig{
 			ReplaceEntries: func(entries *cli.HelpActionEntries) {
@@ -366,7 +369,8 @@ func TestHelpEntryFluentMetadataPreservesAuthoringSemantics(t *testing.T) {
 				}).Hidden()
 			},
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	help := clitest.RootCommand().ActionEntries(cli.InvocationActionHelp)
 	flag := help.Long("--assist")
 	command := help.Command("manual")
@@ -383,7 +387,7 @@ func TestHelpEntryFluentMetadataPreservesAuthoringSemantics(t *testing.T) {
 
 func TestHelpEntryReplacementPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "actions",
 		Help: cli.HelpConfig{
 			ReplaceEntries: func(entries *cli.HelpActionEntries) {
@@ -392,7 +396,8 @@ func TestHelpEntryReplacementPreservesAuthoringSemantics(t *testing.T) {
 				legacy.ReplacedBy(current)
 			},
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.RootCommand().ActionEntryAt(0).ReplacedBy(clitest.RootCommand().ActionEntryAt(1)))
 
 	clitest.CompileFails(t, cli.Definition[struct{}]{
@@ -409,7 +414,7 @@ func TestHelpEntryReplacementPreservesAuthoringSemantics(t *testing.T) {
 func TestHelpEntryScopeAndReplacementCycleAreRejected(t *testing.T) {
 	t.Parallel()
 	var escaped func()
-	clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "actions",
 		Help: cli.HelpConfig{
 			ReplaceEntries: func(entries *cli.HelpActionEntries) {
@@ -418,7 +423,8 @@ func TestHelpEntryScopeAndReplacementCycleAreRejected(t *testing.T) {
 				escaped = func() { first.ReplacedBy(second) }
 			},
 		},
-	})
+	}
+	clitest.Compile(t, definition)
 	func() {
 		defer func() {
 			if recover() == nil {
@@ -482,24 +488,41 @@ func TestVersionDerivesTextFromReleaseAndCommit(t *testing.T) {
 	} {
 		clitest.CompileFails(t, definition)
 	}
-	clitest.Compile(t, cli.Definition[struct{}]{
+	appDefinition := cli.Definition[struct{}]{
 		Name:    "actions",
 		Release: cli.Release.SemVer("1.2.3"),
-	})
+	}
+	clitest.Compile(t, appDefinition)
+	runCalls := 0
 	definitionUnderTest := cli.Definition[struct{}]{
 		Name:    "actions",
 		Release: cli.Release.SemVer("1.2.3"),
+		Run:     func(context.Context, *struct{}) error { runCalls++; return nil },
 		Version: cli.VersionConfig{
 			Commit:       "abcdef",
 			CommitLength: 3,
 		},
 	}
-	clitest.Compile(t, definitionUnderTest)
+	app := clitest.Compile(t, definitionUnderTest)
+	var output strings.Builder
+	request := cli.RunRequest{
+		Args:   []string{"--version"},
+		Stdout: &output,
+	}
+	if err := app.Run(t.Context(), request); err != nil {
+		t.Fatalf("Run(--version) error = %v", err)
+	}
+	if got, want := output.String(), "1.2.3 (abc)\n"; got != want {
+		t.Fatalf("version output = %q, want %q", got, want)
+	}
+	if runCalls != 0 {
+		t.Fatalf("version intrinsic invoked handler %d times", runCalls)
+	}
 }
 
 func TestIntrinsicActionAcceptancePreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "actions",
 		Help: cli.HelpConfig{
 			ReplaceEntries: func(entries *cli.HelpActionEntries) {
@@ -512,7 +535,8 @@ func TestIntrinsicActionAcceptancePreservesAuthoringSemantics(t *testing.T) {
 				old.ReplacedBy(current).Hidden()
 			},
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	help := clitest.RootCommand().ActionEntries(cli.InvocationActionHelp)
 	old := help.Long("--help")
 	current := help.Command("assist")
@@ -645,13 +669,14 @@ func TestArgumentAuthoringProjectsDeclaredSemantics(t *testing.T) {
 		),
 	)
 
-	implicitPass := clitest.Compile(t, cli.Definition[config]{
+	appDefinition := cli.Definition[config]{
 		Name: "implicit-pass",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			pass := root.Values.Sequence(&root.Config.Pass, cli.Value.String())
 			root.Arguments.PassThrough(pass, "pass", cli.Count.ZeroOrMore())
 		},
-	})
+	}
+	implicitPass := clitest.Compile(t, appDefinition)
 	passRoot := clitest.RootCommand()
 	passForm := passRoot.ArgumentFormAt(0)
 	clitest.Schema(implicitPass).Require(t,
@@ -775,13 +800,14 @@ func TestCommandAliasesShapeAndConstruction(t *testing.T) {
 func TestCommandBuilderAvailableWhenPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
 	type config = authoringCommandGateConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			gate := root.Values.String(&root.Config.Gate)
 			root.AvailableWhen(root.When.Resolved(gate))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	condition := root.ConditionAt(0)
 	clitest.Schema(app).Require(t,
@@ -795,13 +821,14 @@ func TestCommandBuilderAvailableWhenPreservesAuthoringSemantics(t *testing.T) {
 func TestCommandBuilderVisibleWhenPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
 	type config = authoringCommandGateConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			gate := root.Values.String(&root.Config.Gate)
 			root.VisibleWhen(root.When.Resolved(gate))
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	condition := root.ConditionAt(0)
 	clitest.Schema(app).Require(t,
@@ -822,19 +849,37 @@ func TestCommandDeclarationPreservesAuthoringSemantics(t *testing.T) {
 			Name: "two",
 		},
 	}
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Commands(commands)
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.Command("one").Exists(), clitest.Command("two").Exists())
+}
+
+func TestSubcommandCollectionRejectsInvalidElementAtomically(t *testing.T) {
+	t.Parallel()
+	clitest.CompileFails(t, cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Commands(cli.Commands{
+				cli.Command[struct{}]{
+					Name: "valid",
+				},
+				cli.Command[struct{}]{
+					Name: "",
+				},
+			})
+		},
+	}).Require(t, clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticInvalidDeclaration)))
 }
 
 func TestCommandDeclareIntoPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
 	type childConfig = authoringCommandNameChildConfig
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Commands(cli.Commands{
@@ -846,13 +891,14 @@ func TestCommandDeclareIntoPreservesAuthoringSemantics(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.Command("child").FlagAt(0).Exists())
 }
 
 func TestSubcommandsCommandsPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Commands(cli.Commands{
@@ -865,20 +911,22 @@ func TestSubcommandsCommandsPreservesAuthoringSemantics(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.Command("one").Exists(), clitest.Command("two").Exists())
 }
 
 func TestCommandTargetPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Command(cli.Command[struct{}]{
 				Name: "child",
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t, clitest.Command("child").Exists())
 }
 
@@ -959,7 +1007,7 @@ type authoringDeclarationNameGateConfig struct{ Name, Gate string }
 func TestDeclarationAuthoringBindsDestinationsAndConditionTargets(t *testing.T) {
 	t.Parallel()
 	type config = authoringDeclarationNameGateConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -977,7 +1025,8 @@ func TestDeclarationAuthoringBindsDestinationsAndConditionTargets(t *testing.T) 
 				arg.VisibleWhen(root.When.NotEqual(gate, "no"))
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	flag := root.Flag("--name")
 	argument := root.ArgumentFormAt(0).TermAt(0)
@@ -1099,9 +1148,10 @@ func TestSnapshotCommandExecutionPreservesAuthoringSemantics(t *testing.T) {
 		},
 	}
 	app := clitest.Compile(t, definition)
-	if err := app.Run(t.Context(), cli.RunRequest{
+	request := cli.RunRequest{
 		Args: []string{"--value", "x"},
-	}); err != nil {
+	}
+	if err := app.Run(t.Context(), request); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	want := []string{"before:x", "run:x", "after:x"}
@@ -1118,13 +1168,14 @@ func TestSnapshotCommandExecutionPreservesAuthoringSemantics(t *testing.T) {
 func TestAuthoringCommandExecutionLowerPreservesAuthoringSemantics(t *testing.T) {
 	t.Parallel()
 	called := false
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Run: func(context.Context, *struct{}) error {
 			called = true
 			return nil
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	if err := app.Run(t.Context(), cli.RunRequest{}); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -1215,7 +1266,7 @@ func TestSubcommandNestedBuilderSuspendsParentAndExpiresChild(t *testing.T) {
 	type rootConfig = authoringLifecycleRootRootConfig
 	type childConfig = authoringLifecycleChildChildConfig
 	var childBuilder *cli.CommandBuilder[childConfig]
-	_, err := cli.Compile(cli.Definition[rootConfig]{
+	definition := cli.Definition[rootConfig]{
 		Name: "parent-suspension",
 		Declare: func(root *cli.CommandBuilder[rootConfig]) {
 			root.Subcommands.Command(cli.Command[childConfig]{
@@ -1226,10 +1277,11 @@ func TestSubcommandNestedBuilderSuspendsParentAndExpiresChild(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	_, err := cli.Compile(definition)
 	compileRequireDiagnosticCode(t, err, cli.DiagnosticBuilderMisuse)
 
-	_, err = cli.Compile(cli.Definition[rootConfig]{
+	appDefinition := cli.Definition[rootConfig]{
 		Name: "child-expiry",
 		Declare: func(root *cli.CommandBuilder[rootConfig]) {
 			root.Subcommands.Command(cli.Command[childConfig]{
@@ -1237,7 +1289,8 @@ func TestSubcommandNestedBuilderSuspendsParentAndExpiresChild(t *testing.T) {
 				Declare: func(child *cli.CommandBuilder[childConfig]) { childBuilder = child },
 			})
 		},
-	})
+	}
+	_, err = cli.Compile(appDefinition)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
@@ -1277,4 +1330,334 @@ func compileMustCompilePublic[C any](t testing.TB, definition cli.Definition[C])
 		t.Fatalf("Compile() error = %v", err)
 	}
 	return app
+}
+
+func TestIntrinsicActionEntryAuthoringRejectsInvalidDeclarationsAndReplacementCycles(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		declare func(*cli.HelpActionEntries)
+	}{
+		{
+			name:    "empty long spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Long("") },
+		},
+		{
+			name:    "spaced long spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Long("bad name") },
+		},
+		{
+			name:    "control long spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Long("bad\nname") },
+		},
+		{
+			name:    "invalid short spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Short('-') },
+		},
+		{
+			name:    "empty literal spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Literal("") },
+		},
+		{
+			name:    "invalid placement",
+			declare: func(entries *cli.HelpActionEntries) { entries.Long("ok").Placement(cli.FlagPlacement(255)) },
+		},
+		{
+			name:    "empty command spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Command("") },
+		},
+		{
+			name:    "control command spelling",
+			declare: func(entries *cli.HelpActionEntries) { entries.Command("bad\nname") },
+		},
+		{name: "replacement cycle", declare: func(entries *cli.HelpActionEntries) {
+			one := entries.Long("one")
+			two := entries.Long("two")
+			three := entries.Long("three")
+			one.ReplacedBy(two)
+			two.ReplacedBy(three)
+			three.ReplacedBy(one)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			clitest.CompileFails(t, cli.Definition[struct{}]{
+				Name: "actions",
+				Help: cli.HelpConfig{
+					ReplaceEntries: test.declare,
+				},
+			}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+		})
+	}
+}
+
+func TestVersionAuthoringRejectsInvalidConfiguration(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		release cli.ReleaseScheme
+		version cli.VersionConfig
+	}{
+		{
+			name: "commit without release",
+			version: cli.VersionConfig{
+				Commit: "abc",
+			},
+		},
+		{
+			name:    "negative commit length",
+			release: cli.Release.SemVer("1.2.3"),
+			version: cli.VersionConfig{
+				CommitLength: -1,
+			},
+		},
+		{
+			name:    "commit length without commit",
+			release: cli.Release.SemVer("1.2.3"),
+			version: cli.VersionConfig{
+				CommitLength: 1,
+			},
+		},
+		{
+			name:    "invalid commit text",
+			release: cli.Release.SemVer("1.2.3"),
+			version: cli.VersionConfig{
+				Commit: "bad\ncommit",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			clitest.CompileFails(t, cli.Definition[struct{}]{
+				Name:    "actions",
+				Release: test.release,
+				Version: test.version,
+			}).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
+		})
+	}
+}
+
+func TestIntrinsicActionEntryAuthoringProjectsKindsMetadataAndReplacement(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name:    "actions",
+		Release: cli.Release.SemVer("1.2.3"),
+		Help: cli.HelpConfig{
+			ReplaceEntries: func(entries *cli.HelpActionEntries) {
+				old := entries.Long("help").Description(cli.Description{
+					Short: "old help",
+				})
+				current := entries.Command("assist").Description(cli.Description{
+					Short: "new help",
+				}).Hidden()
+				old.ReplacedBy(current).Hidden()
+
+				entries.Long("custom").
+					Placement(cli.FlagPlacementSubtree).
+					Description(cli.Description{
+						Short: "custom help",
+					}).
+					Hidden()
+				entries.Short('h')
+				entries.Literal("/?")
+				entries.Command("manual").Description(cli.Description{
+					Short: "manual help",
+				}).Hidden()
+			},
+		},
+		Version: cli.VersionConfig{
+			ReplaceEntries: func(entries *cli.VersionActionEntries) {
+				entries.Long("build")
+				entries.Command("build")
+			},
+		},
+	}
+	app := clitest.Compile(t, definition)
+
+	root := clitest.RootCommand()
+	help := root.ActionEntries(cli.InvocationActionHelp)
+	old := help.Long("--help")
+	current := help.Command("assist")
+	custom := help.Long("--custom")
+	short := help.Short('h')
+	literal := help.Literal("/?")
+	manual := help.Command("manual")
+	version := root.ActionEntries(cli.InvocationActionVersion)
+	versionFlag := version.Long("--build")
+	versionCommand := version.Command("build")
+
+	clitest.Schema(app).Require(t,
+		help.Exactly(old, current, custom, short, literal, manual),
+		old.Kind(cli.ActionEntryFlag),
+		old.SourceDescription(cli.Description{
+			Short: "old help",
+		}),
+		old.ReplacedBy(current),
+		old.Hidden(),
+		current.Kind(cli.ActionEntryCommand),
+		current.SourceDescription(cli.Description{
+			Short: "new help",
+		}),
+		current.Hidden(),
+		custom.Kind(cli.ActionEntryFlag),
+		custom.Placement(cli.FlagPlacementSubtree),
+		custom.SourceDescription(cli.Description{
+			Short: "custom help",
+		}),
+		custom.Hidden(),
+		short.Kind(cli.ActionEntryFlag),
+		short.Placement(cli.FlagPlacementCommand),
+		literal.Kind(cli.ActionEntryFlag),
+		literal.Placement(cli.FlagPlacementCommand),
+		manual.Kind(cli.ActionEntryCommand),
+		manual.SourceDescription(cli.Description{
+			Short: "manual help",
+		}),
+		manual.Hidden(),
+		version.Exactly(versionFlag, versionCommand),
+		versionFlag.Kind(cli.ActionEntryFlag),
+		versionCommand.Kind(cli.ActionEntryCommand),
+	)
+}
+
+func TestCommandBuilderConditionsProjectAvailabilityAndVisibility(t *testing.T) {
+	t.Parallel()
+	type config = authoringCommandGateConfig
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			gate := root.Values.String(&root.Config.Gate)
+			root.AvailableWhen(root.When.Resolved(gate))
+			root.VisibleWhen(root.When.Not(root.When.Resolved(gate)))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	available := root.ConditionAt(0)
+	visible := root.ConditionAt(1)
+	clitest.Schema(app).Require(t,
+		root.ConditionsExactly(available, visible),
+		available.Effect(cli.ConditionEffectAvailability),
+		available.Expression().Kind(cli.ConditionExpressionResolved),
+		available.Expression().Destination(root.ValueAt(0)),
+		visible.Effect(cli.ConditionEffectVisibility),
+		visible.Expression().Kind(cli.ConditionExpressionNot),
+		visible.Expression().ChildCount(1),
+		visible.Expression().ChildAt(0).Kind(cli.ConditionExpressionResolved),
+		visible.Expression().ChildAt(0).Destination(root.ValueAt(0)),
+	)
+}
+
+func TestZeroAndNilDeclarationCapabilitiesRejectLifecycleMisuse(t *testing.T) {
+	t.Parallel()
+
+	var command *cli.CommandBuilder[struct{}]
+	var commands *cli.Subcommands[struct{}]
+	var flag cli.FlagDeclaration[struct{}, int]
+	var argument cli.ArgumentDeclaration[struct{}, int]
+	cases := []struct {
+		name string
+		call func()
+	}{
+		{
+			name: "command available",
+			call: func() { command.AvailableWhen(cli.Condition{}) },
+		},
+		{
+			name: "command visible",
+			call: func() { command.VisibleWhen(cli.Condition{}) },
+		},
+		{
+			name: "subcommands commands",
+			call: func() { commands.Commands(nil) },
+		},
+		{
+			name: "flag available",
+			call: func() { flag.AvailableWhen(cli.Condition{}) },
+		},
+		{
+			name: "flag visible",
+			call: func() { flag.VisibleWhen(cli.Condition{}) },
+		},
+		{
+			name: "argument available",
+			call: func() { argument.AvailableWhen(cli.Condition{}) },
+		},
+		{
+			name: "argument visible",
+			call: func() { argument.VisibleWhen(cli.Condition{}) },
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			requireBuilderMisusePanic(t, test.call)
+		})
+	}
+}
+
+func TestVersionActionEntryFluentVariantsProjectExactMetadata(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name:    "actions",
+		Release: cli.Release.SemVer("1.2.3"),
+		Version: cli.VersionConfig{
+			ReplaceEntries: func(entries *cli.VersionActionEntries) {
+				short := entries.Short('v').
+					Hidden().
+					Description(cli.Description{Short: "short version"}).
+					Placement(cli.FlagPlacementSubtree).
+					Release(cli.ReleaseLifecycle{IntroducedIn: "1.0.0"})
+				literal := entries.Literal("--version").
+					Description(cli.Description{Short: "literal version"})
+				_ = literal
+				command := entries.Command("ver").
+					Hidden().
+					Description(cli.Description{Short: "version command"}).
+					Release(cli.ReleaseLifecycle{IntroducedIn: "1.0.0"})
+				command.ReplacedBy(short)
+			},
+		},
+	}
+	app := clitest.Compile(t, definition)
+	version := clitest.RootCommand().ActionEntries(cli.InvocationActionVersion)
+	short := version.Short('v')
+	literal := version.Literal("--version")
+	command := version.Command("ver")
+	clitest.Schema(app).Require(t,
+		version.Exactly(short, literal, command),
+		short.Kind(cli.ActionEntryFlag), short.Hidden(), short.SourceDescription(cli.Description{Short: "short version"}),
+		short.Placement(cli.FlagPlacementSubtree),
+		short.ReleaseLifecycle(cli.ReleaseLifecycle{IntroducedIn: "1.0.0"}),
+		short.NotReplaced(),
+		literal.Kind(cli.ActionEntryFlag), literal.SourceDescription(cli.Description{Short: "literal version"}),
+		literal.NotReplaced(),
+		command.Kind(cli.ActionEntryCommand), command.Hidden(), command.SourceDescription(cli.Description{Short: "version command"}),
+		command.ReplacedBy(short),
+		command.ReleaseLifecycle(cli.ReleaseLifecycle{IntroducedIn: "1.0.0"}),
+	)
+}
+
+func TestVersionFlagEntryReplacedByProjectsReplacement(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name:    "actions",
+		Release: cli.Release.SemVer("1.2.3"),
+		Version: cli.VersionConfig{
+			ReplaceEntries: func(entries *cli.VersionActionEntries) {
+				short := entries.Short('v')
+				entries.Long("build").ReplacedBy(short)
+			},
+		},
+	}
+	app := clitest.Compile(t, definition)
+	version := clitest.RootCommand().ActionEntries(cli.InvocationActionVersion)
+	short := version.Short('v')
+	build := version.Long("--build")
+	clitest.Schema(app).Require(t,
+		version.Exactly(short, build),
+		build.ReplacedBy(short),
+	)
 }

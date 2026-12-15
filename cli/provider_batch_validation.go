@@ -5,319 +5,430 @@ import (
 	"slices"
 )
 
+// batchValidation checks one planned authoring transaction. The plan and
+// draft remain paired throughout declaration, callback and contribution checks.
+type batchValidation struct {
+	draft *providerBatchDraft
+	plan  declarationPlan
+}
+
 type providerDialectContext struct {
 	command int
 	profile int
 }
 
-func validProviderBatchDeclarations(draft *providerBatchDraft, input declarationPlan) bool {
-	if draft == nil || draft.localization != nil && !draft.localization.Enabled() {
-		return false
+func (v *batchValidation) declarations() (declarationPosition, bool) {
+	if v.draft == nil {
+		return 0, false
+	}
+	if v.draft.localization != nil && !v.draft.localization.enabled {
+		return 0, false
 	}
 
 	spellingConfigs := make(map[flagSpellingRef]spellingAcceptanceConfig)
-	dialectContexts := make(map[providerDialectContext]bool)
+	dialectContexts := make(map[providerDialectContext]struct{})
 	profileCases := make(map[grammarProfileSwitchRef][]grammarProfileCaseDraft)
 
-	for _, record := range input.records {
+	for _, record := range v.plan.records {
 		switch record.kind {
 		case declarationRecordCommand:
-			value := draft.declarations.commands.entries[record.familyIndex].value
-			if value.name == "" || value.parent == nil || value.makeConfig == nil || !validProviderCommandParent(draft, input, record, value.parent) || !validProviderLifecycle(draft.release, value.release) {
-				return false
+			value := v.plan.draft.commands.entries[record.familyIndex].value
+			if value.name == "" {
+				return record.position, false
+			}
+			if value.makeConfig == nil {
+				return record.position, false
+			}
+			if !v.validParent(record, value.parent) {
+				return record.position, false
+			}
+			if !v.validLifecycle(value.release) {
+				return record.position, false
 			}
 			for _, alias := range value.aliases {
-				if alias.Name == "" || !validProviderLifecycle(draft.release, alias.Release) {
-					return false
+				if alias.Name == "" {
+					return record.position, false
+				}
+				if !v.validLifecycle(alias.Release) {
+					return record.position, false
 				}
 			}
 
 		case declarationRecordDestination:
-			value := draft.declarations.destinations.entries[record.familyIndex].value
-			if value.handle == nil || !value.binding.Valid() {
-				return false
+			value := v.plan.draft.destinations.entries[record.familyIndex].value
+			if value.handle == nil {
+				return record.position, false
 			}
-			destination, ok := staticDestinationAcceptanceInput(value)
+			if !value.binding.Valid() {
+				return record.position, false
+			}
+			destination, ok := value.acceptance()
 			if !ok {
-				return false
+				return record.position, false
 			}
-			if _, ok := prepareDestinationDefinitionForRelease(destination, draft.release); !ok {
-				return false
+			if _, ok := destination.forRelease(v.draft.release); !ok {
+				return record.position, false
 			}
-			if !validProviderDomainUses(input, draft.scope, draft.release, record.commandIndex, value.domainUses) {
-				return false
+			if !v.validDomainUses(record.commandIndex, value.domainUses) {
+				return record.position, false
 			}
-			if !validProviderComputationDependencies(&draft.declarations, input, draft.scope, record.commandIndex, value.computation) {
-				return false
+			if !v.validComputation(record.commandIndex, value.computation) {
+				return record.position, false
 			}
 
 		case declarationRecordValueDirective:
-			value := draft.declarations.valueDirectives.entries[record.familyIndex].value
-			if !value.valid || !validProviderDestinationVisibility(input, draft.scope, value.destination, record.commandIndex) {
-				return false
+			value := v.plan.draft.valueDirectives.entries[record.familyIndex].value
+			if !value.valid {
+				return record.position, false
 			}
-			if !validProviderComputationDependencies(&draft.declarations, input, draft.scope, record.commandIndex, value.computation) {
-				return false
+			if !v.visible(value.destination, record.commandIndex) {
+				return record.position, false
 			}
-			definition, local, ok := providerLocalDestinationDefinition(draft, value.destination)
-			if !ok || local && !validProviderValueDirective(value, definition) {
-				return false
+			if !v.validComputation(record.commandIndex, value.computation) {
+				return record.position, false
+			}
+			definition, local, ok := v.localDefinition(value.destination)
+			if !ok {
+				return record.position, false
+			}
+			if local && !validBatchValueDirective(value, definition) {
+				return record.position, false
+			}
+			// Definition and producer mutations require a declaration owned by
+			// this batch. References in separate environment, form and shortcut
+			// records do not modify the previously accepted destination record.
+			if !local {
+				switch value.kind {
+				case valueDirectiveDefault, valueDirectiveComputedDefault, valueDirectiveOptionalComputedDefault, valueDirectiveResolution:
+					return record.position, false
+				case valueDirectiveInvalid, valueDirectiveEnvironment, valueDirectiveEnvironmentPrefix:
+				}
 			}
 
 		case declarationRecordDialectDirective:
-			value := draft.declarations.dialectDirectives.entries[record.familyIndex].value
+			value := v.plan.draft.dialectDirectives.entries[record.familyIndex].value
 			directive, ok := staticDialectDirectiveDefinition(value)
 			if !ok {
-				return false
+				return record.position, false
 			}
 			context := providerDialectContext{
 				command: record.commandIndex,
 				profile: record.profileIndex,
 			}
-			_, configured, ok := applyDialectDirective(rootCommandDialectInitial(), directive, dialectContexts[context])
+			initialDialect := rootCommandDialectInitial()
+			_, previouslyConfigured := dialectContexts[context]
+			_, configured, ok := applyDialectDirective(initialDialect, directive, previouslyConfigured)
 			if !ok {
-				return false
+				return record.position, false
 			}
-			dialectContexts[context] = configured
+			if configured {
+				dialectContexts[context] = struct{}{}
+			}
 
 		case declarationRecordFlag:
-			value := draft.declarations.flags.entries[record.familyIndex].value
-			if value.releaseSet && !validProviderLifecycle(draft.release, value.release) {
-				return false
+			value := v.plan.draft.flags.entries[record.familyIndex].value
+			if value.releaseSet && !v.validLifecycle(value.release) {
+				return record.position, false
 			}
-			destinationIndex, ok := input.indexes.destinations[value.destination]
-			if !ok || input.records[destinationIndex].commandIndex != record.commandIndex {
-				return false
-			}
-			flag, ok := input.flagInput(&draft.declarations, record)
+			destinationIndex, ok := v.plan.destination(value.destination)
 			if !ok {
-				return false
+				return record.position, false
 			}
-			destination, ok := staticDestinationAcceptanceInput(draft.declarations.destinations.entries[input.records[destinationIndex].familyIndex].value)
+			if v.plan.records[destinationIndex].commandIndex != record.commandIndex {
+				return record.position, false
+			}
+			flag, ok := v.plan.flag(record)
 			if !ok {
-				return false
+				return record.position, false
 			}
-			if _, ok := prepareFlagGrammar(flag, destination, rootCommandDialectInitial()); !ok {
-				return false
+			destination, ok := v.plan.destinationInput(destinationIndex)
+			if !ok {
+				return record.position, false
 			}
-			if !validProviderCompletionDependencies(&draft.declarations, input, draft.scope, record.commandIndex, flag.completion, flag.completionSet) {
-				return false
+			initialDialect := rootCommandDialectInitial()
+			if _, ok := prepareFlagGrammar(flag, destination, initialDialect); !ok {
+				return record.position, false
+			}
+			if !v.validCompletion(record.commandIndex, flag.completion) {
+				return record.position, false
 			}
 
 		case declarationRecordFlagSpelling:
-			value := draft.declarations.flagSpellings.entries[record.familyIndex].value
-			flagIndex, ok := input.indexes.flags[value.flag]
-			if !ok || input.records[flagIndex].commandIndex != record.commandIndex || !validProviderFlagSpelling(value) {
-				return false
+			value := v.plan.draft.flagSpellings.entries[record.familyIndex].value
+			flagIndex, ok := v.plan.indexes.flags[value.flag]
+			if !ok {
+				return record.position, false
+			}
+			if v.plan.records[flagIndex].commandIndex != record.commandIndex {
+				return record.position, false
+			}
+			if !validBatchSpelling(value) {
+				return record.position, false
 			}
 
 		case declarationRecordFlagSpellingDirective:
-			value := draft.declarations.flagSpellingDirectives.entries[record.familyIndex].value
-			if value.kind == flagSpellingDirectiveRelease && !validProviderLifecycle(draft.release, value.lifecycle) {
-				return false
+			value := v.plan.draft.flagSpellingDirectives.entries[record.familyIndex].value
+			if value.kind == flagSpellingDirectiveRelease && !v.validLifecycle(value.lifecycle) {
+				return record.position, false
 			}
-			directive, ok := staticSpellingDirectiveAcceptanceInput(value)
+			directive, ok := value.acceptance()
 			if !ok {
-				return false
+				return record.position, false
 			}
 			config, ok := applySpellingDirective(spellingConfigs[value.spelling], directive)
 			if !ok {
-				return false
+				return record.position, false
 			}
 			spellingConfigs[value.spelling] = config
 
 		case declarationRecordArgumentForm:
-			if !draft.declarations.argumentForms.entries[record.familyIndex].value.valid {
-				return false
+			if !v.plan.draft.argumentForms.entries[record.familyIndex].value.valid {
+				return record.position, false
 			}
 
 		case declarationRecordArgumentTerm:
-			value := draft.declarations.argumentTerms.entries[record.familyIndex].value
-			if value.releaseSet && !validProviderLifecycle(draft.release, value.release) {
-				return false
+			value := v.plan.draft.argumentTerms.entries[record.familyIndex].value
+			if value.releaseSet && !v.validLifecycle(value.release) {
+				return record.position, false
 			}
-			term, ok := input.argumentTermInput(&draft.declarations, record)
+			term, ok := v.plan.term(record)
 			if !ok {
-				return false
+				return record.position, false
 			}
-			formIndex, ok := input.indexes.argumentForms[value.form]
-			if !ok || input.records[formIndex].commandIndex != record.commandIndex {
-				return false
+			formIndex, ok := v.plan.indexes.argumentForms[value.form]
+			if !ok {
+				return record.position, false
+			}
+			if v.plan.records[formIndex].commandIndex != record.commandIndex {
+				return record.position, false
 			}
 			if value.destination.valid() {
-				destinationIndex, ok := input.indexes.destinations[value.destination]
-				if !ok || input.records[destinationIndex].commandIndex != record.commandIndex {
-					return false
+				destinationIndex, ok := v.plan.destination(value.destination)
+				if !ok {
+					return record.position, false
+				}
+				if v.plan.records[destinationIndex].commandIndex != record.commandIndex {
+					return record.position, false
 				}
 			}
-			if !validProviderCompletionDependencies(&draft.declarations, input, draft.scope, record.commandIndex, term.completion, term.completionSet) {
-				return false
+			if !v.validCompletion(record.commandIndex, term.completion) {
+				return record.position, false
 			}
 
 		case declarationRecordArgumentFormSelection:
-			value := draft.declarations.argumentFormSelections.entries[record.familyIndex].value
+			value := v.plan.draft.argumentFormSelections.entries[record.familyIndex].value
 			if !value.valid {
-				return false
+				return record.position, false
 			}
-			formIndex, ok := input.indexes.argumentForms[value.form]
-			if !ok || input.records[formIndex].commandIndex != record.commandIndex || !validProviderDestinationVisibility(input, draft.scope, value.destination, record.commandIndex) {
-				return false
+			formIndex, ok := v.plan.indexes.argumentForms[value.form]
+			if !ok {
+				return record.position, false
 			}
-			definition, local, ok := providerLocalDestinationDefinition(draft, value.destination)
-			if !ok || local && !validEffectiveDomainContribution(definition, value.value) {
-				return false
+			if v.plan.records[formIndex].commandIndex != record.commandIndex {
+				return record.position, false
+			}
+			if !v.visible(value.destination, record.commandIndex) {
+				return record.position, false
+			}
+			definition, local, ok := v.localDefinition(value.destination)
+			if !ok {
+				return record.position, false
+			}
+			if local && !validDeclaredContribution(definition, value.value) {
+				return record.position, false
 			}
 
 		case declarationRecordConditionPolicy:
-			value := draft.declarations.conditionPolicies.entries[record.familyIndex].value
-			if !validProviderConditionPolicy(input, draft.scope, record, value) {
-				return false
+			value := v.plan.draft.conditionPolicies.entries[record.familyIndex].value
+			if !v.validConditionPolicy(record, value) {
+				return record.position, false
 			}
 
 		case declarationRecordLifecycleDirective:
-			value := draft.declarations.lifecycleDirectives.entries[record.familyIndex].value
-			if !validProviderLifecycle(draft.release, value.lifecycle) || !validProviderLifecycleDirective(input, record, value) {
-				return false
+			value := v.plan.draft.lifecycleDirectives.entries[record.familyIndex].value
+			if !v.validLifecycle(value.lifecycle) {
+				return record.position, false
+			}
+			if !v.validLifecycleDirective(record, value) {
+				return record.position, false
 			}
 
 		case declarationRecordGrammarProfileSwitch:
-			value := draft.declarations.grammarProfileSwitches.entries[record.familyIndex].value
-			if !value.valid || value.equal == nil || !validProviderDestinationVisibility(input, draft.scope, value.selector, record.commandIndex) {
-				return false
+			value := v.plan.draft.grammarProfileSwitches.entries[record.familyIndex].value
+			if !value.valid {
+				return record.position, false
+			}
+			if value.equal == nil {
+				return record.position, false
+			}
+			if !v.visible(value.selector, record.commandIndex) {
+				return record.position, false
 			}
 
 		case declarationRecordGrammarProfileCase:
-			value := draft.declarations.grammarProfileCases.entries[record.familyIndex].value
+			value := v.plan.draft.grammarProfileCases.entries[record.familyIndex].value
 			if !value.valid {
-				return false
+				return record.position, false
 			}
 			profileCases[value.switchRef] = append(profileCases[value.switchRef], value)
 
 		case declarationRecordRule:
-			value := draft.declarations.rules.entries[record.familyIndex].value
-			if !validRuleDraft(value) || !validProviderRuleDestinations(input, draft.scope, record.commandIndex, value) || !validProviderRuleCondition(input, draft.scope, record.commandIndex, value.activation) {
-				return false
+			value := v.plan.draft.rules.entries[record.familyIndex].value
+			if !validRuleDraft(value) {
+				return record.position, false
+			}
+			if !v.validRuleDestinations(record.commandIndex, value) {
+				return record.position, false
+			}
+			if !v.validRuleCondition(record.commandIndex, value.activation) {
+				return record.position, false
 			}
 
 		case declarationRecordRuleDirective:
-			value := draft.declarations.ruleDirectives.entries[record.familyIndex].value
-			if !validProviderRuleDirective(input, draft.scope, record, value) {
-				return false
+			value := v.plan.draft.ruleDirectives.entries[record.familyIndex].value
+			if !v.validRuleDirective(record, value) {
+				return record.position, false
 			}
 
 		case declarationRecordAdvisory:
-			value := draft.declarations.advisories.entries[record.familyIndex].value
-			if !validAdvisoryDraft(value) || !validProviderCondition(input, draft.scope, record.commandIndex, value.condition.state) {
-				return false
+			value := v.plan.draft.advisories.entries[record.familyIndex].value
+			if !validAdvisoryDraft(value) {
+				return record.position, false
+			}
+			if !v.validCondition(record.commandIndex, value.condition.state) {
+				return record.position, false
 			}
 
 		case declarationRecordAdvisoryDirective:
-			value := draft.declarations.advisoryDirectives.entries[record.familyIndex].value
-			if !validProviderAdvisoryDirective(input, draft.scope, record, value) {
-				return false
+			value := v.plan.draft.advisoryDirectives.entries[record.familyIndex].value
+			if !v.validAdvisoryDirective(record, value) {
+				return record.position, false
 			}
 
 		case declarationRecordNoticeSuppression:
-			value := draft.declarations.noticeSuppressions.entries[record.familyIndex].value
-			if !value.valid || !validNoticeMatch(value.match) || !validProviderCondition(input, draft.scope, record.commandIndex, value.condition.state) {
-				return false
+			value := v.plan.draft.noticeSuppressions.entries[record.familyIndex].value
+			if !value.valid {
+				return record.position, false
+			}
+			if !value.match.valid() {
+				return record.position, false
+			}
+			if !v.validCondition(record.commandIndex, value.condition.state) {
+				return record.position, false
 			}
 
 		case declarationRecordShortcut:
-			value := draft.declarations.shortcuts.entries[record.familyIndex].value
-			if !validProviderShortcut(value) || !validProviderLifecycle(draft.release, value.release) {
-				return false
+			value := v.plan.draft.shortcuts.entries[record.familyIndex].value
+			if !validBatchShortcut(value) {
+				return record.position, false
+			}
+			if !v.validLifecycle(value.release) {
+				return record.position, false
 			}
 
 		case declarationRecordShortcutDirective:
-			value := draft.declarations.shortcutDirectives.entries[record.familyIndex].value
-			if !validProviderShortcutDirective(&draft.declarations, input, draft.scope, record, value) {
-				return false
+			value := v.plan.draft.shortcutDirectives.entries[record.familyIndex].value
+			if !v.validShortcutDirective(record, value) {
+				return record.position, false
 			}
 
 		case declarationRecordProvider:
-			value := draft.declarations.providers.entries[record.familyIndex].value
-			if !value.valid || !validProviderDependencies(input, draft.scope, record.commandIndex, value.dependencies) {
-				return false
+			value := v.plan.draft.providers.entries[record.familyIndex].value
+			if !value.valid {
+				return record.position, false
+			}
+			if !v.validDependencies(record.commandIndex, value.dependencies) {
+				return record.position, false
 			}
 
 		case declarationRecordSignalClear:
-			if !draft.declarations.signalClears.entries[record.familyIndex].value.valid {
-				return false
+			if !v.plan.draft.signalClears.entries[record.familyIndex].value.valid {
+				return record.position, false
 			}
 
 		case declarationRecordSignalPolicy:
-			value := draft.declarations.signalPolicies.entries[record.familyIndex].value
-			if !validSignalPolicyDraft(&draft.declarations, value) || !validProviderSignalRelations(input, draft.scope, record.commandIndex, value) {
-				return false
+			value := v.plan.draft.signalPolicies.entries[record.familyIndex].value
+			if !validSignalPolicyDraft(v.plan.draft, value) {
+				return record.position, false
+			}
+			if !v.validSignalRelations(record.commandIndex, value) {
+				return record.position, false
 			}
 
 		case declarationRecordHelpGroup:
-			value := draft.declarations.helpGroups.entries[record.familyIndex].value
-			if !validProviderHelpGroup(value) {
-				return false
+			value := v.plan.draft.helpGroups.entries[record.familyIndex].value
+			if !validBatchHelpGroup(value) {
+				return record.position, false
 			}
 
 		case declarationRecordReplacement:
-			value := draft.declarations.replacements.entries[record.familyIndex].value
-			if !validProviderReplacement(&draft.declarations, input, value) {
-				return false
+			value := v.plan.draft.replacements.entries[record.familyIndex].value
+			if !v.validReplacement(value) {
+				return record.position, false
 			}
 
 		case declarationRecordAccess:
-			value := draft.declarations.accesses.entries[record.familyIndex].value
-			if !validProviderAccess(input, draft.scope, record.commandIndex, value) {
-				return false
+			value := v.plan.draft.accesses.entries[record.familyIndex].value
+			if !v.validAccess(record.commandIndex, value) {
+				return record.position, false
 			}
 
 		case declarationRecordInvalid:
-			return false
+			return record.position, false
 		}
 	}
 
-	for _, record := range input.records {
+	for _, record := range v.plan.records {
 		if record.kind != declarationRecordFlagSpelling {
 			continue
 		}
-		spelling := draft.declarations.flagSpellings.entries[record.familyIndex].value
-		flagIndex, ok := input.indexes.flags[spelling.flag]
+		spelling := v.plan.draft.flagSpellings.entries[record.familyIndex].value
+		flagIndex, ok := v.plan.indexes.flags[spelling.flag]
 		if !ok {
-			return false
+			return record.position, false
 		}
-		flag := draft.declarations.flags.entries[input.records[flagIndex].familyIndex].value
-		config := spellingConfigs[declarationRefAt(&draft.declarations, &draft.declarations.flagSpellings, record.familyIndex)]
+		index := v.plan.records[flagIndex].familyIndex
+		flag := v.plan.draft.flags.entries[index].value
+		config := spellingConfigs[declarationRefAt(v.plan.draft, &v.plan.draft.flagSpellings, record.familyIndex)]
 		if _, _, _, ok := prepareFlagSpellingGrammar(spelling.kind, flag.producer, config); !ok {
-			return false
+			return record.position, false
 		}
-		if config.fixed || config.implicit {
-			destinationIndex, ok := input.indexes.destinations[flag.destination]
-			if !ok {
-				return false
-			}
-			destination, ok := staticDestinationAcceptanceInput(draft.declarations.destinations.entries[input.records[destinationIndex].familyIndex].value)
-			if !ok {
-				return false
-			}
-			definition, ok := prepareDestinationDefinitionForRelease(destination, draft.release)
-			if !ok || config.fixed && !validEffectiveDomainContribution(definition, config.fixedValue) || config.implicit && !validEffectiveDomainContribution(definition, config.implicitVal) {
-				return false
-			}
+		if !config.fixed && !config.implicit {
+			continue
+		}
+		destinationIndex, ok := v.plan.destination(flag.destination)
+		if !ok {
+			return record.position, false
+		}
+		destination, ok := v.plan.destinationInput(destinationIndex)
+		if !ok {
+			return record.position, false
+		}
+		definition, ok := destination.forRelease(v.draft.release)
+		if !ok {
+			return record.position, false
+		}
+		if config.fixed && !validDeclaredContribution(definition, config.fixedValue) {
+			return record.position, false
+		}
+		if config.implicit && !validDeclaredContribution(definition, config.implicitVal) {
+			return record.position, false
 		}
 	}
 
-	if !validProviderGrammarProfileCases(draft, profileCases) {
-		return false
+	if position, ok := v.profileCases(profileCases); !ok {
+		return position, false
 	}
-	if !validProviderHelpGroups(&draft.declarations, input) {
-		return false
+	if position, ok := v.helpGroups(); !ok {
+		return position, false
 	}
-	if !validProviderShortcutDeclarations(&draft.declarations, input) {
-		return false
+	if position, ok := v.shortcuts(); !ok {
+		return position, false
 	}
-	return validProviderReplacementGraph(&draft.declarations, input)
+	return v.replacementGraph()
 }
 
-func validProviderValueDomainState(state *valueDomainState, release ReleaseScheme) bool {
+func (v *batchValidation) validDomain(state *valueDomainState) bool {
 	if !validValueDomainState(state) {
 		return false
 	}
@@ -327,19 +438,22 @@ func validProviderValueDomainState(state *valueDomainState, release ReleaseSchem
 
 	effective := make([]bool, len(state.entries))
 	for index, entry := range state.entries {
-		if err := validateLifecycle(release, entry.lifecycle); err != nil {
-			return false
-		}
-		LifecycleState, err := evaluateLifecycle(release, entry.lifecycle, "")
+		lifecycle, err := evaluateLifecycle(v.draft.release, entry.lifecycle, "")
 		if err != nil {
 			return false
 		}
-		effective[index] = LifecycleState == LifecycleStateCurrent || LifecycleState == LifecycleStateDeprecated
+		effective[index] = lifecycle == LifecycleStateCurrent || lifecycle == LifecycleStateDeprecated
 
 		switch entry.kind {
 		case domainDeclarationValue:
 		case domainDeclarationAlias:
-			if entry.target < 0 || entry.target >= index || !effective[entry.target] || state.entries[entry.target].kind != domainDeclarationValue {
+			if entry.target < 0 || entry.target >= index {
+				return false
+			}
+			if !effective[entry.target] {
+				return false
+			}
+			if state.entries[entry.target].kind != domainDeclarationValue {
 				return false
 			}
 		default:
@@ -351,8 +465,13 @@ func validProviderValueDomainState(state *valueDomainState, release ReleaseSchem
 		if entry.replacement < 0 {
 			continue
 		}
-		if entry.replacement >= len(state.entries) || entry.replacement == index ||
-			state.entries[entry.replacement].kind != domainDeclarationValue {
+		if entry.replacement >= len(state.entries) {
+			return false
+		}
+		if entry.replacement == index {
+			return false
+		}
+		if state.entries[entry.replacement].kind != domainDeclarationValue {
 			return false
 		}
 	}
@@ -360,37 +479,37 @@ func validProviderValueDomainState(state *valueDomainState, release ReleaseSchem
 	return true
 }
 
-func validProviderLifecycle(scheme ReleaseScheme, lifecycle ReleaseLifecycle) bool {
-	return validateLifecycle(scheme, lifecycle) == nil
+func (v *batchValidation) validLifecycle(lifecycle ReleaseLifecycle) bool {
+	return validateLifecycle(v.draft.release, lifecycle) == nil
 }
 
-func providerLocalDestinationDefinition(draft *providerBatchDraft, identity destinationIdentity) (destinationDefinition, bool, bool) {
-	if draft == nil {
+func (v *batchValidation) localDefinition(identity destinationIdentity) (destinationDefinition, bool, bool) {
+	if v.draft == nil {
 		return destinationDefinition{}, false, false
 	}
 	switch identity := identity.(type) {
 	case stagedDestinationIdentity:
-		destination, ok := draft.declarations.destinations.resolve(&draft.declarations, identity.ref)
+		destination, ok := v.plan.draft.destinations.resolve(v.plan.draft, identity.ref)
 		if !ok {
 			return destinationDefinition{}, true, false
 		}
-		input, ok := staticDestinationAcceptanceInput(*destination)
+		input, ok := destination.acceptance()
 		if !ok {
 			return destinationDefinition{}, true, false
 		}
-		definition, ok := prepareDestinationDefinitionForRelease(input, draft.release)
+		definition, ok := input.forRelease(v.draft.release)
 		return definition, true, ok
-	case acceptedDestinationIdentity:
-		return destinationDefinition{}, false, identity.id.present() && draft.scope.includes(identity.scope)
+	case destinationBinding:
+		return destinationDefinition{}, false, identity.id.present() && v.draft.scope.includes(identity.scope)
 	default:
 		return destinationDefinition{}, false, false
 	}
 }
 
-func validProviderValueDirective(value valueDirectiveDraft, definition destinationDefinition) bool {
+func validBatchValueDirective(value valueDirectiveDraft, definition destinationDefinition) bool {
 	switch value.kind {
 	case valueDirectiveEnvironment, valueDirectiveEnvironmentPrefix:
-		input, ok := staticEnvironmentInputAcceptanceInput(value)
+		input, ok := value.environmentInput()
 		if !ok {
 			return false
 		}
@@ -400,7 +519,7 @@ func validProviderValueDirective(value valueDirectiveDraft, definition destinati
 		_, ok := prepareResolutionPolicy(value.policies, definition)
 		return ok
 	case valueDirectiveDefault:
-		return validEffectiveDomainContribution(definition, value.value)
+		return validDeclaredContribution(definition, value.value)
 	case valueDirectiveComputedDefault, valueDirectiveOptionalComputedDefault:
 		return true
 	default:
@@ -408,28 +527,42 @@ func validProviderValueDirective(value valueDirectiveDraft, definition destinati
 	}
 }
 
-func validProviderCommandParent(draft *providerBatchDraft, input declarationPlan, record declarationPlanRecord, parent commandParent) bool {
-	switch parent := parent.(type) {
-	case stagedCommandParent:
-		index, ok := input.indexes.commands[parent.command]
-		return ok && index == record.commandIndex
-	case acceptedCommandParent:
-		return record.commandIndex == -1 && parent.command == draft.parent
-	default:
+func (v *batchValidation) validParent(record declarationRecord, parent commandParent) bool {
+	if !parent.valid() {
 		return false
 	}
+	if parent.staged.valid() {
+		index, ok := v.plan.indexes.commands[parent.staged]
+		if !ok {
+			return false
+		}
+		return index == record.commandIndex
+	}
+	return record.commandIndex == -1 && parent.accepted == v.draft.parent
 }
 
-func validProviderRuleDirective(input declarationPlan, scope identityScope, record declarationPlanRecord, value ruleDirectiveDraft) bool {
-	if !value.valid || !validProviderDestinationVisibility(input, scope, value.destination, record.commandIndex) {
+func (v *batchValidation) validRuleDirective(record declarationRecord, value ruleDirectiveDraft) bool {
+	if !value.valid {
 		return false
 	}
-	ruleIndex, ok := input.indexes.rules[value.rule]
-	if !ok || ruleIndex < 0 || ruleIndex >= len(input.records) {
+	if !v.visible(value.destination, record.commandIndex) {
 		return false
 	}
-	rule := input.records[ruleIndex]
-	if rule.kind != declarationRecordRule || rule.commandIndex != record.commandIndex || rule.profileIndex != record.profileIndex {
+	ruleIndex, ok := v.plan.indexes.rules[value.rule]
+	if !ok {
+		return false
+	}
+	if ruleIndex < 0 || ruleIndex >= len(v.plan.records) {
+		return false
+	}
+	rule := v.plan.records[ruleIndex]
+	if rule.kind != declarationRecordRule {
+		return false
+	}
+	if rule.commandIndex != record.commandIndex {
+		return false
+	}
+	if rule.profileIndex != record.profileIndex {
 		return false
 	}
 	switch value.kind {
@@ -442,16 +575,28 @@ func validProviderRuleDirective(input declarationPlan, scope identityScope, reco
 	}
 }
 
-func validProviderAdvisoryDirective(input declarationPlan, scope identityScope, record declarationPlanRecord, value advisoryDirectiveDraft) bool {
-	if !value.valid || !validProviderDestinationVisibility(input, scope, value.destination, record.commandIndex) {
+func (v *batchValidation) validAdvisoryDirective(record declarationRecord, value advisoryDirectiveDraft) bool {
+	if !value.valid {
 		return false
 	}
-	advisoryIndex, ok := input.indexes.advisories[value.advisory]
-	if !ok || advisoryIndex < 0 || advisoryIndex >= len(input.records) {
+	if !v.visible(value.destination, record.commandIndex) {
 		return false
 	}
-	advisory := input.records[advisoryIndex]
-	if advisory.kind != declarationRecordAdvisory || advisory.commandIndex != record.commandIndex || advisory.profileIndex != record.profileIndex {
+	advisoryIndex, ok := v.plan.indexes.advisories[value.advisory]
+	if !ok {
+		return false
+	}
+	if advisoryIndex < 0 || advisoryIndex >= len(v.plan.records) {
+		return false
+	}
+	advisory := v.plan.records[advisoryIndex]
+	if advisory.kind != declarationRecordAdvisory {
+		return false
+	}
+	if advisory.commandIndex != record.commandIndex {
+		return false
+	}
+	if advisory.profileIndex != record.profileIndex {
 		return false
 	}
 	switch value.kind {
@@ -464,9 +609,9 @@ func validProviderAdvisoryDirective(input declarationPlan, scope identityScope, 
 	}
 }
 
-func validProviderHelpGroups(draft *declarationDraft, input declarationPlan) bool {
-	if draft == nil {
-		return false
+func (v *batchValidation) helpGroups() (declarationPosition, bool) {
+	if v.draft == nil {
+		return 0, false
 	}
 	type key struct {
 		command int
@@ -475,9 +620,9 @@ func validProviderHelpGroups(draft *declarationDraft, input declarationPlan) boo
 		title   string
 	}
 	orders := make(map[key]HelpGroupOrder)
-	for index, record := range input.records {
+	for index, record := range v.plan.records {
 		if record.kind == declarationRecordHelpGroup {
-			value := draft.helpGroups.entries[record.familyIndex].value
+			value := v.plan.draft.helpGroups.entries[record.familyIndex].value
 			current := key{
 				command: record.commandIndex,
 				profile: record.profileIndex,
@@ -485,56 +630,74 @@ func validProviderHelpGroups(draft *declarationDraft, input declarationPlan) boo
 				title:   value.title,
 			}
 			if order, exists := orders[current]; exists && order != value.order {
-				return false
+				return record.position, false
 			}
 			orders[current] = value.order
 		}
 		if record.commandHelpGroupIndex >= 0 {
-			if !validProviderHelpGroupMembership(draft, input, index, record.commandHelpGroupIndex, helpGroupFamilyCommand) {
-				return false
+			if !v.validHelpMembership(index, record.commandHelpGroupIndex, helpGroupFamilyCommand) {
+				return record.position, false
 			}
 			switch record.kind {
 			case declarationRecordCommand, declarationRecordProvider:
 			default:
-				return false
+				return record.position, false
 			}
 		}
 		if record.flagHelpGroupIndex >= 0 {
-			if !validProviderHelpGroupMembership(draft, input, index, record.flagHelpGroupIndex, helpGroupFamilyFlag) {
-				return false
+			if !v.validHelpMembership(index, record.flagHelpGroupIndex, helpGroupFamilyFlag) {
+				return record.position, false
 			}
 			switch record.kind {
 			case declarationRecordFlag, declarationRecordFlagSpelling:
 			default:
-				return false
+				return record.position, false
 			}
 		}
 	}
-	return true
+	return 0, true
 }
 
-func validProviderHelpGroupMembership(draft *declarationDraft, input declarationPlan, memberIndex, groupIndex int, family helpGroupFamily) bool {
-	if memberIndex < 0 || memberIndex >= len(input.records) || groupIndex < 0 || groupIndex >= memberIndex {
+func (v *batchValidation) validHelpMembership(memberIndex, groupIndex int, family helpGroupFamily) bool {
+	if memberIndex < 0 || memberIndex >= len(v.plan.records) {
 		return false
 	}
-	member := input.records[memberIndex]
-	groupRecord := input.records[groupIndex]
-	if groupRecord.kind != declarationRecordHelpGroup || groupRecord.commandIndex != member.commandIndex || groupRecord.profileIndex != member.profileIndex {
+	if groupIndex < 0 || groupIndex >= memberIndex {
 		return false
 	}
-	group := draft.helpGroups.entries[groupRecord.familyIndex].value
+	member := v.plan.records[memberIndex]
+	groupRecord := v.plan.records[groupIndex]
+	if groupRecord.kind != declarationRecordHelpGroup {
+		return false
+	}
+	if groupRecord.commandIndex != member.commandIndex {
+		return false
+	}
+	if groupRecord.profileIndex != member.profileIndex {
+		return false
+	}
+	group := v.plan.draft.helpGroups.entries[groupRecord.familyIndex].value
 	return group.valid && group.family == family
 }
 
-func validProviderConditionPolicy(input declarationPlan, scope identityScope, record declarationPlanRecord, value conditionPolicyDraft) bool {
-	if !value.valid || value.effect != ConditionEffectAvailability && value.effect != ConditionEffectVisibility || !validProviderCondition(input, scope, record.commandIndex, value.condition.state) {
+func (v *batchValidation) validConditionPolicy(record declarationRecord, value conditionPolicyDraft) bool {
+	if !value.valid {
 		return false
 	}
-	targetIndex, ok := input.conditionTargetIndex(value.target)
-	if !ok || targetIndex < 0 || targetIndex >= len(input.records) {
+	if value.effect != ConditionEffectAvailability && value.effect != ConditionEffectVisibility {
 		return false
 	}
-	target := input.records[targetIndex]
+	if !v.validCondition(record.commandIndex, value.condition.state) {
+		return false
+	}
+	targetIndex, ok := v.plan.conditionTargetIndex(value.target)
+	if !ok {
+		return false
+	}
+	if targetIndex < 0 || targetIndex >= len(v.plan.records) {
+		return false
+	}
+	target := v.plan.records[targetIndex]
 	if target.profileIndex != record.profileIndex {
 		return false
 	}
@@ -552,15 +715,18 @@ func validProviderConditionPolicy(input declarationPlan, scope identityScope, re
 	}
 }
 
-func validProviderLifecycleDirective(input declarationPlan, record declarationPlanRecord, value lifecycleDirectiveDraft) bool {
+func (v *batchValidation) validLifecycleDirective(record declarationRecord, value lifecycleDirectiveDraft) bool {
 	if !value.valid {
 		return false
 	}
-	targetIndex, ok := input.lifecycleTargetIndex(value.target)
-	if !ok || targetIndex < 0 || targetIndex >= len(input.records) {
+	targetIndex, ok := v.plan.lifecycleTargetIndex(value.target)
+	if !ok {
 		return false
 	}
-	target := input.records[targetIndex]
+	if targetIndex < 0 || targetIndex >= len(v.plan.records) {
+		return false
+	}
+	target := v.plan.records[targetIndex]
 	if target.commandIndex != record.commandIndex || target.profileIndex != record.profileIndex {
 		return false
 	}
@@ -576,111 +742,144 @@ func validProviderLifecycleDirective(input declarationPlan, record declarationPl
 	}
 }
 
-func validProviderShortcut(value shortcutDraft) bool {
+func validBatchShortcut(value shortcutDraft) bool {
 	return value.valid && value.name != ""
 }
 
-func validProviderShortcutDirective(draft *declarationDraft, input declarationPlan, scope identityScope, record declarationPlanRecord, value shortcutDirectiveDraft) bool {
-	if draft == nil || !value.valid {
+func (v *batchValidation) validShortcutDirective(record declarationRecord, value shortcutDirectiveDraft) bool {
+	if v.draft == nil {
 		return false
 	}
-	shortcutIndex, ok := input.indexes.shortcuts[value.shortcut]
-	if !ok || shortcutIndex < 0 || shortcutIndex >= len(input.records) {
+	if !value.valid {
 		return false
 	}
-	shortcut := input.records[shortcutIndex]
-	if shortcut.kind != declarationRecordShortcut || shortcut.commandIndex != record.commandIndex || shortcut.profileIndex != record.profileIndex {
+	shortcutIndex, ok := v.plan.indexes.shortcuts[value.shortcut]
+	if !ok {
+		return false
+	}
+	if shortcutIndex < 0 || shortcutIndex >= len(v.plan.records) {
+		return false
+	}
+	shortcut := v.plan.records[shortcutIndex]
+	if shortcut.kind != declarationRecordShortcut {
+		return false
+	}
+	if shortcut.commandIndex != record.commandIndex {
+		return false
+	}
+	if shortcut.profileIndex != record.profileIndex {
 		return false
 	}
 	switch value.kind {
 	case commandShortcutDirectiveDefault:
-		if value.destination == nil || value.replacement.valid() || !validProviderDestinationVisibility(input, scope, value.destination, record.commandIndex) {
+		if value.destination == nil {
+			return false
+		}
+		if value.replacement.valid() {
+			return false
+		}
+		if !v.visible(value.destination, record.commandIndex) {
 			return false
 		}
 		if _, ok := producerSource(value.sourceOptions); !ok {
 			return false
 		}
 		switch identity := value.destination.(type) {
-		case acceptedDestinationIdentity:
-			return identity.id.present() && scope.includes(identity.scope)
+		case destinationBinding:
+			return identity.id.present() && v.draft.scope.includes(identity.scope)
 		case stagedDestinationIdentity:
-			destinationIndex, ok := input.indexes.destinations[identity.ref]
-			if !ok || destinationIndex < 0 || destinationIndex >= len(input.records) {
-				return false
-			}
-			destinationRecord := input.records[destinationIndex]
-			if destinationRecord.kind != declarationRecordDestination {
-				return false
-			}
-			destination, ok := staticDestinationAcceptanceInput(draft.destinations.entries[destinationRecord.familyIndex].value)
+			destinationIndex, ok := v.plan.indexes.destinations[identity.ref]
 			if !ok {
 				return false
 			}
-			definition, ok := prepareDestinationDefinition(destination)
-			return ok && validEffectiveDomainContribution(definition, value.value)
+			if destinationIndex < 0 || destinationIndex >= len(v.plan.records) {
+				return false
+			}
+			destinationRecord := v.plan.records[destinationIndex]
+			if destinationRecord.kind != declarationRecordDestination {
+				return false
+			}
+			destination, ok := v.plan.destinationInput(destinationIndex)
+			if !ok {
+				return false
+			}
+			definition, ok := destination.prepareDefinition()
+			return ok && validDeclaredContribution(definition, value.value)
 		default:
 			return false
 		}
 	case commandShortcutDirectiveReplacement:
-		if value.destination != nil || !value.replacement.valid() || len(value.sourceOptions) != 0 {
+		if value.destination != nil {
 			return false
 		}
-		replacementIndex, ok := input.indexes.shortcuts[value.replacement]
-		if !ok || replacementIndex < 0 || replacementIndex >= len(input.records) || replacementIndex == shortcutIndex {
+		if !value.replacement.valid() {
 			return false
 		}
-		replacement := input.records[replacementIndex]
+		if len(value.sourceOptions) != 0 {
+			return false
+		}
+		replacementIndex, ok := v.plan.indexes.shortcuts[value.replacement]
+		if !ok {
+			return false
+		}
+		if replacementIndex < 0 || replacementIndex >= len(v.plan.records) {
+			return false
+		}
+		if replacementIndex == shortcutIndex {
+			return false
+		}
+		replacement := v.plan.records[replacementIndex]
 		return replacement.kind == declarationRecordShortcut && replacement.commandIndex == record.commandIndex
 	default:
 		return false
 	}
 }
 
-func validProviderShortcutDeclarations(draft *declarationDraft, input declarationPlan) bool {
-	if draft == nil {
-		return false
+func (v *batchValidation) shortcuts() (declarationPosition, bool) {
+	if v.draft == nil {
+		return 0, false
 	}
 	defaultCount := make(map[int]int)
 	replacements := make(map[int]int)
-	for _, record := range input.records {
+	for _, record := range v.plan.records {
 		if record.kind != declarationRecordShortcutDirective {
 			continue
 		}
-		value := draft.shortcutDirectives.entries[record.familyIndex].value
-		source, ok := input.indexes.shortcuts[value.shortcut]
+		value := v.plan.draft.shortcutDirectives.entries[record.familyIndex].value
+		source, ok := v.plan.indexes.shortcuts[value.shortcut]
 		if !ok {
-			return false
+			return record.position, false
 		}
 		switch value.kind {
 		case commandShortcutDirectiveDefault:
 			defaultCount[source]++
 		case commandShortcutDirectiveReplacement:
-			target, ok := input.indexes.shortcuts[value.replacement]
+			target, ok := v.plan.indexes.shortcuts[value.replacement]
 			if !ok {
-				return false
+				return record.position, false
 			}
 			if _, duplicate := replacements[source]; duplicate {
-				return false
+				return record.position, false
 			}
 			replacements[source] = target
 		default:
-			return false
+			return record.position, false
 		}
 	}
-	for index, record := range input.records {
+	for index, record := range v.plan.records {
 		if record.kind != declarationRecordShortcut {
 			continue
 		}
-		value := draft.shortcuts.entries[record.familyIndex].value
+		value := v.plan.draft.shortcuts.entries[record.familyIndex].value
 		if len(value.args) == 0 && len(value.appendArgs) == 0 && defaultCount[index] == 0 {
-			return false
+			return record.position, false
 		}
 	}
 	for start := range replacements {
 		seen := make(map[int]struct{})
 		for current := start; ; {
 			if _, duplicate := seen[current]; duplicate {
-				return false
+				return 0, false
 			}
 			seen[current] = struct{}{}
 			next, ok := replacements[current]
@@ -690,10 +889,10 @@ func validProviderShortcutDeclarations(draft *declarationDraft, input declaratio
 			current = next
 		}
 	}
-	return true
+	return 0, true
 }
 
-func validProviderHelpGroup(value helpGroupDraft) bool {
+func validBatchHelpGroup(value helpGroupDraft) bool {
 	return value.valid && value.family.Valid() && value.title != "" && value.order.valid()
 }
 
@@ -705,13 +904,25 @@ type providerReplacementSubject struct {
 	termKind argumentTermKind
 }
 
-func validProviderReplacement(draft *declarationDraft, input declarationPlan, value replacementDraft) bool {
-	if draft == nil || !value.valid {
+func (v *batchValidation) validReplacement(value replacementDraft) bool {
+	if v.draft == nil {
 		return false
 	}
-	source, sourceOK := resolveProviderReplacementSubject(draft, input, value.source)
-	target, targetOK := resolveProviderReplacementSubject(draft, input, value.target)
-	if !sourceOK || !targetOK || source.key == target.key || !validProviderReplacementProfile(source.profile, target.profile) {
+	if !value.valid {
+		return false
+	}
+	source, sourceOK := v.replacementSubject(value.source)
+	target, targetOK := v.replacementSubject(value.target)
+	if !sourceOK {
+		return false
+	}
+	if !targetOK {
+		return false
+	}
+	if source.key == target.key {
+		return false
+	}
+	if !replacementProfileAllowed(source.profile, target.profile) {
 		return false
 	}
 	switch source.key.kind {
@@ -735,12 +946,15 @@ func validProviderReplacement(draft *declarationDraft, input declarationPlan, va
 	}
 }
 
-func resolveProviderReplacementSubject(draft *declarationDraft, input declarationPlan, target authoringReplacementTarget) (providerReplacementSubject, bool) {
-	index, ok := declarationReplacementTargetIndex(target, input.indexes)
-	if !ok || index < 0 || index >= len(input.records) {
+func (v *batchValidation) replacementSubject(target authoringReplacementTarget) (providerReplacementSubject, bool) {
+	index, ok := declarationReplacementTargetIndex(target, v.plan.indexes)
+	if !ok {
 		return providerReplacementSubject{}, false
 	}
-	record := input.records[index]
+	if index < 0 || index >= len(v.plan.records) {
+		return providerReplacementSubject{}, false
+	}
+	record := v.plan.records[index]
 	subject := providerReplacementSubject{
 		key: batchReplacementTarget{
 			kind:  target.kind,
@@ -759,8 +973,8 @@ func resolveProviderReplacementSubject(draft *declarationDraft, input declaratio
 		if record.kind != declarationRecordFlagSpelling {
 			return providerReplacementSubject{}, false
 		}
-		value := draft.flagSpellings.entries[record.familyIndex].value
-		flagIndex, ok := input.indexes.flags[value.flag]
+		value := v.plan.draft.flagSpellings.entries[record.familyIndex].value
+		flagIndex, ok := v.plan.indexes.flags[value.flag]
 		if !ok {
 			return providerReplacementSubject{}, false
 		}
@@ -770,7 +984,7 @@ func resolveProviderReplacementSubject(draft *declarationDraft, input declaratio
 		if record.kind != declarationRecordArgumentTerm {
 			return providerReplacementSubject{}, false
 		}
-		subject.termKind = draft.argumentTerms.entries[record.familyIndex].value.kind
+		subject.termKind = v.plan.draft.argumentTerms.entries[record.familyIndex].value.kind
 		if target.kind == authoringReplacementArgumentLiteral {
 			return subject, subject.termKind == argumentTermLiteral
 		}
@@ -784,30 +998,33 @@ func resolveProviderReplacementSubject(draft *declarationDraft, input declaratio
 	}
 }
 
-func validProviderReplacementProfile(source, target int) bool {
+func replacementProfileAllowed(source, target int) bool {
 	if source < 0 {
 		return target < 0
 	}
 	return target < 0 || source == target
 }
 
-func validProviderReplacementGraph(draft *declarationDraft, input declarationPlan) bool {
-	if draft == nil {
-		return false
+func (v *batchValidation) replacementGraph() (declarationPosition, bool) {
+	if v.draft == nil {
+		return 0, false
 	}
 	edges := make(map[batchReplacementTarget]batchReplacementTarget)
-	for _, record := range input.records {
+	for _, record := range v.plan.records {
 		if record.kind != declarationRecordReplacement {
 			continue
 		}
-		value := draft.replacements.entries[record.familyIndex].value
-		source, sourceOK := resolveProviderReplacementSubject(draft, input, value.source)
-		target, targetOK := resolveProviderReplacementSubject(draft, input, value.target)
-		if !sourceOK || !targetOK {
-			return false
+		value := v.plan.draft.replacements.entries[record.familyIndex].value
+		source, sourceOK := v.replacementSubject(value.source)
+		target, targetOK := v.replacementSubject(value.target)
+		if !sourceOK {
+			return record.position, false
+		}
+		if !targetOK {
+			return record.position, false
 		}
 		if _, duplicate := edges[source.key]; duplicate {
-			return false
+			return record.position, false
 		}
 		edges[source.key] = target.key
 	}
@@ -815,7 +1032,7 @@ func validProviderReplacementGraph(draft *declarationDraft, input declarationPla
 		seen := make(map[batchReplacementTarget]struct{})
 		for current := start; ; {
 			if _, duplicate := seen[current]; duplicate {
-				return false
+				return 0, false
 			}
 			seen[current] = struct{}{}
 			next, ok := edges[current]
@@ -825,10 +1042,10 @@ func validProviderReplacementGraph(draft *declarationDraft, input declarationPla
 			current = next
 		}
 	}
-	return true
+	return 0, true
 }
 
-func validProviderFlagSpelling(value flagSpellingDraft) bool {
+func validBatchSpelling(value flagSpellingDraft) bool {
 	if !value.valid {
 		return false
 	}
@@ -844,60 +1061,68 @@ func validProviderFlagSpelling(value flagSpellingDraft) bool {
 	}
 }
 
-func validProviderGrammarProfileCases(draft *providerBatchDraft, groups map[grammarProfileSwitchRef][]grammarProfileCaseDraft) bool {
-	for ref, cases := range groups {
-		switchValue, ok := draft.declarations.grammarProfileSwitches.resolve(&draft.declarations, ref)
-		if !ok || !switchValue.valid || switchValue.equal == nil {
-			return false
+func (v *batchValidation) profileCases(groups map[grammarProfileSwitchRef][]grammarProfileCaseDraft) (declarationPosition, bool) {
+	for _, record := range v.plan.records {
+		if record.kind != declarationRecordGrammarProfileSwitch {
+			continue
 		}
-		defaultSeen := false
+		ref := declarationRefAt(v.plan.draft, &v.plan.draft.grammarProfileSwitches, record.familyIndex)
+		cases := groups[ref]
+		switchValue := v.plan.draft.grammarProfileSwitches.entries[record.familyIndex].value
+		if !switchValue.valid {
+			return record.position, false
+		}
+		if switchValue.equal == nil {
+			return record.position, false
+		}
+		var defaultSeen bool
 		for index, current := range cases {
 			if !current.valid {
-				return false
+				return record.position, false
 			}
 			if current.defaultCase {
 				if defaultSeen {
-					return false
+					return record.position, false
 				}
 				defaultSeen = true
 				continue
 			}
 			for prior := range index {
 				if !cases[prior].defaultCase && switchValue.equal(cases[prior].value, current.value) {
-					return false
+					return record.position, false
 				}
 			}
 		}
 	}
-	return true
+	return 0, true
 }
 
-func validProviderComputationDependencies(draft *declarationDraft, input declarationPlan, scope identityScope, commandIndex int, computation authoringValueComputation) bool {
-	frozen, ok := freezeAuthoringValueComputation(draft, computation)
+func (v *batchValidation) validComputation(commandIndex int, computation authoringValueComputation) bool {
+	frozen, ok := computation.freeze(v.plan.draft)
 	if !ok {
 		return false
 	}
-	return validProviderDependencies(input, scope, commandIndex, frozen.dependencies)
+	return v.validDependencies(commandIndex, frozen.dependencies)
 }
 
-func validProviderCompletionDependencies(draft *declarationDraft, input declarationPlan, scope identityScope, commandIndex int, completion authoringCompletion, present bool) bool {
-	if !present {
+func (v *batchValidation) validCompletion(commandIndex int, completion authoringCompletion) bool {
+	if !completion.declared {
 		return true
 	}
-	frozen, ok := freezeAuthoringCompletion(draft, completion)
+	frozen, ok := completion.freeze(v.plan.draft)
 	if !ok {
 		return false
 	}
 	if _, ok := producerSource(frozen.options); !ok {
 		return false
 	}
-	return validProviderDependencies(input, scope, commandIndex, frozen.dependencies)
+	return v.validDependencies(commandIndex, frozen.dependencies)
 }
 
-func validProviderDependencies(input declarationPlan, scope identityScope, commandIndex int, dependencies []authoringDestinationDependency) bool {
+func (v *batchValidation) validDependencies(commandIndex int, dependencies []authoringDestinationDependency) bool {
 	seen := make(map[destinationIdentity]struct{}, len(dependencies))
 	for _, dependency := range dependencies {
-		if !validProviderDestinationVisibility(input, scope, dependency.destination, commandIndex) {
+		if !v.visible(dependency.destination, commandIndex) {
 			return false
 		}
 		if _, duplicate := seen[dependency.destination]; duplicate {
@@ -908,30 +1133,33 @@ func validProviderDependencies(input declarationPlan, scope identityScope, comma
 	return true
 }
 
-func validProviderDestinationVisibility(input declarationPlan, scope identityScope, identity destinationIdentity, commandIndex int) bool {
-	owner, local, valid := providerDestinationOwner(input, scope, identity)
+func (v *batchValidation) visible(identity destinationIdentity, commandIndex int) bool {
+	owner, local, valid := v.destinationOwner(identity)
 	if !valid || !local {
 		return valid
 	}
-	return providerCommandSameOrAncestor(input, owner, commandIndex)
+	return v.ancestor(owner, commandIndex)
 }
 
-func providerDestinationOwner(input declarationPlan, scope identityScope, identity destinationIdentity) (int, bool, bool) {
+func (v *batchValidation) destinationOwner(identity destinationIdentity) (int, bool, bool) {
 	switch identity := identity.(type) {
 	case stagedDestinationIdentity:
-		index, ok := input.indexes.destinations[identity.ref]
-		if !ok || index < 0 || index >= len(input.records) {
+		index, ok := v.plan.indexes.destinations[identity.ref]
+		if !ok {
 			return 0, true, false
 		}
-		return input.records[index].commandIndex, true, true
-	case acceptedDestinationIdentity:
-		return -1, false, identity.id.present() && scope.includes(identity.scope)
+		if index < 0 || index >= len(v.plan.records) {
+			return 0, true, false
+		}
+		return v.plan.records[index].commandIndex, true, true
+	case destinationBinding:
+		return -1, false, identity.id.present() && v.draft.scope.includes(identity.scope)
 	default:
 		return 0, false, false
 	}
 }
 
-func providerCommandSameOrAncestor(input declarationPlan, ancestor, command int) bool {
+func (v *batchValidation) ancestor(ancestor, command int) bool {
 	if ancestor == -1 {
 		return true
 	}
@@ -939,35 +1167,46 @@ func providerCommandSameOrAncestor(input declarationPlan, ancestor, command int)
 		if current == ancestor {
 			return true
 		}
-		if current >= len(input.records) || input.records[current].kind != declarationRecordCommand {
+		if current >= len(v.plan.records) {
 			return false
 		}
-		current = input.records[current].commandIndex
+		if v.plan.records[current].kind != declarationRecordCommand {
+			return false
+		}
+		current = v.plan.records[current].commandIndex
 	}
 	return false
 }
 
-func validProviderDomainUses(input declarationPlan, scope identityScope, release ReleaseScheme, commandIndex int, uses []authoringDomainUse) bool {
+func (v *batchValidation) validDomainUses(commandIndex int, uses []authoringDomainUse) bool {
 	for _, use := range uses {
-		if !validProviderValueDomainState(use.state, release) {
+		if !v.validDomain(use.state) {
 			return false
 		}
-		if dynamic := use.state.dynamic; dynamic != nil {
-			if dynamic.evaluate == nil || !validProviderDependencies(input, scope, commandIndex, dynamic.dependencies) {
+		dynamic := use.state.dynamic
+		if dynamic == nil {
+			continue
+		}
+		if dynamic.evaluate == nil {
+			return false
+		}
+		if !v.validDependencies(commandIndex, dynamic.dependencies) {
+			return false
+		}
+		if dynamic.ownerCommand.valid() {
+			owner, ok := v.plan.indexes.commands[dynamic.ownerCommand]
+			if !ok {
 				return false
 			}
-			if dynamic.ownerCommand.valid() {
-				owner, ok := input.indexes.commands[dynamic.ownerCommand]
-				if !ok || !providerCommandSameOrAncestor(input, owner, commandIndex) {
-					return false
-				}
+			if !v.ancestor(owner, commandIndex) {
+				return false
 			}
 		}
 	}
 	return true
 }
 
-func validProviderCondition(input declarationPlan, scope identityScope, commandIndex int, state *conditionState) bool {
+func (v *batchValidation) validCondition(commandIndex int, state *conditionState) bool {
 	if state == nil {
 		return true
 	}
@@ -977,11 +1216,11 @@ func validProviderCondition(input declarationPlan, scope identityScope, commandI
 	if _, ok := prepareConditionKind(state.kind); !ok {
 		return false
 	}
-	if state.destination != nil && !validProviderDestinationVisibility(input, scope, state.destination, commandIndex) {
+	if state.destination != nil && !v.visible(state.destination, commandIndex) {
 		return false
 	}
 	for _, child := range state.children {
-		if !validProviderCondition(input, scope, commandIndex, child) {
+		if !v.validCondition(commandIndex, child) {
 			return false
 		}
 	}
@@ -993,7 +1232,13 @@ func validProviderCondition(input declarationPlan, scope identityScope, commandI
 	case conditionIn, conditionNotIn:
 		return state.destination != nil && state.pattern == "" && len(state.children) == 0
 	case conditionMatches:
-		if state.destination == nil || len(state.operands) != 0 || len(state.children) != 0 {
+		if state.destination == nil {
+			return false
+		}
+		if len(state.operands) != 0 {
+			return false
+		}
+		if len(state.children) != 0 {
 			return false
 		}
 		_, err := regexp.Compile(state.pattern)
@@ -1007,159 +1252,181 @@ func validProviderCondition(input declarationPlan, scope identityScope, commandI
 	}
 }
 
-func validProviderRuleCondition(input declarationPlan, scope identityScope, commandIndex int, condition RuleCondition) bool {
+func (v *batchValidation) validRuleCondition(commandIndex int, condition RuleCondition) bool {
 	state := ruleConditionStateOf(condition)
-	return validProviderRuleConditionState(input, scope, commandIndex, state)
+	return v.validRuleState(commandIndex, state)
 }
 
-func validProviderRuleConditionState(input declarationPlan, scope identityScope, commandIndex int, state *ruleConditionState) bool {
+func (v *batchValidation) validRuleState(commandIndex int, state *ruleConditionState) bool {
 	if state == nil {
 		return true
 	}
 	if !state.valid {
 		return false
 	}
-	if state.structural != nil && !validProviderCondition(input, scope, commandIndex, state.structural) {
+	if state.structural != nil && !v.validCondition(commandIndex, state.structural) {
 		return false
 	}
-	if state.destination != nil && !validProviderDestinationVisibility(input, scope, state.destination, commandIndex) {
+	if state.destination != nil && !v.visible(state.destination, commandIndex) {
 		return false
 	}
 	for _, child := range state.children {
-		if !validProviderRuleConditionState(input, scope, commandIndex, child) {
+		if !v.validRuleState(commandIndex, child) {
 			return false
 		}
 	}
 	return true
 }
 
-func validProviderRuleDestinations(input declarationPlan, scope identityScope, commandIndex int, value ruleDraft) bool {
+func (v *batchValidation) validRuleDestinations(commandIndex int, value ruleDraft) bool {
 	for _, destination := range value.destinations {
-		if !validProviderDestinationVisibility(input, scope, destination, commandIndex) {
+		if !v.visible(destination, commandIndex) {
 			return false
 		}
 	}
 	return true
 }
 
-func validProviderSignalRelations(input declarationPlan, scope identityScope, commandIndex int, value signalPolicyDraft) bool {
+func (v *batchValidation) validSignalRelations(commandIndex int, value signalPolicyDraft) bool {
 	for _, clause := range value.match.conditions {
-		if !validProviderCondition(input, scope, commandIndex, clause.condition.state) {
+		if !v.validCondition(commandIndex, clause.condition.state) {
 			return false
 		}
 	}
 	for _, action := range value.plan.actions {
-		if action.signalValue != nil && !validProviderDestinationVisibility(input, scope, action.signalValue.currentIdentity(), commandIndex) {
-			return false
+		if action.signalValue != nil {
+			signalIdentity := action.signalValue.currentIdentity()
+			if !v.visible(signalIdentity, commandIndex) {
+				return false
+			}
 		}
-		if action.delayValue != nil && !validProviderDestinationVisibility(input, scope, action.delayValue.currentIdentity(), commandIndex) {
-			return false
+		if action.delayValue != nil {
+			delayIdentity := action.delayValue.currentIdentity()
+			if !v.visible(delayIdentity, commandIndex) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-func validProviderAccess(input declarationPlan, scope identityScope, commandIndex int, value accessDraft) bool {
-	if !value.valid || !value.target.Valid() {
+func (v *batchValidation) validAccess(commandIndex int, value accessDraft) bool {
+	if !value.valid {
 		return false
 	}
-	switch value.kind {
-	case accessDeclarationValue,
-		accessDeclarationOptionalValue,
-		accessDeclarationValueState,
-		accessDeclarationLocale,
-		accessDeclarationCommandSelection,
-		accessDeclarationWorkingDirectory,
-		accessDeclarationStdin,
-		accessDeclarationStdout,
-		accessDeclarationStderr:
-	case accessDeclarationInvalid:
+	if !value.target.Valid() {
 		return false
-	default:
+	}
+	if !value.kind.valid() {
 		return false
 	}
 	if value.source == nil {
-		return value.kind != accessDeclarationValue && value.kind != accessDeclarationOptionalValue && value.kind != accessDeclarationValueState
+		return !value.kind.isValue()
 	}
-	owner, local, valid := providerDestinationOwner(input, scope, value.source)
+	owner, local, valid := v.destinationOwner(value.source)
 	if !valid || !local {
 		return valid
 	}
-	if !providerCommandSameOrAncestor(input, owner, commandIndex) {
+	if !v.ancestor(owner, commandIndex) {
 		return false
 	}
-	if value.kind == accessDeclarationValue || value.kind == accessDeclarationOptionalValue {
+	if value.kind.requiresStrictAncestor() {
 		return owner != commandIndex
 	}
 	return true
 }
 
-func (draft *providerBatchDraft) validate(input declarationPlan) error {
-	if draft == nil {
+func (d *providerBatchDraft) validate(input declarationPlan) error {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
-	if !draft.provider.present() || !draft.parent.present() || !draft.scope.valid() || draft.scope.operation == nil {
+	if !d.provider.present() {
 		panic("cli: invalid provider batch identity")
 	}
-	if !validProviderBatchDeclarations(draft, input) {
-		return errInvalidProviderBatch
+	if !d.parent.present() {
+		panic("cli: invalid provider batch identity")
 	}
-	if !validProviderBatchCallbackCustody(&draft.declarations, input) {
-		return errInvalidProviderBatch
+	if !d.scope.valid() {
+		panic("cli: invalid provider batch identity")
 	}
-	if !validProviderBatchContributions(draft, input) {
-		return errInvalidProviderBatch
+	if d.scope.operation == nil {
+		panic("cli: invalid provider batch identity")
+	}
+	validation := batchValidation{
+		draft: d,
+		plan:  input,
+	}
+	if position, ok := validation.declarations(); !ok {
+		output := d.declarationOutput(input, position)
+		return rejectProviderBatch(errInvalidProviderBatch, output)
+	}
+	if position, ok := validation.callbacks(); !ok {
+		output := d.declarationOutput(input, position)
+		return rejectProviderBatch(errInvalidProviderBatch, output)
+	}
+	if index, ok := validation.contributions(); !ok {
+		locator := d.outputLocator(index)
+		return rejectProviderBatch(errInvalidProviderBatch, locator)
 	}
 	return nil
 }
 
-func validProviderBatchCallbackCustody(draft *declarationDraft, input declarationPlan) bool {
-	if draft == nil {
-		return false
+func (v *batchValidation) callbacks() (declarationPosition, bool) {
+	if v.draft == nil {
+		return 0, false
 	}
-	for _, record := range input.records {
+	for _, record := range v.plan.records {
 		switch record.kind {
 		case declarationRecordDestination:
-			value := draft.destinations.entries[record.familyIndex].value
-			if !validProviderDestinationCallbackCustody(draft, value) {
-				return false
+			value := v.plan.draft.destinations.entries[record.familyIndex].value
+			if !v.validDestinationCallbacks(value) {
+				return record.position, false
 			}
 		case declarationRecordFlag:
-			value := draft.flags.entries[record.familyIndex].value
-			if value.completionSet {
-				completion, ok := freezeAuthoringCompletion(draft, value.completion)
-				if !ok || !completion.callback.validFor(completion.kind) {
-					return false
+			value := v.plan.draft.flags.entries[record.familyIndex].value
+			if value.completion.declared {
+				completion, ok := value.completion.freeze(v.plan.draft)
+				if !ok {
+					return record.position, false
+				}
+				if !completion.callback.validFor(completion.kind) {
+					return record.position, false
 				}
 			}
 		case declarationRecordArgumentTerm:
-			value := draft.argumentTerms.entries[record.familyIndex].value
-			if value.completionSet {
-				completion, ok := freezeAuthoringCompletion(draft, value.completion)
-				if !ok || !completion.callback.validFor(completion.kind) {
-					return false
+			value := v.plan.draft.argumentTerms.entries[record.familyIndex].value
+			if value.completion.declared {
+				completion, ok := value.completion.freeze(v.plan.draft)
+				if !ok {
+					return record.position, false
+				}
+				if !completion.callback.validFor(completion.kind) {
+					return record.position, false
 				}
 			}
 		case declarationRecordValueDirective:
-			value := draft.valueDirectives.entries[record.familyIndex].value
+			value := v.plan.draft.valueDirectives.entries[record.familyIndex].value
 			switch value.kind {
 			case valueDirectiveComputedDefault, valueDirectiveOptionalComputedDefault:
-				computation, ok := freezeAuthoringValueComputation(draft, value.computation)
-				if !ok || computation.evaluate == nil {
-					return false
+				computation, ok := value.computation.freeze(v.plan.draft)
+				if !ok {
+					return record.position, false
 				}
-				if _, ok := value.destination.(stagedDestinationIdentity); !ok {
-					return false
+				if computation.evaluate == nil {
+					return record.position, false
 				}
 			default:
 			}
 		case declarationRecordProvider:
-			value := draft.providers.entries[record.familyIndex].value
-			if !value.valid || value.provide == nil {
-				return false
+			value := v.plan.draft.providers.entries[record.familyIndex].value
+			if !value.valid {
+				return record.position, false
+			}
+			if value.provide == nil {
+				return record.position, false
 			}
 		case declarationRecordInvalid:
-			return false
+			return record.position, false
 		case declarationRecordDialectDirective,
 			declarationRecordFlagSpelling,
 			declarationRecordFlagSpellingDirective,
@@ -1185,99 +1452,133 @@ func validProviderBatchCallbackCustody(draft *declarationDraft, input declaratio
 			// These declaration families retain no executable callback custody here.
 		}
 	}
-	return true
+	return 0, true
 }
 
-func validProviderDestinationCallbackCustody(draft *declarationDraft, value destinationDraft) bool {
+func (v *batchValidation) validDestinationCallbacks(value destinationDraft) bool {
 	switch value.kind {
 	case destinationDeclarationDerived, destinationDeclarationOptionalDerived, destinationDeclarationFactResolved:
-		computation, ok := freezeAuthoringValueComputation(draft, value.computation)
-		if !ok || computation.evaluate == nil {
+		computation, ok := value.computation.freeze(v.plan.draft)
+		if !ok {
+			return false
+		}
+		if computation.evaluate == nil {
 			return false
 		}
 	default:
 	}
-	for _, use := range value.domainUses {
-		if !validValueDomainState(use.state) {
-			return false
-		}
-		if use.state.dynamic != nil && use.state.dynamic.evaluate == nil {
-			return false
-		}
-	}
 	return true
 }
 
-func validProviderBatchContributions(draft *providerBatchDraft, input declarationPlan) bool {
-	if draft == nil {
-		return false
+func (v *batchValidation) contributions() (int, bool) {
+	if v.draft == nil {
+		return -1, false
 	}
 	replacements := make(map[int]int)
-	for contributionIndex, contribution := range draft.contributions {
+	for contributionIndex, contribution := range v.draft.contributions {
 		switch contribution := contribution.(type) {
 		case commandContributionDraft:
-			command, ok := draft.declarations.commands.resolve(&draft.declarations, contribution.command)
-			if !ok || command.parent == nil || !validProviderSourceOptions(contribution.source) {
-				return false
+			command, ok := v.plan.draft.commands.resolve(v.plan.draft, contribution.command)
+			if !ok {
+				return contributionIndex, false
+			}
+			if !command.parent.valid() {
+				return contributionIndex, false
+			}
+			if !validBatchSource(contribution.source) {
+				return contributionIndex, false
 			}
 		case aliasContributionDraft:
-			if contribution.alias.Name == "" || !validProviderLifecycle(draft.release, contribution.alias.Release) || !validProviderAliasTarget(draft, contribution.target) || !validProviderSourceOptions(contribution.source) {
-				return false
+			if contribution.alias.Name == "" {
+				return contributionIndex, false
+			}
+			if !v.validLifecycle(contribution.alias.Release) {
+				return contributionIndex, false
+			}
+			if !v.validAliasTarget(contribution.target) {
+				return contributionIndex, false
+			}
+			if !validBatchSource(contribution.source) {
+				return contributionIndex, false
 			}
 		case *shortcutContributionDraft:
-			if contribution == nil || contribution.shortcut.Name == "" || !validProviderLifecycle(draft.release, contribution.shortcut.Release) || !validProviderShortcutTarget(draft, contribution.target) || !validProviderSourceOptions(contribution.source) {
-				return false
+			if contribution == nil {
+				return contributionIndex, false
+			}
+			if contribution.shortcut.Name == "" {
+				return contributionIndex, false
+			}
+			if !v.validLifecycle(contribution.shortcut.Release) {
+				return contributionIndex, false
+			}
+			if !v.validShortcutTarget(contribution.target) {
+				return contributionIndex, false
+			}
+			if !validBatchSource(contribution.source) {
+				return contributionIndex, false
 			}
 			if len(contribution.shortcut.Args) == 0 && len(contribution.shortcut.AppendArgs) == 0 && len(contribution.defaults) == 0 {
-				return false
+				return contributionIndex, false
 			}
 			if contribution.replacement.valid() {
 				replacementIndex := contribution.replacement.index()
-				if replacementIndex >= len(draft.contributions) || replacementIndex == contributionIndex {
-					return false
+				if replacementIndex >= len(v.draft.contributions) || replacementIndex == contributionIndex {
+					return contributionIndex, false
 				}
-				if _, ok := draft.contributions[replacementIndex].(*shortcutContributionDraft); !ok {
-					return false
+				if _, ok := v.draft.contributions[replacementIndex].(*shortcutContributionDraft); !ok {
+					return contributionIndex, false
 				}
 				replacements[contributionIndex] = replacementIndex
 			}
 			for _, defaultValue := range contribution.defaults {
 				switch defaultValue := defaultValue.(type) {
 				case destinationDefaultDraft:
-					if !validProviderDestinationIdentity(defaultValue.destination, &draft.declarations, input) || !validProviderSourceOptions(defaultValue.source) {
-						return false
+					if !v.validIdentity(defaultValue.destination) {
+						return contributionIndex, false
+					}
+					if !validBatchSource(defaultValue.source) {
+						return contributionIndex, false
 					}
 					if identity, ok := defaultValue.destination.(stagedDestinationIdentity); ok {
-						destination, resolved := draft.declarations.destinations.resolve(&draft.declarations, identity.ref)
+						destination, resolved := v.plan.draft.destinations.resolve(v.plan.draft, identity.ref)
 						if !resolved {
-							return false
+							return contributionIndex, false
 						}
-						input, valid := staticDestinationAcceptanceInput(*destination)
+						input, valid := destination.acceptance()
 						if !valid {
-							return false
+							return contributionIndex, false
 						}
-						definition, valid := prepareDestinationDefinitionForRelease(input, draft.release)
-						if !valid || !validEffectiveDomainContribution(definition, defaultValue.value) {
-							return false
+						definition, valid := input.forRelease(v.draft.release)
+						if !valid {
+							return contributionIndex, false
+						}
+						if !validDeclaredContribution(definition, defaultValue.value) {
+							return contributionIndex, false
 						}
 					}
 				case flagDefault:
-					if defaultValue.spelling == "" || len(defaultValue.values) == 0 || !validProviderSourceOptions(defaultValue.source) {
-						return false
+					if defaultValue.spelling == "" {
+						return contributionIndex, false
+					}
+					if len(defaultValue.values) == 0 {
+						return contributionIndex, false
+					}
+					if !validBatchSource(defaultValue.source) {
+						return contributionIndex, false
 					}
 				default:
-					return false
+					return contributionIndex, false
 				}
 			}
 		default:
-			return false
+			return contributionIndex, false
 		}
 	}
 	for start := range replacements {
 		seen := make(map[int]struct{})
 		for current := start; ; {
 			if _, duplicate := seen[current]; duplicate {
-				return false
+				return -1, false
 			}
 			seen[current] = struct{}{}
 			next, ok := replacements[current]
@@ -1287,36 +1588,36 @@ func validProviderBatchContributions(draft *providerBatchDraft, input declaratio
 			current = next
 		}
 	}
-	return true
+	return -1, true
 }
 
-func validProviderSourceOptions(options []SourceOption) bool {
+func validBatchSource(options []SourceOption) bool {
 	_, ok := producerSource(options)
 	return ok
 }
 
-func validProviderDestinationIdentity(identity destinationIdentity, draft *declarationDraft, input declarationPlan) bool {
+func (v *batchValidation) validIdentity(identity destinationIdentity) bool {
 	switch identity := identity.(type) {
 	case stagedDestinationIdentity:
-		if draft == nil {
+		if v.draft == nil {
 			return false
 		}
-		if _, ok := draft.destinations.resolve(draft, identity.ref); !ok {
+		if _, ok := v.plan.draft.destinations.resolve(v.plan.draft, identity.ref); !ok {
 			return false
 		}
-		_, ok := plannedDestinationIndex(input, identity.ref)
+		_, ok := v.plan.destination(identity.ref)
 		return ok
-	case acceptedDestinationIdentity:
-		return identity.id.present() && draft.scope.includes(identity.scope)
+	case destinationBinding:
+		return identity.id.present() && v.plan.draft.scope.includes(identity.scope)
 	default:
 		return false
 	}
 }
 
-func validProviderAliasTarget(draft *providerBatchDraft, target providerCommandTarget) bool {
+func (v *batchValidation) validAliasTarget(target providerCommandTarget) bool {
 	switch target := target.(type) {
 	case stagedCommandTarget:
-		return validProviderStagedCommandTarget(draft, target)
+		return v.validStagedTarget(target)
 	case pathTarget:
 		return len(target.path) == 1 && target.path[0] != ""
 	default:
@@ -1324,10 +1625,10 @@ func validProviderAliasTarget(draft *providerBatchDraft, target providerCommandT
 	}
 }
 
-func validProviderShortcutTarget(draft *providerBatchDraft, target providerCommandTarget) bool {
+func (v *batchValidation) validShortcutTarget(target providerCommandTarget) bool {
 	switch target := target.(type) {
 	case stagedCommandTarget:
-		return validProviderStagedCommandTarget(draft, target)
+		return v.validStagedTarget(target)
 	case pathTarget:
 		return len(target.path) != 0 && !slices.Contains(target.path, "")
 	default:
@@ -1335,10 +1636,13 @@ func validProviderShortcutTarget(draft *providerBatchDraft, target providerComma
 	}
 }
 
-func validProviderStagedCommandTarget(draft *providerBatchDraft, target stagedCommandTarget) bool {
-	if draft == nil || !target.command.valid() {
+func (v *batchValidation) validStagedTarget(target stagedCommandTarget) bool {
+	if v.draft == nil {
 		return false
 	}
-	_, ok := draft.declarations.commands.resolve(&draft.declarations, target.command)
+	if !target.command.valid() {
+		return false
+	}
+	_, ok := v.plan.draft.commands.resolve(v.plan.draft, target.command)
 	return ok
 }

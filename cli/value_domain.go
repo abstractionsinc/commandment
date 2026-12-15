@@ -3,62 +3,61 @@ package cli
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 )
 
 var errInvalidValueDomainDeclaration = errors.New("cli: invalid value-domain declaration")
 
-func prepareValueDomain(draft *declarationCandidate, value *valueDomainState, metadata applicationMetadata, state *staticAcceptanceState) (valueDomainRef, error) {
+func (s *staticAcceptance) stageDomain(value *valueDomainState, origin DeclarationOrigin) (valueDomainRef, error) {
 	if !validValueDomainState(value) {
 		return valueDomainRef{}, errInvalidValueDomainDeclaration
 	}
 	if value.dynamic != nil {
-		return prepareDynamicValueDomain(draft, value.dynamic, state)
+		return s.stageDynamicDomain(value.dynamic, origin)
 	}
-	entries, err := prepareDomainEntries(draft, value, metadata)
+	entries, err := prepareDomainEntries(s.candidate, value, s.metadata)
 	if err != nil {
 		return valueDomainRef{}, err
 	}
-	return draft.ValueDomain(entries), nil
+	presentation := domainPresentation{
+		origin: origin,
+	}
+	result := s.candidate.ValueDomain(entries, presentation)
+	return result, nil
 }
 
-func prepareDynamicValueDomain(draft *declarationCandidate, domain *dynamicDomainDraft, state *staticAcceptanceState) (valueDomainRef, error) {
+func (s *staticAcceptance) stageDynamicDomain(domain *dynamicDomainDraft, origin DeclarationOrigin) (valueDomainRef, error) {
 	ownerIndex := domain.ownerCommandIndex
 	if domain.ownerCommand.valid() {
 		var ok bool
-		ownerIndex, ok = state.authoredCommandIndex(domain.ownerCommand)
+		ownerIndex, ok = s.authoredCommandIndex(domain.ownerCommand)
 		if !ok {
 			return valueDomainRef{}, errInvalidValueDomainDeclaration
 		}
 	}
-	owner, ok := state.command(ownerIndex)
-	if !ok || !owner.ID().present() {
-		return valueDomainRef{}, errInvalidValueDomainDeclaration
-	}
-	resolved, ok := resolveDestinationDependencies(domain.dependencies, state)
+	owner, ok := s.command(ownerIndex)
 	if !ok {
 		return valueDomainRef{}, errInvalidValueDomainDeclaration
 	}
-	callback := func(ctx context.Context, configuration, rawDependencies, output any) error {
-		dependencies, ok := rawDependencies.(Dependencies)
-		if !ok {
-			return errInvalidValueDomainDeclaration
-		}
-		dependencies = dependencies.withStateAliases(resolved.keys)
-		evaluation, ok := output.(*dynamicDomainEvaluation)
-		if !ok || evaluation == nil {
-			return errInvalidValueDomainDeclaration
-		}
-		captured, err := domain.evaluate(ctx, configuration, dependencies)
-		if err != nil {
-			return err
-		}
-		evaluation.state = captured
-		return nil
+	ownerID := owner.id
+	if !ownerID.present() {
+		return valueDomainRef{}, errInvalidValueDomainDeclaration
 	}
-	definition := acceptDynamicDomainDefinition(owner.ID(), resolved.requirements)
-	return draft.DynamicValueDomain(definition, callback), nil
+	resolved, ok := resolveDestinationDependencies(domain.dependencies, s)
+	if !ok {
+		return valueDomainRef{}, errInvalidValueDomainDeclaration
+	}
+	callback := func(ctx context.Context, configuration any, dependencies Dependencies) (*valueDomainState, error) {
+		return domain.evaluate(ctx, configuration, dependencies)
+	}
+	definition := acceptDynamicDomainDefinition(ownerID, resolved)
+	presentation := domainPresentation{
+		origin: origin,
+	}
+	result := s.candidate.DynamicValueDomain(definition, callback, presentation)
+	return result, nil
 }
 
 type domainEntrySemantics struct {
@@ -72,10 +71,7 @@ type domainEntrySemantics struct {
 	replacement int
 }
 
-func acceptDomainEntrySemantics(entry valueDomainEntry) (domainEntrySemantics, bool) {
-	if !entry.valid {
-		return domainEntrySemantics{}, false
-	}
+func freezeDomainEntrySemantics(entry valueDomainEntry) domainEntrySemantics {
 	semantics := domainEntrySemantics{
 		kind:        entry.kind,
 		name:        entry.name,
@@ -86,23 +82,12 @@ func acceptDomainEntrySemantics(entry valueDomainEntry) (domainEntrySemantics, b
 		lifecycle:   entry.lifecycle,
 		replacement: entry.replacement,
 	}
-	return semantics, true
+	return semantics
 }
 
 func prepareDomainEntries(draft *declarationCandidate, state *valueDomainState, metadata applicationMetadata) ([]domainEntryRef, error) {
-	if !validValueDomainState(state) || state.dynamic != nil {
-		return nil, errInvalidValueDomainDeclaration
-	}
-	entries := make([]domainEntrySemantics, len(state.entries))
-	for index, entry := range state.entries {
-		var ok bool
-		entries[index], ok = acceptDomainEntrySemantics(entry)
-		if !ok {
-			return nil, errInvalidValueDomainDeclaration
-		}
-	}
-
-	return prepareDomainEntryRecords(draft, entries, metadata)
+	entries := freezeDomainEntries(state)
+	return draft.domainEntries(entries, metadata)
 }
 
 func prepareBatchDomainEntries(draft *declarationCandidate, domain batchValueDomain, metadata applicationMetadata) ([]domainEntryRef, error) {
@@ -110,19 +95,28 @@ func prepareBatchDomainEntries(draft *declarationCandidate, domain batchValueDom
 		return nil, errInvalidValueDomainDeclaration
 	}
 
-	return prepareDomainEntryRecords(draft, domain.entries, metadata)
+	return draft.domainEntries(domain.entries, metadata)
 }
 
-func prepareDomainEntryRecords(draft *declarationCandidate, entries []domainEntrySemantics, metadata applicationMetadata) ([]domainEntryRef, error) {
+// freezeDomainEntries freezes the validated authored semantics of one domain
+// evaluation. The result depends only on the callback state, not on a branch's
+// identity allocation or publication.
+func freezeDomainEntries(state *valueDomainState) []domainEntrySemantics {
+	entries := make([]domainEntrySemantics, len(state.entries))
+	for index, entry := range state.entries {
+		entries[index] = freezeDomainEntrySemantics(entry)
+	}
+	return entries
+}
+
+// validateDomainEntrySemantics checks the metadata-relative relationships of an
+// already frozen semantic snapshot. It is deterministic and branch-independent.
+func validateDomainEntrySemantics(entries []domainEntrySemantics, metadata applicationMetadata) error {
 	effective := make([]bool, len(entries))
 	for index, entry := range entries {
-		lifecycle := entry.lifecycle
-		if err := validateLifecycle(metadata.release, lifecycle); err != nil {
-			return nil, errInvalidValueDomainDeclaration
-		}
-		LifecycleState, err := evaluateLifecycle(metadata.release, lifecycle, "")
+		LifecycleState, err := evaluateLifecycle(metadata.release, entry.lifecycle, "")
 		if err != nil {
-			return nil, errInvalidValueDomainDeclaration
+			return errInvalidValueDomainDeclaration
 		}
 		effective[index] = LifecycleState == LifecycleStateCurrent || LifecycleState == LifecycleStateDeprecated
 	}
@@ -130,23 +124,46 @@ func prepareDomainEntryRecords(draft *declarationCandidate, entries []domainEntr
 		if entry.kind != domainDeclarationAlias || !effective[index] {
 			continue
 		}
-		if entry.target < 0 || entry.target >= len(entries) || !effective[entry.target] || entries[entry.target].kind != domainDeclarationValue {
-			return nil, errInvalidValueDomainDeclaration
+		if entry.target < 0 || entry.target >= len(entries) {
+			return errInvalidValueDomainDeclaration
+		}
+		if !effective[entry.target] {
+			return errInvalidValueDomainDeclaration
+		}
+		if entries[entry.target].kind != domainDeclarationValue {
+			return errInvalidValueDomainDeclaration
 		}
 	}
+	return nil
+}
 
+// domainEntries validates a semantic snapshot and allocates one
+// branch's accepted entry identities.
+func (c *declarationCandidate) domainEntries(entries []domainEntrySemantics, metadata applicationMetadata) ([]domainEntryRef, error) {
+	if err := validateDomainEntrySemantics(entries, metadata); err != nil {
+		return nil, err
+	}
+	return c.stageDomainEntries(entries)
+}
+
+// stageDomainEntries allocates branch-local entry identities
+// for a semantic snapshot that was already validated at the domain owner.
+func (c *declarationCandidate) stageDomainEntries(entries []domainEntrySemantics) ([]domainEntryRef, error) {
 	accepted := make([]domainEntryRef, len(entries))
 	for index, entry := range entries {
 		position := declarationPosition(index + 1)
 		lifecycle := entry.lifecycle
 		switch entry.kind {
 		case domainDeclarationValue:
-			accepted[index] = draft.DomainValue(position, entry.name, entry.value, entry.description, entry.hidden, lifecycle)
+			accepted[index] = c.DomainValue(position, entry.name, entry.value, entry.description, entry.hidden, lifecycle)
 		case domainDeclarationAlias:
-			if entry.target < 0 || entry.target >= index || !accepted[entry.target].ID().present() {
+			if entry.target < 0 || entry.target >= index {
 				return nil, errInvalidValueDomainDeclaration
 			}
-			accepted[index] = draft.DomainAlias(position, entry.name, accepted[entry.target], entry.hidden, lifecycle)
+			if !accepted[entry.target].id.present() {
+				return nil, errInvalidValueDomainDeclaration
+			}
+			accepted[index] = c.DomainAlias(position, entry.name, accepted[entry.target], entry.hidden, lifecycle)
 		default:
 			return nil, errInvalidValueDomainDeclaration
 		}
@@ -155,99 +172,64 @@ func prepareDomainEntryRecords(draft *declarationCandidate, entries []domainEntr
 		if entry.replacement < 0 {
 			continue
 		}
-		if entry.replacement >= len(accepted) || entry.replacement == index || entries[entry.replacement].kind != domainDeclarationValue || !accepted[index].ID().present() || !accepted[entry.replacement].ID().present() {
+		if entry.replacement >= len(accepted) {
 			return nil, errInvalidValueDomainDeclaration
 		}
-		draft.DomainReplacement(accepted[index], accepted[entry.replacement], declarationPosition(index+1))
+		if entry.replacement == index {
+			return nil, errInvalidValueDomainDeclaration
+		}
+		if entries[entry.replacement].kind != domainDeclarationValue {
+			return nil, errInvalidValueDomainDeclaration
+		}
+		if !accepted[index].id.present() {
+			return nil, errInvalidValueDomainDeclaration
+		}
+		if !accepted[entry.replacement].id.present() {
+			return nil, errInvalidValueDomainDeclaration
+		}
+		c.DomainReplacement(accepted[index], accepted[entry.replacement], declarationPosition(index+1))
 	}
 
 	return accepted, nil
 }
 
-func prepareDestinationDomains(draft *declarationCandidate, state *staticAcceptanceState, destinationValue destinationAcceptanceInput, destination acceptanceDestinationRef, position declarationPosition, metadata applicationMetadata) error {
+func (s *staticAcceptance) stageDomains(destinationValue destinationAcceptanceInput, destination acceptanceDestinationRef, position declarationPosition, origin DeclarationOrigin) error {
 	for _, use := range destinationValue.domainUses {
-		if use.state == nil || use.kind == ValueDomainUseUnknown {
+		if use.state == nil {
 			return errInvalidValueDomainDeclaration
 		}
-		domain, ok := state.domains[use.state]
+		if use.kind == ValueDomainUseUnknown {
+			return errInvalidValueDomainDeclaration
+		}
+		domain, ok := s.domains[use.state]
 		if !ok {
 			var err error
-			domain, err = prepareValueDomain(draft, use.state, metadata, state)
+			domain, err = s.stageDomain(use.state, origin)
 			if err != nil {
 				return err
 			}
-			state.domains[use.state] = domain
+			s.domains[use.state] = domain
 		}
-		draft.ValueDomainUse(domain, destination, use.kind, position)
+		s.candidate.ValueDomainUse(domain, destination, use.kind, position)
 	}
 	return nil
 }
 
-// validEffectiveDomainContribution validates the portions of a statically known
-// typed contribution that are governed by finite-domain membership. Non-domain
-// language components remain outside this check.
-func validEffectiveDomainContribution(definition destinationDefinition, contribution any) bool {
-	switch definition.Kind() {
-	case destinationKindScalar:
-		language, ok := definition.Language()
-		if !ok || language.Kind() != valueLanguageKindDomain {
-			return ok
-		}
-		if language.DynamicDomain() {
-			return true
-		}
-		_, err := language.Format(contribution)
-		return err == nil
-
-	case destinationKindSequence:
-		language, ok := definition.Language()
-		if !ok || language.Kind() != valueLanguageKindDomain {
-			return ok
-		}
-		if language.DynamicDomain() {
-			return true
-		}
-		values, ok := definition.UnpackSequence(contribution)
-		if !ok {
-			return false
-		}
-		for _, value := range values {
-			if _, err := language.Format(value); err != nil {
-				return false
-			}
-		}
-		return true
-
-	case destinationKindKeyed:
-		keyed, ok := definition.KeyedLanguage()
-		if !ok {
-			return false
-		}
-		validateKey := keyed.Key().Kind() == valueLanguageKindDomain && !keyed.Key().DynamicDomain()
-		validateValue := keyed.Value().Kind() == valueLanguageKindDomain && !keyed.Value().DynamicDomain()
-		if !validateKey && !validateValue {
-			return true
-		}
-		entries, ok := definition.UnpackKeyed(contribution)
-		if !ok {
-			return false
-		}
-		for _, entry := range entries {
-			if validateKey {
-				if _, err := keyed.Key().Format(entry.Key); err != nil {
-					return false
-				}
-			}
-			if validateValue {
-				if _, err := keyed.Value().Format(entry.Value); err != nil {
-					return false
-				}
-			}
-		}
-		return true
-	default:
+// validDeclaredContribution rejects known typed invalidity at acceptance.
+// Canonical key text is required only when its language is available.
+func validDeclaredContribution(definition destinationDefinition, value any) bool {
+	if typedContributionValidity(definition, value) != nil {
+		return false
+	}
+	language, ok := definition.KeyedLanguage()
+	if !ok {
 		return true
 	}
+	if language.key.DynamicDomain() {
+		return true
+	}
+	_, err := definition.canonicalKeyedEntries(value)
+	return err == nil
 }
 
 // DomainValueDeclaration identifies one staged canonical value in a ValueDomain. The zero value is
@@ -320,45 +302,45 @@ type valueDomainSession[T comparable] struct {
 	inUse bool
 }
 
-func (session *valueDomainSession[T]) activate() {
-	if session == nil {
+func (s *valueDomainSession[T]) activate() {
+	if s == nil {
 		panic("cli: nil value-domain session")
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != valueDomainSessionPrepared {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != valueDomainSessionPrepared {
 		panic("cli: invalid value-domain session transition")
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: prepared value-domain session has no draft")
 	}
-	session.state = valueDomainSessionActive
+	s.state = valueDomainSessionActive
 }
 
-func (session *valueDomainSession[T]) close() bool {
-	if session == nil {
+func (s *valueDomainSession[T]) close() bool {
+	if s == nil {
 		return false
 	}
-	session.mu.Lock()
-	retainedUse := session.inUse
-	session.state = valueDomainSessionClosed
-	session.mu.Unlock()
+	s.mu.Lock()
+	retainedUse := s.inUse
+	s.state = valueDomainSessionClosed
+	s.mu.Unlock()
 
-	session.uses.Wait()
+	s.uses.Wait()
 
-	session.mu.Lock()
-	session.inUse = false
-	session.draft = nil
-	session.mu.Unlock()
+	s.mu.Lock()
+	s.inUse = false
+	s.draft = nil
+	s.mu.Unlock()
 
 	return retainedUse
 }
 
-func (session *valueDomainSession[T]) invoke(callback func()) (cause error) {
-	session.activate()
+func (s *valueDomainSession[T]) invoke(callback func()) (cause error) {
+	s.activate()
 	defer func() {
 		recovered := recover()
-		retainedUse := session.close()
+		retainedUse := s.close()
 
 		switch recovered := recovered.(type) {
 		case nil:
@@ -377,36 +359,36 @@ func (session *valueDomainSession[T]) invoke(callback func()) (cause error) {
 	return nil
 }
 
-func (session *valueDomainSession[T]) acquire() (*valueDomainState, func()) {
-	if session == nil {
+func (s *valueDomainSession[T]) acquire() (*valueDomainState, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if session.state != valueDomainSessionActive || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	if s.state != valueDomainSessionActive || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
-		session.mu.Unlock()
+	if s.draft == nil {
+		s.mu.Unlock()
 		panic("cli: active value-domain session has no draft")
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	draft := session.draft
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	draft := s.draft
+	s.mu.Unlock()
 
 	release := func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}
 
 	return draft, release
 }
 
-func (session *valueDomainSession[T]) use(callback func(*valueDomainState)) {
-	draft, release := session.acquire()
+func (s *valueDomainSession[T]) use(callback func(*valueDomainState)) {
+	draft, release := s.acquire()
 	defer release()
 	callback(draft)
 }
@@ -421,101 +403,25 @@ type ValueDomainBuilder[T comparable] struct {
 }
 
 // Value declares a canonical named value in the domain.
-func (domain *ValueDomainBuilder[T]) Value(name string, value T) DomainValueDeclaration[T] {
-	return declareDomainValue(domain, name, value)
+func (d *ValueDomainBuilder[T]) Value(name string, value T) DomainValueDeclaration[T] {
+	return declareDomainValue(d, name, value)
 }
 
 // Alias declares name as an alias of target in the same domain.
-func (domain *ValueDomainBuilder[T]) Alias(name string, target DomainValueDeclaration[T]) DomainAliasDeclaration[T] {
-	return declareDomainAlias(domain, name, target)
+func (d *ValueDomainBuilder[T]) Alias(name string, target DomainValueDeclaration[T]) DomainAliasDeclaration[T] {
+	return declareDomainAlias(d, name, target)
 }
 
-func snapshotDomainEntries[T any](state *valueDomainState) ([]domainLanguageEntry[T], bool) {
-	if !validValueDomainState(state) || state.dynamic != nil {
-		return nil, false
-	}
-	result := make([]domainLanguageEntry[T], 0, len(state.entries))
-	for _, entry := range state.entries {
-		switch entry.kind {
-		case domainDeclarationValue:
-			value, ok := entry.value.(T)
-			if !ok {
-				return nil, false
-			}
-			composite := domainLanguageEntry[T]{
-				name:      entry.name,
-				value:     value,
-				canonical: true,
-			}
-			result = append(result, composite)
-		case domainDeclarationAlias:
-			if entry.target < 0 || entry.target >= len(state.entries) {
-				return nil, false
-			}
-			canonical := state.entries[entry.target]
-			if canonical.kind != domainDeclarationValue {
-				return nil, false
-			}
-			value, ok := canonical.value.(T)
-			if !ok {
-				return nil, false
-			}
-			result = append(result, domainLanguageEntry[T]{
-				name:  entry.name,
-				value: value,
-			})
-		default:
-			return nil, false
-		}
-	}
-	return result, true
-}
-
-func eraseDomainValueLanguage[T any](state *valueDomainState) (valueLanguage, bool) {
-	if validValueDomainState(state) && state.dynamic != nil {
-		return dynamicDomainValueLanguage, true
-	}
-	entries, ok := snapshotDomainEntries[T](state)
-	if !ok {
-		return valueLanguage{}, false
-	}
-	parse := func(text string) (any, error) {
-		for _, entry := range entries {
-			if entry.name == text {
-				return entry.value, nil
-			}
-		}
-		return nil, errInvalidValueLanguage
-	}
-	format := func(value any) (string, bool) {
-		typed, ok := value.(T)
-		if !ok {
-			return "", false
-		}
-		for _, entry := range entries {
-			if entry.canonical && state.equal.Equal(entry.value, typed) {
-				return entry.name, true
-			}
-		}
-		return "", false
-	}
-	language := acceptValueLanguage(valueLanguageKindDomain, "", parse, format)
-	if state.snapshot == nil {
-		return valueLanguage{}, false
-	}
-	language = language.WithSnapshot(state.snapshot)
-	return language, language.Valid()
-}
-
-func (domain ValueDomain[T]) valueDomainStateFor() *valueDomainState {
-	return domain.state
+func (d ValueDomain[T]) valueDomainStateFor() *valueDomainState {
+	return d.state
 }
 
 func (ValueDomain[T]) valueDomainFor(*T) {}
 
 func captureValueDomain[T comparable](snapshot func(T) T, declare func(*ValueDomainBuilder[T])) (ValueDomain[T], error) {
+	equality := safeComparableValueEquality[T]()
 	state := &valueDomainState{
-		equal: safeComparableValueEquality[T](),
+		equal: equality,
 	}
 	if snapshot == nil {
 		state.issues = append(state.issues, "missing snapshot policy")
@@ -667,7 +573,7 @@ func safeComparableValueEquality[T comparable]() valueEquality {
 		if !leftOK || !rightOK {
 			return false
 		}
-		equal := false
+		var equal bool
 		func() {
 			defer func() { _ = recover() }()
 			equal = leftTyped == rightTyped
@@ -694,30 +600,30 @@ func validValueDomainState(state *valueDomainState) bool {
 	return true
 }
 
-func (declaration DomainValueDeclaration[T]) Description(text string) DomainValueDeclaration[T] {
-	declaration.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.description = text })
-	return declaration
+func (d DomainValueDeclaration[T]) Description(text string) DomainValueDeclaration[T] {
+	d.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.description = text })
+	return d
 }
 
-func (declaration DomainValueDeclaration[T]) Hidden() DomainValueDeclaration[T] {
-	declaration.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.hidden = true })
-	return declaration
+func (d DomainValueDeclaration[T]) Hidden() DomainValueDeclaration[T] {
+	d.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.hidden = true })
+	return d
 }
 
-func (declaration DomainAliasDeclaration[T]) Hidden() DomainAliasDeclaration[T] {
-	declaration.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.hidden = true })
-	return declaration
+func (d DomainAliasDeclaration[T]) Hidden() DomainAliasDeclaration[T] {
+	d.use(func(_ *valueDomainState, entry *valueDomainEntry) { entry.hidden = true })
+	return d
 }
 
-func (declaration DomainValueDeclaration[T]) use(callback func(*valueDomainState, *valueDomainEntry)) {
-	if declaration.session == nil {
+func (d DomainValueDeclaration[T]) use(callback func(*valueDomainState, *valueDomainEntry)) {
+	if d.session == nil {
 		panicBuilderMisuse()
 	}
-	declaration.session.use(func(state *valueDomainState) {
-		if declaration.index < 0 || declaration.index >= len(state.entries) {
+	d.session.use(func(state *valueDomainState) {
+		if d.index < 0 || d.index >= len(state.entries) {
 			panic("cli: issued value-domain reference cannot resolve")
 		}
-		entry := &state.entries[declaration.index]
+		entry := &state.entries[d.index]
 		if entry.kind != domainDeclarationValue {
 			panic("cli: issued value-domain reference has wrong kind")
 		}
@@ -725,15 +631,15 @@ func (declaration DomainValueDeclaration[T]) use(callback func(*valueDomainState
 	})
 }
 
-func (declaration DomainAliasDeclaration[T]) use(callback func(*valueDomainState, *valueDomainEntry)) {
-	if declaration.session == nil {
+func (d DomainAliasDeclaration[T]) use(callback func(*valueDomainState, *valueDomainEntry)) {
+	if d.session == nil {
 		panicBuilderMisuse()
 	}
-	declaration.session.use(func(state *valueDomainState) {
-		if declaration.index < 0 || declaration.index >= len(state.entries) {
+	d.session.use(func(state *valueDomainState) {
+		if d.index < 0 || d.index >= len(state.entries) {
 			panic("cli: issued value-domain reference cannot resolve")
 		}
-		entry := &state.entries[declaration.index]
+		entry := &state.entries[d.index]
 		if entry.kind != domainDeclarationAlias {
 			panic("cli: issued value-domain reference has wrong kind")
 		}
@@ -768,17 +674,18 @@ func validateDynamicValueDomain(domainIndex int, domain valueDomainRecord, comma
 		return append(rejections, candidateRejection)
 	}
 	var rejections []rejection
-	if _, ok := commands[definition.Owner()]; !ok {
+	if _, ok := commands[definition.owner]; !ok {
 		rejections = reject(rejections)
 	}
-	for _, dependency := range definition.Dependencies() {
-		destination, ok := destinations[dependency.Destination()]
-		if !ok || !commandSameOrAncestor(commands, destination.command, definition.Owner()) {
+	for _, dependency := range definition.dependencies {
+		destination, ok := destinations[dependency.destination]
+		if !ok || !commandSameOrAncestor(commands, destination.command, definition.owner) {
 			rejections = reject(rejections)
 		}
 	}
-	dynamicDestinations := make(map[ValueID]struct{}, len(domain.Uses()))
-	for _, use := range domain.Uses() {
+	uses := domain.uses
+	dynamicDestinations := make(map[ValueID]struct{}, len(uses))
+	for _, use := range uses {
 		dynamicDestinations[use.destination] = struct{}{}
 	}
 	for _, flag := range flags {
@@ -808,9 +715,10 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 	membership := make(map[ValueDomainEntryID]int, len(entries))
 	var rejections []rejection
 	for domainIndex, domain := range domains {
-		rejections = append(rejections, validateDynamicValueDomain(domainIndex, domain, commands, destinations, flags, profiles)...)
+		domainRejections := validateDynamicValueDomain(domainIndex, domain, commands, destinations, flags, profiles)
+		rejections = append(rejections, domainRejections...)
 		seenEntries := make(map[ValueDomainEntryID]struct{})
-		for _, id := range domain.Entries() {
+		for _, id := range domain.entries() {
 			entry, ok := entryByID[id]
 			if !ok {
 				rejections = append(rejections, rejection{
@@ -820,12 +728,14 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 				continue
 			}
 			if _, duplicate := seenEntries[id]; duplicate {
-				rejections = append(rejections, semanticRejection(entry.meta.position))
+				duplicateRejection := semanticRejection(entry.meta.position)
+				rejections = append(rejections, duplicateRejection)
 				continue
 			}
 			seenEntries[id] = struct{}{}
 			if prior, exists := membership[id]; exists && prior != domainIndex {
-				rejections = append(rejections, semanticRejection(entry.meta.position))
+				membershipRejection := semanticRejection(entry.meta.position)
+				rejections = append(rejections, membershipRejection)
 				continue
 			}
 			membership[id] = domainIndex
@@ -835,7 +745,7 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 			kind        ValueDomainUseKind
 		}
 		seenUses := make(map[domainUseKey]struct{})
-		for _, use := range domain.Uses() {
+		for _, use := range domain.uses {
 			destination, ok := destinations[use.destination]
 			if !ok || use.kind == ValueDomainUseUnknown {
 				rejections = append(rejections, rejection{
@@ -844,13 +754,15 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 				})
 				continue
 			}
-			if definition, dynamic := domain.DynamicDefinition(); dynamic &&
-				!commandSameOrAncestor(commands, definition.Owner(), destination.command) {
-				rejections = append(rejections, rejection{
-					Kind:  rejectionStructuralInvalidity,
-					Order: uint64(domainIndex + 1),
-				})
-				continue
+			definition, dynamic := domain.DynamicDefinition()
+			if dynamic {
+				if !commandSameOrAncestor(commands, definition.owner, destination.command) {
+					rejections = append(rejections, rejection{
+						Kind:  rejectionStructuralInvalidity,
+						Order: uint64(domainIndex + 1),
+					})
+					continue
+				}
 			}
 			key := domainUseKey(use)
 			if _, duplicate := seenUses[key]; duplicate {
@@ -870,7 +782,8 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 			canonicalDomain, canonicalMember := membership[entry.Canonical()]
 			if !ok || canonical.Kind() != domainEntryKindCanonical || !entryMember || !canonicalMember ||
 				canonicalDomain != entryDomain {
-				rejections = append(rejections, semanticRejection(entry.meta.position))
+				canonicalRejection := semanticRejection(entry.meta.position)
+				rejections = append(rejections, canonicalRejection)
 			}
 		}
 		if replacement, ok := entry.Replacement(); ok {
@@ -878,42 +791,43 @@ func validateValueDomains(commands map[CommandID]commandRecord, destinations map
 			entryDomain, entryMember := membership[entry.meta.id]
 			targetDomain, targetMember := membership[replacement]
 			if !exists || !entryMember || !targetMember || targetDomain != entryDomain {
-				rejections = append(rejections, semanticRejection(entry.meta.position))
+				replacementRejection := semanticRejection(entry.meta.position)
+				rejections = append(rejections, replacementRejection)
 			}
 		}
 	}
 	return rejections
 }
 
-// dynamicDomainEvaluator is the erased callback retained by one static
-// invocation-scoped ValueDomain definition. The owning frontend adapter supplies
-// typed configuration/dependency views and receives the canonical captured
-// domain program through output.
-type dynamicDomainEvaluator func(context.Context, any, any, any) error
+// dynamicDomainEvaluator is the accepted callback for one invocation-scoped
+// dynamic domain. Only the application configuration remains erased; the
+// dependency contract and captured domain state are statically typed.
+type dynamicDomainEvaluator func(context.Context, any, Dependencies) (*valueDomainState, error)
+
+// domainEvaluationIdentity names one accepted domain declaration birth. A
+// dynamic publication that introduces a new declaration receives a new
+// identity, so distinct births never share a frozen evaluation.
+type domainEvaluationIdentity struct{ _ byte }
 
 type dynamicDomainDefinition struct {
-	owner        CommandID
-	dependencies []dependencyRequirement
+	evaluationIdentity *domainEvaluationIdentity
+	owner              CommandID
+	dependencies       []dependencyRequirement
 }
 
 func acceptDynamicDomainDefinition(owner CommandID, dependencies []dependencyRequirement) dynamicDomainDefinition {
 	mustCommand(owner)
 	definition := dynamicDomainDefinition{
-		owner:        owner,
-		dependencies: append([]dependencyRequirement(nil), dependencies...),
+		evaluationIdentity: &domainEvaluationIdentity{},
+		owner:              owner,
+		dependencies:       append([]dependencyRequirement(nil), dependencies...),
 	}
 
 	return definition
 }
 
-func (definition dynamicDomainDefinition) Valid() bool {
-	return definition.owner.present()
-}
-
-func (definition dynamicDomainDefinition) Owner() CommandID { return definition.owner }
-
-func (definition dynamicDomainDefinition) Dependencies() []dependencyRequirement {
-	return append([]dependencyRequirement(nil), definition.dependencies...)
+func (d dynamicDomainDefinition) Valid() bool {
+	return d.owner.present()
 }
 
 type domainEntryKind uint8
@@ -926,7 +840,7 @@ const (
 
 // Domain entries are accepted as either canonical values or aliases. Their
 // common identity, lifecycle and replacement relationship remain one record.
-type domainEntryPayload interface{ isDomainEntryPayload() }
+type domainEntryPayload interface{ domainEntryPayload() }
 
 type canonicalDomainEntry struct {
 	value       any
@@ -934,8 +848,8 @@ type canonicalDomainEntry struct {
 }
 type aliasDomainEntry struct{ target ValueDomainEntryID }
 
-func (canonicalDomainEntry) isDomainEntryPayload() {}
-func (aliasDomainEntry) isDomainEntryPayload()     {}
+func (canonicalDomainEntry) domainEntryPayload() {}
+func (aliasDomainEntry) domainEntryPayload()     {}
 
 type domainEntryRecord struct {
 	meta        recordMeta[ValueDomainEntryID]
@@ -946,61 +860,8 @@ type domainEntryRecord struct {
 	replacement ValueDomainEntryID
 }
 
-// domainValueInput is the complete immutable payload of one canonical domain value.
-type domainValueInput struct {
-	ID          ValueDomainEntryID
-	Position    declarationPosition
-	Name        string
-	Value       any
-	Description string
-	Hidden      bool
-	Lifecycle   ReleaseLifecycle
-}
-
-func acceptDomainValueRecord(input domainValueInput) domainEntryRecord {
-	payload := canonicalDomainEntry{
-		value:       input.Value,
-		description: input.Description,
-	}
-	record := domainEntryRecord{
-		meta:      acceptRecordMeta(input.ID, input.Position),
-		name:      input.Name,
-		payload:   payload,
-		hidden:    input.Hidden,
-		lifecycle: input.Lifecycle,
-	}
-	return record
-}
-
-// domainAliasInput is the complete immutable payload of one domain alias.
-type domainAliasInput struct {
-	ID        ValueDomainEntryID
-	Position  declarationPosition
-	Name      string
-	Canonical ValueDomainEntryID
-	Hidden    bool
-	Lifecycle ReleaseLifecycle
-}
-
-func acceptDomainAliasRecord(input domainAliasInput) domainEntryRecord {
-	if !input.Canonical.present() {
-		panic("semantic: invalid canonical domain entry")
-	}
-	payload := aliasDomainEntry{
-		target: input.Canonical,
-	}
-	record := domainEntryRecord{
-		meta:      acceptRecordMeta(input.ID, input.Position),
-		name:      input.Name,
-		payload:   payload,
-		hidden:    input.Hidden,
-		lifecycle: input.Lifecycle,
-	}
-	return record
-}
-
-func (record domainEntryRecord) Kind() domainEntryKind {
-	switch record.payload.(type) {
+func (r domainEntryRecord) Kind() domainEntryKind {
+	switch r.payload.(type) {
 	case canonicalDomainEntry:
 		return domainEntryKindCanonical
 	case aliasDomainEntry:
@@ -1010,33 +871,33 @@ func (record domainEntryRecord) Kind() domainEntryKind {
 	}
 }
 
-func (record domainEntryRecord) Canonical() ValueDomainEntryID {
-	if alias, ok := record.payload.(aliasDomainEntry); ok {
+func (r domainEntryRecord) Canonical() ValueDomainEntryID {
+	if alias, ok := r.payload.(aliasDomainEntry); ok {
 		return alias.target
 	}
-	if record.Kind() == domainEntryKindCanonical {
-		return record.meta.id
+	if r.Kind() == domainEntryKindCanonical {
+		return r.meta.id
 	}
 	return 0
 }
 
-func (record domainEntryRecord) Description() string {
-	if canonical, ok := record.payload.(canonicalDomainEntry); ok {
+func (r domainEntryRecord) Description() string {
+	if canonical, ok := r.payload.(canonicalDomainEntry); ok {
 		return canonical.description
 	}
 	return ""
 }
 
-func (record domainEntryRecord) Value() (any, bool) {
-	canonical, ok := record.payload.(canonicalDomainEntry)
+func (r domainEntryRecord) Value() (any, bool) {
+	canonical, ok := r.payload.(canonicalDomainEntry)
 	if !ok {
 		return nil, false
 	}
 	return canonical.value, true
 }
 
-func (record domainEntryRecord) Replacement() (ValueDomainEntryID, bool) {
-	return record.replacement, record.replacement.present()
+func (r domainEntryRecord) Replacement() (ValueDomainEntryID, bool) {
+	return r.replacement, r.replacement.present()
 }
 
 type valueDomainUseRecord struct {
@@ -1064,7 +925,7 @@ func acceptValueDomainUseRecord(destination ValueID, kind ValueDomainUseKind) va
 // Published static and dynamic domains are distinct accepted sources. A dynamic
 // domain may legitimately contain a materialized entry snapshot after publish.
 type (
-	valueDomainPayload   interface{ isValueDomainPayload() }
+	valueDomainPayload   interface{ valueDomainPayload() }
 	staticDomainPayload  struct{ entries []ValueDomainEntryID }
 	dynamicDomainPayload struct {
 		definition dynamicDomainDefinition
@@ -1072,12 +933,36 @@ type (
 	}
 )
 
-func (staticDomainPayload) isValueDomainPayload()  {}
-func (dynamicDomainPayload) isValueDomainPayload() {}
+func (staticDomainPayload) valueDomainPayload()  {}
+func (dynamicDomainPayload) valueDomainPayload() {}
+
+// domainPresentation is the immutable presentation authority captured when a
+// domain is authored or published. It is independent of the commands that
+// consume the domain: a shared provider domain keeps its provider catalog and
+// Origin instead of becoming application-owned through use composition.
+type domainPresentation struct {
+	localization localizationSnapshot
+	origin       DeclarationOrigin
+}
+
+func (p domainPresentation) localizationOr(application localizationSnapshot) localizationSnapshot {
+	if p.localization.enabled {
+		return p.localization
+	}
+	return application
+}
+
+func (p domainPresentation) originOr(fallback DeclarationOrigin) DeclarationOrigin {
+	if p.origin == DeclarationOriginApplication || p.origin == DeclarationOriginFrontend || p.origin == DeclarationOriginProvider {
+		return p.origin
+	}
+	return fallback
+}
 
 type valueDomainRecord struct {
-	payload valueDomainPayload
-	uses    []valueDomainUseRecord
+	payload      valueDomainPayload
+	uses         []valueDomainUseRecord
+	presentation domainPresentation
 }
 
 func acceptDynamicValueDomainRecord(definition dynamicDomainDefinition, uses []valueDomainUseRecord) valueDomainRecord {
@@ -1098,7 +983,10 @@ func acceptValueDomainRecord(entries []ValueDomainEntryID, uses []valueDomainUse
 		}
 	}
 	for _, use := range uses {
-		if !use.destination.present() || use.kind == ValueDomainUseUnknown {
+		if !use.destination.present() {
+			panic("semantic: invalid value domain use")
+		}
+		if use.kind == ValueDomainUseUnknown {
 			panic("semantic: invalid value domain use")
 		}
 	}
@@ -1111,97 +999,278 @@ func acceptValueDomainRecord(entries []ValueDomainEntryID, uses []valueDomainUse
 	return record
 }
 
-// WithEntries returns the same domain source after its currently accepted
+// withEntries returns the same domain source after its currently accepted
 // materialized-entry view changes. It never converts its source kind.
-func (record valueDomainRecord) WithEntries(entries []ValueDomainEntryID) valueDomainRecord {
+func (r valueDomainRecord) withEntries(entries []ValueDomainEntryID) valueDomainRecord {
 	for _, entry := range entries {
 		if !entry.present() {
 			panic("semantic: invalid value domain entry")
 		}
 	}
 	copied := append([]ValueDomainEntryID(nil), entries...)
-	switch payload := record.payload.(type) {
+	switch payload := r.payload.(type) {
 	case staticDomainPayload:
 		payload.entries = copied
-		record.payload = payload
+		r.payload = payload
 	case dynamicDomainPayload:
 		payload.entries = copied
-		record.payload = payload
+		r.payload = payload
 	default:
 		panic("semantic: invalid domain payload")
 	}
-	return record
+	return r
 }
 
-func (record valueDomainRecord) Entries() []ValueDomainEntryID {
-	switch payload := record.payload.(type) {
+// snapshot detaches the materialized entry view and use population without
+// reconstructing the accepted declaration or its executable identity.
+func (r valueDomainRecord) snapshot() valueDomainRecord {
+	r.uses = append([]valueDomainUseRecord(nil), r.uses...)
+	switch payload := r.payload.(type) {
 	case staticDomainPayload:
-		return append([]ValueDomainEntryID(nil), payload.entries...)
+		payload.entries = append([]ValueDomainEntryID(nil), payload.entries...)
+		r.payload = payload
 	case dynamicDomainPayload:
-		return append([]ValueDomainEntryID(nil), payload.entries...)
+		payload.entries = append([]ValueDomainEntryID(nil), payload.entries...)
+		payload.definition.dependencies = append([]dependencyRequirement(nil), payload.definition.dependencies...)
+		r.payload = payload
+	default:
+		panic("semantic: invalid domain payload")
+	}
+	return r
+}
+
+func (r valueDomainRecord) Entries() []ValueDomainEntryID {
+	entries := r.entries()
+	return slices.Clone(entries)
+}
+
+// entries borrows immutable accepted entry identities for internal readers.
+func (r valueDomainRecord) entries() []ValueDomainEntryID {
+	switch payload := r.payload.(type) {
+	case staticDomainPayload:
+		return payload.entries
+	case dynamicDomainPayload:
+		return payload.entries
 	default:
 		return nil
 	}
 }
 
-func (record valueDomainRecord) DynamicDefinition() (dynamicDomainDefinition, bool) {
-	payload, ok := record.payload.(dynamicDomainPayload)
+func (r valueDomainRecord) entryAt(match domainEntryMatch) ValueDomainEntryID {
+	entries := r.entries()
+	if match < 1 || int(match) > len(entries) {
+		panic("cli: accepted domain entry position is invalid")
+	}
+	return entries[int(match)-1]
+}
+
+func (r valueDomainRecord) DynamicDefinition() (dynamicDomainDefinition, bool) {
+	payload, ok := r.payload.(dynamicDomainPayload)
 	if !ok {
 		return dynamicDomainDefinition{}, false
 	}
 	return payload.definition, payload.definition.Valid()
 }
 
-func (record valueDomainRecord) Uses() []valueDomainUseRecord {
-	return append([]valueDomainUseRecord(nil), record.uses...)
+// domainEntryPresentationOwners reports the presentation authority captured
+// with each accepted domain source. Consumers do not become owners merely by
+// using the domain, so independent provider catalogs and Origin survive any
+// number of shared or nested command uses.
+func domainEntryPresentationOwners(domains []valueDomainRecord) map[ValueDomainEntryID]domainPresentation {
+	owners := make(map[ValueDomainEntryID]domainPresentation)
+	for _, domain := range domains {
+		for _, entry := range domain.entries() {
+			owners[entry] = domain.presentation
+		}
+	}
+	return owners
+}
+
+// domainLifecycleRejection is established by the release-effective language.
+// Binding resolves the exact authored position in the selected domain use to the
+// accepted model identity; it never reevaluates lifecycle or other components.
+type domainLifecycleRejection struct {
+	match domainEntryMatch
+	state LifecycleState
+	entry ValueDomainEntryID
+}
+
+// The language establishes the exact authored entry position. Binding selects
+// that entry in the accepted destination domain use, without another match.
+func boundDomainEntry(model *model, destination ValueID, role componentRole, match domainEntryMatch) ValueDomainEntryID {
+	if match == 0 || model == nil {
+		return 0
+	}
+	var kind ValueDomainUseKind
+	switch role {
+	case componentScalar:
+		kind = ValueDomainUseDestination
+	case componentElement:
+		kind = ValueDomainUseSequenceElement
+	case componentKey:
+		kind = ValueDomainUseMapKey
+	case componentValue:
+		kind = ValueDomainUseMapValue
+	default:
+		panic("cli: invalid domain component role")
+	}
+	for _, index := range model.ValueDomainIndexesForDestination(destination) {
+		domain, ok := model.ValueDomain(index)
+		if !ok {
+			continue
+		}
+		use := valueDomainUseRecord{
+			destination: destination,
+			kind:        kind,
+		}
+		if !slices.Contains(domain.uses, use) {
+			continue
+		}
+		return domain.entryAt(match)
+	}
+	panic("cli: effective domain match has no accepted entry")
+}
+
+func bindDomainLifecycleRejection(model *model, destination ValueID, role componentRole, outcome conversionOutcome) conversionOutcome {
+	rejection, ok := outcome.err.(*inputRejectionError) //nolint:errorlint // Exact conversion-owned result.
+	if !ok || rejection.domain.state == LifecycleStateUnknown {
+		return outcome
+	}
+	bound := *rejection
+	bound.domain.entry = boundDomainEntry(model, destination, role, rejection.domain.match)
+	outcome.err = &bound
+	return outcome
 }
 
 var errDomainContributionMembership = errors.New("cli: typed contribution is not an effective domain member")
 
-// enforceEffectiveDomainMembership applies the finite-domain membership law to
-// resolved typed candidates after the operation-effective domain language is
-// known. Textual candidates have already crossed the same language through
-// Parse; this closes the equivalent path for defaults, derivations, facts, and
-// other typed contributions that do not parse source text.
-func enforceEffectiveDomainMembership(model *effectiveModel, analysis *valueAnalysis) {
-	if analysis == nil {
-		return
+// These failures reject an established typed contribution, not its producer.
+func rejectedTypedContribution(err error) bool {
+	if _, collision := err.(canonicalKeyCollisionError); collision { //nolint:errorlint // Exact validation outcome.
+		return true
 	}
-	for id, resolution := range analysis.Destinations {
-		if resolution.State != destinationStateResolved {
-			continue
-		}
-		record, ok := model.Destination(id)
+	return exactErrorIdentity(err, errDomainContributionMembership)
+}
+
+// Typed membership establishes a canonical entry, never an alias. Static
+// validation has no accepted model to bind; invocation settlement retains the
+// exact match while doing the same membership work.
+func evaluateTypedComponent(model *model, destination ValueID, role componentRole, language valueLanguage, value any) (evaluatedComponent, error) {
+	result := evaluatedComponent{
+		value: value,
+	}
+	if language.kind != valueLanguageKindDomain || language.DynamicDomain() {
+		return result, nil
+	}
+	formatted, err := language.formatValue(value)
+	if err != nil {
+		return evaluatedComponent{}, errDomainContributionMembership
+	}
+	result.entry = boundDomainEntry(model, destination, role, formatted.match)
+	return result, nil
+}
+
+func typedContributionValidity(definition destinationDefinition, value any) error {
+	_, err := evaluateTypedContribution(nil, 0, definition, value)
+	return err
+}
+
+// Validate actual typed shape before commitment. Retain the evaluated components
+// only for an invocation. Keyed ordering is a separate existing proof; validate
+// all key structure before membership so map iteration cannot affect failure.
+func evaluateTypedContribution(model *model, destination ValueID, definition destinationDefinition, value any) (evaluatedWhole, error) {
+	var result evaluatedWhole
+	switch definition.Kind() {
+	case destinationKindScalar:
+		language, ok := definition.Language()
 		if !ok {
-			continue
+			return result, errValueLanguageTypeMismatch
 		}
-		definition, ok := record.Definition()
-		if !ok || validEffectiveDomainContribution(definition, resolution.Value) {
-			continue
+		component, err := evaluateTypedComponent(model, destination, componentScalar, language, value)
+		result.scalar = component
+		return result, err
+	case destinationKindSequence:
+		language, ok := definition.Language()
+		if !ok {
+			return result, errValueLanguageTypeMismatch
 		}
-		for _, candidateID := range resolution.Contributors {
-			candidate, ok := analysis.Candidates[candidateID]
-			if !ok {
-				continue
+		values, ok := definition.UnpackSequence(value)
+		if !ok {
+			return result, errValueLanguageTypeMismatch
+		}
+		if model != nil {
+			result.elements = make([]evaluatedComponent, 0, len(values))
+		}
+		for _, item := range values {
+			component, err := evaluateTypedComponent(model, destination, componentElement, language, item)
+			if err != nil {
+				return evaluatedWhole{}, err
 			}
-			candidate.Meta.Disposition = ValueCandidateDispositionRejected
-			analysis.Candidates[candidateID] = candidate
+			if model != nil {
+				result.elements = append(result.elements, component)
+			}
 		}
-		resolution.State = destinationStateFailed
-		resolution.Value = nil
-		resolution.Contributors = nil
-		resolution.Err = errDomainContributionMembership
-		analysis.Destinations[id] = resolution
-		valueIssueValue := valueIssue{
-			Kind:        valueIssueInvalidInput,
-			Destination: id,
-			Err:         errDomainContributionMembership,
+	case destinationKindKeyed:
+		language, ok := definition.KeyedLanguage()
+		if !ok {
+			return result, errValueLanguageTypeMismatch
 		}
-		analysis.Issues = append(analysis.Issues, valueIssueValue)
+		entries, ok := definition.unpackKeyedEntries(value)
+		if !ok {
+			return result, errValueLanguageTypeMismatch
+		}
+		for _, entry := range entries {
+			if !definition.EqualKey(entry.Key, entry.Key) {
+				return result, errInvalidKeyedKey
+			}
+		}
+		if model != nil {
+			result.entries = make([]evaluatedEntry, 0, len(entries))
+		}
+		for _, entry := range entries {
+			key, err := evaluateTypedComponent(model, destination, componentKey, language.key, entry.Key)
+			if err != nil {
+				return evaluatedWhole{}, err
+			}
+			component, err := evaluateTypedComponent(model, destination, componentValue, language.value, entry.Value)
+			if err != nil {
+				return evaluatedWhole{}, err
+			}
+			if model != nil {
+				result.entries = append(result.entries, evaluatedEntry{
+					key:   key,
+					value: component,
+				})
+			}
+		}
+	case destinationKindOpaque, destinationKindDerived, destinationKindOptionalDerived,
+		destinationKindFactRequired, destinationKindFactResolved:
+		result.scalar.value = value
+	default:
+		panic("cli: typed contribution for an invalid destination")
 	}
+	return result, nil
+}
+
+func destinationHasDeferredDomain(definition destinationDefinition) bool {
+	if language, ok := definition.Language(); ok {
+		return language.DynamicDomain()
+	}
+	if language, ok := definition.KeyedLanguage(); ok {
+		if language.key.DynamicDomain() {
+			return true
+		}
+		return language.value.DynamicDomain()
+	}
+	return false
 }
 
 var errInvalidDynamicValueDomain = errors.New("cli: invalid dynamic value domain")
+
+type dynamicDomainCallbackError struct{ cause error }
+
+func (e dynamicDomainCallbackError) Error() string { return e.cause.Error() }
+func (e dynamicDomainCallbackError) Unwrap() error { return e.cause }
 
 type dynamicDomainDraft struct {
 	ownerCommand      commandRef
@@ -1210,16 +1279,13 @@ type dynamicDomainDraft struct {
 	evaluate          func(context.Context, any, Dependencies) (*valueDomainState, error)
 }
 
-type dynamicDomainEvaluation struct {
-	state *valueDomainState
-}
-
 func stageDynamicValueDomain[C any, T comparable](values *Values[C], provide func(context.Context, *C, Dependencies, *ValueDomainBuilder[T]) error, dependencies []Dependency) ValueDomain[T] {
+	snapshotValue := func(value any) (any, bool) {
+		typed, ok := value.(T)
+		return typed, ok
+	}
 	state := &valueDomainState{
-		snapshot: func(value any) (any, bool) {
-			typed, ok := value.(T)
-			return typed, ok
-		},
+		snapshot: snapshotValue,
 	}
 	if values == nil || values.session == nil {
 		panicBuilderMisuse()
@@ -1244,7 +1310,7 @@ func stageDynamicValueDomain[C any, T comparable](values *Values[C], provide fun
 	var owner commandRef
 	values.session.use(func(draft *declarationDraft, command commandRef) {
 		owner = command
-		frozen, frozenOK = freezeAuthoringDestinationDependencies(draft, descriptors)
+		frozen, frozenOK = draft.freezeDependencies(descriptors)
 	})
 	if !frozenOK {
 		state.issues = append(state.issues, "invalid dynamic domain dependency provenance")
@@ -1270,7 +1336,10 @@ func stageDynamicValueDomain[C any, T comparable](values *Values[C], provide fun
 			return nil, cause
 		}
 		if callbackErr != nil {
-			return nil, callbackErr
+			failure := dynamicDomainCallbackError{
+				cause: callbackErr,
+			}
+			return nil, failure
 		}
 		if !validValueDomainState(domain.state) {
 			return nil, errInvalidDynamicValueDomain

@@ -11,7 +11,11 @@ import (
 func stripCompletionActivation(environment Env, name string) Env {
 	result := make(Env, 0, len(environment))
 	for _, entry := range environment {
-		if entry.Name == name || (runtime.GOOS == "windows" && strings.EqualFold(entry.Name, name)) {
+		matches := entry.Name == name
+		if !matches && runtime.GOOS == "windows" {
+			matches = strings.EqualFold(entry.Name, name)
+		}
+		if matches {
 			continue
 		}
 		result = append(result, entry)
@@ -21,26 +25,54 @@ func stripCompletionActivation(environment Env, name string) Env {
 
 // The process adapter supplies the bounded native acquisition capability
 // directly. The public response-file host contract remains unchanged.
-func serveCompletionProcessWithNativeLoader(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer, captureHost func() (Env, string, ResponseFileAccess, error), acquireNative func(context.Context, ResponseFileRequest, int) (ResponseFile, error)) error {
+func serveCompletion(ctx context.Context, app Application, activationName, activationValue string, args []string, stdin io.Reader, stdout io.Writer) error {
 	if activationValue != shellCompletionActivationValue {
-		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid completion process activation", errInvalidShellCompletionAdapter)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticCompletionProtocolMismatch),
+				Message:          "invalid completion process activation",
+				FrameworkMessage: true,
+			}},
+		}
+		return retainDiagnosticFailure(report, errInvalidShellCompletionAdapter)
 	}
 	if len(args) != 0 {
-		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "completion process arguments are not permitted", errInvalidShellCompletionAdapter)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticCompletionProtocolMismatch),
+				Message:          "completion process arguments are not permitted",
+				FrameworkMessage: true,
+			}},
+		}
+		return retainDiagnosticFailure(report, errInvalidShellCompletionAdapter)
 	}
 
 	reader := bufio.NewReader(stdin)
-	codec, err := readShellCompletionAdapterPrelude(reader)
+	codec, err := readCodecPrelude(reader)
 	if err != nil {
-		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid completion request codec prelude", err)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticCompletionProtocolMismatch),
+				Message:          "invalid completion request codec prelude",
+				FrameworkMessage: true,
+			}},
+		}
+		return retainDiagnosticFailure(report, err)
 	}
 
-	request, err := decodeShellCompletionAdapterRequest(reader, codec)
+	request, err := codec.decode(reader)
 	if err != nil {
-		return projectDiagnosticFailure(DiagnosticCompletionProtocolMismatch, "invalid shell completion adapter request", err)
+		report := payload{
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticCompletionProtocolMismatch),
+				Message:          "invalid shell completion adapter request",
+				FrameworkMessage: true,
+			}},
+		}
+		return retainDiagnosticFailure(report, err)
 	}
 
-	environment, workingDirectory, responseFiles, err := captureHost()
+	environment, workingDirectory, responseFiles, err := captureProcessHost()
 	if err != nil {
 		return err
 	}
@@ -48,26 +80,26 @@ func serveCompletionProcessWithNativeLoader(ctx context.Context, app Application
 	semanticRequest.Env = stripCompletionActivation(environment, activationName)
 	semanticRequest.WorkingDirectory = workingDirectory
 	semanticRequest.ResponseFiles = responseFiles
-	if acquireNative != nil {
-		limit := responseFileAcquisitionLimit(semanticRequest.Limits.ResponseFiles)
-		semanticRequest.ResponseFiles.Load = func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
-			return acquireNative(ctx, request, limit)
-		}
+	limit := responseFileAcquisitionLimit(semanticRequest.Limits.ResponseFiles)
+	load := func(ctx context.Context, request ResponseFileRequest) (ResponseFile, error) {
+		return processResponseFileLoadBounded(ctx, request, limit)
 	}
+	semanticRequest.ResponseFiles.Load = load
 
 	result, completionErr := app.Complete(ctx, semanticRequest)
-	response := projectShellCompletionAdapterResponse(result, completionErr != nil, request.capabilities)
-	if err := encodeShellCompletionAdapterResponse(stdout, request.responseCodec, response); err != nil {
-		failure := &shellCompletionAdapterError{
-			detail: "encode response",
-			cause:  err,
+	response := projectShellResponse(result, completionErr != nil, request.capabilities)
+	encodeErr := request.responseCodec.encode(stdout, response)
+	if encodeErr != nil {
+		failure := &shellProtocolError{
+			operation: shellEncodeResponse,
+			cause:     encodeErr,
 		}
 		return failure
 	}
 	return nil
 }
 
-func readShellCompletionAdapterPrelude(reader *bufio.Reader) (shellCompletionAdapterCodec, error) {
+func readCodecPrelude(reader *bufio.Reader) (shellCodec, error) {
 	const maxPreludeBytes = len("records\n")
 
 	line := make([]byte, 0, maxPreludeBytes)
@@ -83,9 +115,9 @@ func readShellCompletionAdapterPrelude(reader *bufio.Reader) (shellCompletionAda
 
 		switch string(line) {
 		case "records\n":
-			return shellCompletionAdapterCodecRecords, nil
+			return shellCodecRecords, nil
 		case "json\n":
-			return shellCompletionAdapterCodecJSON, nil
+			return shellCodecJSON, nil
 		default:
 			return "", errInvalidShellCompletionAdapter
 		}

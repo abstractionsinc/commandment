@@ -1,82 +1,45 @@
 package cli
 
-import (
-	"cmp"
-	"slices"
-)
-
-func projectEffectiveLifecycleState(model *effectiveModel, lifecycle ReleaseLifecycle) (LifecycleState, error) {
-	state, err := evaluateLifecycle(model.Application().release, lifecycle, "")
-	if err != nil {
-		return LifecycleStateUnknown, err
+// projectFlagSpelling projects authored presence separately from the canonical
+// representation available in the supplied destination definition.
+func projectFlagSpelling(grammar flagSpellingGrammar, destination destinationRecord) (FlagSpelling, error) {
+	forms := flagValueForms(grammar.forms)
+	spelling := FlagSpelling{
+		Kind:       grammar.kind,
+		Text:       grammar.text,
+		ValueMode:  grammar.mode,
+		ValueForms: forms,
+		Sensitive:  grammar.sensitive,
 	}
-	switch state {
-	case LifecycleStateNotIntroduced:
-		return LifecycleStateNotIntroduced, nil
-	case LifecycleStateCurrent:
-		return LifecycleStateCurrent, nil
-	case LifecycleStateDeprecated:
-		return LifecycleStateDeprecated, nil
-	case LifecycleStateRemoved:
-		return LifecycleStateRemoved, nil
-	default:
-		return LifecycleStateUnknown, errInvalidModelTopology
-	}
-}
-
-func projectEffectiveValueLiteral(model *effectiveModel, destination ValueID, value any, sensitive bool) (ValueLiteral, error) {
-	record, ok := model.Destination(destination)
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	def, ok := record.Definition()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	vt, ok := def.ValueType()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	language, ok := def.Language()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	if sensitive {
-		valueLiteral := ValueLiteral{
-			Type:      vt,
-			Sensitive: true,
-			Redacted:  true,
+	if value, present, sensitive := grammar.FixedValue(); present {
+		literal, err := projectValueDefaultRecord(destination, value, destination.sensitive || grammar.sensitive || sensitive)
+		if err != nil {
+			return FlagSpelling{}, err
 		}
-		return valueLiteral, nil
+		spelling.FixedValue = &literal
 	}
-	text, err := language.Format(value)
-	if err != nil {
-		return ValueLiteral{}, errInvalidModelTopology
+	if value, present, sensitive := grammar.ImplicitValue(); present {
+		literal, err := projectValueDefaultRecord(destination, value, destination.sensitive || grammar.sensitive || sensitive)
+		if err != nil {
+			return FlagSpelling{}, err
+		}
+		spelling.ImplicitValue = &literal
 	}
-	literal := ValueLiteral{
-		Type: vt,
-		Text: text,
-	}
-	return literal, nil
+	return spelling, nil
 }
 
-func projectApplicationSchema(model staticProgram) (*Schema, error) {
-	grammar, available := model.EffectiveGrammar()
-	if !available {
-		return nil, errInvalidModelTopology
-	}
-	records := model.Records()
-	projector, err := prepareSchemaProjector(model.Valid(), model.Application(), records, grammar, analyzeRecordReachability(records))
+func (p program) schema() (*Schema, error) {
+	source, err := p.projectionSource()
 	if err != nil {
 		return nil, err
 	}
-	return projector.project()
+	return source.projectSchema()
 }
 
 func countRange(v semanticCountRange) CountRange {
 	maximum, bounded := v.Maximum()
 	countRange := CountRange{
-		minimum:   v.Minimum(),
+		minimum:   v.minimum,
 		maximum:   maximum,
 		unbounded: !bounded,
 		valid:     true,
@@ -89,11 +52,12 @@ func projectCompletion(v completionDeclaration, present bool) (CompletionDeclara
 	if !present {
 		return CompletionDeclarationCapabilities{}, nil
 	}
+	dependencies := dependencyIDs(v.dependencies)
 	r := CompletionDeclarationCapabilities{
-		SourceSensitive: v.Source().Sensitive(),
-		Dependencies:    dependencyIDs(v.Dependencies()),
+		SourceSensitive: v.source.sensitive,
+		Dependencies:    dependencies,
 	}
-	switch v.Kind() {
+	switch v.kind {
 	case completionDeclarationKindValue, completionDeclarationKindTokenLanguage:
 		r.Dynamic = true
 	case completionDeclarationKindDelegation:
@@ -120,12 +84,26 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 	result := ValueDefault{
 		Sensitive: sensitive,
 	}
+	// A dynamically materialized domain can exclude an authored typed
+	// contribution. There is then no canonical representation for that value.
+	// Preserve its declaration; settlement owns any invocation rejection.
+	// A malformed typed value or a non-domain formatter failure is different.
+	err := typedContributionValidity(definition, value)
+	if exactErrorIdentity(err, errDomainContributionMembership) {
+		return result, nil
+	}
+	if err != nil {
+		return ValueDefault{}, errInvalidModelTopology
+	}
 	switch definition.Kind() {
 	case destinationKindScalar:
 		semanticType, hasType := definition.ValueType()
-		language, hasLanguage := definition.Language()
-		if !hasType || !hasLanguage {
+		language, _ := definition.Language()
+		if !hasType {
 			return ValueDefault{}, errInvalidModelTopology
+		}
+		if language.DynamicDomain() {
+			return result, nil
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -148,9 +126,9 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 		if !ok {
 			return ValueDefault{}, errInvalidModelTopology
 		}
-		language, ok := definition.Language()
-		if !ok {
-			return ValueDefault{}, errInvalidModelTopology
+		language, _ := definition.Language()
+		if language.DynamicDomain() {
+			return result, nil
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -185,9 +163,15 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 		if !ok {
 			return ValueDefault{}, errInvalidModelTopology
 		}
-		language, ok := definition.KeyedLanguage()
-		if !ok {
-			return ValueDefault{}, errInvalidModelTopology
+		language, _ := definition.KeyedLanguage()
+		// Invocation-scoped domains have no canonical detached text until
+		// materialization. Static presence remains independent of renderability.
+		if language.key.DynamicDomain() {
+			return result, nil
+		}
+		valueLanguage := language.value
+		if valueLanguage.DynamicDomain() {
+			return result, nil
 		}
 		result.HasRepresentation = true
 		result.Redacted = sensitive
@@ -199,45 +183,23 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 		if sensitive {
 			return result, nil
 		}
-		entries, ok := definition.UnpackKeyed(value)
-		if !ok {
+		entries, err := definition.canonicalKeyedEntries(value)
+		if err != nil {
 			return ValueDefault{}, errInvalidModelTopology
 		}
-		type formattedEntry struct {
-			keyText   string
-			valueText string
-		}
-		formatted := make([]formattedEntry, 0, len(entries))
-		seen := make(map[string]any, len(entries))
 		for _, entry := range entries {
-			keyText, err := language.Key().Format(entry.Key)
+			valueText, err := valueLanguage.Format(entry.entry.Value)
 			if err != nil {
 				return ValueDefault{}, errInvalidModelTopology
 			}
-			if prior, exists := seen[keyText]; exists && prior != entry.Key {
-				return ValueDefault{}, errInvalidModelTopology
-			}
-			seen[keyText] = entry.Key
-			valueText, err := language.Value().Format(entry.Value)
-			if err != nil {
-				return ValueDefault{}, errInvalidModelTopology
-			}
-			entry2 := formattedEntry{
-				keyText:   keyText,
-				valueText: valueText,
-			}
-			formatted = append(formatted, entry2)
-		}
-		slices.SortStableFunc(formatted, func(left, right formattedEntry) int { return cmp.Compare(left.keyText, right.keyText) })
-		for _, entry := range formatted {
 			keyed.Entries = append(keyed.Entries, ValueKeyedEntry{
 				Key: ValueLiteral{
 					Type: keyType,
-					Text: entry.keyText,
+					Text: entry.text,
 				},
 				Value: ValueLiteral{
 					Type: entryValueType,
-					Text: entry.valueText,
+					Text: valueText,
 				},
 			})
 		}
@@ -259,8 +221,7 @@ func projectValueDefaultRecord(record destinationRecord, value any, sensitive bo
 func cloneValueDefault(value ValueDefault) ValueDefault {
 	result := value
 	if value.Scalar != nil {
-		literal := *value.Scalar
-		result.Scalar = &literal
+		result.Scalar = new(*value.Scalar)
 	}
 	if value.Sequence != nil {
 		sequence := *value.Sequence
@@ -301,13 +262,13 @@ func projectValueDestinationKind(kind destinationKind) (ValueDestinationKind, bo
 func dependencyIDs(v []dependencyRequirement) []ValueID {
 	out := make([]ValueID, len(v))
 	for i, d := range v {
-		out[i] = d.Destination()
+		out[i] = d.destination
 	}
 	return out
 }
 
 func appendUniqueValueIDs(base []ValueID, more ...ValueID) []ValueID {
-	seen := map[ValueID]struct{}{}
+	seen := make(map[ValueID]struct{})
 	for _, v := range base {
 		seen[v] = struct{}{}
 	}

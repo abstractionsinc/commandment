@@ -1,765 +1,16 @@
 package cli
 
 import (
-	"cmp"
-	"errors"
 	"slices"
-	"strings"
 )
 
-var errInvalidModelTopology = errors.New("application: invalid model topology")
-
-type staticTopology struct {
-	records staticRecords
-	grammar grammarView
-
-	root         CommandID
-	commandOrder []CommandID
-
-	commands          map[CommandID]int
-	destinations      map[ValueID]int
-	flags             map[FlagID]int
-	flagSpellings     map[FlagSpellingID]int
-	argumentForms     map[ArgumentFormID]int
-	argumentTerms     map[ArgumentTermID]int
-	commandEntries    map[CommandEntryID]int
-	actionEntries     map[ActionEntryID]int
-	defaults          map[CommandDefaultID]int
-	providers         map[CommandProviderID]int
-	rules             map[RuleID]int
-	advisories        map[advisoryID]int
-	signalPolicies    map[SignalPolicyID]int
-	domainEntries     map[ValueDomainEntryID]int
-	environmentInputs map[EnvironmentInputID]int
-	grammarProfiles   map[GrammarProfileID]int
-	signalEndpoints   map[SignalEndpointID]int
-	signalCounters    map[SignalCounterID]int
-
-	entryGrammar         map[CommandEntryID]commandEntryGrammar
-	actionCommandGrammar map[ActionEntryID]actionCommandGrammar
-	actionFlagGrammar    map[ActionEntryID]semanticActionFlagGrammar
-	flagGrammar          map[FlagID]flagGrammar
-	spellingGrammar      map[FlagSpellingID]flagSpellingGrammar
-	formGrammar          map[ArgumentFormID]argumentFormGrammar
-	termGrammar          map[ArgumentTermID]argumentTermGrammar
-
-	childrenByCommand           map[CommandID][]CommandID
-	destinationsByCommand       map[CommandID][]ValueID
-	flagsByCommand              map[CommandID][]FlagID
-	formsByCommand              map[CommandID][]ArgumentFormID
-	entriesByParent             map[CommandID][]CommandEntryID
-	actionEntriesByParent       map[CommandID][]ActionEntryID
-	defaultsByParent            map[CommandID][]CommandDefaultID
-	providersByParent           map[CommandID][]CommandProviderID
-	rulesByCommand              map[CommandID][]RuleID
-	advisoriesByCommand         map[CommandID][]advisoryID
-	signalPoliciesByCommand     map[CommandID][]SignalPolicyID
-	profilesByCommand           map[CommandID][]GrammarProfileID
-	conditionPoliciesByCommand  map[CommandID][]int
-	noticeSuppressionsByCommand map[CommandID][]int
-	helpGroupsByCommand         map[CommandID][]int
-	termsByForm                 map[ArgumentFormID][]ArgumentTermID
-	spellingsByFlag             map[FlagID][]FlagSpellingID
-	environmentByDestination    map[ValueID][]EnvironmentInputID
-	canonicalEntries            map[CommandID]CommandEntryID
-	commandPaths                map[CommandID][]string
-	endpointPolicies            map[SignalEndpointID][]SignalPolicyID
-	counterPolicies             map[SignalCounterID][]SignalPolicyID
-}
-
-type staticArtifactSource struct {
-	*staticTopology
-
-	application applicationMetadata
-	analysis    staticAnalysis
-}
-
-func (p *staticArtifactSource) declarationOrigin(command CommandID) DeclarationOrigin {
-	record, ok := p.command(command)
-	if !ok {
-		panic("cli: declaration owner command is unavailable")
-	}
-	return record.origin
-}
-
-func prepareStaticTopology(records staticRecords, grammar grammarView) (*staticTopology, error) {
-	if grammar == nil || len(records.commands) == 0 {
-		return nil, errInvalidModelTopology
-	}
-	topology := &staticTopology{
-		records:                     records,
-		grammar:                     grammar,
-		commands:                    make(map[CommandID]int, len(records.commands)),
-		destinations:                make(map[ValueID]int, len(records.destinations)),
-		flags:                       make(map[FlagID]int, len(records.flags)),
-		flagSpellings:               make(map[FlagSpellingID]int, len(records.flagSpellings)),
-		argumentForms:               make(map[ArgumentFormID]int, len(records.argumentForms)),
-		argumentTerms:               make(map[ArgumentTermID]int, len(records.argumentTerms)),
-		commandEntries:              make(map[CommandEntryID]int, len(records.commandEntries)),
-		actionEntries:               make(map[ActionEntryID]int, len(records.actionEntries)),
-		defaults:                    make(map[CommandDefaultID]int, len(records.defaults)),
-		providers:                   make(map[CommandProviderID]int, len(records.providers)),
-		rules:                       make(map[RuleID]int, len(records.rules)),
-		advisories:                  make(map[advisoryID]int, len(records.advisories)),
-		signalPolicies:              make(map[SignalPolicyID]int, len(records.signalPolicies)),
-		domainEntries:               make(map[ValueDomainEntryID]int, len(records.domainEntries)),
-		environmentInputs:           make(map[EnvironmentInputID]int, len(records.environmentInputs)),
-		grammarProfiles:             make(map[GrammarProfileID]int, len(records.grammarProfiles)),
-		signalEndpoints:             make(map[SignalEndpointID]int, len(records.signalEndpoints)),
-		signalCounters:              make(map[SignalCounterID]int, len(records.signalCounters)),
-		entryGrammar:                make(map[CommandEntryID]commandEntryGrammar),
-		actionCommandGrammar:        make(map[ActionEntryID]actionCommandGrammar),
-		actionFlagGrammar:           make(map[ActionEntryID]semanticActionFlagGrammar),
-		flagGrammar:                 make(map[FlagID]flagGrammar),
-		spellingGrammar:             make(map[FlagSpellingID]flagSpellingGrammar),
-		formGrammar:                 make(map[ArgumentFormID]argumentFormGrammar),
-		termGrammar:                 make(map[ArgumentTermID]argumentTermGrammar),
-		childrenByCommand:           make(map[CommandID][]CommandID),
-		destinationsByCommand:       make(map[CommandID][]ValueID),
-		flagsByCommand:              make(map[CommandID][]FlagID),
-		formsByCommand:              make(map[CommandID][]ArgumentFormID),
-		entriesByParent:             make(map[CommandID][]CommandEntryID),
-		actionEntriesByParent:       make(map[CommandID][]ActionEntryID),
-		defaultsByParent:            make(map[CommandID][]CommandDefaultID),
-		providersByParent:           make(map[CommandID][]CommandProviderID),
-		rulesByCommand:              make(map[CommandID][]RuleID),
-		advisoriesByCommand:         make(map[CommandID][]advisoryID),
-		signalPoliciesByCommand:     make(map[CommandID][]SignalPolicyID),
-		profilesByCommand:           make(map[CommandID][]GrammarProfileID),
-		conditionPoliciesByCommand:  make(map[CommandID][]int),
-		noticeSuppressionsByCommand: make(map[CommandID][]int),
-		helpGroupsByCommand:         make(map[CommandID][]int),
-		termsByForm:                 make(map[ArgumentFormID][]ArgumentTermID),
-		spellingsByFlag:             make(map[FlagID][]FlagSpellingID),
-		environmentByDestination:    make(map[ValueID][]EnvironmentInputID),
-		canonicalEntries:            make(map[CommandID]CommandEntryID),
-		commandPaths:                make(map[CommandID][]string, len(records.commands)),
-		endpointPolicies:            make(map[SignalEndpointID][]SignalPolicyID),
-		counterPolicies:             make(map[SignalCounterID][]SignalPolicyID),
-	}
-	if err := topology.indexAndValidate(); err != nil {
-		return nil, err
-	}
-	return topology, nil
-}
-
-func validateAcceptedTopology(records staticRecords, grammar grammarView) error {
-	_, err := prepareStaticTopology(records, grammar)
-	return err
-}
-
-func prepareStaticArtifactSource(valid bool, application applicationMetadata, records staticRecords, grammar grammarView, analysis staticAnalysis) (*staticArtifactSource, error) {
-	if !valid {
-		return nil, errInvalidModelTopology
-	}
-	topology, err := prepareStaticTopology(records, grammar)
-	if err != nil {
-		return nil, err
-	}
-	source := &staticArtifactSource{
-		staticTopology: topology,
-		application:    application,
-		analysis:       analysis,
-	}
-	return source, nil
-}
-
-func putRecordIndex[I comparable](index map[I]int, id I, position int) bool {
-	if _, exists := index[id]; exists {
-		return false
-	}
-	index[id] = position
-	return true
-}
-
-func (p *staticTopology) indexAndValidate() error {
-	rootCount := 0
-	for index, record := range p.records.commands {
-		if !record.meta.id.present() || !putRecordIndex(p.commands, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.commandOrder = append(p.commandOrder, record.meta.id)
-		if parent, ok := record.Parent(); ok {
-			p.childrenByCommand[parent] = append(p.childrenByCommand[parent], record.meta.id)
-		} else {
-			p.root = record.meta.id
-			rootCount++
-		}
-	}
-	if rootCount != 1 {
-		return errInvalidModelTopology
-	}
-	for _, record := range p.records.commands {
-		if parent, ok := record.Parent(); ok {
-			if _, exists := p.commands[parent]; !exists {
-				return errInvalidModelTopology
-			}
-		}
-		if _, ok := p.grammar.Dialect(record.meta.id); !ok {
-			return errInvalidModelTopology
-		}
-		for _, entry := range p.grammar.CommandEntries(record.meta.id) {
-			if _, duplicate := p.entryGrammar[entry.id]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.entryGrammar[entry.id] = entry
-		}
-		for _, entry := range p.grammar.ActionCommands(record.meta.id) {
-			if _, duplicate := p.actionCommandGrammar[entry.id]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.actionCommandGrammar[entry.id] = entry
-		}
-		for _, entry := range p.grammar.ActionFlags(record.meta.id) {
-			if _, duplicate := p.actionFlagGrammar[entry.id]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.actionFlagGrammar[entry.id] = entry
-		}
-		for _, flag := range p.grammar.Flags(record.meta.id) {
-			if _, duplicate := p.flagGrammar[flag.id]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.flagGrammar[flag.id] = flag
-			for _, spelling := range flag.Spellings() {
-				if _, duplicate := p.spellingGrammar[spelling.id]; duplicate {
-					return errInvalidModelTopology
-				}
-				p.spellingGrammar[spelling.id] = spelling
-			}
-		}
-		for _, form := range p.grammar.ArgumentForms(record.meta.id) {
-			if _, duplicate := p.formGrammar[form.id]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.formGrammar[form.id] = form
-			for _, term := range form.Terms() {
-				if _, duplicate := p.termGrammar[term.id]; duplicate {
-					return errInvalidModelTopology
-				}
-				p.termGrammar[term.id] = term
-			}
-		}
-	}
-
-	for index, record := range p.records.destinations {
-		if _, ok := p.commands[record.command]; !ok || !putRecordIndex(p.destinations, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		if _, ok := record.Definition(); !ok {
-			return errInvalidModelTopology
-		}
-		p.destinationsByCommand[record.command] = append(p.destinationsByCommand[record.command], record.meta.id)
-	}
-	for index, record := range p.records.actionEntries {
-		if _, ok := p.commands[record.parent]; !ok || !putRecordIndex(p.actionEntries, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		commandGrammar, hasCommandGrammar := p.actionCommandGrammar[record.meta.id]
-		flagGrammar, hasFlagGrammar := p.actionFlagGrammar[record.meta.id]
-		if hasCommandGrammar == hasFlagGrammar {
-			return errInvalidModelTopology
-		}
-		if hasCommandGrammar && (commandGrammar.parent != record.parent || commandGrammar.position != record.meta.position) {
-			return errInvalidModelTopology
-		}
-		if hasFlagGrammar && (flagGrammar.parent != record.parent || flagGrammar.position != record.meta.position) {
-			return errInvalidModelTopology
-		}
-		p.actionEntriesByParent[record.parent] = append(p.actionEntriesByParent[record.parent], record.meta.id)
-	}
-	for index, record := range p.records.commandEntries {
-		if _, ok := p.commands[record.parent]; !ok {
-			return errInvalidModelTopology
-		}
-		if _, ok := p.commands[record.target]; !ok || !putRecordIndex(p.commandEntries, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		grammar, ok := p.entryGrammar[record.meta.id]
-		if !ok || grammar.parent != record.parent || grammar.target != record.target || grammar.position != record.meta.position {
-			return errInvalidModelTopology
-		}
-		if grammar.kind == CommandEntryCanonical {
-			if _, duplicate := p.canonicalEntries[record.target]; duplicate {
-				return errInvalidModelTopology
-			}
-			p.canonicalEntries[record.target] = record.meta.id
-		}
-		p.entriesByParent[record.parent] = append(p.entriesByParent[record.parent], record.meta.id)
-	}
-	for index, record := range p.records.flags {
-		destination, ok := p.destination(record.destination)
-		if _, commandExists := p.commands[record.command]; !commandExists || !ok || destination.command != record.command || !putRecordIndex(p.flags, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		grammar, ok := p.flagGrammar[record.meta.id]
-		if !ok || grammar.command != record.command || grammar.destination != record.destination || grammar.position != record.meta.position {
-			return errInvalidModelTopology
-		}
-		p.flagsByCommand[record.command] = append(p.flagsByCommand[record.command], record.meta.id)
-	}
-	for index, record := range p.records.flagSpellings {
-		if _, ok := p.flags[record.flag]; !ok || !putRecordIndex(p.flagSpellings, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		grammar, ok := p.spellingGrammar[record.meta.id]
-		if !ok || grammar.flag != record.flag || grammar.position != record.meta.position {
-			return errInvalidModelTopology
-		}
-		p.spellingsByFlag[record.flag] = append(p.spellingsByFlag[record.flag], record.meta.id)
-	}
-	for index, record := range p.records.argumentTerms {
-		if !putRecordIndex(p.argumentTerms, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		destination, hasDestination := record.Destination()
-		if hasDestination {
-			if _, ok := p.destinations[destination]; !ok {
-				return errInvalidModelTopology
-			}
-		}
-		grammar, ok := p.termGrammar[record.meta.id]
-		grammarDestination, grammarHasDestination := grammar.Destination()
-		if !ok || grammar.position != record.meta.position || grammarHasDestination != hasDestination || (hasDestination && grammarDestination != destination) {
-			return errInvalidModelTopology
-		}
-		p.termsByForm[record.form] = append(p.termsByForm[record.form], record.meta.id)
-	}
-	for form, terms := range p.termsByForm {
-		sortByDeclarationPosition(terms, func(id ArgumentTermID) declarationPosition {
-			record, _ := p.argumentTerm(id)
-			return record.meta.position
-		})
-		p.termsByForm[form] = terms
-	}
-	for index, record := range p.records.argumentForms {
-		if _, ok := p.commands[record.command]; !ok || !putRecordIndex(p.argumentForms, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		grammar, ok := p.formGrammar[record.meta.id]
-		if !ok || grammar.command != record.command || grammar.position != record.meta.position {
-			return errInvalidModelTopology
-		}
-		terms := p.termsByForm[record.meta.id]
-		grammarTerms := grammar.Terms()
-		if len(grammarTerms) != len(terms) {
-			return errInvalidModelTopology
-		}
-		for index, term := range grammarTerms {
-			if term.id != terms[index] {
-				return errInvalidModelTopology
-			}
-		}
-		p.formsByCommand[record.command] = append(p.formsByCommand[record.command], record.meta.id)
-	}
-	for _, record := range p.records.argumentTerms {
-		form, ok := p.argumentForm(record.form)
-		if !ok {
-			return errInvalidModelTopology
-		}
-		if destination, present := record.Destination(); present {
-			destinationRecord, _ := p.destination(destination)
-			if destinationRecord.command != form.command {
-				return errInvalidModelTopology
-			}
-		}
-	}
-	if len(p.flagGrammar) != len(p.records.flags) || len(p.spellingGrammar) != len(p.records.flagSpellings) || len(p.formGrammar) != len(p.records.argumentForms) || len(p.termGrammar) != len(p.records.argumentTerms) {
-		return errInvalidModelTopology
-	}
-
-	for index, record := range p.records.defaults {
-		if _, ok := p.commands[record.parent]; !ok {
-			return errInvalidModelTopology
-		}
-		if _, ok := p.commands[record.target]; !ok || !putRecordIndex(p.defaults, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.defaultsByParent[record.parent] = append(p.defaultsByParent[record.parent], record.meta.id)
-	}
-	for index, record := range p.records.providers {
-		if _, ok := p.commands[record.parent]; !ok || !record.definition.Valid() || !putRecordIndex(p.providers, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.providersByParent[record.parent] = append(p.providersByParent[record.parent], record.meta.id)
-	}
-	for index, record := range p.records.rules {
-		if _, ok := p.commands[record.command]; !ok || !record.definition.Valid() || !putRecordIndex(p.rules, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.rulesByCommand[record.command] = append(p.rulesByCommand[record.command], record.meta.id)
-	}
-	for index, record := range p.records.advisories {
-		if _, ok := p.commands[record.command]; !ok || !record.definition.Valid() || !putRecordIndex(p.advisories, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.advisoriesByCommand[record.command] = append(p.advisoriesByCommand[record.command], record.meta.id)
-	}
-	for index, record := range p.records.signalPolicies {
-		if _, ok := p.commands[record.command]; !ok || !putRecordIndex(p.signalPolicies, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.signalPoliciesByCommand[record.command] = append(p.signalPoliciesByCommand[record.command], record.meta.id)
-		if definition, present := record.Definition(); present {
-			counter, hasCounter := record.Counter()
-			if !hasCounter || !definition.Valid() {
-				return errInvalidModelTopology
-			}
-			p.counterPolicies[counter] = append(p.counterPolicies[counter], record.meta.id)
-			for _, action := range definition.Actions() {
-				if endpoint, ok := action.Endpoint(); ok {
-					p.endpointPolicies[endpoint] = append(p.endpointPolicies[endpoint], record.meta.id)
-				}
-			}
-		} else if counter, present := record.Counter(); present {
-			p.counterPolicies[counter] = append(p.counterPolicies[counter], record.meta.id)
-		}
-	}
-	for index, record := range p.records.domainEntries {
-		if !putRecordIndex(p.domainEntries, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-	}
-	for _, record := range p.records.valueDomains {
-		for _, entry := range record.Entries() {
-			if _, ok := p.domainEntries[entry]; !ok {
-				return errInvalidModelTopology
-			}
-		}
-		for _, use := range record.Uses() {
-			if _, ok := p.destinations[use.destination]; !ok {
-				return errInvalidModelTopology
-			}
-		}
-	}
-	for index, record := range p.records.environmentInputs {
-		destination, ok := p.destination(record.destination)
-		if _, commandExists := p.commands[record.command]; !commandExists || !ok || destination.command != record.command || !putRecordIndex(p.environmentInputs, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		p.environmentByDestination[record.destination] = append(p.environmentByDestination[record.destination], record.meta.id)
-	}
-	for index, record := range p.records.grammarProfiles {
-		if _, ok := p.commands[record.command]; !ok || !putRecordIndex(p.grammarProfiles, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-		selector, ok := record.Selector()
-		if !ok {
-			return errInvalidModelTopology
-		}
-		destination, ok := p.destination(selector)
-		if !ok || destination.command != record.command || destination.meta.profile.present() {
-			return errInvalidModelTopology
-		}
-		if !record.defaultCase {
-			value, present := record.Value()
-			definition, defined := destination.Definition()
-			if !present || !defined || definition.Kind() != destinationKindScalar {
-				return errInvalidModelTopology
-			}
-			language, present := definition.Language()
-			if !present {
-				return errInvalidModelTopology
-			}
-			if _, err := language.Format(value); err != nil {
-				return errInvalidModelTopology
-			}
-		}
-		if dialect, present := record.Dialect(); !present || !dialectValid(dialect) {
-			return errInvalidModelTopology
-		}
-		p.profilesByCommand[record.command] = append(p.profilesByCommand[record.command], record.meta.id)
-	}
-	for index, record := range p.records.signalEndpoints {
-		if _, ok := p.commands[record.command]; !ok || !putRecordIndex(p.signalEndpoints, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-	}
-	for index, record := range p.records.signalCounters {
-		if _, ok := p.signalPolicies[record.policy]; !ok || !putRecordIndex(p.signalCounters, record.meta.id, index) {
-			return errInvalidModelTopology
-		}
-	}
-
-	for _, scope := range p.records.signalPolicyScopes {
-		if _, ok := p.commands[scope.Command()]; !ok {
-			return errInvalidModelTopology
-		}
-		if profileID := scope.Profile(); profileID.present() {
-			profile, ok := p.grammarProfile(profileID)
-			if !ok || profile.command != scope.Command() {
-				return errInvalidModelTopology
-			}
-		}
-	}
-	for index, group := range p.records.helpGroups {
-		if _, ok := p.commands[group.command]; !ok || !group.Valid() {
-			return errInvalidModelTopology
-		}
-		if group.profile.present() {
-			profile, ok := p.grammarProfile(group.profile)
-			if !ok || profile.command != group.command {
-				return errInvalidModelTopology
-			}
-		}
-		switch group.Family() {
-		case helpGroupFamilyUnknown:
-			return errInvalidModelTopology
-		case helpGroupFamilyCommand:
-			for _, entry := range group.CommandEntries() {
-				switch entry.Kind() {
-				case HelpCommandGroupEntryCommandEntry:
-					record, ok := p.commandEntry(entry.CommandEntry())
-					if !ok || record.parent != group.command {
-						return errInvalidModelTopology
-					}
-				case HelpCommandGroupEntryCommandProvider:
-					record, ok := p.provider(entry.Provider())
-					if !ok || record.parent != group.command {
-						return errInvalidModelTopology
-					}
-				default:
-					return errInvalidModelTopology
-				}
-			}
-		case helpGroupFamilyFlag:
-			for _, flagID := range group.Flags() {
-				record, ok := p.flag(flagID)
-				if !ok || record.command != group.command {
-					return errInvalidModelTopology
-				}
-			}
-		default:
-			return errInvalidModelTopology
-		}
-		p.helpGroupsByCommand[group.command] = append(p.helpGroupsByCommand[group.command], index)
-	}
-	for index, record := range p.records.conditionPolicies {
-		command, ok := p.conditionTargetCommand(record.target)
-		if !record.condition.Valid() || !ok {
-			return errInvalidModelTopology
-		}
-		p.conditionPoliciesByCommand[command] = append(p.conditionPoliciesByCommand[command], index)
-	}
-	for index, record := range p.records.noticeSuppressions {
-		if _, ok := p.commands[record.command]; !ok || !record.match.Valid() || !record.condition.Valid() {
-			return errInvalidModelTopology
-		}
-		p.noticeSuppressionsByCommand[record.command] = append(p.noticeSuppressionsByCommand[record.command], index)
-	}
-
-	for _, ids := range p.childrenByCommand {
-		p.sortCommands(ids)
-	}
-	for flag, ids := range p.spellingsByFlag {
-		sortByDeclarationPosition(ids, func(id FlagSpellingID) declarationPosition {
-			record, _ := p.flagSpelling(id)
-			return record.meta.position
-		})
-		p.spellingsByFlag[flag] = ids
-	}
-	for destination, ids := range p.environmentByDestination {
-		sortByDeclarationPosition(ids, func(id EnvironmentInputID) declarationPosition {
-			record, _ := p.environmentInput(id)
-			return record.meta.position
-		})
-		p.environmentByDestination[destination] = ids
-	}
-	for command, ids := range p.profilesByCommand {
-		sortByDeclarationPosition(ids, func(id GrammarProfileID) declarationPosition {
-			record, _ := p.grammarProfile(id)
-			return record.meta.position
-		})
-		p.profilesByCommand[command] = ids
-	}
-	p.sortCommands(p.commandOrder)
-	for _, id := range p.commandOrder {
-		if _, err := p.commandPath(id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func dialectValid(value dialect) bool {
-	return value.FlagOrder().valid() && value.ShortClustering().valid() && value.FlagMatching().valid() && value.CommandMatching().valid() && value.FlagNormalization().valid() && value.CommandNormalization().valid() && value.DashlessFlags().valid()
-}
-
-func (p *staticTopology) conditionTargetCommand(target conditionTarget) (CommandID, bool) {
-	switch target.Kind() {
-	case conditionTargetCommand:
-		_, ok := p.commands[target.Command()]
-		return target.Command(), ok
-	case conditionTargetFlag:
-		record, ok := p.flag(target.Flag())
-		return record.command, ok
-	case conditionTargetArgumentForm:
-		record, ok := p.argumentForm(target.ArgumentForm())
-		return record.command, ok
-	case conditionTargetArgumentTerm:
-		record, ok := p.argumentTerm(target.ArgumentTerm())
-		if !ok {
-			return 0, false
-		}
-		form, ok := p.argumentForm(record.form)
-		return form.command, ok
-	default:
-		return 0, false
-	}
-}
-
-func (p *staticTopology) sortCommands(ids []CommandID) {
-	sortByDeclarationPosition(ids, func(id CommandID) declarationPosition {
-		record, _ := p.command(id)
-		return record.meta.position
-	})
-}
-
-func sortByDeclarationPosition[T comparable](values []T, position func(T) declarationPosition) {
-	positions := make(map[T]declarationPosition, len(values))
-	for _, value := range values {
-		positions[value] = position(value)
-	}
-	slices.SortStableFunc(values, func(left, right T) int {
-		return cmp.Compare(positions[left], positions[right])
-	})
-}
-
-func (p *staticTopology) commandPath(id CommandID) ([]string, error) {
-	if path, ok := p.commandPaths[id]; ok {
-		return slices.Clone(path), nil
-	}
-	record, ok := p.command(id)
-	if !ok {
-		return nil, errInvalidModelTopology
-	}
-	if id == p.root {
-		p.commandPaths[id] = []string{}
-		return []string{}, nil
-	}
-	entryID, ok := p.canonicalEntries[id]
-	if !ok {
-		return nil, errInvalidModelTopology
-	}
-	entry, ok := p.commandEntry(entryID)
-	if !ok {
-		return nil, errInvalidModelTopology
-	}
-	parent, present := record.Parent()
-	if !present {
-		return nil, errInvalidModelTopology
-	}
-	parentPath, err := p.commandPath(parent)
-	if err != nil {
-		return nil, err
-	}
-	grammar := p.entryGrammar[entry.meta.id]
-	path := slices.Clone(parentPath)
-	path = append(path, grammar.name)
-	p.commandPaths[id] = slices.Clone(path)
-	return path, nil
-}
-
-func (p *staticTopology) command(id CommandID) (commandRecord, bool) {
-	index, ok := p.commands[id]
-	if !ok {
-		return commandRecord{}, false
-	}
-	return p.records.commands[index], true
-}
-
-func (p *staticTopology) destination(id ValueID) (destinationRecord, bool) {
-	index, ok := p.destinations[id]
-	if !ok {
-		return destinationRecord{}, false
-	}
-	return p.records.destinations[index], true
-}
-
-func (p *staticTopology) flag(id FlagID) (flagRecord, bool) {
-	index, ok := p.flags[id]
-	if !ok {
-		return flagRecord{}, false
-	}
-	return p.records.flags[index], true
-}
-
-func (p *staticTopology) flagSpelling(id FlagSpellingID) (flagSpellingRecord, bool) {
-	index, ok := p.flagSpellings[id]
-	if !ok {
-		return flagSpellingRecord{}, false
-	}
-	return p.records.flagSpellings[index], true
-}
-
-func (p *staticTopology) argumentForm(id ArgumentFormID) (argumentFormRecord, bool) {
-	index, ok := p.argumentForms[id]
-	if !ok {
-		return argumentFormRecord{}, false
-	}
-	return p.records.argumentForms[index], true
-}
-
-func (p *staticTopology) argumentTerm(id ArgumentTermID) (argumentTermRecord, bool) {
-	index, ok := p.argumentTerms[id]
-	if !ok {
-		return argumentTermRecord{}, false
-	}
-	return p.records.argumentTerms[index], true
-}
-
-func (p *staticTopology) commandEntry(id CommandEntryID) (commandEntryRecord, bool) {
-	index, ok := p.commandEntries[id]
-	if !ok {
-		return commandEntryRecord{}, false
-	}
-	return p.records.commandEntries[index], true
-}
-
-func (p *staticTopology) provider(id CommandProviderID) (providerRecord, bool) {
-	index, ok := p.providers[id]
-	if !ok {
-		return providerRecord{}, false
-	}
-	return p.records.providers[index], true
-}
-
-func (p *staticTopology) grammarProfile(id GrammarProfileID) (grammarProfileRecord, bool) {
-	index, ok := p.grammarProfiles[id]
-	if !ok {
-		return grammarProfileRecord{}, false
-	}
-	return p.records.grammarProfiles[index], true
-}
-
-func (p *staticTopology) environmentInput(id EnvironmentInputID) (environmentInputRecord, bool) {
-	index, ok := p.environmentInputs[id]
-	if !ok {
-		return environmentInputRecord{}, false
-	}
-	return p.records.environmentInputs[index], true
-}
-
-type schemaProjector struct {
-	*staticArtifactSource
-}
-
-func prepareSchemaProjector(valid bool, application applicationMetadata, records staticRecords, grammar grammarView, analysis staticAnalysis) (*schemaProjector, error) {
-	source, err := prepareStaticArtifactSource(valid, application, records, grammar, analysis)
-	if err != nil {
-		return nil, err
-	}
-	projector := &schemaProjector{
-		staticArtifactSource: source,
-	}
-	return projector, nil
-}
-
-func (p *schemaProjector) newSchema() *Schema {
+func (p *projectionSource) newSchema() *Schema {
+	localization := publicLocalization(p.application.localization)
+	commandOrder := slices.Clone(p.commandOrder)
 	result := &Schema{
-		Localization:       publicLocalization(p.application.localization),
+		Localization:       localization,
 		Root:               p.root,
-		CommandOrder:       slices.Clone(p.commandOrder),
+		CommandOrder:       commandOrder,
 		Commands:           make(map[CommandID]CommandSchema, len(p.records.commands)),
 		CommandEntries:     make(map[CommandEntryID]CommandEntrySchema, len(p.records.commandEntries)),
 		ActionEntries:      make(map[ActionEntryID]ActionEntrySchema, len(p.records.actionEntries)),
@@ -777,13 +28,11 @@ func (p *schemaProjector) newSchema() *Schema {
 		SignalPolicies:     make(map[SignalPolicyID]SignalPolicySchema, len(p.records.signalPolicies)),
 		SignalEndpoints:    make(map[SignalEndpointID]SignalEndpoint, len(p.records.signalEndpoints)),
 	}
-	if p.application.release.valid() {
-		result.EvaluatedRelease = p.application.release.current()
-	}
+	result.EvaluatedRelease = p.application.release.current()
 	return result
 }
 
-func (p *schemaProjector) project() (*Schema, error) {
+func (p *projectionSource) projectSchema() (*Schema, error) {
 	result := p.newSchema()
 	if err := p.projectCommands(result); err != nil {
 		return nil, err
@@ -803,7 +52,7 @@ func (p *schemaProjector) project() (*Schema, error) {
 	return result, nil
 }
 
-func (p *staticArtifactSource) lifecycleState(lifecycle ReleaseLifecycle) (LifecycleState, error) {
+func (p *projectionSource) lifecycleState(lifecycle ReleaseLifecycle) (LifecycleState, error) {
 	state, err := evaluateLifecycle(p.application.release, lifecycle, "")
 	if err != nil {
 		return LifecycleStateUnknown, err
@@ -816,61 +65,25 @@ func (p *staticArtifactSource) lifecycleState(lifecycle ReleaseLifecycle) (Lifec
 	}
 }
 
-func projectExecutionAccessRecord(access executionAccess) ExecutionAccess {
-	result := ExecutionAccess{}
-	for _, value := range access.Values() {
-		result.Values = append(result.Values, value.Source())
-	}
-	for _, value := range access.OptionalValues() {
-		result.OptionalValues = append(result.OptionalValues, value.Source())
-	}
-	for _, value := range access.ValueStates() {
-		result.ValueStates = append(result.ValueStates, value.Source())
-	}
-	_, result.Locale = access.Locale()
-	_, result.CommandSelection = access.CommandSelection()
-	_, result.WorkingDirectory = access.WorkingDirectory()
-	_, result.Stdin = access.Stdin()
-	_, result.Stdout = access.Stdout()
-	_, result.Stderr = access.Stderr()
-	return result
-}
-
-func projectPublicDialectRecord(value dialect) (CommandDialect, error) {
-	if !dialectValid(value) {
-		return CommandDialect{}, errInvalidModelTopology
-	}
-	dialect := CommandDialect{
-		FlagOrder:            value.FlagOrder(),
-		ShortFlagClustering:  value.ShortClustering(),
-		FlagMatching:         value.FlagMatching(),
-		CommandMatching:      value.CommandMatching(),
-		FlagNormalization:    value.FlagNormalization(),
-		CommandNormalization: value.CommandNormalization(),
-		DashlessFlags:        value.DashlessFlags(),
-		EndOfOptions:         value.EndOfOptions(),
-		ResponseFiles:        value.ResponseFiles(),
-	}
-	return dialect, nil
-}
-
-func (p *schemaProjector) projectCommands(result *Schema) error {
+func (p *projectionSource) projectCommands(result *Schema) error {
 	for _, id := range p.commandOrder {
-		if err := p.projectCommand(result, id, slices.Clone(p.flagsByCommand[id]), slices.Clone(p.entriesByParent[id])); err != nil {
+		flags := slices.Clone(p.flagsByCommand[id])
+		entries := slices.Clone(p.entriesByParent[id])
+		if err := p.projectCommand(result, id, flags, entries); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *schemaProjector) projectCommand(result *Schema, id CommandID, flags []FlagID, entries []CommandEntryID) error {
+func (p *projectionSource) projectCommand(result *Schema, id CommandID, flags []FlagID, entries []CommandEntryID) error {
 	record, _ := p.command(id)
 	path, err := p.commandPath(id)
 	if err != nil {
 		return err
 	}
 	name := p.application.name
-	canonicalEntry := CommandEntryID(0)
+	var canonicalEntry CommandEntryID
 	state := LifecycleStateCurrent
 	if id != p.root {
 		entryID, ok := p.canonicalEntries[id]
@@ -887,7 +100,7 @@ func (p *schemaProjector) projectCommand(result *Schema, id CommandID, flags []F
 		}
 	}
 	dialect, _ := p.grammar.Dialect(id)
-	publicDialect, err := projectPublicDialectRecord(dialect)
+	publicDialect, err := dialect.project()
 	if err != nil {
 		return err
 	}
@@ -900,60 +113,73 @@ func (p *schemaProjector) projectCommand(result *Schema, id CommandID, flags []F
 		profileSet = &profiles
 	}
 	presentation := record.presentation
+	children := slices.Clone(p.childrenByCommand[id])
+	origin := p.declarationOrigin(id)
+	examples := presentation.Examples()
+	runnable := record.execution.Runnable()
+	access := record.access.project()
+	help := p.projectHelp(id)
+	argumentForms := slices.Clone(p.formsByCommand[id])
+	signalPolicies := slices.Clone(p.signalPoliciesByCommand[id])
+	actionEntries := slices.Clone(p.actionEntriesByParent[id])
+	commandDefaults := slices.Clone(p.defaultsByParent[id])
+	commandProviders := slices.Clone(p.providersByParent[id])
 	result.Commands[id] = CommandSchema{
 		ID:                 id,
 		CanonicalEntry:     canonicalEntry,
-		Parent:             record.parent.id,
-		Children:           slices.Clone(p.childrenByCommand[id]),
-		Origin:             p.declarationOrigin(id),
+		Parent:             record.parent,
+		Children:           children,
+		Origin:             origin,
 		Name:               name,
 		Path:               path,
 		Description:        presentation.description,
-		Examples:           presentation.Examples(),
+		Examples:           examples,
 		Hidden:             presentation.hidden,
-		Runnable:           record.execution.Runnable(),
-		RequiresSubcommand: record.RequiresSubcommand(),
+		Runnable:           runnable,
+		RequiresSubcommand: record.requireSubcommand,
 		LifecycleState:     state,
-		Access:             projectExecutionAccessRecord(record.access),
+		Access:             access,
 		Dialect:            &publicDialect,
 		Profiles:           profileSet,
-		Help:               p.projectHelp(id),
+		Help:               help,
 		Flags:              flags,
-		ArgumentForms:      slices.Clone(p.formsByCommand[id]),
-		SignalPolicies:     slices.Clone(p.signalPoliciesByCommand[id]),
+		ArgumentForms:      argumentForms,
+		SignalPolicies:     signalPolicies,
 		CommandEntries:     entries,
-		ActionEntries:      slices.Clone(p.actionEntriesByParent[id]),
-		CommandDefaults:    slices.Clone(p.defaultsByParent[id]),
-		CommandProviders:   slices.Clone(p.providersByParent[id]),
+		ActionEntries:      actionEntries,
+		CommandDefaults:    commandDefaults,
+		CommandProviders:   commandProviders,
 	}
 	return nil
 }
 
-func (p *schemaProjector) projectCommandEntries(result *Schema) error {
+func (p *projectionSource) projectCommandEntries(result *Schema) error {
 	for _, record := range p.records.commandEntries {
 		state, err := p.lifecycleState(record.lifecycle)
 		if err != nil {
 			return err
 		}
 		grammar := p.entryGrammar[record.meta.id]
+		origin := p.declarationOrigin(record.target)
+		examples := record.presentation.Examples()
 		public := CommandEntrySchema{
 			ID:               record.meta.id,
 			Parent:           record.parent,
 			Kind:             grammar.kind,
-			Origin:           p.declarationOrigin(record.target),
+			Origin:           origin,
 			DeclarationIndex: int(record.meta.position),
 			Profile:          record.meta.profile,
 			Name:             grammar.name,
 			Description:      record.presentation.description,
-			Examples:         record.presentation.Examples(),
+			Examples:         examples,
 			Hidden:           record.presentation.hidden,
 			Release:          record.lifecycle,
 			LifecycleState:   state,
 		}
-		if shortcut, ok := record.Shortcut(); ok {
-			public.Args = shortcut.Args()
-			public.AppendArgs = shortcut.AppendArgs()
-			public.Defaults, err = projectShortcutDefaults(shortcut, p.destination)
+		if record.shortcut != nil {
+			public.Args = slices.Clone(record.shortcut.args)
+			public.AppendArgs = slices.Clone(record.shortcut.appendArgs)
+			public.Defaults, err = projectShortcutDefaults(record.shortcut, p.destination)
 			if err != nil {
 				return err
 			}
@@ -964,7 +190,7 @@ func (p *schemaProjector) projectCommandEntries(result *Schema) error {
 	return nil
 }
 
-func (p *staticArtifactSource) pathCommandIDs(target CommandID) []CommandID {
+func (p *projectionSource) pathCommandIDs(target CommandID) []CommandID {
 	var reverse []CommandID
 	for target.present() {
 		reverse = append(reverse, target)
@@ -988,29 +214,30 @@ func (p *staticArtifactSource) pathCommandIDs(target CommandID) []CommandID {
 	return result
 }
 
-func projectShortcutDefaults(shortcut shortcutDefinition, destination func(ValueID) (destinationRecord, bool)) ([]CommandShortcutDefaultSchema, error) {
+func projectShortcutDefaults(shortcut *shortcutDefinition, destination func(ValueID) (destinationRecord, bool)) ([]CommandShortcutDefaultSchema, error) {
 	var result []CommandShortcutDefaultSchema
-	for _, value := range shortcut.Defaults() {
+	for _, value := range shortcut.defaults {
 		if !value.Valid() {
 			return nil, errInvalidModelTopology
 		}
 		var projected CommandShortcutDefaultSchema
-		switch value.Kind() {
-		case shortcutDefaultKindDestination:
-			record, ok := destination(value.Destination())
+		switch payload := value.payload.(type) {
+		case shortcutDestinationDefault:
+			record, ok := destination(payload.destination)
 			if !ok {
 				return nil, errInvalidModelTopology
 			}
-			projectedValue, err := projectValueDefaultRecord(record, value.Value(), record.sensitive || value.Source().Sensitive())
+			sensitive := record.sensitive || value.sensitive
+			projectedValue, err := projectValueDefaultRecord(record, payload.value, sensitive)
 			if err != nil {
 				return nil, err
 			}
-			projected.Destination = value.Destination()
+			projected.Destination = payload.destination
 			projected.Value = projectedValue
-		case shortcutDefaultKindFlag:
-			projected.Spelling = value.Spelling()
-			sensitive := value.Source().Sensitive()
-			for _, text := range value.Values() {
+		case shortcutFlagDefault:
+			projected.Spelling = payload.spelling
+			sensitive := value.sensitive
+			for _, text := range payload.values {
 				literal := ValueLiteral{
 					Type: ValueType{
 						Kind: ValueKindString,
@@ -1032,39 +259,7 @@ func projectShortcutDefaults(shortcut shortcutDefinition, destination func(Value
 	return result, nil
 }
 
-func projectValueLiteralRecord(record destinationRecord, value any, sensitive bool) (ValueLiteral, error) {
-	definition, ok := record.Definition()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	valueType, ok := definition.ValueType()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	language, ok := definition.Language()
-	if !ok {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	if sensitive {
-		literal := ValueLiteral{
-			Type:      valueType,
-			Sensitive: true,
-			Redacted:  true,
-		}
-		return literal, nil
-	}
-	text, err := language.Format(value)
-	if err != nil {
-		return ValueLiteral{}, errInvalidModelTopology
-	}
-	literal := ValueLiteral{
-		Type: valueType,
-		Text: text,
-	}
-	return literal, nil
-}
-
-func (p *staticArtifactSource) projectGrammarProfileSet(command CommandID) (GrammarProfileSet, bool, error) {
+func (p *projectionSource) projectGrammarProfileSet(command CommandID) (GrammarProfileSet, bool, error) {
 	ids := p.profilesByCommand[command]
 	if len(ids) == 0 {
 		return GrammarProfileSet{}, false, nil
@@ -1072,7 +267,9 @@ func (p *staticArtifactSource) projectGrammarProfileSet(command CommandID) (Gram
 	set := GrammarProfileSet{
 		Profiles: make(map[GrammarProfileID]GrammarProfile, len(ids)),
 	}
-	var defaultID GrammarProfileID
+	var selectorLanguage valueLanguage
+	var selectorLanguageLoaded bool
+	var defaultReachability Reachability
 	for _, id := range ids {
 		record, ok := p.grammarProfile(id)
 		if !ok {
@@ -1085,26 +282,30 @@ func (p *staticArtifactSource) projectGrammarProfileSet(command CommandID) (Gram
 			return GrammarProfileSet{}, false, errInvalidModelTopology
 		}
 		dialect, _ := record.Dialect()
-		publicDialect, err := projectPublicDialectRecord(dialect)
+		publicDialect, err := dialect.project()
 		if err != nil {
 			return GrammarProfileSet{}, false, err
 		}
-		value := ""
+		var value string
 		if !record.defaultCase {
+			if !selectorLanguageLoaded {
+				destination, _ := p.destination(selector)
+				definition, _ := destination.Definition()
+				selectorLanguage, _ = definition.Language()
+				selectorLanguageLoaded = true
+			}
 			raw, _ := record.Value()
-			destination, _ := p.destination(selector)
-			definition, _ := destination.Definition()
-			language, _ := definition.Language()
-			value, err = language.Format(raw)
+			value, err = selectorLanguage.Format(raw)
 			if err != nil {
 				return GrammarProfileSet{}, false, errInvalidModelTopology
 			}
 		}
+		reachability := p.analysis.GrammarProfile(record.meta.id)
 		item := GrammarProfile{
 			ID:           record.meta.id,
 			Value:        value,
 			Origin:       DeclarationOriginApplication,
-			Reachability: p.analysis.GrammarProfile(record.meta.id),
+			Reachability: reachability,
 			Dialect:      publicDialect,
 		}
 		set.Profiles[item.ID] = item
@@ -1113,7 +314,7 @@ func (p *staticArtifactSource) projectGrammarProfileSet(command CommandID) (Gram
 				return GrammarProfileSet{}, false, errInvalidModelTopology
 			}
 			set.Default = item.ID
-			defaultID = item.ID
+			defaultReachability = reachability
 		} else {
 			set.Cases = append(set.Cases, item.ID)
 		}
@@ -1122,12 +323,12 @@ func (p *staticArtifactSource) projectGrammarProfileSet(command CommandID) (Gram
 		return GrammarProfileSet{}, false, errInvalidModelTopology
 	}
 	if set.Default != 0 {
-		set.DefaultRedundant = p.analysis.GrammarProfile(defaultID) == ReachabilityUnreachable
+		set.DefaultRedundant = defaultReachability == ReachabilityUnreachable
 	}
 	return set, true, nil
 }
 
-func (p *staticArtifactSource) projectHelp(command CommandID) HelpSchema {
+func (p *projectionSource) projectHelp(command CommandID) HelpSchema {
 	var result HelpSchema
 	for _, position := range p.helpGroupsByCommand[command] {
 		group := p.records.helpGroups[position]
@@ -1141,11 +342,11 @@ func (p *staticArtifactSource) projectHelp(command CommandID) HelpSchema {
 				Order:   group.order,
 				Profile: group.profile,
 			}
-			for _, entry := range group.CommandEntries() {
+			for _, entry := range group.commandEntries() {
 				item := HelpCommandGroupEntrySchema{
 					Profile: group.profile,
 				}
-				switch entry.Kind() {
+				switch entry.kind {
 				case HelpCommandGroupEntryCommandEntry:
 					item.Kind = HelpCommandGroupEntryCommandEntry
 					item.CommandEntry = entry.CommandEntry()
@@ -1159,12 +360,14 @@ func (p *staticArtifactSource) projectHelp(command CommandID) HelpSchema {
 			}
 			result.CommandGroups = append(result.CommandGroups, projected)
 		case helpGroupFamilyFlag:
+			members := group.flags()
+			flags := append([]FlagID(nil), members...)
 			projected := HelpFlagGroupSchema{
 				Kind:    HelpGroupDeclared,
 				Title:   group.title,
 				Order:   group.order,
 				Profile: group.profile,
-				Flags:   group.Flags(),
+				Flags:   flags,
 			}
 			result.FlagGroups = append(result.FlagGroups, projected)
 		}
@@ -1172,7 +375,7 @@ func (p *staticArtifactSource) projectHelp(command CommandID) HelpSchema {
 	return result
 }
 
-func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
+func (p *projectionSource) projectActionsAndGrammar(result *Schema) error {
 	for _, record := range p.records.actionEntries {
 		state, err := p.lifecycleState(record.lifecycle)
 		if err != nil {
@@ -1234,18 +437,22 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			return err
 		}
 		grammar := p.flagGrammar[record.meta.id]
+		origin := p.declarationOrigin(record.command)
+		spellings := slices.Clone(p.spellingsByFlag[record.meta.id])
+		occurrences := countRange(grammar.occurrences)
+		valuesPerOccurrence := countRange(grammar.valuesPerOccurrence)
 		result.Flags[record.meta.id] = FlagSchema{
 			ID:                  record.meta.id,
 			Command:             record.command,
-			Origin:              p.declarationOrigin(record.command),
+			Origin:              origin,
 			Profile:             record.meta.profile,
 			Destination:         record.destination,
-			Spellings:           slices.Clone(p.spellingsByFlag[record.meta.id]),
+			Spellings:           spellings,
 			ValueName:           record.valueName,
 			Description:         record.presentation.description.Short,
 			Type:                valueType,
-			Occurrences:         countRange(grammar.occurrences),
-			ValuesPerOccurrence: countRange(grammar.valuesPerOccurrence),
+			Occurrences:         occurrences,
+			ValuesPerOccurrence: valuesPerOccurrence,
 			Placement:           grammar.placement,
 			Required:            record.required,
 			Hidden:              record.presentation.hidden,
@@ -1262,38 +469,23 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			return err
 		}
 		grammar := p.spellingGrammar[record.meta.id]
-		publicSpelling := FlagSpelling{
-			Kind:       grammar.kind,
-			Text:       grammar.text,
-			ValueMode:  grammar.mode,
-			ValueForms: flagValueForms(grammar.Forms()),
-			Sensitive:  grammar.sensitive,
-		}
-		flag, _ := p.flag(record.flag)
-		if value, present, sensitive := grammar.FixedValue(); present {
-			destination, _ := p.destination(flag.destination)
-			literal, err := projectValueLiteralRecord(destination, value, grammar.sensitive || sensitive)
-			if err != nil {
-				return err
-			}
-			publicSpelling.FixedValue = &literal
-		}
-		if value, present, sensitive := grammar.ImplicitValue(); present {
-			destination, _ := p.destination(flag.destination)
-			literal, err := projectValueLiteralRecord(destination, value, grammar.sensitive || sensitive)
-			if err != nil {
-				return err
-			}
-			publicSpelling.ImplicitValue = &literal
-		}
 		flag, ok := p.flag(record.flag)
 		if !ok {
 			return errInvalidModelTopology
 		}
+		destination, ok := p.destination(flag.destination)
+		if !ok {
+			return errInvalidModelTopology
+		}
+		publicSpelling, err := projectFlagSpelling(grammar, destination)
+		if err != nil {
+			return err
+		}
+		origin := p.declarationOrigin(flag.command)
 		result.FlagSpellings[record.meta.id] = FlagSpellingSchema{
 			ID:             record.meta.id,
 			Flag:           record.flag,
-			Origin:         p.declarationOrigin(flag.command),
+			Origin:         origin,
 			Spelling:       publicSpelling,
 			Hidden:         record.hidden,
 			Release:        record.lifecycle,
@@ -1306,15 +498,18 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 		if err != nil {
 			return err
 		}
+		origin := p.declarationOrigin(record.command)
+		terms := slices.Clone(p.termsByForm[record.meta.id])
+		reachability := p.analysis.ArgumentForm(record.meta.id)
 		result.ArgumentForms[record.meta.id] = ArgumentFormSchema{
 			ID:             record.meta.id,
 			Command:        record.command,
-			Origin:         p.declarationOrigin(record.command),
+			Origin:         origin,
 			Profile:        record.meta.profile,
-			Terms:          slices.Clone(p.termsByForm[record.meta.id]),
+			Terms:          terms,
 			Release:        record.lifecycle,
 			LifecycleState: state,
-			Reachability:   p.analysis.ArgumentForm(record.meta.id),
+			Reachability:   reachability,
 		}
 	}
 	for _, record := range p.records.argumentTerms {
@@ -1327,25 +522,31 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 		if !ok {
 			return errInvalidModelTopology
 		}
+		origin := p.declarationOrigin(form.command)
+		kind := grammar.Kind()
+		literal := grammar.Literal()
+		count := countRange(grammar.count)
+		endOfOptions := grammar.EndOfOptions()
+		hyphenValues := grammar.HyphenValues()
 		public := ArgumentTermSchema{
 			ID:              record.meta.id,
 			Form:            record.form,
-			Origin:          p.declarationOrigin(form.command),
-			Kind:            grammar.Kind(),
+			Origin:          origin,
+			Kind:            kind,
 			Name:            record.name,
-			Literal:         grammar.Literal(),
+			Literal:         literal,
 			Description:     record.presentation.description.Short,
-			Count:           countRange(grammar.count),
-			EndOfOptions:    grammar.EndOfOptions(),
+			Count:           count,
+			EndOfOptions:    endOfOptions,
 			Hidden:          record.presentation.hidden,
 			SourceSensitive: record.sourceSensitive,
-			HyphenValues:    grammar.HyphenValues(),
+			HyphenValues:    hyphenValues,
 			Release:         record.lifecycle,
 			LifecycleState:  state,
 		}
-		public.Optional = grammar.count.Minimum() == 0
-		public.Greedy = grammar.allocation == semanticArgumentAllocationGreedy
-		public.Minimal = grammar.allocation == semanticArgumentAllocationMinimal
+		public.Optional = grammar.count.minimum == 0
+		public.Greedy = grammar.allocation == argumentAllocationGreedy
+		public.Minimal = grammar.allocation == argumentAllocationMinimal
 		if destinationID, present := record.Destination(); present {
 			destination, _ := p.destination(destinationID)
 			definition, _ := destination.Definition()
@@ -1361,8 +562,9 @@ func (p *schemaProjector) projectActionsAndGrammar(result *Schema) error {
 			}
 		}
 		if grammar.TokenName() != "" {
+			syntax := grammar.TokenSyntax()
 			public.TokenLanguage = &TokenLanguageSyntax{
-				Fragments: grammar.TokenSyntax(),
+				Fragments: syntax,
 			}
 		}
 		completion, present := record.Completion()
@@ -1386,11 +588,12 @@ func projectDestinationSchemaRecord(record destinationRecord, environmentInputs 
 	fact := FactSchema{}
 	if isFact {
 		fact.ID = record.meta.id
-		for _, producer := range record.Producers() {
+		for _, producer := range record.producers {
 			if producer.kind == declaredProducerKindFact {
 				fact.HasResolver = true
-				fact.ResolverSensitive = producer.source.Sensitive()
-				fact.Dependencies = dependencyIDs(producer.Dependencies())
+				fact.ResolverSensitive = producer.source.sensitive
+				producerDependencies := producer.requirements()
+				fact.Dependencies = dependencyIDs(producerDependencies)
 			}
 		}
 	}
@@ -1418,19 +621,25 @@ func projectDestinationSchemaRecord(record destinationRecord, environmentInputs 
 	default:
 		return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
 	}
-	for _, producer := range record.Producers() {
+	for _, producer := range record.producers {
 		switch producer.kind {
 		case declaredProducerKindFact:
 			if !isFact {
 				return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
 			}
-			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencyIDs(producer.Dependencies())...)
+			factDependencies := producer.requirements()
+			dependencies := dependencyIDs(factDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
 		case declaredProducerKindDefault:
 			staticValue, present := producer.Static()
 			if !present {
 				return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
 			}
-			projected, err := projectValueDefaultRecord(record, staticValue, record.sensitive || producer.source.Sensitive())
+			sensitive := record.sensitive
+			if !sensitive {
+				sensitive = producer.source.sensitive
+			}
+			projected, err := projectValueDefaultRecord(record, staticValue, sensitive)
 			if err != nil {
 				return ValueSchema{}, FactSchema{}, false, err
 			}
@@ -1438,12 +647,16 @@ func projectDestinationSchemaRecord(record destinationRecord, environmentInputs 
 			value.StaticDefault = projected
 		case declaredProducerKindComputedDefault, declaredProducerKindOptionalComputedDefault:
 			value.HasComputedDefault = true
-			value.ComputedDefaultSensitive = value.ComputedDefaultSensitive || producer.source.Sensitive()
-			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencyIDs(producer.Dependencies())...)
+			value.ComputedDefaultSensitive = value.ComputedDefaultSensitive || producer.source.sensitive
+			computedDependencies := producer.requirements()
+			dependencies := dependencyIDs(computedDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
 		case declaredProducerKindDerived, declaredProducerKindOptionalDerived:
 			value.Derived = true
-			value.DerivationSensitive = value.DerivationSensitive || producer.source.Sensitive()
-			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencyIDs(producer.Dependencies())...)
+			value.DerivationSensitive = value.DerivationSensitive || producer.source.sensitive
+			derivedDependencies := producer.requirements()
+			dependencies := dependencyIDs(derivedDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
 		default:
 			return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
 		}
@@ -1451,9 +664,11 @@ func projectDestinationSchemaRecord(record destinationRecord, environmentInputs 
 	return value, fact, isFact, nil
 }
 
-func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
+func (p *projectionSource) projectValuesAndDomains(result *Schema) error {
 	for _, record := range p.records.destinations {
-		value, fact, isFact, err := projectDestinationSchemaRecord(record, p.environmentByDestination[record.meta.id], p.declarationOrigin(record.command))
+		environmentInputs := p.environmentByDestination[record.meta.id]
+		origin := p.declarationOrigin(record.command)
+		value, fact, isFact, err := projectDestinationSchemaRecord(record, environmentInputs, origin)
 		if err != nil {
 			return err
 		}
@@ -1494,10 +709,11 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 	}
 	domainEntryCommands := make(map[ValueDomainEntryID]CommandID)
 	for _, record := range p.records.valueDomains {
+		entries := record.Entries()
 		public := ValueDomainSchema{
-			Entries: record.Entries(),
+			Entries: entries,
 		}
-		uses := record.Uses()
+		uses := record.uses
 		for _, use := range uses {
 			public.Uses = append(public.Uses, ValueDomainUse{
 				Destination: use.destination,
@@ -1518,7 +734,7 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 			}
 		}
 		if owner != 0 {
-			for _, entryID := range record.Entries() {
+			for _, entryID := range entries {
 				domainEntryCommands[entryID] = owner
 			}
 		}
@@ -1533,14 +749,18 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 		if owner, ok := domainEntryCommands[record.meta.id]; ok {
 			origin = p.declarationOrigin(owner)
 		}
+		entryKind := record.Kind()
+		kind := valueDomainEntryKind(entryKind)
+		canonical := record.Canonical()
+		description := record.Description()
 		result.ValueDomainEntries[record.meta.id] = ValueDomainEntrySchema{
 			ID:        record.meta.id,
-			Kind:      valueDomainEntryKind(record.Kind()),
+			Kind:      kind,
 			Origin:    origin,
 			Name:      record.name,
-			Canonical: record.Canonical(),
+			Canonical: canonical,
 			Description: Description{
-				Short: record.Description(),
+				Short: description,
 			},
 			Hidden:         record.hidden,
 			Release:        record.lifecycle,
@@ -1550,8 +770,9 @@ func (p *schemaProjector) projectValuesAndDomains(result *Schema) error {
 	return nil
 }
 
-func (p *schemaProjector) projectStaticRelations(result *Schema) error {
+func (p *projectionSource) projectStaticRelations(result *Schema) error {
 	for _, record := range p.records.defaults {
+		reachability := p.analysis.Default(record.meta.id)
 		public := CommandDefaultSchema{
 			ID:               record.meta.id,
 			Parent:           record.parent,
@@ -1559,7 +780,7 @@ func (p *schemaProjector) projectStaticRelations(result *Schema) error {
 			Origin:           DeclarationOriginApplication,
 			DeclarationIndex: int(record.meta.position),
 			Profile:          record.meta.profile,
-			Reachability:     p.analysis.Default(record.meta.id),
+			Reachability:     reachability,
 		}
 		if condition, present := record.Condition(); present {
 			projected, err := p.projectConditionExpression(condition)
@@ -1571,12 +792,13 @@ func (p *schemaProjector) projectStaticRelations(result *Schema) error {
 		result.CommandDefaults[record.meta.id] = public
 	}
 	for _, record := range p.records.providers {
+		dependencies := dependencyIDs(record.definition.dependencies)
 		result.CommandProviders[record.meta.id] = CommandProviderSchema{
 			ID:               record.meta.id,
 			Parent:           record.parent,
 			DeclarationIndex: int(record.meta.position),
 			Profile:          record.meta.profile,
-			Dependencies:     dependencyIDs(record.definition.Dependencies()),
+			Dependencies:     dependencies,
 		}
 	}
 	if err := p.projectPolicies(result); err != nil {
@@ -1588,7 +810,7 @@ func (p *schemaProjector) projectStaticRelations(result *Schema) error {
 	return p.projectReplacements(result)
 }
 
-func (p *staticArtifactSource) destinationSensitive(id ValueID) (bool, error) {
+func (p *projectionSource) destinationSensitive(id ValueID) (bool, error) {
 	record, ok := p.destination(id)
 	if !ok {
 		return false, errInvalidModelTopology
@@ -1596,47 +818,33 @@ func (p *staticArtifactSource) destinationSensitive(id ValueID) (bool, error) {
 	return record.sensitive, nil
 }
 
-// projectConditionOperand resolves a static destination before projecting its typed operand.
-func (p *staticArtifactSource) projectConditionOperand(destination ValueID, operand any) (ValueOperand, error) {
-	record, ok := p.destination(destination)
-	if !ok {
-		return ValueOperand{}, errInvalidModelTopology
-	}
-	return projectValueOperandRecord(record, operand)
-}
-
-func (p *staticArtifactSource) projectConditionExpression(value condition) (ConditionExpression, error) {
-	return projectConditionExpressionWith(value, p.destinationSensitive, p.projectConditionOperand, p.projectConditionExpression)
-}
-
-func (p *staticArtifactSource) projectPolicyConditionExpression(value policyCondition) (ConditionExpression, error) {
-	return projectPolicyConditionExpressionWith(value, p.destinationSensitive, p.projectConditionOperand, p.projectPolicyConditionExpression)
-}
-
-func (p *staticArtifactSource) projectConditionTarget(target conditionTarget) (DeclarationIdentity, CommandID, error) {
+func (p *projectionSource) projectConditionTarget(target conditionTarget) (DeclarationIdentity, CommandID, error) {
 	switch target.Kind() {
 	case conditionTargetFlag:
-		record, ok := p.flag(target.Flag())
+		id := target.Flag()
+		record, ok := p.flag(id)
 		if !ok {
 			return DeclarationIdentity{}, 0, errInvalidModelTopology
 		}
 		identity := DeclarationIdentity{
 			Kind: DeclarationKindFlag,
-			Flag: target.Flag(),
+			Flag: id,
 		}
 		return identity, record.command, nil
 	case conditionTargetArgumentForm:
-		record, ok := p.argumentForm(target.ArgumentForm())
+		id := target.ArgumentForm()
+		record, ok := p.argumentForm(id)
 		if !ok {
 			return DeclarationIdentity{}, 0, errInvalidModelTopology
 		}
 		identity := DeclarationIdentity{
 			Kind:         DeclarationKindArgumentForm,
-			ArgumentForm: target.ArgumentForm(),
+			ArgumentForm: id,
 		}
 		return identity, record.command, nil
 	case conditionTargetArgumentTerm:
-		record, ok := p.argumentTerm(target.ArgumentTerm())
+		id := target.ArgumentTerm()
+		record, ok := p.argumentTerm(id)
 		if !ok {
 			return DeclarationIdentity{}, 0, errInvalidModelTopology
 		}
@@ -1646,30 +854,34 @@ func (p *staticArtifactSource) projectConditionTarget(target conditionTarget) (D
 		}
 		identity := DeclarationIdentity{
 			Kind:         DeclarationKindArgumentTerm,
-			ArgumentTerm: target.ArgumentTerm(),
+			ArgumentTerm: id,
 		}
 		return identity, form.command, nil
 	case conditionTargetCommand:
-		if _, ok := p.command(target.Command()); !ok {
+		commandID := target.Command()
+		if _, ok := p.command(commandID); !ok {
 			return DeclarationIdentity{}, 0, errInvalidModelTopology
 		}
 		identity := DeclarationIdentity{
 			Kind:    DeclarationKindCommand,
-			Command: target.Command(),
+			Command: commandID,
 		}
-		return identity, target.Command(), nil
+		return identity, commandID, nil
 	default:
 		return DeclarationIdentity{}, 0, errInvalidModelTopology
 	}
 }
 
-func (p *schemaProjector) projectPolicies(result *Schema) error {
+func (p *projectionSource) projectPolicies(result *Schema) error {
 	for _, commandID := range p.commandOrder {
 		command := result.Commands[commandID]
 		for _, position := range p.conditionPoliciesByCommand[commandID] {
 			record := p.records.conditionPolicies[position]
 			identity, owner, err := p.projectConditionTarget(record.target)
-			if err != nil || owner != commandID {
+			if err != nil {
+				return errInvalidModelTopology
+			}
+			if owner != commandID {
 				return errInvalidModelTopology
 			}
 			expression, err := p.projectConditionExpression(record.condition)
@@ -1680,11 +892,12 @@ func (p *schemaProjector) projectPolicies(result *Schema) error {
 			if !ok {
 				return errInvalidModelTopology
 			}
+			reachability := p.analysis.Condition(record.target, record.effect, record.position)
 			condition := ConditionSchema{
 				Target:       identity,
 				Effect:       effect,
 				Expression:   expression,
-				Reachability: p.analysis.Condition(record.target, record.effect, record.position),
+				Reachability: reachability,
 				Profile:      record.profile,
 			}
 			command.Conditions = append(command.Conditions, condition)
@@ -1721,6 +934,7 @@ func (p *schemaProjector) projectPolicies(result *Schema) error {
 			if !ok {
 				return errInvalidModelTopology
 			}
+			reachability := p.analysis.NoticeSuppression(record.command, record.position)
 			suppression := NoticeSuppressionSchema{
 				Command:          record.command,
 				Origin:           DeclarationOriginApplication,
@@ -1728,7 +942,7 @@ func (p *schemaProjector) projectPolicies(result *Schema) error {
 				Profile:          record.profile,
 				Match:            match,
 				Condition:        expression,
-				Reachability:     p.analysis.NoticeSuppression(record.command, record.position),
+				Reachability:     reachability,
 			}
 			command.NoticeSuppressions = append(command.NoticeSuppressions, suppression)
 		}
@@ -1737,40 +951,44 @@ func (p *schemaProjector) projectPolicies(result *Schema) error {
 	return nil
 }
 
-func (p *staticArtifactSource) projectRule(record ruleRecord) (RuleSchema, error) {
+func (p *projectionSource) projectRule(record ruleRecord) (RuleSchema, error) {
 	definition := record.definition
 	kind := definition.Kind()
 	if !kind.valid() {
 		return RuleSchema{}, errInvalidModelTopology
 	}
+	code := definition.Code()
+	subjects := append([]ValueID(nil), definition.subjects...)
+	dependencies := dependencyIDs(definition.dependencies)
+	reachability := p.analysis.Rule(record.meta.id)
 	result := RuleSchema{
 		ID:               record.meta.id,
 		DeclarationIndex: int(record.meta.position),
 		Profile:          record.meta.profile,
 		Kind:             kind,
-		Code:             RuleCode(definition.Code()),
-		Subjects:         destinationValueIDs(definition.Subjects()),
-		Dependencies:     dependencyIDs(definition.Dependencies()),
-		Reachability:     p.analysis.Rule(record.meta.id),
+		Code:             RuleCode(code),
+		Subjects:         subjects,
+		Dependencies:     dependencies,
+		Reachability:     reachability,
 	}
 	if kind == RuleMatch {
 		result.Pattern = definition.Pattern()
 	}
 	if kind == RuleItemCount || kind == RuleEntryCount {
-		result.Count = countRange(definition.Count())
+		count := definition.Count()
+		result.Count = countRange(count)
 	}
-	subjects := definition.Subjects()
-	if len(definition.Operands()) != 0 {
+	operands := definition.operands()
+	if len(operands) != 0 {
 		if len(subjects) == 0 {
 			return RuleSchema{}, errInvalidModelTopology
 		}
-		sensitive, err := p.destinationSensitive(subjects[0])
-		if err != nil {
-			return RuleSchema{}, err
+		destination, ok := p.destination(subjects[0])
+		if !ok {
+			return RuleSchema{}, errInvalidModelTopology
 		}
-		result.Sensitive = sensitive
-		for _, operand := range definition.Operands() {
-			destination, _ := p.destination(subjects[0])
+		result.Sensitive = destination.sensitive
+		for _, operand := range operands {
 			projected, err := projectValueOperandRecord(destination, operand)
 			if err != nil {
 				return RuleSchema{}, err
@@ -1796,30 +1014,35 @@ func (p *staticArtifactSource) projectRule(record ruleRecord) (RuleSchema, error
 	return result, nil
 }
 
-func (p *staticArtifactSource) projectAdvisory(record advisoryRecord) (AdvisorySchema, error) {
+func (p *projectionSource) projectAdvisory(record advisoryRecord) (AdvisorySchema, error) {
 	definition := record.definition
 	kind := definition.Kind()
 	if !kind.valid() {
 		return AdvisorySchema{}, errInvalidModelTopology
 	}
-	severity, ok := projectNoticeSeverity(definition.Severity())
+	severity, ok := projectNoticeSeverity(definition.severity)
 	if !ok {
 		return AdvisorySchema{}, errInvalidModelTopology
 	}
+	code := AdvisoryCode(definition.code)
+	reachability := p.analysis.Advisory(record.meta.id)
+	subjects := append([]ValueID(nil), definition.subjects...)
+	dependencyRequirements := definition.dependencies()
+	dependencies := dependencyIDs(dependencyRequirements)
 	result := AdvisorySchema{
-		Code:             AdvisoryCode(definition.Code()),
+		Code:             code,
 		Severity:         severity,
-		Message:          definition.Message(),
-		Reason:           definition.Reason(),
-		Hint:             definition.Hint(),
+		Message:          definition.message,
+		Reason:           definition.reason,
+		Hint:             definition.hint,
 		Command:          record.command,
 		Origin:           DeclarationOriginApplication,
 		DeclarationIndex: int(record.meta.position),
 		Profile:          record.meta.profile,
 		Kind:             kind,
-		Reachability:     p.analysis.Advisory(record.meta.id),
-		Subjects:         destinationValueIDs(definition.Subjects()),
-		Dependencies:     dependencyIDs(definition.Dependencies()),
+		Reachability:     reachability,
+		Subjects:         subjects,
+		Dependencies:     dependencies,
 	}
 	if activation, present := definition.Activation(); present {
 		projected, err := p.projectConditionExpression(activation)
@@ -1831,27 +1054,24 @@ func (p *staticArtifactSource) projectAdvisory(record advisoryRecord) (AdvisoryS
 	return result, nil
 }
 
-func (p *schemaProjector) projectSignals(result *Schema) error {
+func (p *projectionSource) projectSignals(result *Schema) error {
 	for _, record := range p.records.signalEndpoints {
 		command, ok := result.Commands[record.command]
 		if !ok {
 			return errInvalidModelTopology
 		}
+		policies := slices.Clone(p.endpointPolicies[record.meta.id])
 		result.SignalEndpoints[record.meta.id] = SignalEndpoint{
 			ID:       record.meta.id,
 			Command:  record.command,
 			Origin:   command.Origin,
 			Capacity: SignalBacklogCapacity,
-			Policies: slices.Clone(p.endpointPolicies[record.meta.id]),
+			Policies: policies,
 		}
 	}
 	for _, record := range p.records.signalPolicies {
-		definition, present := record.Definition()
-		if !present || !definition.Valid() {
-			return errInvalidModelTopology
-		}
 		command := result.Commands[record.command]
-		projected, err := p.projectSignalPolicy(record, definition, command.Origin)
+		projected, err := p.projectSignalPolicy(record, command.Origin)
 		if err != nil {
 			return err
 		}
@@ -1860,346 +1080,55 @@ func (p *schemaProjector) projectSignals(result *Schema) error {
 	return nil
 }
 
-func (p *staticArtifactSource) projectSignalPolicy(record signalPolicyRecord, definition signalPolicyDefinition, origin DeclarationOrigin) (SignalPolicySchema, error) {
-	selector, err := projectSignalSelector(definition.Selector())
-	if err != nil {
-		return SignalPolicySchema{}, err
-	}
-	aggregation := definition.Aggregation()
-	if !aggregation.valid() {
-		return SignalPolicySchema{}, errInvalidModelTopology
-	}
-	occurrence := definition.Occurrence()
-	result := SignalPolicySchema{
-		ID:       record.meta.id,
-		Command:  record.command,
-		Origin:   origin,
-		Profile:  record.meta.profile,
-		Selector: selector,
-		Occurrence: SignalOccurrenceRange{
-			Minimum: occurrence.Minimum(),
-			Maximum: occurrence.Maximum(),
-		},
-		Aggregation:                aggregation,
-		Deferred:                   definition.Deferred(),
-		ContinueMatching:           definition.ContinueMatching(),
-		Hint:                       definition.Hint(),
-		RequiredSourceCapabilities: definition.RequiredSourceCapabilities(),
-		RequiredHostCapabilities:   definition.RequiredHostCapabilities(),
-		Reachability:               p.analysis.SignalPolicy(record.meta.id),
-	}
-	if counter, present := record.Counter(); present {
-		result.CounterID = counter
-	}
-	for _, action := range definition.Actions() {
-		projected, err := p.projectSignalAction(action)
-		if err != nil {
-			return SignalPolicySchema{}, err
-		}
-		result.Actions = append(result.Actions, projected)
-		result.Sensitive = result.Sensitive || projected.Sensitive || projected.SignalRedacted || projected.DelayRedacted
-	}
-	if activation, present := definition.Activation(); present {
-		projected, err := p.projectConditionExpression(activation)
-		if err != nil {
-			return SignalPolicySchema{}, err
-		}
-		result.Activation = &projected
-		result.Sensitive = result.Sensitive || projected.Sensitive
-	}
-	return result, nil
-}
-
-func (p *staticArtifactSource) projectSignalAction(action signalActionDefinition) (SignalAction, error) {
-	result, err := projectSignalActionBase(action)
-	if err != nil {
-		return SignalAction{}, err
-	}
-	if destination, present := action.SignalValue(); present {
-		result.SignalValueID = destination
-		sensitive, err := p.destinationSensitive(destination)
-		if err != nil {
-			return SignalAction{}, err
-		}
-		result.SignalRedacted = sensitive
-		result.Sensitive = result.Sensitive || sensitive
-	}
-	if destination, present := action.DelayValue(); present {
-		result.DelayValueID = destination
-		sensitive, err := p.destinationSensitive(destination)
-		if err != nil {
-			return SignalAction{}, err
-		}
-		result.DelayRedacted = sensitive
-		result.Sensitive = result.Sensitive || sensitive
-	}
-	return result, nil
-}
-
-func (p *schemaProjector) projectReplacements(result *Schema) error {
+func (p *projectionSource) projectReplacements(result *Schema) error {
 	for _, relation := range p.records.replacements {
-		target, targetLifecycle, err := p.projectReplacementIdentity(relation.target)
+		replacement, err := p.projectRelation(relation)
 		if err != nil {
 			return err
 		}
-		_, sourceLifecycle, err := p.projectReplacementIdentity(relation.source)
-		if err != nil {
-			return err
-		}
-		presentation, err := p.replacementPresentation(relation.target)
-		if err != nil {
-			return err
-		}
-		replacement := &DeclarationReplacement{
-			Target:                          target,
-			Presentation:                    presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, sourceLifecycle, targetLifecycle),
-		}
-		if err := setGenericReplacement(result, relation.source, replacement); err != nil {
+		if err := result.setReplacement(relation.source, replacement); err != nil {
 			return err
 		}
 	}
-
 	for _, record := range p.records.commandEntries {
-		targetID, present := record.Replacement()
+		target, present := record.Replacement()
 		if !present {
 			continue
 		}
-		target, ok := p.commandEntry(targetID)
-		if !ok {
-			return errInvalidModelTopology
-		}
-		presentation, err := p.replacementPresentation(commandEntryReplacementIdentity(targetID))
+		replacement, err := p.explicitCommandReplacement(record, target)
 		if err != nil {
 			return err
 		}
 		value := result.CommandEntries[record.meta.id]
-		value.Replacement = &DeclarationReplacement{
-			Target: DeclarationIdentity{
-				Kind:         DeclarationKindCommandEntry,
-				CommandEntry: targetID,
-			},
-			Presentation:                    presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
-		}
+		value.Replacement = replacement
 		result.CommandEntries[record.meta.id] = value
 	}
 	for _, record := range p.records.actionEntries {
-		targetID, present := record.Replacement()
-		if !present {
-			continue
-		}
-		target, ok := p.actionEntry(targetID)
-		if !ok {
-			return errInvalidModelTopology
-		}
-		presentation, err := p.actionEntryReplacementPresentation(target)
+		replacement, present, err := p.actionEntryReplacement(record)
 		if err != nil {
 			return err
 		}
-		value := result.ActionEntries[record.meta.id]
-		value.Replacement = &DeclarationReplacement{
-			Target: DeclarationIdentity{
-				Kind:        DeclarationKindActionEntry,
-				ActionEntry: targetID,
-			},
-			Presentation:                    presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
+		if present {
+			value := result.ActionEntries[record.meta.id]
+			value.Replacement = replacement
+			result.ActionEntries[record.meta.id] = value
 		}
-		result.ActionEntries[record.meta.id] = value
 	}
 	for _, record := range p.records.domainEntries {
-		targetID, present := record.Replacement()
-		if !present {
-			continue
-		}
-		target, ok := p.domainEntry(targetID)
-		if !ok {
-			return errInvalidModelTopology
-		}
-		presentation, err := p.domainReplacementPresentation(target)
+		replacement, present, err := p.domainEntryReplacement(record)
 		if err != nil {
 			return err
 		}
-		value := result.ValueDomainEntries[record.meta.id]
-		value.Replacement = &DeclarationReplacement{
-			Target: DeclarationIdentity{
-				Kind:             DeclarationKindValueDomainEntry,
-				ValueDomainEntry: targetID,
-			},
-			Presentation:                    presentation,
-			TargetDeprecatedDuringMigration: targetDeprecatedDuringMigration(p.application.release, record.lifecycle, target.lifecycle),
+		if present {
+			value := result.ValueDomainEntries[record.meta.id]
+			value.Replacement = replacement
+			result.ValueDomainEntries[record.meta.id] = value
 		}
-		result.ValueDomainEntries[record.meta.id] = value
 	}
 	return nil
 }
 
-func (p *staticArtifactSource) projectReplacementIdentity(identity declarationReplacementIdentity) (DeclarationIdentity, ReleaseLifecycle, error) {
-	switch identity.Kind() {
-	case declarationReplacementKindCommandEntry:
-		record, ok := p.commandEntry(identity.CommandEntry())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind:         DeclarationKindCommandEntry,
-			CommandEntry: identity.CommandEntry(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	case declarationReplacementKindFlag:
-		record, ok := p.flag(identity.Flag())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind: DeclarationKindFlag,
-			Flag: identity.Flag(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	case declarationReplacementKindFlagSpelling:
-		record, ok := p.flagSpelling(identity.FlagSpelling())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind:         DeclarationKindFlagSpelling,
-			FlagSpelling: identity.FlagSpelling(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	case declarationReplacementKindArgumentForm:
-		record, ok := p.argumentForm(identity.ArgumentForm())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind:         DeclarationKindArgumentForm,
-			ArgumentForm: identity.ArgumentForm(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	case declarationReplacementKindArgumentTerm:
-		record, ok := p.argumentTerm(identity.ArgumentTerm())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind:         DeclarationKindArgumentTerm,
-			ArgumentTerm: identity.ArgumentTerm(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	case declarationReplacementKindEnvironmentInput:
-		record, ok := p.environmentInput(identity.EnvironmentInput())
-		if !ok {
-			return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-		}
-		declarationIdentity := DeclarationIdentity{
-			Kind:             DeclarationKindEnvironmentInput,
-			EnvironmentInput: identity.EnvironmentInput(),
-		}
-		return declarationIdentity, record.lifecycle, nil
-	default:
-		return DeclarationIdentity{}, ReleaseLifecycle{}, errInvalidModelTopology
-	}
-}
-
-func (p *staticArtifactSource) replacementPresentation(identity declarationReplacementIdentity) (string, error) {
-	switch identity.Kind() {
-	case declarationReplacementKindCommandEntry:
-		record, ok := p.commandEntry(identity.CommandEntry())
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		grammar := p.entryGrammar[record.meta.id]
-		if grammar.kind == CommandEntryCanonical {
-			path, ok := p.commandPaths[record.target]
-			if !ok {
-				return "", errInvalidModelTopology
-			}
-			return strings.Join(path, " "), nil
-		}
-		parent, ok := p.commandPaths[record.parent]
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		return strings.Join(append(slices.Clone(parent), grammar.name), " "), nil
-	case declarationReplacementKindFlag:
-		ids := p.spellingsByFlag[identity.Flag()]
-		if len(ids) == 0 {
-			return "", errInvalidModelTopology
-		}
-		grammar, ok := p.spellingGrammar[ids[0]]
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		return grammar.text, nil
-	case declarationReplacementKindFlagSpelling:
-		grammar, ok := p.spellingGrammar[identity.FlagSpelling()]
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		return grammar.text, nil
-	case declarationReplacementKindArgumentForm:
-		if _, ok := p.argumentForm(identity.ArgumentForm()); !ok {
-			return "", errInvalidModelTopology
-		}
-		terms := p.termsByForm[identity.ArgumentForm()]
-		parts := make([]string, 0, len(terms))
-		for _, termID := range terms {
-			record, _ := p.argumentTerm(termID)
-			grammar := p.termGrammar[termID]
-			if grammar.Kind() == ArgumentTermLiteral {
-				parts = append(parts, grammar.Literal())
-			} else {
-				parts = append(parts, record.name)
-			}
-		}
-		return "(" + strings.Join(parts, " ") + ")", nil
-	case declarationReplacementKindArgumentTerm:
-		record, ok := p.argumentTerm(identity.ArgumentTerm())
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		grammar := p.termGrammar[record.meta.id]
-		if grammar.Kind() == ArgumentTermLiteral {
-			return grammar.Literal(), nil
-		}
-		return record.name, nil
-	case declarationReplacementKindEnvironmentInput:
-		record, ok := p.environmentInput(identity.EnvironmentInput())
-		if !ok {
-			return "", errInvalidModelTopology
-		}
-		if record.prefix {
-			return record.selector + "*", nil
-		}
-		return record.selector, nil
-	default:
-		return "", errInvalidModelTopology
-	}
-}
-
-func (p *staticArtifactSource) actionEntryReplacementPresentation(record actionEntryRecord) (string, error) {
-	if grammar, ok := p.actionCommandGrammar[record.meta.id]; ok {
-		return grammar.name, nil
-	}
-	if grammar, ok := p.actionFlagGrammar[record.meta.id]; ok {
-		return grammar.text, nil
-	}
-	return "", errInvalidModelTopology
-}
-
-func (p *staticArtifactSource) domainReplacementPresentation(record domainEntryRecord) (string, error) {
-	if record.Kind() == domainEntryKindCanonical {
-		return record.name, nil
-	}
-	canonical, ok := p.domainEntry(record.Canonical())
-	if !ok || canonical.Kind() != domainEntryKindCanonical {
-		return "", errInvalidModelTopology
-	}
-	return canonical.name, nil
-}
-
-func (p *staticArtifactSource) actionEntry(id ActionEntryID) (actionEntryRecord, bool) {
+func (p *projectionSource) actionEntry(id ActionEntryID) (actionEntryRecord, bool) {
 	index, ok := p.actionEntries[id]
 	if !ok {
 		return actionEntryRecord{}, false
@@ -2207,10 +1136,66 @@ func (p *staticArtifactSource) actionEntry(id ActionEntryID) (actionEntryRecord,
 	return p.records.actionEntries[index], true
 }
 
-func (p *staticArtifactSource) domainEntry(id ValueDomainEntryID) (domainEntryRecord, bool) {
+func (p *projectionSource) domainEntry(id ValueDomainEntryID) (domainEntryRecord, bool) {
 	index, ok := p.domainEntries[id]
 	if !ok {
 		return domainEntryRecord{}, false
 	}
 	return p.records.domainEntries[index], true
+}
+
+func (s *Schema) setReplacement(source declarationReplacementIdentity, replacement *DeclarationReplacement) error {
+	switch source.Kind() {
+	case declarationReplacementKindCommandEntry:
+		id := source.CommandEntry()
+		value, ok := s.CommandEntries[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.CommandEntries[id] = value
+	case declarationReplacementKindFlag:
+		id := source.Flag()
+		value, ok := s.Flags[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.Flags[id] = value
+	case declarationReplacementKindFlagSpelling:
+		id := source.FlagSpelling()
+		value, ok := s.FlagSpellings[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.FlagSpellings[id] = value
+	case declarationReplacementKindArgumentForm:
+		id := source.ArgumentForm()
+		value, ok := s.ArgumentForms[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.ArgumentForms[id] = value
+	case declarationReplacementKindArgumentTerm:
+		id := source.ArgumentTerm()
+		value, ok := s.ArgumentTerms[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.ArgumentTerms[id] = value
+	case declarationReplacementKindEnvironmentInput:
+		id := source.EnvironmentInput()
+		value, ok := s.EnvironmentInputs[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.EnvironmentInputs[id] = value
+	default:
+		return errInvalidModelTopology
+	}
+	return nil
 }

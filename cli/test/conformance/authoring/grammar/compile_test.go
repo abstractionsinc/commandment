@@ -1,14 +1,11 @@
 package conformance
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
 	"github.com/abstractionsinc/commandment/clitest"
 )
-
-var _ = errors.Is
 
 type cutoverAvailabilityConfig struct{ Value string }
 
@@ -55,13 +52,26 @@ func TestCompileRejectsGreedyAllocationOnFixedArgumentTerm(t *testing.T) {
 
 func TestCompileRejectsNonExactFlagGrammarProfileSelector(t *testing.T) {
 	t.Parallel()
+	definition := cli.Definition[cutoverGrammarConfig]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[cutoverGrammarConfig]) {
+			root.Dialect.FlagMatching(cli.NameMatchingExact)
+			profile := root.Values.Value(&root.Config.Profile, cutoverProfileDomain("a"))
+			root.Values.Default(profile, "a")
+			root.Flags.ValueFor(profile).Occurrences(cli.Count.Optional()).Long("profile")
+			root.Profiles.Switch(profile, func(cases *cli.GrammarProfileCases[cutoverGrammarConfig, string]) {
+				cases.Case("a", func(*cli.CommandBuilder[cutoverGrammarConfig]) {})
+			})
+		},
+	}
+	clitest.Compile(t, definition)
 	clitest.CompileFails(t, cli.Definition[cutoverGrammarConfig]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[cutoverGrammarConfig]) {
 			root.Dialect.FlagMatching(cli.NameMatchingUniquePrefix)
 			profile := root.Values.Value(&root.Config.Profile, cutoverProfileDomain("a"))
 			root.Values.Default(profile, "a")
-			root.Flags.ValueFor(profile).Long("profile")
+			root.Flags.ValueFor(profile).Occurrences(cli.Count.Optional()).Long("profile")
 			root.Profiles.Switch(profile, func(cases *cli.GrammarProfileCases[cutoverGrammarConfig, string]) {
 				cases.Case("a", func(*cli.CommandBuilder[cutoverGrammarConfig]) {})
 			})

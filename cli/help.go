@@ -43,11 +43,11 @@ func helpSections(config DefaultHelpConfig) helpSectionSet {
 	return result
 }
 
-func (set helpSectionSet) has(section HelpSection) bool {
+func (s helpSectionSet) has(section HelpSection) bool {
 	if section < HelpSectionOverview || section > HelpSectionExamples {
 		return false
 	}
-	return set&(1<<(section-1)) != 0
+	return s&(1<<(section-1)) != 0
 }
 
 // DefaultHelp returns Commandment's built-in HelpRenderer configured by config. Configuration is
@@ -55,7 +55,8 @@ func (set helpSectionSet) has(section HelpSection) bool {
 func DefaultHelp(config DefaultHelpConfig) HelpRenderer {
 	sections := helpSections(config)
 	return func(ctx context.Context, page HelpPage, format TextFormat) (string, error) {
-		return renderDefaultHelp(requireContext(ctx), page, format, sections)
+		requiredContext := requireContext(ctx)
+		return renderDefaultHelp(requiredContext, page, format, sections)
 	}
 }
 

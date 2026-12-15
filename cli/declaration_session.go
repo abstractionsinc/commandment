@@ -44,88 +44,86 @@ func abortBuilder(cause error) {
 
 func panicBuilderMisuse() { abortBuilder(errBuilderMisuse) }
 
-func (draft *applicationDraft) prepareSession(command commandRef) *declarationSession {
-	if draft == nil {
+func (d *applicationDraft) prepareSession(command commandRef) *declarationSession {
+	if d == nil {
 		panic("cli: nil application draft")
 	}
-	if _, ok := draft.declarations.commands.resolve(&draft.declarations, command); !ok {
+	if _, ok := d.declarations.commands.resolve(&d.declarations, command); !ok {
 		panic("cli: invalid declaration command")
 	}
-	result := &declarationSession{
-		application: draft,
-		draft:       &draft.declarations,
+	session := &declarationSession{
+		application: d,
+		draft:       &d.declarations,
 		command:     command,
 		state:       declarationSessionPrepared,
 	}
-
-	return result
+	return session
 }
 
-func (session *declarationSession) prepareChild(command commandRef) *declarationSession {
-	if session == nil {
+func (s *declarationSession) prepareChild(command commandRef) *declarationSession {
+	if s == nil {
 		panic("cli: nil declaration session")
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != declarationSessionSuspended {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != declarationSessionSuspended {
 		panic("cli: invalid child declaration transition")
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: suspended declaration session has no draft")
 	}
-	if _, ok := session.draft.commands.resolve(session.draft, command); !ok {
+	if _, ok := s.draft.commands.resolve(s.draft, command); !ok {
 		panic("cli: invalid child declaration command")
 	}
-	result := &declarationSession{
-		application: session.application,
-		draft:       session.draft,
-		batch:       session.batch,
+	session := &declarationSession{
+		application: s.application,
+		draft:       s.draft,
+		batch:       s.batch,
 		command:     command,
 		state:       declarationSessionPrepared,
 	}
-
-	return result
+	return session
 }
 
-func (session *declarationSession) activate() {
-	if session == nil {
+func (s *declarationSession) activate() {
+	if s == nil {
 		panic("cli: nil declaration session")
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != declarationSessionPrepared {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != declarationSessionPrepared {
 		panic("cli: invalid declaration session transition")
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: prepared declaration session has no draft")
 	}
-	session.state = declarationSessionActive
+	s.state = declarationSessionActive
 }
 
-func (session *declarationSession) close() bool {
-	if session == nil {
+func (s *declarationSession) close() bool {
+	if s == nil {
 		return false
 	}
-	session.mu.Lock()
-	retainedUse := session.inUse
-	session.state = declarationSessionClosed
-	session.mu.Unlock()
-	session.uses.Wait()
-	session.mu.Lock()
-	session.inUse = false
-	session.application = nil
-	session.draft = nil
-	session.batch = nil
-	session.command = commandRef{}
-	session.mu.Unlock()
+	s.mu.Lock()
+	retainedUse := s.inUse
+	s.state = declarationSessionClosed
+	s.mu.Unlock()
+	s.uses.Wait()
+	s.mu.Lock()
+	s.inUse = false
+	s.application = nil
+	s.draft = nil
+	s.batch = nil
+	s.command = commandRef{}
+	s.mu.Unlock()
 	return retainedUse
 }
 
-func (session *declarationSession) invoke(callback func()) (cause error) {
-	session.activate()
+func (s *declarationSession) invoke(callback func()) (cause error) {
+	s.activate()
 	defer func() {
 		recovered := recover()
-		retainedUse := session.close()
+		retainedUse := s.close()
 		switch recovered := recovered.(type) {
 		case nil:
 		case builderAbort:
@@ -141,206 +139,215 @@ func (session *declarationSession) invoke(callback func()) (cause error) {
 	return nil
 }
 
-func (session *declarationSession) acquire() (*declarationDraft, commandRef, func()) {
-	if session == nil {
+func (s *declarationSession) acquire() (*declarationDraft, commandRef, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if session.state != declarationSessionActive || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	if s.state != declarationSessionActive || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
-		session.mu.Unlock()
+	if s.draft == nil {
+		s.mu.Unlock()
 		panic("cli: active declaration session has no draft")
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	draft := session.draft
-	command := session.command
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	draft := s.draft
+	command := s.command
+	s.mu.Unlock()
 	release := func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}
 	return draft, command, release
 }
 
-func (session *declarationSession) use(callback func(*declarationDraft, commandRef)) {
-	draft, command, release := session.acquire()
+func (s *declarationSession) use(callback func(*declarationDraft, commandRef)) {
+	draft, command, release := s.acquire()
 	defer release()
 	callback(draft, command)
 }
 
-func (session *declarationSession) useCondition(callback func(*declarationDraft)) {
-	if session == nil {
+func (s *declarationSession) useCondition(callback func(*declarationDraft)) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if (session.state != declarationSessionActive && session.state != declarationSessionSuspended) || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	live := s.state == declarationSessionActive || s.state == declarationSessionSuspended
+	if !live || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
-		session.mu.Unlock()
+	if s.draft == nil {
+		s.mu.Unlock()
 		panic("cli: live declaration session has no draft")
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	draft := session.draft
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	draft := s.draft
+	s.mu.Unlock()
 	defer func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}()
 	callback(draft)
 }
 
-func (session *declarationSession) useApplication(callback func(*applicationDraft, *declarationDraft, commandRef)) {
-	if session == nil {
+func (s *declarationSession) useApplication(callback func(*applicationDraft, *declarationDraft, commandRef)) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if session.state != declarationSessionActive || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	if s.state != declarationSessionActive || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.application == nil || session.draft == nil {
-		session.mu.Unlock()
+	if s.application == nil || s.draft == nil {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	application := session.application
-	draft := session.draft
-	command := session.command
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	application := s.application
+	draft := s.draft
+	command := s.command
+	s.mu.Unlock()
 	defer func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}()
 	callback(application, draft, command)
 }
 
-func (session *declarationSession) suspend() (*declarationDraft, commandRef, func()) {
-	if session == nil {
+func (s *declarationSession) suspend() (*declarationDraft, commandRef, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != declarationSessionActive || session.inUse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != declarationSessionActive || s.inUse {
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: active declaration session has no draft")
 	}
-	session.state = declarationSessionSuspended
-	draft := session.draft
-	command := session.command
+	s.state = declarationSessionSuspended
+	draft := s.draft
+	command := s.command
 	resume := func() {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-		if session.state == declarationSessionSuspended {
-			session.state = declarationSessionActive
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.state == declarationSessionSuspended {
+			s.state = declarationSessionActive
 		}
 	}
 	return draft, command, resume
 }
 
-func (draft *providerBatchDraft) prepareSession() *declarationSession {
-	if draft == nil {
+func (d *providerBatchDraft) prepareSession() *declarationSession {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
-	if !draft.provider.present() || !draft.parent.present() || !draft.scope.valid() || draft.scope.operation == nil {
+	if !d.provider.present() {
 		panic("cli: invalid provider batch identity")
 	}
-	draft.declarations.scope = draft.scope
-	if draft.declarations.identity == nil {
-		draft.declarations.identity = &draftIdentity{}
+	if !d.parent.present() {
+		panic("cli: invalid provider batch identity")
 	}
-	result := &declarationSession{
-		draft: &draft.declarations,
-		batch: draft,
+	if !d.scope.valid() {
+		panic("cli: invalid provider batch identity")
+	}
+	if d.scope.operation == nil {
+		panic("cli: invalid provider batch identity")
+	}
+	d.declarations.scope = d.scope
+	if d.declarations.identity == nil {
+		d.declarations.identity = &draftIdentity{}
+	}
+	session := &declarationSession{
+		draft: &d.declarations,
+		batch: d,
 		state: declarationSessionPrepared,
 	}
-
-	return result
+	return session
 }
 
-func (session *declarationSession) acquireProvider() (*declarationDraft, *providerBatchDraft, commandRef, func()) {
-	if session == nil {
+func (s *declarationSession) acquireProvider() (*declarationDraft, *providerBatchDraft, commandRef, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	if session.state != declarationSessionActive || session.inUse {
-		session.mu.Unlock()
+	s.mu.Lock()
+	if s.state != declarationSessionActive || s.inUse {
+		s.mu.Unlock()
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
-		session.mu.Unlock()
+	if s.draft == nil {
+		s.mu.Unlock()
 		panic("cli: active provider session has no declaration draft")
 	}
-	if session.batch == nil {
-		session.mu.Unlock()
+	if s.batch == nil {
+		s.mu.Unlock()
 		panic("cli: active provider session has no provider batch")
 	}
-	if &session.batch.declarations != session.draft {
-		session.mu.Unlock()
+	if &s.batch.declarations != s.draft {
+		s.mu.Unlock()
 		panic("cli: provider session transaction mismatch")
 	}
-	session.inUse = true
-	session.uses.Add(1)
-	declarations := session.draft
-	batch := session.batch
-	command := session.command
-	session.mu.Unlock()
+	s.inUse = true
+	s.uses.Add(1)
+	declarations := s.draft
+	batch := s.batch
+	command := s.command
+	s.mu.Unlock()
 	release := func() {
-		session.mu.Lock()
-		session.inUse = false
-		session.mu.Unlock()
-		session.uses.Done()
+		s.mu.Lock()
+		s.inUse = false
+		s.mu.Unlock()
+		s.uses.Done()
 	}
 	return declarations, batch, command, release
 }
 
-func (session *declarationSession) useProvider(callback func(*declarationDraft, *providerBatchDraft, commandRef)) {
-	declarations, batch, command, release := session.acquireProvider()
+func (s *declarationSession) useProvider(callback func(*declarationDraft, *providerBatchDraft, commandRef)) {
+	declarations, batch, command, release := s.acquireProvider()
 	defer release()
 	callback(declarations, batch, command)
 }
 
-func (session *declarationSession) suspendProvider() (*declarationDraft, *providerBatchDraft, func()) {
-	if session == nil {
+func (s *declarationSession) suspendProvider() (*declarationDraft, *providerBatchDraft, func()) {
+	if s == nil {
 		panicBuilderMisuse()
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.state != declarationSessionActive || session.inUse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != declarationSessionActive || s.inUse {
 		panicBuilderMisuse()
 	}
-	if session.draft == nil {
+	if s.draft == nil {
 		panic("cli: active provider session has no declaration draft")
 	}
-	if session.batch == nil {
+	if s.batch == nil {
 		panic("cli: active provider session has no provider batch")
 	}
-	if &session.batch.declarations != session.draft {
+	if &s.batch.declarations != s.draft {
 		panic("cli: provider session transaction mismatch")
 	}
-	session.state = declarationSessionSuspended
-	declarations := session.draft
-	batch := session.batch
+	s.state = declarationSessionSuspended
+	declarations := s.draft
+	batch := s.batch
 	resume := func() {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-		if session.state == declarationSessionSuspended {
-			session.state = declarationSessionActive
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.state == declarationSessionSuspended {
+			s.state = declarationSessionActive
 		}
 	}
 	return declarations, batch, resume

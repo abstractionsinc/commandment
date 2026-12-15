@@ -2,17 +2,36 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/abstractionsinc/commandment/cli"
 	"github.com/abstractionsinc/commandment/clitest"
 )
 
-var _ = errors.Is
-
 func TestCompileKeepsOrdinaryInvalidDeclarationDistinctFromBuilderMisuse(t *testing.T) {
 	t.Parallel()
+	valid, err := cli.Compile(cli.Definition[struct{}]{Name: "tool"})
+	if err != nil || valid.Schema().Root == 0 {
+		t.Fatalf("ordinary valid definition: application=%#v error=%v", valid, err)
+	}
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[struct{}]{Name: ""})
+		},
+	}
+	invalid, err := cli.Compile(definition)
+	if err == nil {
+		t.Fatal("invalid declaration returned nil error")
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("invalid declaration published a usable application")
+			}
+		}()
+		_ = invalid.Schema()
+	}()
 	clitest.CompileFails(t, cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
@@ -26,7 +45,7 @@ func TestCompileKeepsOrdinaryInvalidDeclarationDistinctFromBuilderMisuse(t *test
 func TestPostCallbackBuilderMisuseRemainsProgrammerPanic(t *testing.T) {
 	t.Parallel()
 	var retained *cli.ArgumentFormBuilder[compileBuilderMisuseConfig]
-	_, err := cli.Compile(cli.Definition[compileBuilderMisuseConfig]{
+	definition := cli.Definition[compileBuilderMisuseConfig]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[compileBuilderMisuseConfig]) {
 			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[compileBuilderMisuseConfig]) {
@@ -34,7 +53,8 @@ func TestPostCallbackBuilderMisuseRemainsProgrammerPanic(t *testing.T) {
 				form.String(&form.Config.Value, "value")
 			})
 		},
-	})
+	}
+	_, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatalf("Compile() error = %v", err)
 	}
@@ -92,7 +112,7 @@ func TestShortcutAuthoringProjectsDeclaredSemantics(t *testing.T) {
 func TestShortcutAuthoringProjectsDefaultAndReplacement(t *testing.T) {
 	t.Parallel()
 	type config = authoringShortcutNameConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: authoringShortcutToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -113,7 +133,8 @@ func TestShortcutAuthoringProjectsDefaultAndReplacement(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	quick := root.Shortcut("quick")
 	quicker := root.Shortcut("quicker")
@@ -129,7 +150,7 @@ func TestShortcutAuthoringProjectsDefaultAndReplacement(t *testing.T) {
 func TestShortcutReplacedByPublishesReplacementRelation(t *testing.T) {
 	t.Parallel()
 	type config = authoringShortcutNameConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: authoringShortcutToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			name := root.Values.String(&root.Config.Name)
@@ -149,7 +170,8 @@ func TestShortcutReplacedByPublishesReplacementRelation(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	quick := root.Shortcut("quick")
 	quicker := root.Shortcut("quicker")
@@ -229,6 +251,8 @@ func TestSnapshotDefinitionMetadataDetachesRetainedPublicInput(t *testing.T) {
 		},
 	}
 	app := compileMustCompilePublic(t, definition)
+	initial := app.Schema()
+	initial.Commands[initial.Root] = cli.CommandSchema{}
 	examples[0].CommandLine = "mutated"
 	translations["hello"] = "mutated"
 	bundles[0].Locale = "de"
@@ -283,7 +307,7 @@ func TestArgumentAuthoringSnapshotsCompletionAndAcceptsSourceSensitivity(t *test
 	t.Parallel()
 	type config = authoringSnapshotValueDepConfig
 	var callbackCalls int
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "argument-completion",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			dep := root.Values.String(&root.Config.Dep)
@@ -305,7 +329,8 @@ func TestArgumentAuthoringSnapshotsCompletionAndAcceptsSourceSensitivity(t *test
 			sources[0] = cli.Source.Key("mutated")
 			deps[0] = dep.OptionalDependency()
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	term := root.ArgumentFormAt(0).Term("value")
 	clitest.Schema(app).Require(t,
@@ -329,7 +354,7 @@ func TestCommandDefaultBelongsToExactParentChildDeclaration(t *testing.T) {
 	reusable := cli.Command[struct{}]{
 		Name: "leaf",
 	}
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.Command(cli.Command[struct{}]{
@@ -345,7 +370,8 @@ func TestCommandDefaultBelongsToExactParentChildDeclaration(t *testing.T) {
 				},
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	left := root.Command("left")
 	right := root.Command("right")
@@ -362,7 +388,7 @@ func TestCommandDefaultPreservesProfileOfStagedChild(t *testing.T) {
 	domain := cli.Value.Domain(cli.Value.Assign[string](), func(values *cli.ValueDomainBuilder[string]) {
 		values.Value("active", "active")
 	})
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			profile := root.Values.Value(&root.Config.Profile, domain)
@@ -375,7 +401,8 @@ func TestCommandDefaultPreservesProfileOfStagedChild(t *testing.T) {
 				})
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	schema := clitest.Schema(app).Schema()
 	root := schema.Commands[schema.Root]
 	if root.Profiles == nil || len(root.Profiles.Cases) != 1 {
@@ -576,14 +603,15 @@ func TestTokenLanguageNormalizationValidatesRequiredShapeAndSnapshotsSyntax(t *t
 		Parse:  func(_ context.Context, tokens []string) (string, error) { return tokens[0], nil },
 		Format: func(v string) []string { return []string{v} },
 	}
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "token-language",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			d := root.Values.Value(&root.Config.Value, cli.Value.String())
 			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) { form.Tokens(d, "value", language) })
 			syntax[0] = "MUTATED"
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Schema(app).Require(t,
 		clitest.RootCommand().ArgumentFormAt(0).Term("value").TokenLanguageFragmentsExactly("WORD"),
 	)
@@ -689,6 +717,7 @@ func TestDefinitionAuthoringEntersOneRootTransactionAndSnapshotsRetainedInput(t 
 	type rootConfig = authoringSnapshotVerboseRootConfig
 	type childConfig = authoringSnapshotNameChildConfig
 	middlewareCalls := 0
+	declarationCalls := 0
 	middleware := []cli.Middleware[rootConfig]{func(ctx context.Context, _ *rootConfig, next cli.MiddlewareNext) error {
 		middlewareCalls++
 		return next(ctx)
@@ -705,6 +734,7 @@ func TestDefinitionAuthoringEntersOneRootTransactionAndSnapshotsRetainedInput(t 
 		Examples:   examples,
 		Middleware: middleware,
 		Declare: func(root *cli.CommandBuilder[rootConfig]) {
+			declarationCalls++
 			root.Flags.Bool(&root.Config.Verbose).Long("verbose")
 			root.Subcommands.Command(cli.Command[childConfig]{
 				Name: "child",
@@ -718,6 +748,9 @@ func TestDefinitionAuthoringEntersOneRootTransactionAndSnapshotsRetainedInput(t 
 		Run: func(context.Context, *rootConfig) error { return nil },
 	}
 	app := compileMustCompilePublic(t, definition)
+	if declarationCalls != 1 {
+		t.Fatalf("Declare callbacks=%d, want one root transaction", declarationCalls)
+	}
 	examples[0].Description = "mutated"
 	middleware[0] = nil
 	schema := app.Schema()
@@ -732,8 +765,8 @@ func TestDefinitionAuthoringEntersOneRootTransactionAndSnapshotsRetainedInput(t 
 	if err := app.Run(t.Context(), cli.RunRequest{}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if middlewareCalls != 1 {
-		t.Fatalf("middleware calls = %d, want 1", middlewareCalls)
+	if middlewareCalls != 1 || declarationCalls != 1 {
+		t.Fatalf("Run counts: middleware=%d declarations=%d, want 1 each", middlewareCalls, declarationCalls)
 	}
 }
 
@@ -778,7 +811,7 @@ func TestProviderBatchCaptureUsesCanonicalAuthoringAndSnapshotsContributions(t *
 			form.String(&form.Config.After, "after")
 		})
 	}
-	provide := func(_ context.Context, batch *cli.CommandBatch[ownerConfig]) error {
+	provide := func(_ context.Context, batch *cli.CommandBatch[ownerConfig]) error { //nolint:unparam // Required callback signature; this test intentionally exercises successful callbacks.
 		command.Declare = declareChild
 		child := batch.Command(command, cli.Source.Key("command-source"))
 		batch.Alias(child, cli.CommandAlias{
@@ -850,7 +883,7 @@ func TestStagingProjectsDeclaredSemantics(t *testing.T) {
 		Parse:  func(context.Context, []string) (string, error) { return "pair", nil },
 		Format: func(string) []string { return []string{"a", "b"} },
 	}
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Dialect.FlagOrder(cli.FlagOrderInterspersed)
@@ -884,7 +917,8 @@ func TestStagingProjectsDeclaredSemantics(t *testing.T) {
 			pair := root.Values.String(&root.Config.Pair)
 			root.Flags.Tokens(pair, language).Long("pair")
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	boolFlag := root.Flag("--bool")
 	countFlag := root.Flag("--count")

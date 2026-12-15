@@ -7,7 +7,10 @@ import "unsafe"
 // types are statically known. Runtime operations reuse only this captured
 // relationship; they never rediscover fields by reflection, names, or Go type.
 func bindConfigurationStorage[C, T any](configuration *C, storage *T) (configurationBinding, bool) {
-	if configuration == nil || storage == nil {
+	if configuration == nil {
+		return configurationBinding{}, false
+	}
+	if storage == nil {
 		return configurationBinding{}, false
 	}
 	base := uintptr(unsafe.Pointer(configuration))
@@ -26,52 +29,71 @@ func bindConfigurationStorage[C, T any](configuration *C, storage *T) (configura
 		if offset != 0 || valueSize != 0 {
 			return configurationBinding{}, false
 		}
-	} else if offset >= configurationSize || valueSize > configurationSize-offset {
-		return configurationBinding{}, false
+	} else {
+		if offset >= configurationSize {
+			return configurationBinding{}, false
+		}
+		if valueSize > configurationSize-offset {
+			return configurationBinding{}, false
+		}
 	}
 	var zero T
 	acceptNil := any(zero) == nil
+	decodeValue := func(value any) (T, bool) {
+		typed, ok := value.(T)
+		if ok {
+			return typed, true
+		}
+		if value == nil && acceptNil {
+			return zero, true
+		}
+		return zero, false
+	}
 	read := func(raw any) (any, bool) {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
+			return nil, false
+		}
+		if config == nil {
 			return nil, false
 		}
 		field := (*T)(unsafe.Add(unsafe.Pointer(config), offset))
 		return *field, true
 	}
-	accept := func(raw, value any) bool {
+	acceptConfiguration := func(raw any) bool {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
 			return false
 		}
-		if value == nil && acceptNil {
-			return true
-		}
-		_, valueOK := value.(T)
+		return config != nil
+	}
+	acceptValue := func(value any) bool {
+		_, valueOK := decodeValue(value)
 		return valueOK
 	}
 	write := func(raw, value any) bool {
 		config, ok := raw.(*C)
-		if !ok || config == nil {
+		if !ok {
 			return false
 		}
-		typed, valueOK := value.(T)
+		if config == nil {
+			return false
+		}
+		typed, valueOK := decodeValue(value)
 		if !valueOK {
-			if value != nil || !acceptNil {
-				return false
-			}
-			typed = zero
+			return false
 		}
 		field := (*T)(unsafe.Add(unsafe.Pointer(config), offset))
 		*field = typed
 		return true
 	}
 	binding := configurationBinding{
-		read:   read,
-		accept: accept,
-		write:  write,
-		offset: offset,
-		size:   valueSize,
+		read:                read,
+		acceptConfiguration: acceptConfiguration,
+		acceptValue:         acceptValue,
+		write:               write,
+		offset:              offset,
+		size:                valueSize,
 	}
 	return binding, true
 }
@@ -82,47 +104,75 @@ func bindConfigurationStorage[C, T any](configuration *C, storage *T) (configura
 // relationship that was proven while both command configuration and destination
 // types were statically known.
 type configurationBinding struct {
-	read   func(any) (any, bool)
-	accept func(any, any) bool
-	write  func(any, any) bool
-	offset uintptr
-	size   uintptr
+	read                func(any) (any, bool)
+	acceptConfiguration func(any) bool
+	acceptValue         func(any) bool
+	write               func(any, any) bool
+	offset              uintptr
+	size                uintptr
 }
 
-func (binding configurationBinding) Valid() bool { return binding.read != nil && binding.write != nil }
-
-func (binding configurationBinding) Read(configuration any) (any, bool) {
-	if !binding.Valid() {
-		return nil, false
-	}
-	return binding.read(configuration)
-}
-
-func (binding configurationBinding) Accepts(configuration, value any) bool {
-	return binding.Valid() && binding.accept != nil && binding.accept(configuration, value)
-}
-
-func (binding configurationBinding) Write(configuration, value any) bool {
-	return binding.Valid() && binding.write(configuration, value)
-}
-
-func (binding configurationBinding) StorageLocation() (uintptr, uintptr, bool) {
-	if !binding.Valid() {
-		return 0, 0, false
-	}
-	return binding.offset, binding.size, true
-}
-
-func semanticConfigurationBindingsOverlap(left, right configurationBinding) bool {
-	leftOffset, leftSize, leftOK := left.StorageLocation()
-	rightOffset, rightSize, rightOK := right.StorageLocation()
-	if !leftOK || !rightOK {
+func (b configurationBinding) Valid() bool {
+	if b.read == nil {
 		return false
 	}
-	if leftSize == 0 || rightSize == 0 {
-		return leftOffset == rightOffset
+	return b.write != nil
+}
+
+func (b configurationBinding) Read(configuration any) (any, bool) {
+	if !b.Valid() {
+		return nil, false
 	}
-	return leftOffset < rightOffset+rightSize && rightOffset < leftOffset+leftSize
+	return b.read(configuration)
+}
+
+func (b configurationBinding) Accepts(configuration, value any) bool {
+	if !b.Valid() {
+		return false
+	}
+	if b.acceptConfiguration == nil {
+		return false
+	}
+	if !b.acceptConfiguration(configuration) {
+		return false
+	}
+	if b.acceptValue == nil {
+		return false
+	}
+	return b.acceptValue(value)
+}
+
+// AcceptsValue checks only the accepted destination type. A staged supply
+// already proved its exact command and storage relationship and needs no
+// separate configuration object to validate its returned value.
+func (b configurationBinding) AcceptsValue(value any) bool {
+	if !b.Valid() {
+		return false
+	}
+	if b.acceptValue == nil {
+		return false
+	}
+	return b.acceptValue(value)
+}
+
+func (b configurationBinding) Write(configuration, value any) bool {
+	if !b.Valid() {
+		return false
+	}
+	return b.write(configuration, value)
+}
+
+func (b configurationBinding) overlaps(other configurationBinding) bool {
+	if !b.Valid() {
+		return false
+	}
+	if !other.Valid() {
+		return false
+	}
+	if b.size == 0 || other.size == 0 {
+		return b.offset == other.offset
+	}
+	return b.offset < other.offset+other.size && other.offset < b.offset+b.size
 }
 
 // semanticCommandConfiguration freezes the exact typed configuration allocator for one
@@ -131,21 +181,12 @@ type semanticCommandConfiguration struct {
 	new func() any
 }
 
-func acceptCommandConfiguration(newConfiguration func() any) semanticCommandConfiguration {
+func acceptCommandConfiguration(newConfiguration func() any) *semanticCommandConfiguration {
 	if newConfiguration == nil {
 		panic("semantic: invalid command configuration")
 	}
-	configuration := semanticCommandConfiguration{
+	configuration := &semanticCommandConfiguration{
 		new: newConfiguration,
 	}
 	return configuration
-}
-
-func (configuration semanticCommandConfiguration) Valid() bool { return configuration.new != nil }
-
-func (configuration semanticCommandConfiguration) New() any {
-	if !configuration.Valid() {
-		return nil
-	}
-	return configuration.new()
 }

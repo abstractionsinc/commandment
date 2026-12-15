@@ -32,38 +32,42 @@ type shellCompletionError struct {
 	cause  error
 }
 
-func (err *shellCompletionError) Error() string {
-	text := err.kind.Error()
-	if err.detail != "" {
-		text += ": " + err.detail
+func (e *shellCompletionError) Error() string {
+	text := e.kind.Error()
+	if e.detail != "" {
+		text += ": " + e.detail
 	}
-	if err.cause != nil {
-		text += ": " + err.cause.Error()
+	if e.cause != nil {
+		text += ": " + e.cause.Error()
 	}
 	return text
 }
 
-func (err *shellCompletionError) Is(target error) bool { return target == err.kind }
+func (e *shellCompletionError) Is(target error) bool { return target == e.kind }
 
-func (err *shellCompletionError) Unwrap() error { return err.cause }
+func (e *shellCompletionError) Unwrap() error { return e.cause }
 
 func shellCompletionGeneration(applicationName, targetVersion string) ShellCompletionGeneration {
-	shellCompletionGeneration := ShellCompletionGeneration{
+	activationEnvironment := shellCompletionActivationName(applicationName)
+	generation := ShellCompletionGeneration{
 		ApplicationName:       applicationName,
 		TargetVersion:         targetVersion,
-		ActivationEnvironment: shellCompletionActivationName(applicationName),
+		ActivationEnvironment: activationEnvironment,
 		ActivationValue:       shellCompletionActivationValue,
 	}
 
-	return shellCompletionGeneration
+	return generation
 }
 
-func generateCompiledShellCompletionScript(applicationName string, provider shellCompletionProvider, targetVersion string) (string, error) {
-	if applicationName == "" || containsForbiddenDeclarationText(applicationName) || !provider.Valid() {
+func (p shellCompletionProvider) generate(applicationName, targetVersion string) (string, error) {
+	if applicationName == "" {
+		return "", errInvalidShellCompletionProvider
+	}
+	if containsForbiddenDeclarationText(applicationName) {
 		return "", errInvalidShellCompletionProvider
 	}
 	generation := shellCompletionGeneration(applicationName, targetVersion)
-	script, err := provider.Generate(generation)
+	script, err := p.generator(generation)
 	if err != nil {
 		result := &shellCompletionError{
 			kind:   errInvalidShellCompletionGeneration,
@@ -75,32 +79,33 @@ func generateCompiledShellCompletionScript(applicationName string, provider shel
 	return script, nil
 }
 
-func generateShellCompletionScript(applicationName string, descriptor shellCompletionDescriptor, targetVersion string) (string, error) {
-	if applicationName == "" || containsForbiddenDeclarationText(applicationName) {
+func (d shellCompletionDescriptor) generate(applicationName, targetVersion string) (string, error) {
+	if applicationName == "" {
 		return "", errInvalidShellCompletionApplicationName
 	}
-	if !descriptor.valid() {
+	if containsForbiddenDeclarationText(applicationName) {
+		return "", errInvalidShellCompletionApplicationName
+	}
+	if !d.valid() {
 		return "", errInvalidShellCompletionProvider
 	}
-	if targetVersion != "" && descriptor.family != "" && !descriptor.versionSensitive {
+	if targetVersion != "" && d.family != "" && !d.versionSensitive {
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
-			detail: string(descriptor.family),
+			detail: string(d.family),
 		}
 		return "", failure
 	}
-	return descriptor.generator(shellCompletionGeneration(applicationName, targetVersion))
+	generation := shellCompletionGeneration(applicationName, targetVersion)
+	return d.generator(generation)
 }
 
 func generateBuiltInShellCompletionScript(family ShellFamily, generation ShellCompletionGeneration) (string, error) {
 	request := shellCompletionScriptRequest{
-		ApplicationName:       generation.ApplicationName,
-		Family:                family,
-		TargetVersion:         generation.TargetVersion,
-		ActivationEnvironment: generation.ActivationEnvironment,
-		ActivationValue:       generation.ActivationValue,
+		ShellCompletionGeneration: generation,
+		Family:                    family,
 	}
-	if err := validateShellCompletionScriptRequest(request); err != nil {
+	if err := request.validate(); err != nil {
 		return "", err
 	}
 	switch request.Family {
@@ -117,9 +122,10 @@ func generateBuiltInShellCompletionScript(family ShellFamily, generation ShellCo
 	case ShellFamilyNushell:
 		return generateNushellCompletionScript(request)
 	default:
+		quotedFamily := strconv.Quote(string(request.Family))
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
-			detail: "built-in shell completion family " + strconv.Quote(string(request.Family)),
+			detail: "built-in shell completion family " + quotedFamily,
 		}
 		return "", failure
 	}
@@ -133,33 +139,45 @@ func parseShellCompletionVersion(target string) (int, int, bool) {
 		return 0, 0, false
 	}
 	major, err := strconv.Atoi(parts[0])
-	if err != nil || major < 0 {
+	if err != nil {
+		return 0, 0, false
+	}
+	if major < 0 {
 		return 0, 0, false
 	}
 	minor, err := strconv.Atoi(parts[1])
-	if err != nil || minor < 0 {
+	if err != nil {
+		return 0, 0, false
+	}
+	if minor < 0 {
 		return 0, 0, false
 	}
 	return major, minor, true
 }
 
 type shellCompletionScriptRequest struct {
-	ApplicationName       string
-	Family                ShellFamily
-	TargetVersion         string
-	ActivationEnvironment string
-	ActivationValue       string
+	ShellCompletionGeneration
+
+	Family ShellFamily
 }
 
-func validateShellCompletionScriptRequest(request shellCompletionScriptRequest) error {
-	if request.ApplicationName == "" || containsForbiddenDeclarationText(request.ApplicationName) ||
-		request.ActivationEnvironment == "" || request.ActivationValue == "" {
+func (r shellCompletionScriptRequest) validate() error {
+	if r.ApplicationName == "" {
 		return errInvalidShellCompletionGeneration
 	}
-	if request.TargetVersion != "" && request.Family != ShellFamilyElvish && request.Family != ShellFamilyNushell {
+	if containsForbiddenDeclarationText(r.ApplicationName) {
+		return errInvalidShellCompletionGeneration
+	}
+	if r.ActivationEnvironment == "" {
+		return errInvalidShellCompletionGeneration
+	}
+	if r.ActivationValue == "" {
+		return errInvalidShellCompletionGeneration
+	}
+	if r.TargetVersion != "" && r.Family != ShellFamilyElvish && r.Family != ShellFamilyNushell {
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
-			detail: string(request.Family),
+			detail: string(r.Family),
 		}
 		return failure
 	}
@@ -168,13 +186,15 @@ func validateShellCompletionScriptRequest(request shellCompletionScriptRequest) 
 
 func shellCompletionActivationName(applicationName string) string {
 	var stem strings.Builder
-	underscore := false
+	var underscore bool
 	for index := range len(applicationName) {
 		value := applicationName[index]
 		if value >= 'a' && value <= 'z' {
 			value -= 'a' - 'A'
 		}
-		if (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') {
+		upperLetter := value >= 'A' && value <= 'Z'
+		digit := value >= '0' && value <= '9'
+		if upperLetter || digit {
 			stem.WriteByte(value)
 			underscore = false
 			continue
@@ -185,7 +205,8 @@ func shellCompletionActivationName(applicationName string) string {
 		}
 	}
 
-	name := strings.Trim(stem.String(), "_")
+	stemText := stem.String()
+	name := strings.Trim(stemText, "_")
 	if name == "" {
 		name = "APP"
 	}
@@ -194,7 +215,9 @@ func shellCompletionActivationName(applicationName string) string {
 	}
 
 	sum := sha256.Sum256([]byte(applicationName))
-	return "_" + name + "_" + strings.ToUpper(hex.EncodeToString(sum[:16])) + "_COMPLETE"
+	digest := hex.EncodeToString(sum[:16])
+	digestText := strings.ToUpper(digest)
+	return "_" + name + "_" + digestText + "_COMPLETE"
 }
 
 func shellCompletionIdentifier(applicationName string) string {
@@ -203,15 +226,18 @@ func shellCompletionIdentifier(applicationName string) string {
 }
 
 func renderShellCompletionScript(template string, replacements []string) string {
-	return strings.NewReplacer(replacements...).Replace(template)
+	replacer := strings.NewReplacer(replacements...)
+	return replacer.Replace(template)
 }
 
 func shellSingleQuoted(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+	escaped := strings.ReplaceAll(value, "'", "'\"'\"'")
+	return "'" + escaped + "'"
 }
 
 func powerShellSingleQuoted(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	escaped := strings.ReplaceAll(value, "'", "''")
+	return "'" + escaped + "'"
 }
 
 func fishSingleQuoted(value string) string {
@@ -220,11 +246,15 @@ func fishSingleQuoted(value string) string {
 	return "'" + value + "'"
 }
 
-func elvishSingleQuoted(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
+func elvishSingleQuoted(value string) string {
+	escaped := strings.ReplaceAll(value, "'", "''")
+	return "'" + escaped + "'"
+}
 
 func nushellDoubleQuoted(value string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`)
-	return `"` + replacer.Replace(value) + `"`
+	escaped := replacer.Replace(value)
+	return `"` + escaped + `"`
 }
 
 // Native shell sources are individual immutable embedded strings, with no
@@ -264,10 +294,12 @@ var (
 
 func generateBashCompletionScript(request shellCompletionScriptRequest) string {
 	identifier := shellCompletionIdentifier(request.ApplicationName)
+	application := shellSingleQuoted(request.ApplicationName)
+	activation := shellSingleQuoted(request.ActivationEnvironment)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, shellSingleQuoted(request.ApplicationName),
-		shellTemplateActivationMarker, shellSingleQuoted(request.ActivationEnvironment),
+		shellTemplateAppMarker, application,
+		shellTemplateActivationMarker, activation,
 		shellTemplateActivationValueMarker, request.ActivationValue,
 	}
 	return renderShellCompletionScript(bashCompletionScript, replacements)
@@ -275,10 +307,12 @@ func generateBashCompletionScript(request shellCompletionScriptRequest) string {
 
 func generateFishCompletionScript(request shellCompletionScriptRequest) string {
 	identifier := shellCompletionIdentifier(request.ApplicationName)
+	application := fishSingleQuoted(request.ApplicationName)
+	activation := fishSingleQuoted(request.ActivationEnvironment)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, fishSingleQuoted(request.ApplicationName),
-		shellTemplateActivationMarker, fishSingleQuoted(request.ActivationEnvironment),
+		shellTemplateAppMarker, application,
+		shellTemplateActivationMarker, activation,
 		shellTemplateActivationValueMarker, request.ActivationValue,
 	}
 	return renderShellCompletionScript(fishCompletionScript, replacements)
@@ -286,11 +320,14 @@ func generateFishCompletionScript(request shellCompletionScriptRequest) string {
 
 func generatePowerShellCompletionScript(request shellCompletionScriptRequest) string {
 	identifier := shellCompletionIdentifier(request.ApplicationName)
+	application := powerShellSingleQuoted(request.ApplicationName)
+	activation := powerShellSingleQuoted(request.ActivationEnvironment)
+	value := powerShellSingleQuoted(request.ActivationValue)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, powerShellSingleQuoted(request.ApplicationName),
-		shellTemplateActivationMarker, powerShellSingleQuoted(request.ActivationEnvironment),
-		shellTemplateActivationValueMarker, powerShellSingleQuoted(request.ActivationValue),
+		shellTemplateAppMarker, application,
+		shellTemplateActivationMarker, activation,
+		shellTemplateActivationValueMarker, value,
 		"@@BT@@", "`",
 	}
 	return renderShellCompletionScript(powerShellCompletionScript, replacements)
@@ -298,10 +335,12 @@ func generatePowerShellCompletionScript(request shellCompletionScriptRequest) st
 
 func generateZshCompletionScript(request shellCompletionScriptRequest) string {
 	identifier := shellCompletionIdentifier(request.ApplicationName)
+	application := shellSingleQuoted(request.ApplicationName)
+	activation := shellSingleQuoted(request.ActivationEnvironment)
 	replacements := []string{
 		shellTemplateIDMarker, identifier,
-		shellTemplateAppMarker, shellSingleQuoted(request.ApplicationName),
-		shellTemplateActivationMarker, shellSingleQuoted(request.ActivationEnvironment),
+		shellTemplateAppMarker, application,
+		shellTemplateActivationMarker, activation,
 		shellTemplateActivationValueMarker, request.ActivationValue,
 	}
 	return renderShellCompletionScript(zshCompletionScript, replacements)

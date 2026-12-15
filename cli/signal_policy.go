@@ -36,166 +36,166 @@ type signalMatches[C any] struct {
 }
 
 // Interrupt starts a selector for the source's interrupt semantic signal class.
-func (matches signalMatches[C]) Interrupt() signalSelector[C] {
-	return stageSignalSelector(matches, signalSelectorKindInterrupt, nil)
+func (m signalMatches[C]) Interrupt() signalSelector[C] {
+	return stageSignalSelector(m, signalSelectorKindInterrupt, nil)
 }
 
 // Terminate starts a selector for the source's terminate semantic signal class.
-func (matches signalMatches[C]) Terminate() signalSelector[C] {
-	return stageSignalSelector(matches, signalSelectorKindTerminate, nil)
+func (m signalMatches[C]) Terminate() signalSelector[C] {
+	return stageSignalSelector(m, signalSelectorKindTerminate, nil)
 }
 
 // Shutdown starts a selector for the source's shutdown semantic signal class.
-func (matches signalMatches[C]) Shutdown() signalSelector[C] {
-	return stageSignalSelector(matches, signalSelectorKindShutdown, nil)
+func (m signalMatches[C]) Shutdown() signalSelector[C] {
+	return stageSignalSelector(m, signalSelectorKindShutdown, nil)
 }
 
 // On starts a selector for the exact supplied signals.
-func (matches signalMatches[C]) On(selected ...Signal) signalSelector[C] {
-	return stageSignalSelector(matches, signalSelectorKindListed, selected)
+func (m signalMatches[C]) On(selected ...Signal) signalSelector[C] {
+	return stageSignalSelector(m, signalSelectorKindListed, selected)
 }
 
 // Asynchronous starts a selector for the source's asynchronous semantic signal class.
-func (matches signalMatches[C]) Asynchronous() signalSelector[C] {
-	return stageSignalSelector(matches, signalSelectorKindAsynchronous, nil)
+func (m signalMatches[C]) Asynchronous() signalSelector[C] {
+	return stageSignalSelector(m, signalSelectorKindAsynchronous, nil)
 }
 
 // When restricts this selector to events whose declared Condition is satisfied.
-func (selector signalSelector[C]) When(condition Condition) signalSelector[C] {
-	return signalSelectorWhen(selector, condition)
+func (s signalSelector[C]) When(condition Condition) signalSelector[C] {
+	return signalSelectorWhen(s, condition)
 }
 
 // Unless restricts this selector to events whose declared Condition is not satisfied.
-func (selector signalSelector[C]) Unless(condition Condition) signalSelector[C] {
-	return signalSelectorUnless(selector, condition)
+func (s signalSelector[C]) Unless(condition Condition) signalSelector[C] {
+	return signalSelectorUnless(s, condition)
 }
 
 // Except excludes the supplied exact signals from this selector.
-func (selector signalSelector[C]) Except(excluded ...Signal) signalSelector[C] {
-	return signalSelectorExcept(selector, excluded)
+func (s signalSelector[C]) Except(excluded ...Signal) signalSelector[C] {
+	return signalSelectorExcept(s, excluded)
 }
 
 // Origin restricts matching to the supplied source-origin classes.
-func (selector signalSelector[C]) Origin(allowed ...SignalOrigin) signalSelector[C] {
-	return signalSelectorOrigins(selector, allowed)
+func (s signalSelector[C]) Origin(allowed ...SignalOrigin) signalSelector[C] {
+	return signalSelectorOrigins(s, allowed)
 }
 
 // ExceptOrigin excludes the supplied source-origin classes.
-func (selector signalSelector[C]) ExceptOrigin(excluded ...SignalOrigin) signalSelector[C] {
-	return signalSelectorExcludedOrigins(selector, excluded)
+func (s signalSelector[C]) ExceptOrigin(excluded ...SignalOrigin) signalSelector[C] {
+	return signalSelectorExcludedOrigins(s, excluded)
 }
 
 // ExceptSender excludes events whose sender is target; phase legality still depends on whether
 // application-owned target behavior is available.
-func (selector signalSelector[C]) ExceptSender(target SignalTarget[C]) signalSelector[C] {
-	return signalSelectorSender(selector, target)
+func (s signalSelector[C]) ExceptSender(target SignalTarget[C]) signalSelector[C] {
+	return signalSelectorSender(s, target)
 }
 
 // During restricts matching to the supplied semantic signal phases.
-func (selector signalSelector[C]) During(phases ...SignalPhase) signalSelector[C] {
-	return signalSelectorPhases(selector, phases)
+func (s signalSelector[C]) During(phases ...SignalPhase) signalSelector[C] {
+	return signalSelectorPhases(s, phases)
 }
 
 // At fixes the occurrence selector to exactly count for this policy lineage.
-func (selector signalSelector[C]) At(count int) signalPolicyMatch[C] {
-	return signalOccurrence(selector, count, count)
+func (s signalSelector[C]) At(count int) signalPolicyMatch[C] {
+	return signalOccurrence(s, count, count)
 }
 
 // AtMost fixes the occurrence selector to occurrences up to count.
-func (selector signalSelector[C]) AtMost(count int) signalPolicyMatch[C] {
-	return signalOccurrence(selector, 1, count)
+func (s signalSelector[C]) AtMost(count int) signalPolicyMatch[C] {
+	return signalOccurrence(s, 1, count)
 }
 
 // AtLeast fixes the occurrence selector to occurrences from count onward.
-func (selector signalSelector[C]) AtLeast(count int) signalPolicyMatch[C] {
-	return signalOccurrence(selector, count, 0)
+func (s signalSelector[C]) AtLeast(count int) signalPolicyMatch[C] {
+	return signalOccurrence(s, count, 0)
 }
 
 // Between fixes the occurrence selector to the inclusive occurrence range.
-func (selector signalSelector[C]) Between(minimum, maximum int) signalPolicyMatch[C] {
-	return signalOccurrence(selector, minimum, maximum)
+func (s signalSelector[C]) Between(minimum, maximum int) signalPolicyMatch[C] {
+	return signalOccurrence(s, minimum, maximum)
 }
 
 // Each selects per-event aggregation for fixed signal routing windows.
-func (selector signalSelector[C]) Each() signalAggregationMatch[C] {
-	return signalAggregation(selector, SignalAggregationEach)
+func (s signalSelector[C]) Each() signalAggregationMatch[C] {
+	return signalAggregation(s, SignalAggregationEach)
 }
 
 // Coalesce selects coalesced-window aggregation, preserving the full occurrence range while using
 // the first notification as the representative.
-func (selector signalSelector[C]) Coalesce() signalAggregationMatch[C] {
-	return signalAggregation(selector, SignalAggregationCoalesced)
+func (s signalSelector[C]) Coalesce() signalAggregationMatch[C] {
+	return signalAggregation(s, SignalAggregationCoalesced)
 }
 
 // Latest selects latest-window aggregation, preserving the full occurrence range while using the
 // last notification as the representative.
-func (selector signalSelector[C]) Latest() signalAggregationMatch[C] {
-	return signalAggregation(selector, SignalAggregationLatest)
+func (s signalSelector[C]) Latest() signalAggregationMatch[C] {
+	return signalAggregation(s, SignalAggregationLatest)
 }
 
 // Deferred marks this policy for dynamic action-dispatch deferral; source acceptance, counting, and
 // nondeferred policies continue normally.
-func (selector signalSelector[C]) Deferred() signalPolicyMatch[C] {
-	return signalPolicyDeferred[C](selector)
+func (s signalSelector[C]) Deferred() signalPolicyMatch[C] {
+	return signalPolicyDeferred[C](s)
 }
 
 // ContinueMatching allows later matching policies for the same event only after this policy's
 // immediate action sequence succeeds.
-func (selector signalSelector[C]) ContinueMatching() signalPolicyMatch[C] {
-	return signalPolicyContinueMatching[C](selector)
+func (s signalSelector[C]) ContinueMatching() signalPolicyMatch[C] {
+	return signalPolicyContinueMatching[C](s)
 }
 
 // ContinueMatching allows later matching policies only after this policy's immediate sequence
 // succeeds.
-func (match signalPolicyMatch[C]) ContinueMatching() signalPolicyMatch[C] {
-	return signalPolicyContinueMatching[C](match)
+func (m signalPolicyMatch[C]) ContinueMatching() signalPolicyMatch[C] {
+	return signalPolicyContinueMatching[C](m)
 }
 
 // Hint attaches ordinary localizable source text to the signal policy without changing matching or
 // action semantics.
-func (selector signalSelector[C]) Hint(hint string) signalPolicyMatch[C] {
-	return signalPolicyHint[C](selector, hint)
+func (s signalSelector[C]) Hint(hint string) signalPolicyMatch[C] {
+	return signalPolicyHint[C](s, hint)
 }
 
 // Each selects per-event aggregation for the already occurrence-qualified match.
-func (match signalPolicyMatch[C]) Each() signalAggregationMatch[C] {
-	return signalAggregation(match, SignalAggregationEach)
+func (m signalPolicyMatch[C]) Each() signalAggregationMatch[C] {
+	return signalAggregation(m, SignalAggregationEach)
 }
 
 // Coalesce selects coalesced-window aggregation for the already occurrence-qualified match.
-func (match signalPolicyMatch[C]) Coalesce() signalAggregationMatch[C] {
-	return signalAggregation(match, SignalAggregationCoalesced)
+func (m signalPolicyMatch[C]) Coalesce() signalAggregationMatch[C] {
+	return signalAggregation(m, SignalAggregationCoalesced)
 }
 
 // Latest selects latest-window aggregation for the already occurrence-qualified match.
-func (match signalPolicyMatch[C]) Latest() signalAggregationMatch[C] {
-	return signalAggregation(match, SignalAggregationLatest)
+func (m signalPolicyMatch[C]) Latest() signalAggregationMatch[C] {
+	return signalAggregation(m, SignalAggregationLatest)
 }
 
 // Deferred marks the occurrence-qualified policy for dynamic action-dispatch deferral.
-func (match signalPolicyMatch[C]) Deferred() signalPolicyMatch[C] {
-	return signalPolicyDeferred[C](match)
+func (m signalPolicyMatch[C]) Deferred() signalPolicyMatch[C] {
+	return signalPolicyDeferred[C](m)
 }
 
 // Hint attaches ordinary localizable source text without altering the qualified match.
-func (match signalPolicyMatch[C]) Hint(hint string) signalPolicyMatch[C] {
-	return signalPolicyHint[C](match, hint)
+func (m signalPolicyMatch[C]) Hint(hint string) signalPolicyMatch[C] {
+	return signalPolicyHint[C](m, hint)
 }
 
 // Deferred marks this aggregated policy for dynamic action-dispatch deferral.
-func (match signalAggregationMatch[C]) Deferred() signalAggregationMatch[C] {
-	return signalAggregationDeferred[C](match)
+func (m signalAggregationMatch[C]) Deferred() signalAggregationMatch[C] {
+	return signalAggregationDeferred[C](m)
 }
 
 // ContinueMatching allows later matching policies only after this policy's immediate sequence
 // succeeds.
-func (match signalAggregationMatch[C]) ContinueMatching() signalAggregationMatch[C] {
-	return signalAggregationContinueMatching[C](match)
+func (m signalAggregationMatch[C]) ContinueMatching() signalAggregationMatch[C] {
+	return signalAggregationContinueMatching[C](m)
 }
 
 // Hint attaches ordinary localizable source text without changing aggregation or selection.
-func (match signalAggregationMatch[C]) Hint(hint string) signalAggregationMatch[C] {
-	return signalAggregationHint[C](match, hint)
+func (m signalAggregationMatch[C]) Hint(hint string) signalAggregationMatch[C] {
+	return signalAggregationHint[C](m, hint)
 }
 
 type signalConditionClause struct {
@@ -210,7 +210,7 @@ type authoringSignalTarget struct {
 	validName     bool
 }
 
-type signalCounterLineage struct{}
+type signalCounterLineage struct{ _ byte }
 
 type signalMatchData struct {
 	kind            signalSelectorKind
@@ -342,16 +342,18 @@ func signalSelectorUnless[C any](selector signalSelector[C], condition Condition
 }
 
 func signalSelectorWithCondition[C any](selector signalSelector[C], clause signalConditionClause) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
-	condition := clause.condition
-	if condition.state == nil || !condition.state.valid || condition.state.owner != impl.owner {
-		impl.valid = false
-	} else {
+
+	if clause.condition.state.validFor(impl.owner) {
 		impl.conditions = append(impl.conditions, clause)
+	} else {
+		impl.valid = false
 	}
+
 	result := signalSelector[C]{
 		state: impl,
 	}
@@ -359,7 +361,8 @@ func signalSelectorWithCondition[C any](selector signalSelector[C], clause signa
 }
 
 func signalSelectorExcept[C any](selector signalSelector[C], excluded []Signal) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
@@ -375,7 +378,8 @@ func signalSelectorExcept[C any](selector signalSelector[C], excluded []Signal) 
 }
 
 func signalSelectorOrigins[C any](selector signalSelector[C], origins []SignalOrigin) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
@@ -391,7 +395,8 @@ func signalSelectorOrigins[C any](selector signalSelector[C], origins []SignalOr
 }
 
 func signalSelectorExcludedOrigins[C any](selector signalSelector[C], origins []SignalOrigin) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
@@ -407,7 +412,8 @@ func signalSelectorExcludedOrigins[C any](selector signalSelector[C], origins []
 }
 
 func signalSelectorSender[C any](selector signalSelector[C], target SignalTarget[C]) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
@@ -425,7 +431,8 @@ func signalSelectorSender[C any](selector signalSelector[C], target SignalTarget
 }
 
 func signalSelectorPhases[C any](selector signalSelector[C], phases []SignalPhase) signalSelector[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalSelector[C]{}
 	}
@@ -442,11 +449,14 @@ func signalSelectorPhases[C any](selector signalSelector[C], phases []SignalPhas
 }
 
 func signalOccurrence[C any](selector signalSelector[C], minimum, maximum int) signalPolicyMatch[C] {
-	impl := cloneSignalMatch(signalMatchImpl[C](selector))
+	matchState := signalMatchImpl[C](selector)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalPolicyMatch[C]{}
 	}
-	if minimum < 1 || maximum < 0 || maximum != 0 && maximum < minimum {
+	minimumInvalid := minimum < 1 || maximum < 0
+	maximumInvalid := maximum != 0 && maximum < minimum
+	if minimumInvalid || maximumInvalid {
 		impl.valid = false
 	} else {
 		impl.minimum = minimum
@@ -459,7 +469,8 @@ func signalOccurrence[C any](selector signalSelector[C], minimum, maximum int) s
 }
 
 func signalAggregation[C any](match SignalMatch[C], aggregation SignalAggregation) signalAggregationMatch[C] {
-	impl := cloneSignalMatch(signalMatchImpl(match))
+	matchState := signalMatchImpl(match)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return signalAggregationMatch[C]{}
 	}
@@ -471,7 +482,8 @@ func signalAggregation[C any](match SignalMatch[C], aggregation SignalAggregatio
 }
 
 func signalDeferredMatch[C any](match SignalMatch[C]) *authoringSignalMatch {
-	impl := cloneSignalMatch(signalMatchImpl(match))
+	matchState := signalMatchImpl(match)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return nil
 	}
@@ -485,7 +497,8 @@ func signalDeferredMatch[C any](match SignalMatch[C]) *authoringSignalMatch {
 }
 
 func signalContinueMatchingMatch[C any](match SignalMatch[C]) *authoringSignalMatch {
-	impl := cloneSignalMatch(signalMatchImpl(match))
+	matchState := signalMatchImpl(match)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return nil
 	}
@@ -499,7 +512,8 @@ func signalContinueMatchingMatch[C any](match SignalMatch[C]) *authoringSignalMa
 }
 
 func signalHintMatch[C any](match SignalMatch[C], hint string) *authoringSignalMatch {
-	impl := cloneSignalMatch(signalMatchImpl(match))
+	matchState := signalMatchImpl(match)
+	impl := cloneSignalMatch(matchState)
 	if impl == nil {
 		return nil
 	}
@@ -513,43 +527,49 @@ func signalHintMatch[C any](match SignalMatch[C], hint string) *authoringSignalM
 }
 
 func signalPolicyDeferred[C any](match SignalMatch[C]) signalPolicyMatch[C] {
+	state := signalDeferredMatch(match)
 	result := signalPolicyMatch[C]{
-		state: signalDeferredMatch(match),
+		state: state,
 	}
 	return result
 }
 
 func signalPolicyContinueMatching[C any](match SignalMatch[C]) signalPolicyMatch[C] {
+	state := signalContinueMatchingMatch(match)
 	result := signalPolicyMatch[C]{
-		state: signalContinueMatchingMatch(match),
+		state: state,
 	}
 	return result
 }
 
 func signalPolicyHint[C any](match SignalMatch[C], hint string) signalPolicyMatch[C] {
+	state := signalHintMatch(match, hint)
 	result := signalPolicyMatch[C]{
-		state: signalHintMatch(match, hint),
+		state: state,
 	}
 	return result
 }
 
 func signalAggregationDeferred[C any](match SignalMatch[C]) signalAggregationMatch[C] {
+	state := signalDeferredMatch(match)
 	result := signalAggregationMatch[C]{
-		state: signalDeferredMatch(match),
+		state: state,
 	}
 	return result
 }
 
 func signalAggregationContinueMatching[C any](match SignalMatch[C]) signalAggregationMatch[C] {
+	state := signalContinueMatchingMatch(match)
 	result := signalAggregationMatch[C]{
-		state: signalContinueMatchingMatch(match),
+		state: state,
 	}
 	return result
 }
 
 func signalAggregationHint[C any](match SignalMatch[C], hint string) signalAggregationMatch[C] {
+	state := signalHintMatch(match, hint)
 	result := signalAggregationMatch[C]{
-		state: signalHintMatch(match, hint),
+		state: state,
 	}
 	return result
 }
@@ -560,8 +580,9 @@ func stageSignalClear[C any](signals *Signals[C]) {
 	}
 
 	signals.session.use(func(draft *declarationDraft, command commandRef) {
+		position := draft.nextPosition()
 		record := signalClearDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  signals.profile,
 			valid:    true,
@@ -575,13 +596,15 @@ func stageSignalPolicy[C any](signals *Signals[C], match SignalMatch[C], plan Si
 		panicBuilderMisuse()
 	}
 
-	m := cloneSignalMatch(signalMatchImpl(match))
+	matchState := signalMatchImpl(match)
+	m := cloneSignalMatch(matchState)
 	p := signalActionPlanStateOf(plan)
 	signals.session.use(func(draft *declarationDraft, command commandRef) {
 		valid := m != nil && p != nil && m.valid && p.valid && !p.pendingDelay &&
 			m.owner == draft.identity && p.owner == draft.identity && len(p.actions) > 0
+		position := draft.nextPosition()
 		record := signalPolicyDraft{
-			position: draft.nextPosition(),
+			position: position,
 			command:  command,
 			profile:  signals.profile,
 			match:    m,
@@ -593,7 +616,7 @@ func stageSignalPolicy[C any](signals *Signals[C], match SignalMatch[C], plan Si
 }
 
 func validSignalList(values []Signal) bool {
-	seen := map[Signal]struct{}{}
+	seen := make(map[Signal]struct{})
 	for _, signal := range values {
 		if !signal.valid() {
 			return false
@@ -607,7 +630,7 @@ func validSignalList(values []Signal) bool {
 }
 
 func validSignalOrigins(values []SignalOrigin) bool {
-	seen := map[SignalOrigin]struct{}{}
+	seen := make(map[SignalOrigin]struct{})
 	for _, v := range values {
 		if v < SignalOriginTerminal || v > SignalOriginRuntime {
 			return false
@@ -624,7 +647,7 @@ func validSignalPhases(values []SignalPhase) bool {
 	if len(values) == 0 {
 		return false
 	}
-	seen := map[SignalPhase]struct{}{}
+	seen := make(map[SignalPhase]struct{})
 	for _, v := range values {
 		if v < SignalPhaseResolution || v > SignalPhaseCleanup {
 			return false
@@ -656,19 +679,20 @@ type signalPolicyRecord struct {
 
 func acceptSignalPolicyRecord(id SignalPolicyID, command CommandID, position declarationPosition) signalPolicyRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := signalPolicyRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record
 }
 
-func (record signalPolicyRecord) Definition() (signalPolicyDefinition, bool) {
-	return record.definition, record.definition.Valid()
+func (r signalPolicyRecord) Definition() (signalPolicyDefinition, bool) {
+	return r.definition, r.definition.Valid()
 }
 
-func (record signalPolicyRecord) Counter() (SignalCounterID, bool) {
-	return record.counter, record.counter.present()
+func (r signalPolicyRecord) Counter() (SignalCounterID, bool) {
+	return r.counter, r.counter.present()
 }
 
 type signalCounterRecord struct {
@@ -680,8 +704,9 @@ func acceptSignalCounterRecord(id SignalCounterID, policy SignalPolicyID, positi
 	if !policy.present() {
 		panic("semantic: invalid signal-policy identity")
 	}
+	meta := acceptRecordMeta(id, position)
 	record := signalCounterRecord{
-		meta:   acceptRecordMeta(id, position),
+		meta:   meta,
 		policy: policy,
 	}
 	return record
@@ -698,21 +723,21 @@ const (
 	signalSelectorKindShutdown
 )
 
-func (kind signalSelectorKind) Valid() bool {
-	return kind >= signalSelectorKindInterrupt && kind <= signalSelectorKindShutdown
+func (k signalSelectorKind) Valid() bool {
+	return k >= signalSelectorKindInterrupt && k <= signalSelectorKindShutdown
 }
 
 // Only an explicit listed selector carries included signal identities. Other
 // accepted selector modes are class interpretations, not empty list carriers.
-type signalSelectorPayload interface{ isSignalSelectorPayload() }
+type signalSelectorPayload interface{ signalSelectorPayload() }
 
 type (
 	listedSignalSelector struct{ signals []Signal }
 	classSignalSelector  struct{ kind signalSelectorKind }
 )
 
-func (listedSignalSelector) isSignalSelectorPayload() {}
-func (classSignalSelector) isSignalSelectorPayload()  {}
+func (listedSignalSelector) signalSelectorPayload() {}
+func (classSignalSelector) signalSelectorPayload()  {}
 
 type signalSelectorDefinition struct {
 	payload              signalSelectorPayload
@@ -724,58 +749,57 @@ type signalSelectorDefinition struct {
 	phases               []SignalPhase
 }
 
-type signalSelectorInput struct {
-	Kind            signalSelectorKind
-	Signals         []Signal
-	ExcludedSignals []Signal
-	Origins         []SignalOrigin
-	ExcludedOrigins []SignalOrigin
-	ExcludedSender  string
-	Phases          []SignalPhase
-}
-
-func acceptSignalSelectorDefinition(input signalSelectorInput) signalSelectorDefinition {
+func (m signalMatchData) selector() (signalSelectorDefinition, bool) {
+	phases := slices.Clone(m.phases)
+	if len(phases) == 0 {
+		phases = []SignalPhase{SignalPhaseExecution}
+	}
+	excludedSignals := slices.Clone(m.excludedSignals)
+	origins := slices.Clone(m.origins)
+	excludedOrigins := slices.Clone(m.excludedOrigins)
 	definition := signalSelectorDefinition{
-		excludedSignals: append([]Signal(nil), input.ExcludedSignals...),
-		origins:         append([]SignalOrigin(nil), input.Origins...),
-		excludedOrigins: append([]SignalOrigin(nil), input.ExcludedOrigins...),
-		excludedSender:  input.ExcludedSender,
-		phases:          append([]SignalPhase(nil), input.Phases...),
+		excludedSignals: excludedSignals,
+		origins:         origins,
+		excludedOrigins: excludedOrigins,
+		excludedSender:  m.excludedSender.name,
+		phases:          phases,
 	}
-
-	if input.Kind == signalSelectorKindListed {
+	if m.kind == signalSelectorKindListed {
+		signals := slices.Clone(m.signals)
 		definition.payload = listedSignalSelector{
-			signals: append([]Signal(nil), input.Signals...),
+			signals: signals,
 		}
-	} else if len(input.Signals) == 0 {
+	} else if len(m.signals) == 0 {
 		definition.payload = classSignalSelector{
-			kind: input.Kind,
+			kind: m.kind,
 		}
 	}
-	return definition
+	if !definition.Valid() {
+		return signalSelectorDefinition{}, false
+	}
+	return definition, true
 }
 
-func (selector signalSelectorDefinition) WithExcludedSenderTarget(target signalTargetDefinition) signalSelectorDefinition {
-	if selector.excludedSender == "" || target.Name() != selector.excludedSender || target.MatchesSender() == nil {
-		selector.payload = nil
-		return selector
-	}
-	selector.excludedSenderTarget = target
-	return selector
-}
-
-func (selector signalSelectorDefinition) Valid() bool {
-	if !selector.Kind().Valid() || len(selector.phases) == 0 {
+func (s signalSelectorDefinition) Valid() bool {
+	kind := s.Kind()
+	if !kind.Valid() {
 		return false
 	}
-	if listed, ok := selector.payload.(listedSignalSelector); ok && len(listed.signals) == 0 {
+	if len(s.phases) == 0 {
 		return false
 	}
-	if !validSignalSet(selector.Signals()) || !validSignalSet(selector.excludedSignals) {
+	if listed, ok := s.payload.(listedSignalSelector); ok {
+		if len(listed.signals) == 0 {
+			return false
+		}
+		if !validSignalSet(listed.signals) {
+			return false
+		}
+	}
+	if !validSignalSet(s.excludedSignals) {
 		return false
 	}
-	seenOrigins := make(map[SignalOrigin]struct{}, len(selector.origins)+len(selector.excludedOrigins))
-	for _, values := range [][]SignalOrigin{selector.origins, selector.excludedOrigins} {
+	for _, values := range [][]SignalOrigin{s.origins, s.excludedOrigins} {
 		local := make(map[SignalOrigin]struct{}, len(values))
 		for _, origin := range values {
 			if origin < SignalOriginTerminal || origin > SignalOriginRuntime {
@@ -785,11 +809,10 @@ func (selector signalSelectorDefinition) Valid() bool {
 				return false
 			}
 			local[origin] = struct{}{}
-			seenOrigins[origin] = struct{}{}
 		}
 	}
-	seenPhases := make(map[SignalPhase]struct{}, len(selector.phases))
-	for _, phase := range selector.phases {
+	seenPhases := make(map[SignalPhase]struct{}, len(s.phases))
+	for _, phase := range s.phases {
 		if !phase.valid() {
 			return false
 		}
@@ -801,8 +824,8 @@ func (selector signalSelectorDefinition) Valid() bool {
 	return true
 }
 
-func (selector signalSelectorDefinition) Kind() signalSelectorKind {
-	switch payload := selector.payload.(type) {
+func (s signalSelectorDefinition) Kind() signalSelectorKind {
+	switch payload := s.payload.(type) {
 	case listedSignalSelector:
 		return signalSelectorKindListed
 	case classSignalSelector:
@@ -812,36 +835,32 @@ func (selector signalSelectorDefinition) Kind() signalSelectorKind {
 	}
 }
 
-// Signals returns the selector's explicitly included semantic signal identities.
-func (selector signalSelectorDefinition) Signals() []Signal {
-	listed, ok := selector.payload.(listedSignalSelector)
+// effectiveListedSignals returns concrete listed membership after exclusions.
+// Class selectors have no concrete membership before source resolution.
+func (s signalSelectorDefinition) effectiveListedSignals() []Signal {
+	listed, ok := s.payload.(listedSignalSelector)
 	if !ok {
 		return nil
 	}
-	return append([]Signal(nil), listed.signals...)
+	return s.withoutExcludedSignals(listed.signals)
 }
 
-// ExcludedSignals returns the selector's explicitly excluded semantic signal identities.
-func (selector signalSelectorDefinition) ExcludedSignals() []Signal {
-	return append([]Signal(nil), selector.excludedSignals...)
-}
-
-func (selector signalSelectorDefinition) Origins() []SignalOrigin {
-	return append([]SignalOrigin(nil), selector.origins...)
-}
-
-func (selector signalSelectorDefinition) ExcludedOrigins() []SignalOrigin {
-	return append([]SignalOrigin(nil), selector.excludedOrigins...)
-}
-
-func (selector signalSelectorDefinition) ExcludedSender() string { return selector.excludedSender }
-
-func (selector signalSelectorDefinition) ExcludedSenderTarget() (signalTargetDefinition, bool) {
-	return selector.excludedSenderTarget, selector.excludedSenderTarget.MatchesSender() != nil
-}
-
-func (selector signalSelectorDefinition) Phases() []SignalPhase {
-	return append([]SignalPhase(nil), selector.phases...)
+func (s signalSelectorDefinition) withoutExcludedSignals(candidates []Signal) []Signal {
+	var excluded map[Signal]struct{}
+	if len(s.excludedSignals) != 0 {
+		excluded = make(map[Signal]struct{}, len(s.excludedSignals))
+		for _, signal := range s.excludedSignals {
+			excluded[signal] = struct{}{}
+		}
+	}
+	result := make([]Signal, 0, len(candidates))
+	for _, signal := range candidates {
+		if _, skip := excluded[signal]; skip {
+			continue
+		}
+		result = append(result, signal)
+	}
+	return result
 }
 
 func validSignalSet(values []Signal) bool {
@@ -861,7 +880,9 @@ func validSignalSet(values []Signal) bool {
 type signalOccurrenceRange struct{ minimum, maximum int }
 
 func acceptSignalOccurrenceRange(minimum, maximum int) signalOccurrenceRange {
-	if minimum < 1 || maximum < 0 || maximum != 0 && maximum < minimum {
+	minimumInvalid := minimum < 1 || maximum < 0
+	maximumInvalid := maximum != 0 && maximum < minimum
+	if minimumInvalid || maximumInvalid {
 		panic("semantic: invalid signal occurrence range")
 	}
 	occurrence := signalOccurrenceRange{
@@ -872,12 +893,11 @@ func acceptSignalOccurrenceRange(minimum, maximum int) signalOccurrenceRange {
 }
 
 func (r signalOccurrenceRange) Valid() bool {
-	return r.minimum >= 1 && r.maximum >= 0 && (r.maximum == 0 || r.maximum >= r.minimum)
+	if r.minimum < 1 || r.maximum < 0 {
+		return false
+	}
+	return r.maximum == 0 || r.maximum >= r.minimum
 }
-
-func (r signalOccurrenceRange) Minimum() int { return r.minimum }
-
-func (r signalOccurrenceRange) Maximum() int { return r.maximum }
 
 type (
 	signalHandlerCallback             func(context.Context, any, any) error
@@ -903,14 +923,6 @@ func acceptSignalTargetDefinition(name string, deliver signalTargetDeliverCallba
 
 func (t signalTargetDefinition) ValidForDelivery() bool { return t.name != "" && t.deliver != nil }
 
-func (t signalTargetDefinition) Name() string { return t.name }
-
-func (t signalTargetDefinition) Deliver() signalTargetDeliverCallback { return t.deliver }
-
-func (t signalTargetDefinition) MatchesSender() signalTargetMatchesSenderCallback {
-	return t.matchesSender
-}
-
 type signalActionKind uint8
 
 const (
@@ -925,14 +937,14 @@ const (
 	signalActionKindEmit
 )
 
-func (kind signalActionKind) Valid() bool {
-	return kind >= signalActionKindIgnore && kind <= signalActionKindEmit
+func (k signalActionKind) Valid() bool {
+	return k >= signalActionKindIgnore && k <= signalActionKindEmit
 }
 
 // Accepted signal actions retain the resolved, mutually exclusive payload
 // through policy publication, schema projection and execution. Scheduling is
 // orthogonal to the selected action and may express an explicit delay source.
-type signalActionPayload interface{ isSignalActionPayload() }
+type signalActionPayload interface{ signalActionPayload() }
 
 type (
 	signalIgnoreAction  struct{}
@@ -959,13 +971,13 @@ type (
 
 // Send source is one literal signal or one resolved value destination.
 type (
-	signalSendOperand        interface{ isSignalSendOperand() }
+	signalSendOperand        interface{ signalSendOperand() }
 	literalSignalOperand     struct{ signal Signal }
 	destinationSignalOperand struct{ value ValueID }
 )
 
-func (literalSignalOperand) isSignalSendOperand()     {}
-func (destinationSignalOperand) isSignalSendOperand() {}
+func (literalSignalOperand) signalSendOperand()     {}
+func (destinationSignalOperand) signalSendOperand() {}
 
 func acceptSignalSendOperand(signal Signal, value ValueID) signalSendOperand {
 	switch {
@@ -987,15 +999,15 @@ func acceptSignalSendOperand(signal Signal, value ValueID) signalSendOperand {
 // Scheduling is independent of action identity but only one accepted delay
 // source is meaningful at a time.
 type (
-	signalDelayPayload     interface{ isSignalDelayPayload() }
+	signalDelayPayload     interface{ signalDelayPayload() }
 	immediateSignalDelay   struct{}
 	fixedSignalDelay       struct{ duration time.Duration }
 	destinationSignalDelay struct{ destination ValueID }
 )
 
-func (immediateSignalDelay) isSignalDelayPayload()   {}
-func (fixedSignalDelay) isSignalDelayPayload()       {}
-func (destinationSignalDelay) isSignalDelayPayload() {}
+func (immediateSignalDelay) signalDelayPayload()   {}
+func (fixedSignalDelay) signalDelayPayload()       {}
+func (destinationSignalDelay) signalDelayPayload() {}
 
 func acceptSignalDelay(delayed bool, duration time.Duration, value ValueID) signalDelayPayload {
 	switch {
@@ -1016,14 +1028,14 @@ func acceptSignalDelay(delayed bool, duration time.Duration, value ValueID) sign
 	}
 }
 
-func (signalIgnoreAction) isSignalActionPayload()      {}
-func (signalCancelAction) isSignalActionPayload()      {}
-func (signalReraiseAction) isSignalActionPayload()     {}
-func (signalHandleAction) isSignalActionPayload()      {}
-func (signalForwardDefinition) isSignalActionPayload() {}
-func (signalSendDefinition) isSignalActionPayload()    {}
-func (signalAbortPayload) isSignalActionPayload()      {}
-func (signalEmitDefinition) isSignalActionPayload()    {}
+func (signalIgnoreAction) signalActionPayload()      {}
+func (signalCancelAction) signalActionPayload()      {}
+func (signalReraiseAction) signalActionPayload()     {}
+func (signalHandleAction) signalActionPayload()      {}
+func (signalForwardDefinition) signalActionPayload() {}
+func (signalSendDefinition) signalActionPayload()    {}
+func (signalAbortPayload) signalActionPayload()      {}
+func (signalEmitDefinition) signalActionPayload()    {}
 
 type signalActionDefinition struct {
 	payload   signalActionPayload
@@ -1080,9 +1092,9 @@ func (a signalActionDefinition) Name() string {
 	case signalHandleAction:
 		return value.name
 	case signalForwardDefinition:
-		return value.target.Name()
+		return value.target.name
 	case signalSendDefinition:
-		return value.target.Name()
+		return value.target.name
 	default:
 		return ""
 	}
@@ -1166,8 +1178,6 @@ func (a signalActionDefinition) ExitCode() int {
 	return 0
 }
 
-func (a signalActionDefinition) Sensitive() bool { return a.sensitive }
-
 type signalPolicyDefinition struct {
 	selector         signalSelectorDefinition
 	occurrence       signalOccurrenceRange
@@ -1182,53 +1192,39 @@ type signalPolicyDefinition struct {
 	requiredHost     SignalHostCapabilities
 }
 
-type semanticSignalPolicyMatch struct {
-	Selector         signalSelectorDefinition
-	Occurrence       signalOccurrenceRange
-	Aggregation      SignalAggregation
-	Deferred         bool
-	ContinueMatching bool
-	Hint             string
-}
-
-type signalPolicyActivation struct {
-	Condition condition
-	Present   bool
-}
-
-type signalPolicyRequirements struct {
-	Source SignalSourceCapabilities
-	Host   SignalHostCapabilities
-}
-
-type signalPolicyCandidate struct {
-	Match        semanticSignalPolicyMatch
-	Actions      []signalActionDefinition
-	Activation   signalPolicyActivation
-	Requirements signalPolicyRequirements
-}
-
-func acceptSignalPolicyDefinition(candidate signalPolicyCandidate) signalPolicyDefinition {
-	definition := signalPolicyDefinition{
-		selector:         candidate.Match.Selector,
-		occurrence:       candidate.Match.Occurrence,
-		aggregation:      candidate.Match.Aggregation,
-		deferred:         candidate.Match.Deferred,
-		continueMatching: candidate.Match.ContinueMatching,
-		hint:             candidate.Match.Hint,
-		actions:          append([]signalActionDefinition(nil), candidate.Actions...),
-		activation:       candidate.Activation.Condition,
-		hasActivation:    candidate.Activation.Present,
-		requiredSource:   candidate.Requirements.Source,
-		requiredHost:     candidate.Requirements.Host,
+func (d signalPolicyDefinition) snapshot() signalPolicyDefinition {
+	selector := d.selector
+	selector.excludedSignals = append([]Signal(nil), selector.excludedSignals...)
+	selector.origins = append([]SignalOrigin(nil), selector.origins...)
+	selector.excludedOrigins = append([]SignalOrigin(nil), selector.excludedOrigins...)
+	selector.phases = append([]SignalPhase(nil), selector.phases...)
+	if listed, ok := selector.payload.(listedSignalSelector); ok {
+		listed.signals = append([]Signal(nil), listed.signals...)
+		selector.payload = listed
 	}
-
-	return definition
+	d.selector = selector
+	d.actions = append([]signalActionDefinition(nil), d.actions...)
+	d.activation = d.activation.snapshot()
+	return d
 }
 
 func (d signalPolicyDefinition) Valid() bool {
-	if !d.selector.Valid() || !d.occurrence.Valid() || !d.aggregation.valid() || len(d.actions) == 0 ||
-		d.requiredSource&^signalSourceCapabilityMask != 0 || d.requiredHost&^signalHostCapabilityMask != 0 {
+	if !d.selector.Valid() {
+		return false
+	}
+	if !d.occurrence.Valid() {
+		return false
+	}
+	if !d.aggregation.valid() {
+		return false
+	}
+	if len(d.actions) == 0 {
+		return false
+	}
+	if d.requiredSource&^signalSourceCapabilityMask != 0 {
+		return false
+	}
+	if d.requiredHost&^signalHostCapabilityMask != 0 {
 		return false
 	}
 	if d.hasActivation && !d.activation.Valid() {
@@ -1242,31 +1238,7 @@ func (d signalPolicyDefinition) Valid() bool {
 	return true
 }
 
-func (d signalPolicyDefinition) Selector() signalSelectorDefinition { return d.selector }
-
-func (d signalPolicyDefinition) Occurrence() signalOccurrenceRange { return d.occurrence }
-
-func (d signalPolicyDefinition) Aggregation() SignalAggregation { return d.aggregation }
-
-func (d signalPolicyDefinition) Deferred() bool { return d.deferred }
-
-func (d signalPolicyDefinition) ContinueMatching() bool { return d.continueMatching }
-
-func (d signalPolicyDefinition) Hint() string { return d.hint }
-
-func (d signalPolicyDefinition) Actions() []signalActionDefinition {
-	return append([]signalActionDefinition(nil), d.actions...)
-}
-
 func (d signalPolicyDefinition) Activation() (condition, bool) { return d.activation, d.hasActivation }
-
-func (d signalPolicyDefinition) RequiredSourceCapabilities() SignalSourceCapabilities {
-	return d.requiredSource
-}
-
-func (d signalPolicyDefinition) RequiredHostCapabilities() SignalHostCapabilities {
-	return d.requiredHost
-}
 
 type signalPolicyScope struct {
 	command        CommandID
@@ -1286,11 +1258,3 @@ func acceptSignalPolicyScope(command CommandID, profile GrammarProfileID, clearI
 
 	return result
 }
-
-func (s signalPolicyScope) Command() CommandID { return s.command }
-
-func (s signalPolicyScope) Profile() GrammarProfileID { return s.profile }
-
-func (s signalPolicyScope) ClearInherited() bool { return s.clearInherited }
-
-func (s signalPolicyScope) Position() declarationPosition { return s.position }

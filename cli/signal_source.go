@@ -5,6 +5,16 @@ import (
 	"errors"
 )
 
+// signalSourceDescriptionError retains the underlying rejected host source
+// description with its compile-time acceptance boundary.
+type signalSourceDescriptionError struct{ cause error }
+
+func (e signalSourceDescriptionError) Error() string {
+	return "compile signal source description: " + e.cause.Error()
+}
+
+func (e signalSourceDescriptionError) Unwrap() error { return e.cause }
+
 const signalClassMask = SignalClassInterrupt | SignalClassTerminate
 
 const signalSourceCapabilityMask = SignalSourceCapabilityOrigin |
@@ -20,9 +30,6 @@ type signalDescriptor struct {
 }
 
 func acceptSignalDescriptor(signal Signal, classes SignalClass, reserved bool, capabilities SignalSourceCapabilities, fidelity SignalSourceDeliveryFidelity) (signalDescriptor, error) {
-	if !signal.valid() || !validSignalDescriptorMetadata(classes, capabilities, fidelity) {
-		return signalDescriptor{}, errInvalidSignalSourceDescription
-	}
 	result := signalDescriptor{
 		signal:       signal,
 		classes:      classes,
@@ -30,61 +37,45 @@ func acceptSignalDescriptor(signal Signal, classes SignalClass, reserved bool, c
 		capabilities: capabilities,
 		fidelity:     fidelity,
 	}
+	if !result.Valid() {
+		return signalDescriptor{}, errInvalidSignalSourceDescription
+	}
 	return result, nil
 }
 
-func (descriptor signalDescriptor) Valid() bool {
-	return descriptor.signal.valid() && validSignalDescriptorMetadata(descriptor.classes, descriptor.capabilities, descriptor.fidelity)
-}
-
-// Signal returns the semantic signal identity described by the source entry.
-func (descriptor signalDescriptor) Signal() Signal { return descriptor.signal }
-
-func (descriptor signalDescriptor) Classes() SignalClass { return descriptor.classes }
-
-func (descriptor signalDescriptor) Reserved() bool { return descriptor.reserved }
-
-type semanticSignalSourceDescription struct {
-	descriptors []signalDescriptor
-}
-
-func acceptSignalSourceDescription(descriptors []signalDescriptor) (semanticSignalSourceDescription, error) {
-	copied := append([]signalDescriptor(nil), descriptors...)
-	for i, descriptor := range copied {
-		if !descriptor.Valid() {
-			return semanticSignalSourceDescription{}, errInvalidSignalSourceDescription
-		}
-		for j := range i {
-			if copied[j].signal == descriptor.signal {
-				return semanticSignalSourceDescription{}, errInvalidSignalSourceDescription
-			}
-		}
+func (d signalDescriptor) Valid() bool {
+	if !d.signal.valid() {
+		return false
 	}
-	description := semanticSignalSourceDescription{
-		descriptors: copied,
-	}
-	return description, nil
+	return validSignalDescriptorMetadata(d.classes, d.capabilities, d.fidelity)
 }
 
-func (description semanticSignalSourceDescription) Valid() bool {
-	for i, descriptor := range description.descriptors {
-		if !descriptor.Valid() {
-			return false
-		}
-		for j := range i {
-			if description.descriptors[j].signal == descriptor.signal {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (description semanticSignalSourceDescription) Descriptors() []signalDescriptor {
-	return append([]signalDescriptor(nil), description.descriptors...)
+type signalDescription struct {
+	order    []Signal
+	bySignal map[Signal]signalDescriptor
 }
 
 const signalHostCapabilityMask = SignalHostCapabilityAbort
+
+func (d signalDescription) compatibility(requirement signalRequirement, host SignalHostCapabilities) (signalCompatibility, error) {
+	if host&^signalHostCapabilityMask != 0 {
+		return signalCompatibility{}, errInvalidSignalSourceDescription
+	}
+	compatibility := signalCompatibility{
+		availableHostCapabilities: host,
+	}
+	for _, signal := range requirement.signals {
+		descriptor, ok := d.bySignal[signal]
+		if !ok {
+			compatibility.missingSignals = append(compatibility.missingSignals, signal)
+			continue
+		}
+		compatibility.resolvedSignals = append(compatibility.resolvedSignals, signal)
+		compatibility.missingSourceCapabilities |= requirement.sourceCapabilities &^ descriptor.capabilities
+	}
+	compatibility.missingHostCapabilities = requirement.hostCapabilities &^ host
+	return compatibility, nil
+}
 
 // signalRequirement is the already-derived effective source/host requirement
 // for one activation frontier. Policy interpretation owns derivation; this value
@@ -97,7 +88,10 @@ type signalRequirement struct {
 }
 
 func acceptSignalRequirement(signals []Signal, sourceCapabilities SignalSourceCapabilities, hostCapabilities SignalHostCapabilities) (signalRequirement, error) {
-	if sourceCapabilities&^signalSourceCapabilityMask != 0 || hostCapabilities&^signalHostCapabilityMask != 0 {
+	if sourceCapabilities&^signalSourceCapabilityMask != 0 {
+		return signalRequirement{}, errInvalidSignalRequirement
+	}
+	if hostCapabilities&^signalHostCapabilityMask != 0 {
 		return signalRequirement{}, errInvalidSignalRequirement
 	}
 	copied := append([]Signal(nil), signals...)
@@ -119,11 +113,6 @@ func acceptSignalRequirement(signals []Signal, sourceCapabilities SignalSourceCa
 	return result, nil
 }
 
-// Signals returns the required semantic signal identities.
-func (requirement signalRequirement) Signals() []Signal {
-	return append([]Signal(nil), requirement.signals...)
-}
-
 type signalCompatibility struct {
 	resolvedSignals           []Signal
 	missingSignals            []Signal
@@ -132,57 +121,7 @@ type signalCompatibility struct {
 	missingHostCapabilities   SignalHostCapabilities
 }
 
-func evaluateSignalCompatibility(description semanticSignalSourceDescription, requirement signalRequirement, availableHostCapabilities SignalHostCapabilities) (signalCompatibility, error) {
-	if !description.Valid() || availableHostCapabilities&^signalHostCapabilityMask != 0 {
-		return signalCompatibility{}, errInvalidSignalSourceDescription
-	}
-	bySignal := make(map[Signal]signalDescriptor, len(description.descriptors))
-	for _, descriptor := range description.descriptors {
-		bySignal[descriptor.signal] = descriptor
-	}
-	compatibility := signalCompatibility{
-		availableHostCapabilities: availableHostCapabilities,
-	}
-	for _, signal := range requirement.signals {
-		descriptor, ok := bySignal[signal]
-		if !ok {
-			compatibility.missingSignals = append(compatibility.missingSignals, signal)
-			continue
-		}
-		compatibility.resolvedSignals = append(compatibility.resolvedSignals, signal)
-		compatibility.missingSourceCapabilities |= requirement.sourceCapabilities &^ descriptor.capabilities
-	}
-	compatibility.missingHostCapabilities = requirement.hostCapabilities &^ availableHostCapabilities
-	return compatibility, nil
-}
-
-// ResolvedSignals returns required signals supplied by the selected sources.
-func (compatibility signalCompatibility) ResolvedSignals() []Signal {
-	return append([]Signal(nil), compatibility.resolvedSignals...)
-}
-
-// MissingSignals returns required signals not supplied by the selected sources.
-func (compatibility signalCompatibility) MissingSignals() []Signal {
-	return append([]Signal(nil), compatibility.missingSignals...)
-}
-
-func (compatibility signalCompatibility) MissingSourceCapabilities() SignalSourceCapabilities {
-	return compatibility.missingSourceCapabilities
-}
-
-func (compatibility signalCompatibility) MissingHostCapabilities() SignalHostCapabilities {
-	return compatibility.missingHostCapabilities
-}
-
 var errInvalidSignalSourceDeclaration = errors.New("cli: invalid signal source declaration")
-
-type signalSourceDescriptionError struct{ cause error }
-
-func (err *signalSourceDescriptionError) Error() string {
-	return "compile signal source description: " + err.cause.Error()
-}
-
-func (err *signalSourceDescriptionError) Unwrap() error { return err.cause }
 
 type signalSourceInput[K comparable] interface {
 	signalSourceDefinition() signalSourceDefinition[K]
@@ -196,21 +135,21 @@ type signalSourceDefinition[K comparable] struct {
 	advanced    bool
 }
 
-func (source SignalSource[K]) signalSourceDefinition() signalSourceDefinition[K] {
+func (s SignalSource[K]) signalSourceDefinition() signalSourceDefinition[K] {
 	definition := signalSourceDefinition[K]{
-		descriptors: source.Signals,
-		open:        source.Open,
-		reraise:     source.Reraise,
+		descriptors: s.Signals,
+		open:        s.Open,
+		reraise:     s.Reraise,
 	}
 
 	return definition
 }
 
-func (source SignalWatchSource[K]) signalSourceDefinition() signalSourceDefinition[K] {
+func (s SignalWatchSource[K]) signalSourceDefinition() signalSourceDefinition[K] {
 	definition := signalSourceDefinition[K]{
-		descriptors: source.Signals,
-		subscribe:   source.Subscribe,
-		reraise:     source.Reraise,
+		descriptors: s.Signals,
+		subscribe:   s.Subscribe,
+		reraise:     s.Reraise,
 		advanced:    true,
 	}
 
@@ -225,15 +164,15 @@ type signalSourceScope[K comparable] struct {
 
 // Signal returns the Commandment semantic identity already established for k by
 // this exact source registration. Unknown k invalidates the enclosing declaration.
-func (scope signalSourceScope[K]) Signal(k K) Signal {
-	if !scope.valid || scope.session == nil {
+func (s signalSourceScope[K]) Signal(k K) Signal {
+	if !s.valid || s.session == nil {
 		return Signal{}
 	}
-	signal, ok := scope.values[k]
+	signal, ok := s.values[k]
 	if ok {
 		return signal
 	}
-	scope.session.useApplication(func(application *applicationDraft, _ *declarationDraft, _ commandRef) {
+	s.session.useApplication(func(application *applicationDraft, _ *declarationDraft, _ commandRef) {
 		application.invalidSignalDeclaration = true
 	})
 	return Signal{}
@@ -241,18 +180,18 @@ func (scope signalSourceScope[K]) Signal(k K) Signal {
 
 // Source installs one static signal source declaration into the root Definition.
 // The returned source-scoped value performs lookup only; it never creates identities lazily.
-func (signals *Signals[C]) Source[K comparable, S signalSourceInput[K]](source S) signalSourceScope[K] {
-	if signals == nil || signals.session == nil {
+func (s *Signals[C]) Source[K comparable, S signalSourceInput[K]](source S) signalSourceScope[K] {
+	if s == nil || s.session == nil {
 		return signalSourceScope[K]{}
 	}
 	definition := source.signalSourceDefinition()
 	var scope signalSourceScope[K]
-	signals.session.useApplication(func(application *applicationDraft, draft *declarationDraft, command commandRef) {
+	s.session.useApplication(func(application *applicationDraft, draft *declarationDraft, command commandRef) {
 		if draft == nil || command != draft.root {
 			application.invalidSignalDeclaration = true
 			return
 		}
-		scope = registerSignalSource(application, signals.session, definition)
+		scope = registerSignalSource(application, s.session, definition)
 	})
 	return scope
 }
@@ -271,24 +210,24 @@ type erasedAdvancedSignalEvent struct {
 
 type erasedAdvancedSignalSubscription struct {
 	setWatch func(context.Context, SignalWatchRevision, []Signal) error
-	events   <-chan erasedAdvancedSignalEvent
+	next     func(<-chan struct{}) (erasedAdvancedSignalEvent, bool)
 	close    SignalClose
 }
 
 // Accepted signal sources have exactly one host activation protocol. A stream
 // returned by either protocol has its own distinct runtime lifetime.
-type compiledSignalSourcePayload interface{ isCompiledSignalSourcePayload() }
+type compiledSignalSourcePayload interface{ compiledSignalSourcePayload() }
 
 type ordinaryCompiledSignalSource struct {
 	open func(context.Context) (erasedOrdinarySignalStream, error)
 }
 
 type advancedCompiledSignalSource struct {
-	subscribe func(context.Context, context.Context, SignalWatchRevision, []Signal) (erasedAdvancedSignalSubscription, error)
+	subscribe func(context.Context, SignalWatchRevision, []Signal) (erasedAdvancedSignalSubscription, error)
 }
 
-func (ordinaryCompiledSignalSource) isCompiledSignalSourcePayload() {}
-func (advancedCompiledSignalSource) isCompiledSignalSourcePayload() {}
+func (ordinaryCompiledSignalSource) compiledSignalSourcePayload() {}
+func (advancedCompiledSignalSource) compiledSignalSourcePayload() {}
 
 type compiledSignalSource struct {
 	id          uint64
@@ -302,8 +241,9 @@ func registerSignalSource[K comparable](application *applicationDraft, session *
 	result := signalSourceScope[K]{
 		session: session,
 	}
-	if application == nil || len(definition.descriptors) == 0 || (definition.advanced && definition.subscribe == nil) ||
-		(!definition.advanced && definition.open == nil) {
+	advancedMissingActivation := definition.advanced && definition.subscribe == nil
+	ordinaryMissingActivation := !definition.advanced && definition.open == nil
+	if application == nil || len(definition.descriptors) == 0 || advancedMissingActivation || ordinaryMissingActivation {
 		if application != nil {
 			application.invalidSignalDeclaration = true
 		}
@@ -314,7 +254,7 @@ func registerSignalSource[K comparable](application *applicationDraft, session *
 	values := make(map[K]Signal, len(descriptors))
 	native := make(map[Signal]K, len(descriptors))
 	canonical := make([]signalDescriptor, 0, len(descriptors))
-	reraisable := 0
+	var reraisable int
 	for _, descriptor := range descriptors {
 		if _, duplicate := values[descriptor.Signal]; duplicate ||
 			!validSignalDescriptorMetadata(descriptor.Classes, descriptor.Capabilities, descriptor.Fidelity) {
@@ -357,12 +297,14 @@ func registerSignalSource[K comparable](application *applicationDraft, session *
 		}
 	}
 	if definition.advanced {
+		subscribe := advancedSignalSourceSubscribe(definition.subscribe, values, native)
 		record.payload = advancedCompiledSignalSource{
-			subscribe: advancedSignalSourceSubscribe(definition.subscribe, values, native),
+			subscribe: subscribe,
 		}
 	} else {
+		open := ordinarySignalSourceOpen(definition.open, values)
 		record.payload = ordinaryCompiledSignalSource{
-			open: ordinarySignalSourceOpen(definition.open, values),
+			open: open,
 		}
 	}
 	application.signalSources = append(application.signalSources, record)
@@ -379,36 +321,40 @@ func ordinarySignalSourceOpen[K comparable](open SignalOpen[K], values map[K]Sig
 		}
 		if stream.Receive == nil {
 			if stream.Close != nil {
-				_ = stream.Close()
+				closeErr := stream.Close()
+				failure := errors.Join(errInvalidSignalSourceDeclaration, closeErr)
+				return erasedOrdinarySignalStream{}, failure
 			}
 			return erasedOrdinarySignalStream{}, errInvalidSignalSourceDeclaration
 		}
-		erasedOrdinarySignalStream := erasedOrdinarySignalStream{
-			receive: func(ctx context.Context) (SignalNotification[Signal], error) {
-				notification, receiveErr := stream.Receive(ctx)
-				if receiveErr != nil {
-					return SignalNotification[Signal]{}, receiveErr
-				}
-				semantic, ok := values[notification.Signal]
-				if !ok {
-					return SignalNotification[Signal]{}, errInvalidSignalSourceDeclaration
-				}
-				signalNotification := SignalNotification[Signal]{
-					Signal:     semantic,
-					Origin:     notification.Origin,
-					Sender:     cloneSignalSender(notification.Sender),
-					ObservedAt: notification.ObservedAt,
-				}
-				return signalNotification, nil
-			},
-			close: stream.Close,
+		receive := func(ctx context.Context) (SignalNotification[Signal], error) {
+			notification, receiveErr := stream.Receive(ctx)
+			if receiveErr != nil {
+				return SignalNotification[Signal]{}, receiveErr
+			}
+			semantic, ok := values[notification.Signal]
+			if !ok {
+				return SignalNotification[Signal]{}, errInvalidSignalSourceDeclaration
+			}
+			sender := cloneSignalSender(notification.Sender)
+			signalNotification := SignalNotification[Signal]{
+				Signal:     semantic,
+				Origin:     notification.Origin,
+				Sender:     sender,
+				ObservedAt: notification.ObservedAt,
+			}
+			return signalNotification, nil
 		}
-		return erasedOrdinarySignalStream, nil
+		result := erasedOrdinarySignalStream{
+			receive: receive,
+			close:   stream.Close,
+		}
+		return result, nil
 	}
 }
 
-func advancedSignalSourceSubscribe[K comparable](subscribe SignalSubscribe[K], values map[K]Signal, native map[Signal]K) func(context.Context, context.Context, SignalWatchRevision, []Signal) (erasedAdvancedSignalSubscription, error) {
-	return func(lifecycleCtx, callCtx context.Context, revision SignalWatchRevision, watched []Signal) (erasedAdvancedSignalSubscription, error) {
+func advancedSignalSourceSubscribe[K comparable](subscribe SignalSubscribe[K], values map[K]Signal, native map[Signal]K) func(context.Context, SignalWatchRevision, []Signal) (erasedAdvancedSignalSubscription, error) {
+	return func(callCtx context.Context, revision SignalWatchRevision, watched []Signal) (erasedAdvancedSignalSubscription, error) {
 		nativeWatch, ok := nativeSignalWatch(watched, native)
 		if !ok {
 			return erasedAdvancedSignalSubscription{}, errInvalidSignalSourceDeclaration
@@ -419,33 +365,41 @@ func advancedSignalSourceSubscribe[K comparable](subscribe SignalSubscribe[K], v
 		}
 		if subscription.Events == nil {
 			if subscription.Close != nil {
-				_ = subscription.Close()
+				closeErr := subscription.Close()
+				failure := errors.Join(errInvalidSignalSourceDeclaration, closeErr)
+				return erasedAdvancedSignalSubscription{}, failure
 			}
 			return erasedAdvancedSignalSubscription{}, errInvalidSignalSourceDeclaration
 		}
-		events := make(chan erasedAdvancedSignalEvent)
-		go forwardAdvancedSignalEvents(lifecycleCtx, subscription.Events, events, values)
+		setWatch := advancedSignalSetWatch(subscription.SetWatch, native)
+		next := advancedSignalEventReader(subscription.Events, values)
 		result := erasedAdvancedSignalSubscription{
-			setWatch: advancedSignalSetWatch(subscription.SetWatch, native),
-			events:   events,
+			setWatch: setWatch,
+			next:     next,
 			close:    subscription.Close,
 		}
 		return result, nil
 	}
 }
 
-func forwardAdvancedSignalEvents[K comparable](lifecycleCtx context.Context, source <-chan SignalSubscriptionEvent[K], events chan<- erasedAdvancedSignalEvent, values map[K]Signal) {
-	defer close(events)
-	for {
+// advancedSignalEventReader adapts the source-owned channel in the activation's
+// single reader. After host Close settles, drain already available events but
+// never wait for new work. Cancellation alone is not a terminal error cutoff.
+func advancedSignalEventReader[K comparable](source <-chan SignalSubscriptionEvent[K], values map[K]Signal) func(<-chan struct{}) (erasedAdvancedSignalEvent, bool) {
+	return func(closed <-chan struct{}) (erasedAdvancedSignalEvent, bool) {
 		var event SignalSubscriptionEvent[K]
 		var ok bool
 		select {
-		case <-lifecycleCtx.Done():
-			return
 		case event, ok = <-source:
-			if !ok {
-				return
+		case <-closed:
+			select {
+			case event, ok = <-source:
+			default:
+				return erasedAdvancedSignalEvent{}, false
 			}
+		}
+		if !ok {
+			return erasedAdvancedSignalEvent{}, false
 		}
 		erased := erasedAdvancedSignalEvent{
 			kind:     event.Kind,
@@ -460,19 +414,16 @@ func forwardAdvancedSignalEvents[K comparable](lifecycleCtx context.Context, sou
 					err:  errInvalidSignalSourceDeclaration,
 				}
 			} else {
+				sender := cloneSignalSender(event.Notification.Sender)
 				erased.notification = SignalNotification[Signal]{
 					Signal:     semantic,
 					Origin:     event.Notification.Origin,
-					Sender:     cloneSignalSender(event.Notification.Sender),
+					Sender:     sender,
 					ObservedAt: event.Notification.ObservedAt,
 				}
 			}
 		}
-		select {
-		case <-lifecycleCtx.Done():
-			return
-		case events <- erased:
-		}
+		return erased, true
 	}
 }
 
@@ -502,35 +453,33 @@ func nativeSignalWatch[K comparable](signals []Signal, native map[Signal]K) ([]K
 }
 
 func validSignalDescriptorMetadata(classes SignalClass, capabilities SignalSourceCapabilities, fidelity SignalSourceDeliveryFidelity) bool {
-	return classes&^signalClassMask == 0 && capabilities&^signalSourceCapabilityMask == 0 &&
-		(fidelity == SignalSourceDeliveryFidelityExact || fidelity == SignalSourceDeliveryFidelityCoalesced)
+	if classes&^signalClassMask != 0 {
+		return false
+	}
+	if capabilities&^signalSourceCapabilityMask != 0 {
+		return false
+	}
+	return fidelity == SignalSourceDeliveryFidelityExact || fidelity == SignalSourceDeliveryFidelityCoalesced
 }
 
 func cloneSignalSender(sender *SignalSender) *SignalSender {
 	if sender == nil {
 		return nil
 	}
-	cloned := *sender
-	return &cloned
+	return new(*sender)
 }
 
-type compiledSignalCatalog struct {
-	sources []compiledSignalSource
-}
-
-func freezeCompiledSignalCatalog(sources []compiledSignalSource) compiledSignalCatalog {
-	result := compiledSignalCatalog{
-		sources: append([]compiledSignalSource(nil), sources...),
-	}
-	for i := range result.sources {
-		result.sources[i].descriptors = append([]signalDescriptor(nil), result.sources[i].descriptors...)
+func freezeCompiledSignalSources(sources []compiledSignalSource) []compiledSignalSource {
+	result := append([]compiledSignalSource(nil), sources...)
+	for i := range result {
+		result[i].descriptors = append([]signalDescriptor(nil), result[i].descriptors...)
 	}
 	return result
 }
 
-func (catalog compiledSignalCatalog) available(includeProcess bool) []compiledSignalSource {
-	result := make([]compiledSignalSource, 0, len(catalog.sources))
-	for _, source := range catalog.sources {
+func availableSignalSources(sources []compiledSignalSource, includeProcess bool) []compiledSignalSource {
+	result := make([]compiledSignalSource, 0, len(sources))
+	for _, source := range sources {
 		if source.process && !includeProcess {
 			continue
 		}
@@ -539,17 +488,37 @@ func (catalog compiledSignalCatalog) available(includeProcess bool) []compiledSi
 	return result
 }
 
-func signalSourceDescription(sources []compiledSignalSource) (semanticSignalSourceDescription, error) {
-	var descriptors []signalDescriptor
+func describeSignalSources(sources []compiledSignalSource) (signalDescription, error) {
+	var total int
 	for _, source := range sources {
-		descriptors = append(descriptors, source.descriptors...)
+		total += len(source.descriptors)
 	}
-	description, err := acceptSignalSourceDescription(descriptors)
-	if err != nil {
-		failure := &signalSourceDescriptionError{
-			cause: err,
+	if total == 0 {
+		return signalDescription{}, nil
+	}
+	order := make([]Signal, 0, total)
+	bySignal := make(map[Signal]signalDescriptor, total)
+	for _, source := range sources {
+		for _, descriptor := range source.descriptors {
+			if !descriptor.Valid() {
+				err := signalSourceDescriptionError{
+					cause: errInvalidSignalSourceDescription,
+				}
+				return signalDescription{}, err
+			}
+			if _, duplicate := bySignal[descriptor.signal]; duplicate {
+				err := signalSourceDescriptionError{
+					cause: errInvalidSignalSourceDescription,
+				}
+				return signalDescription{}, err
+			}
+			bySignal[descriptor.signal] = descriptor
+			order = append(order, descriptor.signal)
 		}
-		return semanticSignalSourceDescription{}, failure
+	}
+	description := signalDescription{
+		order:    order,
+		bySignal: bySignal,
 	}
 	return description, nil
 }
@@ -557,7 +526,7 @@ func signalSourceDescription(sources []compiledSignalSource) (semanticSignalSour
 func sourceForSignal(sources []compiledSignalSource, signal Signal) (compiledSignalSource, bool) {
 	for _, source := range sources {
 		for _, descriptor := range source.descriptors {
-			if descriptor.Signal() == signal {
+			if descriptor.signal == signal {
 				return source, true
 			}
 		}

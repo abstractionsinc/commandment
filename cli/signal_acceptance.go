@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"slices"
 	"time"
 )
 
@@ -10,12 +9,6 @@ type signalEndpointAcceptanceInput struct {
 	key     any
 	binding configurationBinding
 	adapt   signalEndpointAdapter
-}
-
-type signalMatchAcceptanceInput struct {
-	signalMatchData
-
-	lineage any
 }
 
 // Each accepted action carries only the operands meaningful for its kind.
@@ -27,7 +20,7 @@ type signalActionAcceptanceInput struct {
 	delayValue destinationIdentity
 }
 
-type signalAcceptedAction interface{ isAcceptedSignalAction() }
+type signalAcceptedAction interface{ acceptedSignalAction() }
 
 // Forward, Send, and Emit still need acceptance-stage payloads because
 // their declared targets/endpoints are not resolved until publication.
@@ -43,22 +36,19 @@ type (
 	}
 )
 
-func (signalIgnoreAction) isAcceptedSignalAction()      {}
-func (signalCancelAction) isAcceptedSignalAction()      {}
-func (signalReraiseAction) isAcceptedSignalAction()     {}
-func (signalHandleAction) isAcceptedSignalAction()      {}
-func (signalForwardAcceptance) isAcceptedSignalAction() {}
-func (signalSendAcceptance) isAcceptedSignalAction()    {}
-func (signalAbortPayload) isAcceptedSignalAction()      {}
-func (signalEmitAcceptance) isAcceptedSignalAction()    {}
-
-type signalPlanAcceptanceInput struct {
-	actions []signalActionAcceptanceInput
-}
+func (signalIgnoreAction) acceptedSignalAction()      {}
+func (signalCancelAction) acceptedSignalAction()      {}
+func (signalReraiseAction) acceptedSignalAction()     {}
+func (signalHandleAction) acceptedSignalAction()      {}
+func (signalForwardAcceptance) acceptedSignalAction() {}
+func (signalSendAcceptance) acceptedSignalAction()    {}
+func (signalAbortPayload) acceptedSignalAction()      {}
+func (signalEmitAcceptance) acceptedSignalAction()    {}
 
 type signalPolicyAcceptanceInput struct {
-	match *signalMatchAcceptanceInput
-	plan  *signalPlanAcceptanceInput
+	match   signalMatchData
+	lineage any
+	actions []signalActionAcceptanceInput
 }
 
 func staticSignalPolicyAcceptanceInput(source *declarationDraft, value signalPolicyDraft) (signalPolicyAcceptanceInput, bool) {
@@ -66,10 +56,6 @@ func staticSignalPolicyAcceptanceInput(source *declarationDraft, value signalPol
 		return signalPolicyAcceptanceInput{}, false
 	}
 	match := value.match
-	acceptedMatch := &signalMatchAcceptanceInput{
-		lineage:         match.lineage,
-		signalMatchData: match.signalMatchData,
-	}
 	actions := make([]signalActionAcceptanceInput, len(value.plan.actions))
 	for index, action := range value.plan.actions {
 		var signalValue destinationIdentity
@@ -132,27 +118,27 @@ func staticSignalPolicyAcceptanceInput(source *declarationDraft, value signalPol
 		}
 		actions[index] = accepted
 	}
-	input := &signalPlanAcceptanceInput{
-		actions: actions,
-	}
 	policyInput := signalPolicyAcceptanceInput{
-		match: acceptedMatch,
-		plan:  input,
+		match:   match.signalMatchData,
+		lineage: match.lineage,
+		actions: actions,
 	}
 	return policyInput, true
 }
 
 func batchSignalPolicyAcceptanceInput(declarations *batchDeclarations, value batchSignalPolicy) signalPolicyAcceptanceInput {
-	if declarations == nil || value.match == nil || value.plan == nil {
+	if declarations == nil {
+		panic("cli: validated provider signal policy is incomplete")
+	}
+	if value.lineage == nil {
+		panic("cli: validated provider signal policy is incomplete")
+	}
+	if len(value.actions) == 0 {
 		panic("cli: validated provider signal policy is incomplete")
 	}
 	match := value.match
-	acceptedMatch := &signalMatchAcceptanceInput{
-		lineage:         match.lineage,
-		signalMatchData: match.signalMatchData,
-	}
-	actions := make([]signalActionAcceptanceInput, len(value.plan.actions))
-	for index, action := range value.plan.actions {
+	actions := make([]signalActionAcceptanceInput, len(value.actions))
+	for index, action := range value.actions {
 		var endpoint *signalEndpointAcceptanceInput
 		if action.endpoint.valid() {
 			endpointIndex := action.endpoint.sliceIndex()
@@ -206,12 +192,10 @@ func batchSignalPolicyAcceptanceInput(declarations *batchDeclarations, value bat
 		}
 		actions[index] = accepted
 	}
-	input := &signalPlanAcceptanceInput{
-		actions: actions,
-	}
 	policyInput := signalPolicyAcceptanceInput{
-		match: acceptedMatch,
-		plan:  input,
+		match:   match,
+		lineage: value.lineage,
+		actions: actions,
 	}
 	return policyInput
 }
@@ -220,34 +204,22 @@ var errInvalidSignalPolicyDeclaration = errors.New("cli: invalid signal policy d
 
 func prepareSignalPolicyDefinition(draft *declarationCandidate, policyValue signalPolicyAcceptanceInput, command acceptanceCommandRef, resolver destinationAcceptanceResolver, endpoints map[any]signalEndpointRef, position declarationPosition) (signalPolicyDefinition, error) {
 	match := policyValue.match
-	plan := policyValue.plan
-	phases, ok := prepareSignalPhases(match.phases)
+	selector, ok := match.selector()
 	if !ok {
 		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
 	}
-	origins, ok := prepareSignalOrigins(match.origins)
-	if !ok {
-		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
-	}
-	excludedOrigins, ok := prepareSignalOrigins(match.excludedOrigins)
-	if !ok {
-		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
-	}
-	input := signalSelectorInput{
-		Kind:            match.kind,
-		Signals:         semanticSignalIDs(match.signals),
-		ExcludedSignals: semanticSignalIDs(match.excludedSignals),
-		Origins:         origins,
-		ExcludedOrigins: excludedOrigins,
-		ExcludedSender:  match.excludedSender.name,
-		Phases:          phases,
-	}
-	selector := acceptSignalSelectorDefinition(input)
 	if match.hasSender {
-		selector = selector.WithExcludedSenderTarget(acceptSignalTargetDefinition(match.excludedSender.name, nil, match.excludedSender.matchesSender))
-	}
-	if !selector.Valid() {
-		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
+		target := acceptSignalTargetDefinition(match.excludedSender.name, nil, match.excludedSender.matchesSender)
+		if selector.excludedSender == "" {
+			return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
+		}
+		if target.name != selector.excludedSender {
+			return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
+		}
+		if target.matchesSender == nil {
+			return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
+		}
+		selector.excludedSenderTarget = target
 	}
 
 	activation, hasActivation, ok := prepareSignalActivation(match.conditions, resolver)
@@ -255,16 +227,16 @@ func prepareSignalPolicyDefinition(draft *declarationCandidate, policyValue sign
 		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
 	}
 
-	requiredSource := SignalSourceCapabilities(0)
-	if len(origins) != 0 || len(excludedOrigins) != 0 {
+	var requiredSource SignalSourceCapabilities
+	if len(selector.origins) != 0 || len(selector.excludedOrigins) != 0 {
 		requiredSource |= SignalSourceCapabilityOrigin
 	}
 	if match.hasSender {
 		requiredSource |= SignalSourceCapabilitySender
 	}
-	requiredHost := SignalHostCapabilities(0)
-	actions := make([]signalActionDefinition, 0, len(plan.actions))
-	for _, action := range plan.actions {
+	var requiredHost SignalHostCapabilities
+	actions := make([]signalActionDefinition, 0, len(policyValue.actions))
+	for _, action := range policyValue.actions {
 		definition, host, err := prepareSignalAction(draft, command, action, resolver, endpoints, position)
 		if err != nil {
 			return signalPolicyDefinition{}, err
@@ -276,26 +248,20 @@ func prepareSignalPolicyDefinition(draft *declarationCandidate, policyValue sign
 		actions = append(actions, definition)
 	}
 
-	candidate := signalPolicyCandidate{
-		Match: semanticSignalPolicyMatch{
-			Selector:         selector,
-			Occurrence:       acceptSignalOccurrenceRange(match.minimum, match.maximum),
-			Aggregation:      match.aggregation,
-			Deferred:         match.deferred,
-			ContinueMatching: match.continueMatch,
-			Hint:             match.hint,
-		},
-		Actions: actions,
-		Activation: signalPolicyActivation{
-			Condition: activation,
-			Present:   hasActivation,
-		},
-		Requirements: signalPolicyRequirements{
-			Source: requiredSource,
-			Host:   requiredHost,
-		},
+	occurrence := acceptSignalOccurrenceRange(match.minimum, match.maximum)
+	definition := signalPolicyDefinition{
+		selector:         selector,
+		occurrence:       occurrence,
+		aggregation:      match.aggregation,
+		deferred:         match.deferred,
+		continueMatching: match.continueMatch,
+		hint:             match.hint,
+		actions:          actions,
+		activation:       activation,
+		hasActivation:    hasActivation,
+		requiredSource:   requiredSource,
+		requiredHost:     requiredHost,
 	}
-	definition := acceptSignalPolicyDefinition(candidate)
 	if !definition.Valid() {
 		return signalPolicyDefinition{}, errInvalidSignalPolicyDeclaration
 	}
@@ -313,20 +279,16 @@ func prepareSignalActivation(clauses []signalConditionClause, resolver destinati
 			return condition{}, false, false
 		}
 		if clause.negated {
-			acceptedCondition = acceptNegatedCondition(negatedConditionInput{
-				Children: []condition{acceptedCondition},
-			})
+			children := []condition{acceptedCondition}
+			acceptedCondition = acceptNegatedCondition(children)
 		}
 		children = append(children, acceptedCondition)
 	}
 	if len(children) == 1 {
 		return children[0], true, true
 	}
-	input := conditionGroupInput{
-		Kind:     conditionKindAll,
-		Children: children,
-	}
-	return acceptConditionGroup(input), true, true
+	accepted := acceptConditionGroup(conditionKindAll, children)
+	return accepted, true, true
 }
 
 func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandRef, action signalActionAcceptanceInput, resolver destinationAcceptanceResolver, endpoints map[any]signalEndpointRef, position declarationPosition) (signalActionDefinition, SignalHostCapabilities, error) {
@@ -348,8 +310,9 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 		}
 		delayValue = id
 	}
+	delay := acceptSignalDelay(action.delayed, action.delay, delayValue)
 	definition := signalActionDefinition{
-		delay: acceptSignalDelay(action.delayed, action.delay, delayValue),
+		delay: delay,
 	}
 	var host SignalHostCapabilities
 	switch accepted := action.action.(type) {
@@ -362,13 +325,16 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 	case signalHandleAction:
 		definition.payload = accepted
 	case signalForwardAcceptance:
+		target := acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender)
 		definition.payload = signalForwardDefinition{
-			target: acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender),
+			target: target,
 		}
 	case signalSendAcceptance:
+		target := acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender)
+		operand := acceptSignalSendOperand(accepted.signal, signalValue)
 		definition.payload = signalSendDefinition{
-			target:  acceptSignalTargetDefinition(accepted.target.name, accepted.target.deliver, accepted.target.matchesSender),
-			operand: acceptSignalSendOperand(accepted.signal, signalValue),
+			target:  target,
+			operand: operand,
 		}
 	case signalAbortPayload:
 		definition.payload = accepted
@@ -384,7 +350,7 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 			endpoints[accepted.endpoint.key] = ref
 		}
 		definition.payload = signalEmitDefinition{
-			endpoint: ref.ID(),
+			endpoint: ref.id,
 		}
 	default:
 		return signalActionDefinition{}, 0, errInvalidSignalPolicyDeclaration
@@ -395,75 +361,49 @@ func prepareSignalAction(draft *declarationCandidate, command acceptanceCommandR
 	return definition, host, nil
 }
 
-func prepareSignalOrigins(values []SignalOrigin) ([]SignalOrigin, bool) {
-	for _, origin := range values {
-		// Unknown is an admissible event origin but is not an explicit policy selector.
-		if origin < SignalOriginTerminal || origin > SignalOriginRuntime {
-			return nil, false
-		}
-	}
-	return slices.Clone(values), true
-}
-
-func prepareSignalPhases(values []SignalPhase) ([]SignalPhase, bool) {
-	if len(values) == 0 {
-		return []SignalPhase{SignalPhaseExecution}, true
-	}
-	for _, phase := range values {
-		if !phase.valid() {
-			return nil, false
-		}
-	}
-	return slices.Clone(values), true
-}
-
-func semanticSignalIDs(values []Signal) []Signal {
-	return slices.Clone(values)
-}
-
-func stageStaticSignals(draft *declarationCandidate, input declarationPlan, source *declarationDraft, state *staticAcceptanceState) error {
-	if draft == nil {
+func (s *staticAcceptance) stageSignals() error {
+	if s.candidate == nil {
 		panic("cli: nil static signal acceptance candidate")
 	}
 	counters := make(map[any]signalCounterRef)
 	endpoints := make(map[any]signalEndpointRef)
 
-	for index := range len(input.records) {
-		record := input.records[index]
-		position := input.positionFor(index)
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
+		position := s.plan.positionFor(index)
 		command := acceptanceCommandRef{}
 		if record.kind == declarationRecordSignalClear || record.kind == declarationRecordSignalPolicy {
-			command = state.mustCommand(record.commandIndex)
+			command = s.mustCommand(record.commandIndex)
 		}
-		profile, hasProfile := staticSignalProfile(record, state)
+		profile, hasProfile := s.signalProfile(record)
 		switch record.kind {
 		case declarationRecordSignalClear:
-			draft.SignalPolicyScope(command, profile, true, position)
+			s.candidate.SignalPolicyScope(command, profile, true, position)
 		case declarationRecordSignalPolicy:
-			policyValue, valid := staticSignalPolicyAcceptanceInput(source, source.signalPolicies.entries[record.familyIndex].value)
+			policyValue, valid := staticSignalPolicyAcceptanceInput(s.plan.draft, s.plan.draft.signalPolicies.entries[record.familyIndex].value)
 			if !valid {
 				return errStaticDeclarationRejected
 			}
-			if policyValue.match == nil || policyValue.plan == nil || policyValue.match.lineage == nil || len(policyValue.plan.actions) == 0 {
+			if policyValue.lineage == nil || len(policyValue.actions) == 0 {
 				panic("cli: accepted static signal policy is incomplete")
 			}
-			policy := draft.SignalPolicy(command, position)
+			policy := s.candidate.SignalPolicy(command, position)
 			if hasProfile {
-				draft.SignalPolicyProfile(policy, profile, position)
+				s.candidate.SignalPolicyProfile(policy, profile, position)
 			}
-			counter, exists := counters[policyValue.match.lineage]
+			counter, exists := counters[policyValue.lineage]
 			if !exists {
-				counter = draft.SignalCounter(policy, position)
-				counters[policyValue.match.lineage] = counter
+				counter = s.candidate.SignalCounter(policy, position)
+				counters[policyValue.lineage] = counter
 			} else {
-				draft.SignalPolicyCounter(policy, counter, position)
+				s.candidate.SignalPolicyCounter(policy, counter, position)
 			}
 
-			definition, err := prepareSignalPolicyDefinition(draft, policyValue, command, state, endpoints, position)
+			definition, err := prepareSignalPolicyDefinition(s.candidate, policyValue, command, s, endpoints, position)
 			if err != nil {
 				return err
 			}
-			draft.SignalPolicyDefinition(policy, definition, position)
+			s.candidate.SignalPolicyDefinition(policy, definition, position)
 		case declarationRecordInvalid,
 			declarationRecordDestination,
 			declarationRecordValueDirective,
@@ -495,35 +435,38 @@ func stageStaticSignals(draft *declarationCandidate, input declarationPlan, sour
 	return nil
 }
 
-func staticSignalProfile(record declarationPlanRecord, state *staticAcceptanceState) (grammarProfileRef, bool) {
+func (s *staticAcceptance) signalProfile(record declarationRecord) (grammarProfileRef, bool) {
 	if record.profileIndex < 0 {
 		return grammarProfileRef{}, false
 	}
-	return state.mustProfile(record.profileIndex), true
+	return s.mustProfile(record.profileIndex), true
 }
 
-func (draft *declarationCandidate) validateSignalReferences(index referenceValidationIndex, rejections []rejection) []rejection {
+func (c *declarationCandidate) validateSignalReferences(index referenceValidationIndex, rejections []rejection) []rejection {
 	commands := index.commands
-	destinations := index.destinations
 	flags := index.flags
 	commandEntries := index.commandEntries
 	profiles := index.profiles
 	endpoints := index.endpoints
 	counters := index.counters
-	for _, record := range draft.input.SignalEndpoints {
+	for _, record := range c.input.SignalEndpoints {
 		if _, ok := commands[record.command]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejection)
 		}
 	}
-	for _, record := range draft.input.SignalPolicies {
+	for _, record := range c.input.SignalPolicies {
+		rejection := semanticRejection(record.meta.position)
 		if _, ok := commands[record.command]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejections = append(rejections, rejection)
 			continue
 		}
 		if record.meta.profile.present() {
 			profile, ok := profiles[record.meta.profile]
-			if !ok || profile.command != record.command {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+			if !ok {
+				rejections = append(rejections, rejection)
+			} else if profile.command != record.command {
+				rejections = append(rejections, rejection)
 			}
 		}
 		definition, defined := record.Definition()
@@ -532,96 +475,114 @@ func (draft *declarationCandidate) validateSignalReferences(index referenceValid
 		}
 		counter, hasCounter := record.Counter()
 		if !hasCounter {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejections = append(rejections, rejection)
 		} else if _, ok := counters[counter]; !ok {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejections = append(rejections, rejection)
 		}
 		if activation, ok := definition.Activation(); ok {
 			for _, dependency := range activation.Dependencies() {
-				destination, exists := destinations[dependency]
-				if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+				if !index.destinationInScope(record.command, dependency) {
+					rejections = append(rejections, rejection)
 				}
 			}
 		}
-		for _, action := range definition.Actions() {
-			if ValueID, ok := action.SignalValue(); ok {
-				destination, exists := destinations[ValueID]
-				if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+		for _, action := range definition.actions {
+			if valueID, ok := action.SignalValue(); ok {
+				if !index.destinationInScope(record.command, valueID) {
+					rejections = append(rejections, rejection)
 				}
 			}
-			if ValueID, ok := action.DelayValue(); ok {
-				destination, exists := destinations[ValueID]
-				if !exists || !commandSameOrAncestor(commands, destination.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+			if valueID, ok := action.DelayValue(); ok {
+				if !index.destinationInScope(record.command, valueID) {
+					rejections = append(rejections, rejection)
 				}
 			}
 			if endpointID, ok := action.Endpoint(); ok {
 				endpoint, exists := endpoints[endpointID]
-				if !exists || endpoint.command != record.command {
-					rejections = append(rejections, semanticRejection(record.meta.position))
-				} else if _, bound := endpoint.Binding(); !bound {
-					rejections = append(rejections, semanticRejection(endpoint.meta.position))
+				if !exists {
+					rejections = append(rejections, rejection)
+					continue
+				}
+				if endpoint.command != record.command {
+					rejections = append(rejections, rejection)
+					continue
+				}
+				if _, bound := endpoint.Binding(); !bound {
+					endpointRejection := semanticRejection(endpoint.meta.position)
+					rejections = append(rejections, endpointRejection)
 				}
 			}
 		}
 	}
-	for _, scope := range draft.input.SignalPolicyScopes {
-		if _, ok := commands[scope.Command()]; !ok {
-			rejections = append(rejections, semanticRejection(scope.Position()))
+	for _, scope := range c.input.SignalPolicyScopes {
+		rejection := semanticRejection(scope.position)
+		if _, ok := commands[scope.command]; !ok {
+			rejections = append(rejections, rejection)
 			continue
 		}
-		if scope.Profile().present() {
-			profile, ok := profiles[scope.Profile()]
-			if !ok || profile.command != scope.Command() {
-				rejections = append(rejections, semanticRejection(scope.Position()))
+		if scope.profile.present() {
+			profile, ok := profiles[scope.profile]
+			if !ok {
+				rejections = append(rejections, rejection)
+				continue
+			}
+			if profile.command != scope.command {
+				rejections = append(rejections, rejection)
 			}
 		}
 	}
-	for _, group := range draft.input.HelpGroups {
+	for _, group := range c.input.HelpGroups {
+		rejection := semanticRejection(group.position)
 		if !group.Valid() {
-			rejections = append(rejections, semanticRejection(group.position))
+			rejections = append(rejections, rejection)
 			continue
 		}
 		if _, ok := commands[group.command]; !ok {
-			rejections = append(rejections, semanticRejection(group.position))
+			rejections = append(rejections, rejection)
 		}
 		if group.profile.present() {
 			profile, ok := profiles[group.profile]
-			if !ok || profile.command != group.command {
-				rejections = append(rejections, semanticRejection(group.position))
+			if !ok {
+				rejections = append(rejections, rejection)
+			} else if profile.command != group.command {
+				rejections = append(rejections, rejection)
 			}
 		}
 		switch group.Family() {
 		case helpGroupFamilyCommand:
-			for _, entry := range group.CommandEntries() {
-				switch entry.Kind() {
+			for _, entry := range group.commandEntries() {
+				switch entry.kind {
 				case HelpCommandGroupEntryCommandEntry:
-					record, ok := commandEntries[entry.CommandEntry()]
-					if !ok || record.parent != group.command {
-						rejections = append(rejections, semanticRejection(group.position))
+					id := entry.CommandEntry()
+					record, ok := commandEntries[id]
+					if !ok {
+						rejections = append(rejections, rejection)
+					} else if record.parent != group.command {
+						rejections = append(rejections, rejection)
 					}
 				case HelpCommandGroupEntryCommandProvider:
-					found := false
-					for _, provider := range draft.input.Providers {
-						if provider.meta.id == entry.Provider() && provider.parent == group.command {
+					id := entry.Provider()
+					var found bool
+					for _, provider := range c.input.Providers {
+						if provider.meta.id == id && provider.parent == group.command {
 							found = true
 							break
 						}
 					}
 					if !found {
-						rejections = append(rejections, semanticRejection(group.position))
+						rejections = append(rejections, rejection)
 					}
 				default:
-					rejections = append(rejections, semanticRejection(group.position))
+					rejections = append(rejections, rejection)
 				}
 			}
 		case helpGroupFamilyFlag:
-			for _, flag := range group.Flags() {
+			for _, flag := range group.flags() {
 				record, ok := flags[flag]
-				if !ok || record.command != group.command {
-					rejections = append(rejections, semanticRejection(group.position))
+				if !ok {
+					rejections = append(rejections, rejection)
+				} else if record.command != group.command {
+					rejections = append(rejections, rejection)
 				}
 			}
 		case helpGroupFamilyUnknown:

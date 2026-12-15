@@ -21,12 +21,17 @@ const (
 )
 
 func evaluateCondition(condition condition, values valueAnalysis) conditionOutcome {
-	if !condition.Valid() || !condition.CanEvaluate() {
+	if !condition.CanEvaluate() {
 		return conditionOutcomeUnsupported
 	}
+	return evaluateAdmittedCondition(condition, values)
+}
+
+func evaluateAdmittedCondition(condition condition, values valueAnalysis) conditionOutcome {
 	switch condition.Kind() {
 	case conditionKindResolved:
-		return destinationConditionState(condition.Destination(), values, nil)
+		destination := condition.Destination()
+		return destinationConditionState(destination, values, nil)
 	case conditionKindEqual,
 		conditionKindNotEqual,
 		conditionKindIn,
@@ -36,14 +41,13 @@ func evaluateCondition(condition condition, values valueAnalysis) conditionOutco
 		conditionKindLessThan,
 		conditionKindAtMost,
 		conditionKindMatches:
-		return destinationConditionState(condition.Destination(), values, func(value any) bool {
-			matched, ok := condition.TestResolvedValue(value)
-			return ok && matched
-		})
+		destination := condition.Destination()
+		predicate := condition.resolvedPredicate()
+		return destinationConditionState(destination, values, predicate)
 	case conditionKindAll:
-		blocked := false
+		var blocked bool
 		for _, child := range condition.Children() {
-			outcome := evaluateCondition(child, values)
+			outcome := evaluateAdmittedCondition(child, values)
 			switch outcome {
 			case conditionOutcomeUnsatisfied:
 				return conditionOutcomeUnsatisfied
@@ -61,9 +65,9 @@ func evaluateCondition(condition condition, values valueAnalysis) conditionOutco
 		}
 		return conditionOutcomeSatisfied
 	case conditionKindAny:
-		blocked := false
+		var blocked bool
 		for _, child := range condition.Children() {
-			outcome := evaluateCondition(child, values)
+			outcome := evaluateAdmittedCondition(child, values)
 			switch outcome {
 			case conditionOutcomeSatisfied:
 				return conditionOutcomeSatisfied
@@ -82,10 +86,7 @@ func evaluateCondition(condition condition, values valueAnalysis) conditionOutco
 		return conditionOutcomeUnsatisfied
 	case conditionKindNot:
 		children := condition.Children()
-		if len(children) != 1 {
-			return conditionOutcomeUnsupported
-		}
-		switch evaluateCondition(children[0], values) {
+		switch evaluateAdmittedCondition(children[0], values) {
 		case conditionOutcomeSatisfied:
 			return conditionOutcomeUnsatisfied
 		case conditionOutcomeUnsatisfied:
@@ -101,12 +102,17 @@ func evaluateCondition(condition condition, values valueAnalysis) conditionOutco
 }
 
 func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, commandSelected bool) conditionOutcome {
-	if !condition.Valid() || !condition.CanEvaluate() {
+	if !condition.CanEvaluate() {
 		return conditionOutcomeUnsupported
 	}
+	return evaluateAdmittedPolicyCondition(condition, values, commandSelected)
+}
+
+func evaluateAdmittedPolicyCondition(condition policyCondition, values valueAnalysis, commandSelected bool) conditionOutcome {
 	switch condition.Kind() {
 	case policyConditionResolved:
-		return destinationConditionState(condition.Destination(), values, nil)
+		destination := condition.Destination()
+		return destinationConditionState(destination, values, nil)
 	case policyConditionCommandSelected:
 		if commandSelected {
 			return conditionOutcomeSatisfied
@@ -119,8 +125,9 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, co
 		}
 		switch resolution.State {
 		case destinationStateResolved:
-			accepted := make(map[ValueProducerKind]struct{}, len(condition.ProducerKinds()))
-			for _, producerKind := range condition.ProducerKinds() {
+			producerKinds := condition.ProducerKinds()
+			accepted := make(map[ValueProducerKind]struct{}, len(producerKinds))
+			for _, producerKind := range producerKinds {
 				accepted[producerKind] = struct{}{}
 			}
 			for _, candidateID := range resolution.Contributors {
@@ -149,11 +156,17 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, co
 		policyConditionLessThan,
 		policyConditionAtMost,
 		policyConditionMatches:
-		return destinationPolicyConditionState(condition.Destination(), values, condition)
+		destination := condition.Destination()
+		variant, ok := condition.value.(policyStructuralCondition)
+		if !ok {
+			return conditionOutcomeUnsupported
+		}
+		predicate := variant.structural.resolvedPredicate()
+		return destinationConditionState(destination, values, predicate)
 	case policyConditionAll:
-		blocked := false
+		var blocked bool
 		for _, child := range condition.Children() {
-			outcome := evaluatePolicyCondition(child, values, commandSelected)
+			outcome := evaluateAdmittedPolicyCondition(child, values, commandSelected)
 			switch outcome {
 			case conditionOutcomeUnsatisfied:
 				return conditionOutcomeUnsatisfied
@@ -171,9 +184,9 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, co
 		}
 		return conditionOutcomeSatisfied
 	case policyConditionAny:
-		blocked := false
+		var blocked bool
 		for _, child := range condition.Children() {
-			outcome := evaluatePolicyCondition(child, values, commandSelected)
+			outcome := evaluateAdmittedPolicyCondition(child, values, commandSelected)
 			switch outcome {
 			case conditionOutcomeSatisfied:
 				return conditionOutcomeSatisfied
@@ -192,10 +205,7 @@ func evaluatePolicyCondition(condition policyCondition, values valueAnalysis, co
 		return conditionOutcomeUnsatisfied
 	case policyConditionNot:
 		children := condition.Children()
-		if len(children) != 1 {
-			return conditionOutcomeUnsupported
-		}
-		switch evaluatePolicyCondition(children[0], values, commandSelected) {
+		switch evaluateAdmittedPolicyCondition(children[0], values, commandSelected) {
 		case conditionOutcomeSatisfied:
 			return conditionOutcomeUnsatisfied
 		case conditionOutcomeUnsatisfied:
@@ -228,13 +238,6 @@ func destinationConditionState(destination ValueID, values valueAnalysis, predic
 	default:
 		return conditionOutcomeUnsupported
 	}
-}
-
-func destinationPolicyConditionState(destination ValueID, values valueAnalysis, condition policyCondition) conditionOutcome {
-	return destinationConditionState(destination, values, func(value any) bool {
-		matched, ok := condition.TestResolvedValue(value)
-		return ok && matched
-	})
 }
 
 // Condition is an inert immutable structural expression over declared semantic state. Constructing
@@ -271,6 +274,7 @@ type conditionState struct {
 	pattern     string
 	children    []*conditionState
 	predicate   func(any) bool
+	ordered     orderedProofAuthority
 	valid       bool
 }
 
@@ -294,84 +298,76 @@ type Conditions struct {
 }
 
 // Resolved returns a condition that is true when destination has resolved semantic state.
-func (conditions Conditions) Resolved[C, T any](destination destinationLike[C, T]) Condition {
-	return stageConditionLeaf(conditions.session, conditionResolved, destination)
+func (c Conditions) Resolved[C, T any](destination destinationLike[C, T]) Condition {
+	return stageConditionLeaf(c.session, conditionResolved, destination)
 }
 
 // Equal returns a condition comparing destination with value for equality.
-func (conditions Conditions) Equal[C any, T comparable](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionEqual, destination, value),
-		func(observed T) bool { return observed == value },
-	)
+func (c Conditions) Equal[C any, T comparable](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed == value }
+	leaf := stageConditionLeaf(c.session, conditionEqual, destination, value)
+	return conditionWithPredicate(leaf, matches)
 }
 
 // NotEqual returns a condition comparing destination with value for inequality.
-func (conditions Conditions) NotEqual[C any, T comparable](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionNotEqual, destination, value),
-		func(observed T) bool { return observed != value },
-	)
+func (c Conditions) NotEqual[C any, T comparable](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed != value }
+	leaf := stageConditionLeaf(c.session, conditionNotEqual, destination, value)
+	return conditionWithPredicate(leaf, matches)
 }
 
 // In returns a condition that matches when destination equals one of values.
-func (conditions Conditions) In[C any, T comparable](destination destinationLike[C, T], values ...T) Condition {
+func (c Conditions) In[C any, T comparable](destination destinationLike[C, T], values ...T) Condition {
 	owned := append([]T(nil), values...)
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionIn, destination, owned...),
-		func(observed T) bool {
-			return slices.Contains(owned, observed)
-		},
-	)
+	leaf := stageConditionLeaf(c.session, conditionIn, destination, owned...)
+	matches := func(observed T) bool {
+		return slices.Contains(owned, observed)
+	}
+	return conditionWithPredicate(leaf, matches)
 }
 
 // NotIn returns a condition that matches when destination equals none of values.
-func (conditions Conditions) NotIn[C any, T comparable](destination destinationLike[C, T], values ...T) Condition {
+func (c Conditions) NotIn[C any, T comparable](destination destinationLike[C, T], values ...T) Condition {
 	owned := append([]T(nil), values...)
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionNotIn, destination, owned...),
-		func(observed T) bool {
-			return !slices.Contains(owned, observed)
-		},
-	)
+	leaf := stageConditionLeaf(c.session, conditionNotIn, destination, owned...)
+	matches := func(observed T) bool {
+		return !slices.Contains(owned, observed)
+	}
+	return conditionWithPredicate(leaf, matches)
 }
 
 // GreaterThan returns an ordered condition requiring destination to be greater than value.
-func (conditions Conditions) GreaterThan[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionGreaterThan, destination, value),
-		func(observed T) bool { return observed > value },
-	)
+func (c Conditions) GreaterThan[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed > value }
+	leaf := stageConditionLeaf(c.session, conditionGreaterThan, destination, value)
+	return conditionWithOrderedPredicate(leaf, matches)
 }
 
 // AtLeast returns an ordered condition requiring destination to be greater than or equal to value.
-func (conditions Conditions) AtLeast[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionAtLeast, destination, value),
-		func(observed T) bool { return observed >= value },
-	)
+func (c Conditions) AtLeast[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed >= value }
+	leaf := stageConditionLeaf(c.session, conditionAtLeast, destination, value)
+	return conditionWithOrderedPredicate(leaf, matches)
 }
 
 // LessThan returns an ordered condition requiring destination to be less than value.
-func (conditions Conditions) LessThan[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionLessThan, destination, value),
-		func(observed T) bool { return observed < value },
-	)
+func (c Conditions) LessThan[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed < value }
+	leaf := stageConditionLeaf(c.session, conditionLessThan, destination, value)
+	return conditionWithOrderedPredicate(leaf, matches)
 }
 
 // AtMost returns an ordered condition requiring destination to be less than or equal to value.
-func (conditions Conditions) AtMost[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
-	return conditionWithPredicate(
-		stageConditionLeaf(conditions.session, conditionAtMost, destination, value),
-		func(observed T) bool { return observed <= value },
-	)
+func (c Conditions) AtMost[C any, T cmp.Ordered](destination destinationLike[C, T], value T) Condition {
+	matches := func(observed T) bool { return observed <= value }
+	leaf := stageConditionLeaf(c.session, conditionAtMost, destination, value)
+	return conditionWithOrderedPredicate(leaf, matches)
 }
 
 // Matches returns a string condition using Go regular-expression semantics; an invalid pattern
 // makes the declaration invalid when consumed.
-func (conditions Conditions) Matches[C any](destination destinationLike[C, string], pattern string) Condition {
-	condition := stageConditionLeaf(conditions.session, conditionMatches, destination)
+func (c Conditions) Matches[C any](destination destinationLike[C, string], pattern string) Condition {
+	condition := stageConditionLeaf(c.session, conditionMatches, destination)
 	if condition.state != nil {
 		condition.state.pattern = pattern
 		compiled, err := regexp.Compile(pattern)
@@ -388,18 +384,18 @@ func (conditions Conditions) Matches[C any](destination destinationLike[C, strin
 }
 
 // All returns the logical conjunction of the supplied conditions.
-func (conditions Conditions) All(first Condition, rest ...Condition) Condition {
-	return stageConditionGroup(conditions.session, conditionAll, first, rest...)
+func (c Conditions) All(first Condition, rest ...Condition) Condition {
+	return stageConditionGroup(c.session, conditionAll, first, rest...)
 }
 
 // Any returns the logical disjunction of the supplied conditions.
-func (conditions Conditions) Any(first Condition, rest ...Condition) Condition {
-	return stageConditionGroup(conditions.session, conditionAny, first, rest...)
+func (c Conditions) Any(first Condition, rest ...Condition) Condition {
+	return stageConditionGroup(c.session, conditionAny, first, rest...)
 }
 
 // Not returns the logical negation of condition.
-func (conditions Conditions) Not(condition Condition) Condition {
-	return stageConditionGroup(conditions.session, conditionNot, condition)
+func (c Conditions) Not(condition Condition) Condition {
+	return stageConditionGroup(c.session, conditionNot, condition)
 }
 
 func stageConditionLeaf[C, T any](owner *declarationSession, kind conditionKind, destination destinationLike[C, T], operands ...T) Condition {
@@ -418,7 +414,7 @@ func stageConditionLeaf[C, T any](owner *declarationSession, kind conditionKind,
 	rawDestination := destination.destinationHandle()
 	owner.useCondition(func(draft *declarationDraft) {
 		state.owner = draft.identity
-		state.destination, state.valid = captureAuthoringDestinationIdentity(draft, rawDestination)
+		state.destination, state.valid = draft.captureDestination(rawDestination)
 	})
 	state.operands = make([]any, len(operands))
 	for index := range operands {
@@ -432,10 +428,19 @@ func stageConditionLeaf[C, T any](owner *declarationSession, kind conditionKind,
 
 func conditionWithPredicate[T any](condition Condition, predicate func(T) bool) Condition {
 	if condition.state != nil && predicate != nil {
+		condition.state.ordered = builtinProofAuthority[T]()
 		condition.state.predicate = func(value any) bool {
 			typed, ok := value.(T)
 			return ok && predicate(typed)
 		}
+	}
+	return condition
+}
+
+func conditionWithOrderedPredicate[T cmp.Ordered](condition Condition, predicate func(T) bool) Condition {
+	condition = conditionWithPredicate(condition, predicate)
+	if condition.state != nil {
+		condition.state.ordered = orderedProofWitness[T]
 	}
 	return condition
 }
@@ -460,7 +465,7 @@ func stageConditionGroup(owner *declarationSession, kind conditionKind, first Co
 	state.children = make([]*conditionState, len(conditions))
 	for index, condition := range conditions {
 		state.children[index] = condition.state
-		if condition.state == nil || !condition.state.valid || condition.state.owner != state.owner {
+		if !condition.state.validFor(state.owner) {
 			state.valid = false
 		}
 	}
@@ -468,6 +473,19 @@ func stageConditionGroup(owner *declarationSession, kind conditionKind, first Co
 		state: state,
 	}
 	return returnedCondition
+}
+
+func (s *conditionState) validFor(owner *draftIdentity) bool {
+	if s == nil {
+		return false
+	}
+	if !s.valid {
+		return false
+	}
+	if owner == nil {
+		return false
+	}
+	return s.owner == owner
 }
 
 type authoringConditionTarget interface {
@@ -504,7 +522,7 @@ func stageConditionPolicy(session *declarationSession, profile grammarProfileCas
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
-		valid := condition.state != nil && condition.state.valid && condition.state.owner == draft.identity
+		valid := condition.state.validFor(draft.identity)
 		if valid {
 			switch target := target.(type) {
 			case authoringCommandConditionTarget:
@@ -537,8 +555,9 @@ func stageConditionPolicy(session *declarationSession, profile grammarProfileCas
 			}
 		}
 
+		position := draft.nextPosition()
 		record := conditionPolicyDraft{
-			position:  draft.nextPosition(),
+			position:  position,
 			command:   command,
 			profile:   profile,
 			target:    target,
@@ -558,68 +577,70 @@ func stageVisibilityCondition(session *declarationSession, profile grammarProfil
 	stageConditionPolicy(session, profile, target, ConditionEffectVisibility, condition)
 }
 
-func stageStaticConditions(input declarationPlan, source *declarationDraft, draft *declarationCandidate, state *staticAcceptanceState) error {
-	for index := range len(input.records) {
-		record := input.records[index]
+func (s *staticAcceptance) stageConditions() error {
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordCommand {
 			continue
 		}
-		value := source.commands.entries[record.familyIndex].value
+		value := s.plan.draft.commands.entries[record.familyIndex].value
 		if value.defaults.state != commandDefaultConditional {
 			continue
 		}
-		defaultRef := state.slots[index].defaultRef
-		if !defaultRef.ID().present() {
+		defaultRef := s.slots[index].defaultRef
+		if !defaultRef.id.present() {
 			panic("cli: conditional command default identity is unavailable")
 		}
-		condition, valid := prepareCondition(value.defaults.condition, state)
+		condition, valid := prepareCondition(value.defaults.condition, s)
 		if !valid {
 			return errStaticDeclarationRejected
 		}
-		draft.DefaultCondition(defaultRef, condition, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.DefaultCondition(defaultRef, condition, position)
 	}
-	for index := range len(input.records) {
-		record := input.records[index]
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordConditionPolicy {
 			continue
 		}
-		policy := source.conditionPolicies.entries[record.familyIndex].value
-		condition, valid := prepareCondition(policy.condition, state)
+		policy := s.plan.draft.conditionPolicies.entries[record.familyIndex].value
+		condition, valid := prepareCondition(policy.condition, s)
 		if !valid {
 			return errStaticDeclarationRejected
 		}
-		position := input.positionFor(index)
-		conditionPolicyIndex := draft.ConditionPolicyCount()
-		targetIndex, indexed := input.conditionTargetIndex(policy.target)
+		position := s.plan.positionFor(index)
+		conditionPolicyIndex := s.candidate.ConditionPolicyCount()
+		targetIndex, indexed := s.plan.conditionTargetIndex(policy.target)
 		if !indexed {
 			return errStaticDeclarationRejected
 		}
 		switch policy.target.(type) {
 		case authoringCommandConditionTarget:
-			draft.CommandCondition(state.mustCommand(targetIndex), policy.effect, condition, position)
+			command := s.mustCommand(targetIndex)
+			s.candidate.CommandCondition(command, policy.effect, condition, position)
 		case authoringFlagConditionTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.flag.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.flag.id.present() {
 				panic("cli: condition target flag identity is unavailable")
 			}
-			draft.FlagCondition(slot.flag, policy.effect, condition, position)
+			s.candidate.FlagCondition(slot.flag, policy.effect, condition, position)
 		case authoringArgumentFormConditionTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.argumentForm.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.argumentForm.id.present() {
 				panic("cli: condition target argument-form identity is unavailable")
 			}
-			draft.ArgumentFormCondition(slot.argumentForm, policy.effect, condition, position)
+			s.candidate.ArgumentFormCondition(slot.argumentForm, policy.effect, condition, position)
 		case authoringArgumentTermConditionTarget:
-			slot := state.mustSlot(targetIndex)
-			if !slot.argumentTerm.ID().present() {
+			slot := s.mustSlot(targetIndex)
+			if !slot.argumentTerm.id.present() {
 				panic("cli: condition target argument-term identity is unavailable")
 			}
-			draft.ArgumentTermCondition(slot.argumentTerm, policy.effect, condition, position)
+			s.candidate.ArgumentTermCondition(slot.argumentTerm, policy.effect, condition, position)
 		default:
 			return errStaticDeclarationRejected
 		}
-		if profile, profiled := state.profileForIndex(record.profileIndex); profiled {
-			draft.ConditionPolicyProfile(conditionPolicyIndex, profile, position)
+		if profile, profiled := s.profileForIndex(record.profileIndex); profiled {
+			s.candidate.ConditionPolicyProfile(conditionPolicyIndex, profile, position)
 		}
 	}
 	return nil
@@ -646,230 +667,313 @@ const (
 	conditionKindNot
 )
 
-// condition is an immutable expression over exact semantic destination identity.
-// Operands are already snapshotted by the typed public authoring boundary;
-// immutable declarations do not rediscover their type or destination.
+func (k semanticConditionKind) comparison() bool {
+	switch k {
+	case conditionKindEqual, conditionKindNotEqual, conditionKindGreaterThan, conditionKindAtLeast, conditionKindLessThan, conditionKindAtMost:
+		return true
+	default:
+		return false
+	}
+}
+
+// condition is one accepted immutable structural expression. Each payload
+// contains only the values meaningful for that expression family; the loose
+// public authoring draft stays separate so malformed declarations can reject.
 type condition struct {
+	value conditionVariant
+}
+
+type conditionVariant interface{ conditionVariant() }
+
+type resolvedConditionValue struct {
+	destination ValueID
+}
+
+type comparisonConditionValue struct {
+	kind        semanticConditionKind
+	destination ValueID
+	operand     any
+	predicate   func(any) bool
+	ordered     orderedProofAuthority
+}
+
+type membershipConditionValue struct {
+	ordered     orderedProofAuthority
 	kind        semanticConditionKind
 	destination ValueID
 	operands    []any
-	pattern     string
-	children    []condition
 	predicate   func(any) bool
 }
 
-// resolvedConditionInput is the payload of one resolved-state condition.
-type resolvedConditionInput struct {
-	Destination ValueID
-	Predicate   func(any) bool
+type patternConditionValue struct {
+	destination ValueID
+	pattern     string
+	predicate   func(any) bool
 }
 
-// comparisonConditionInput is the payload shared by single-operand comparison conditions.
-type comparisonConditionInput struct {
-	Kind        semanticConditionKind
-	Destination ValueID
-	Operands    []any
-	Predicate   func(any) bool
+type conditionGroupValue struct {
+	kind     semanticConditionKind
+	children []condition
 }
 
-// membershipConditionInput is the payload shared by set-membership conditions.
-// Operands remain a slice because empty membership sets are valid.
-type membershipConditionInput struct {
-	Kind        semanticConditionKind
-	Destination ValueID
-	Operands    []any
-	Predicate   func(any) bool
+type negatedConditionValue struct {
+	child condition
 }
 
-// patternConditionInput is the payload of a pattern-match condition.
-type patternConditionInput struct {
-	Destination ValueID
-	Pattern     string
-	Predicate   func(any) bool
-}
+func (resolvedConditionValue) conditionVariant()   {}
+func (comparisonConditionValue) conditionVariant() {}
+func (membershipConditionValue) conditionVariant() {}
+func (patternConditionValue) conditionVariant()    {}
+func (conditionGroupValue) conditionVariant()      {}
+func (negatedConditionValue) conditionVariant()    {}
 
-// conditionGroupInput is the payload shared by all/any composition variants.
-type conditionGroupInput struct {
-	Kind      semanticConditionKind
-	Children  []condition
-	Predicate func(any) bool
-}
-
-// negatedConditionInput is the payload of a not condition. Children remains a
-// slice so construction preserves the existing validation/panic boundary.
-type negatedConditionInput struct {
-	Children  []condition
-	Predicate func(any) bool
-}
-
-func acceptResolvedCondition(input resolvedConditionInput) condition {
-	conditionValue := condition{
-		kind:        conditionKindResolved,
-		destination: input.Destination,
-		predicate:   input.Predicate,
+func acceptResolvedCondition(destination ValueID) condition {
+	value := resolvedConditionValue{
+		destination: destination,
 	}
-	return mustCondition(conditionValue)
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
-func acceptComparisonCondition(input comparisonConditionInput) condition {
-	conditionValue := condition{
-		kind:        input.Kind,
-		destination: input.Destination,
-		operands:    input.Operands,
-		predicate:   input.Predicate,
+func acceptComparisonCondition(kind semanticConditionKind, destination ValueID, operands []any, predicate func(any) bool, ordered orderedProofAuthority) condition {
+	if len(operands) != 1 {
+		panic("semantic: invalid condition")
 	}
-	return mustCondition(conditionValue)
+	value := comparisonConditionValue{
+		kind:        kind,
+		destination: destination,
+		operand:     operands[0],
+		predicate:   predicate,
+		ordered:     ordered,
+	}
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
-func acceptMembershipCondition(input membershipConditionInput) condition {
-	conditionValue := condition{
-		kind:        input.Kind,
-		destination: input.Destination,
-		operands:    input.Operands,
-		predicate:   input.Predicate,
+func acceptMembershipCondition(kind semanticConditionKind, destination ValueID, operands []any, predicate func(any) bool, ordered orderedProofAuthority) condition {
+	value := membershipConditionValue{
+		ordered:     ordered,
+		kind:        kind,
+		destination: destination,
+		operands:    append([]any(nil), operands...),
+		predicate:   predicate,
 	}
-	return mustCondition(conditionValue)
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
-func acceptPatternCondition(input patternConditionInput) condition {
-	conditionValue := condition{
-		kind:        conditionKindMatches,
-		destination: input.Destination,
-		pattern:     input.Pattern,
-		predicate:   input.Predicate,
+func acceptPatternCondition(destination ValueID, pattern string, predicate func(any) bool) condition {
+	value := patternConditionValue{
+		destination: destination,
+		pattern:     pattern,
+		predicate:   predicate,
 	}
-	return mustCondition(conditionValue)
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
-func acceptConditionGroup(input conditionGroupInput) condition {
-	conditionValue := condition{
-		kind:      input.Kind,
-		children:  input.Children,
-		predicate: input.Predicate,
+func acceptConditionGroup(kind semanticConditionKind, children []condition) condition {
+	value := conditionGroupValue{
+		kind:     kind,
+		children: append([]condition(nil), children...),
 	}
-	return mustCondition(conditionValue)
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
-func acceptNegatedCondition(input negatedConditionInput) condition {
-	conditionValue := condition{
-		kind:      conditionKindNot,
-		children:  input.Children,
-		predicate: input.Predicate,
+func acceptNegatedCondition(children []condition) condition {
+	if len(children) != 1 {
+		panic("semantic: invalid condition")
 	}
-	return mustCondition(conditionValue)
+	value := negatedConditionValue{
+		child: children[0],
+	}
+	accepted := condition{
+		value: value,
+	}
+	return mustCondition(accepted)
 }
 
 func mustCondition(value condition) condition {
-	value.operands = append([]any(nil), value.operands...)
-	value.children = append([]condition(nil), value.children...)
 	if !value.Valid() {
 		panic("semantic: invalid condition")
 	}
 	return value
 }
 
-func (value condition) Valid() bool {
-	switch value.kind {
-	case conditionKindResolved:
-		return value.destination.present() && len(value.operands) == 0 && value.pattern == "" &&
-			len(value.children) == 0
-	case conditionKindEqual,
-		conditionKindNotEqual,
-		conditionKindGreaterThan,
-		conditionKindAtLeast,
-		conditionKindLessThan,
-		conditionKindAtMost:
-		return value.destination.present() && len(value.operands) == 1 && value.pattern == "" &&
-			len(value.children) == 0
-	case conditionKindIn, conditionKindNotIn:
-		return value.destination.present() && value.pattern == "" && len(value.children) == 0
-	case conditionKindMatches:
-		return value.destination.present() && len(value.operands) == 0 && len(value.children) == 0
-	case conditionKindAll, conditionKindAny:
-		if value.destination.present() || len(value.operands) != 0 || value.pattern != "" ||
-			len(value.children) == 0 {
+func (v condition) Valid() bool {
+	switch variant := v.value.(type) {
+	case resolvedConditionValue:
+		return variant.destination.present()
+	case comparisonConditionValue:
+		if !variant.destination.present() {
 			return false
 		}
-		for _, child := range value.children {
+		return variant.kind.comparison()
+	case membershipConditionValue:
+		if !variant.destination.present() {
+			return false
+		}
+		return variant.kind == conditionKindIn || variant.kind == conditionKindNotIn
+	case patternConditionValue:
+		return variant.destination.present()
+	case conditionGroupValue:
+		if variant.kind != conditionKindAll && variant.kind != conditionKindAny {
+			return false
+		}
+		if len(variant.children) == 0 {
+			return false
+		}
+		for _, child := range variant.children {
 			if !child.Valid() {
 				return false
 			}
 		}
 		return true
-	case conditionKindNot:
-		return !value.destination.present() && len(value.operands) == 0 && value.pattern == "" &&
-			len(value.children) == 1 &&
-			value.children[0].Valid()
+	case negatedConditionValue:
+		return variant.child.Valid()
 	default:
 		return false
 	}
 }
 
-func (value condition) Kind() semanticConditionKind { return value.kind }
-
-func (value condition) Destination() ValueID { return value.destination }
-
-func (value condition) Operands() []any { return append([]any(nil), value.operands...) }
-
-func (value condition) Pattern() string { return value.pattern }
-
-func (value condition) Children() []condition {
-	return append([]condition(nil), value.children...)
+func (v condition) Kind() semanticConditionKind {
+	switch variant := v.value.(type) {
+	case resolvedConditionValue:
+		return conditionKindResolved
+	case comparisonConditionValue:
+		return variant.kind
+	case membershipConditionValue:
+		return variant.kind
+	case patternConditionValue:
+		return conditionKindMatches
+	case conditionGroupValue:
+		return variant.kind
+	case negatedConditionValue:
+		return conditionKindNot
+	default:
+		return conditionKindUnknown
+	}
 }
 
-// CanEvaluate reports whether operation-time evaluation can preserve the exact
-// typed semantics of every leaf. Resolved leaves and logical composition need
-// no erased value predicate; typed relational leaves do.
-func (value condition) CanEvaluate() bool {
-	if !value.Valid() {
+func (v condition) Destination() ValueID {
+	switch variant := v.value.(type) {
+	case resolvedConditionValue:
+		return variant.destination
+	case comparisonConditionValue:
+		return variant.destination
+	case membershipConditionValue:
+		return variant.destination
+	case patternConditionValue:
+		return variant.destination
+	default:
+		return ValueID(0)
+	}
+}
+
+func (v condition) Operands() []any {
+	switch variant := v.value.(type) {
+	case comparisonConditionValue:
+		return []any{variant.operand}
+	case membershipConditionValue:
+		return append([]any(nil), variant.operands...)
+	default:
+		return nil
+	}
+}
+
+func (v condition) Pattern() string {
+	if variant, ok := v.value.(patternConditionValue); ok {
+		return variant.pattern
+	}
+	return ""
+}
+
+func (v condition) Children() []condition {
+	switch variant := v.value.(type) {
+	case conditionGroupValue:
+		return append([]condition(nil), variant.children...)
+	case negatedConditionValue:
+		return []condition{variant.child}
+	default:
+		return nil
+	}
+}
+
+func (v condition) CanEvaluate() bool {
+	if !v.Valid() {
 		return false
 	}
-	switch value.kind {
-	case conditionKindResolved:
+	return v.canEvaluateAdmitted()
+}
+
+func (v condition) canEvaluateAdmitted() bool {
+	switch variant := v.value.(type) {
+	case resolvedConditionValue:
 		return true
-	case conditionKindEqual, conditionKindNotEqual, conditionKindIn, conditionKindNotIn,
-		conditionKindGreaterThan, conditionKindAtLeast, conditionKindLessThan, conditionKindAtMost, conditionKindMatches:
-		return value.predicate != nil
-	case conditionKindAll, conditionKindAny, conditionKindNot:
-		for _, child := range value.children {
-			if !child.CanEvaluate() {
+	case comparisonConditionValue:
+		return variant.predicate != nil
+	case membershipConditionValue:
+		return variant.predicate != nil
+	case patternConditionValue:
+		return variant.predicate != nil
+	case conditionGroupValue:
+		for _, child := range variant.children {
+			if !child.canEvaluateAdmitted() {
 				return false
 			}
 		}
 		return true
+	case negatedConditionValue:
+		return variant.child.canEvaluateAdmitted()
 	default:
 		return false
 	}
 }
 
-// TestResolvedValue applies one typed leaf predicate to a successfully
-// resolved value. It is valid only for non-Resolved leaf kinds.
-func (value condition) TestResolvedValue(resolved any) (bool, bool) {
-	if !value.CanEvaluate() || value.predicate == nil {
-		return false, false
+// resolvedPredicate returns the stored typed predicate for relational leaves.
+func (v condition) resolvedPredicate() func(any) bool {
+	switch variant := v.value.(type) {
+	case comparisonConditionValue:
+		return variant.predicate
+	case membershipConditionValue:
+		return variant.predicate
+	case patternConditionValue:
+		return variant.predicate
+	default:
+		return nil
 	}
-	return value.predicate(resolved), true
 }
 
-func (value condition) Dependencies() []ValueID {
-	if !value.Valid() {
+func (v condition) Dependencies() []ValueID {
+	if !v.Valid() {
 		return nil
 	}
 	seen := make(map[ValueID]struct{})
 	var result []ValueID
 	var visit func(condition)
 	visit = func(current condition) {
-		if current.destination.present() {
-			if _, ok := seen[current.destination]; !ok {
-				seen[current.destination] = struct{}{}
-				result = append(result, current.destination)
+		if id := current.Destination(); id.present() {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				result = append(result, id)
 			}
 		}
-		for _, child := range current.children {
+		for _, child := range current.Children() {
 			visit(child)
 		}
 	}
-	visit(value)
+	visit(v)
 	return result
 }
 
@@ -883,21 +987,32 @@ const (
 	conditionTargetArgumentTerm
 )
 
-// conditionTarget is a closed private exact-declaration coordinate. It does not
-// create a public universal declaration identity or a string lookup authority.
+// conditionTarget owns one accepted exact-declaration identity. Each private
+// alternative carries only the coordinate that exists for that declaration;
+// raw authoring candidates retain their separate validation and rejection path.
+// The sealed identity remains comparable so condition targets can be map keys.
 type conditionTarget struct {
-	kind    conditionTargetKind
-	command CommandID
-	flag    FlagID
-	form    ArgumentFormID
-	term    ArgumentTermID
+	identity conditionTargetIdentity
 }
+
+type conditionTargetIdentity interface{ conditionTargetIdentity() }
+
+type (
+	commandConditionIdentity      CommandID
+	flagConditionIdentity         FlagID
+	argumentFormConditionIdentity ArgumentFormID
+	argumentTermConditionIdentity ArgumentTermID
+)
+
+func (commandConditionIdentity) conditionTargetIdentity()      {}
+func (flagConditionIdentity) conditionTargetIdentity()         {}
+func (argumentFormConditionIdentity) conditionTargetIdentity() {}
+func (argumentTermConditionIdentity) conditionTargetIdentity() {}
 
 func commandConditionTarget(id CommandID) conditionTarget {
 	mustCommand(id)
 	target := conditionTarget{
-		kind:    conditionTargetCommand,
-		command: id,
+		identity: commandConditionIdentity(id),
 	}
 	return target
 }
@@ -907,8 +1022,7 @@ func flagConditionTarget(id FlagID) conditionTarget {
 		panic("semantic: invalid flag condition target")
 	}
 	target := conditionTarget{
-		kind: conditionTargetFlag,
-		flag: id,
+		identity: flagConditionIdentity(id),
 	}
 	return target
 }
@@ -918,8 +1032,7 @@ func argumentFormConditionTarget(id ArgumentFormID) conditionTarget {
 		panic("semantic: invalid argument-form condition target")
 	}
 	target := conditionTarget{
-		kind: conditionTargetArgumentForm,
-		form: id,
+		identity: argumentFormConditionIdentity(id),
 	}
 	return target
 }
@@ -929,36 +1042,68 @@ func argumentTermConditionTarget(id ArgumentTermID) conditionTarget {
 		panic("semantic: invalid argument-term condition target")
 	}
 	target := conditionTarget{
-		kind: conditionTargetArgumentTerm,
-		term: id,
+		identity: argumentTermConditionIdentity(id),
 	}
 	return target
 }
 
-func (target conditionTarget) Valid() bool {
-	switch target.kind {
-	case conditionTargetCommand:
-		return target.command.present()
-	case conditionTargetFlag:
-		return target.flag.present()
-	case conditionTargetArgumentForm:
-		return target.form.present()
-	case conditionTargetArgumentTerm:
-		return target.term.present()
+func (t conditionTarget) Valid() bool {
+	switch identity := t.identity.(type) {
+	case commandConditionIdentity:
+		return CommandID(identity).present()
+	case flagConditionIdentity:
+		return FlagID(identity).present()
+	case argumentFormConditionIdentity:
+		return ArgumentFormID(identity).present()
+	case argumentTermConditionIdentity:
+		return ArgumentTermID(identity).present()
 	default:
 		return false
 	}
 }
 
-func (target conditionTarget) Kind() conditionTargetKind { return target.kind }
+func (t conditionTarget) Kind() conditionTargetKind {
+	switch t.identity.(type) {
+	case commandConditionIdentity:
+		return conditionTargetCommand
+	case flagConditionIdentity:
+		return conditionTargetFlag
+	case argumentFormConditionIdentity:
+		return conditionTargetArgumentForm
+	case argumentTermConditionIdentity:
+		return conditionTargetArgumentTerm
+	default:
+		return conditionTargetUnknown
+	}
+}
 
-func (target conditionTarget) Command() CommandID { return target.command }
+func (t conditionTarget) Command() CommandID {
+	if identity, ok := t.identity.(commandConditionIdentity); ok {
+		return CommandID(identity)
+	}
+	return 0
+}
 
-func (target conditionTarget) Flag() FlagID { return target.flag }
+func (t conditionTarget) Flag() FlagID {
+	if identity, ok := t.identity.(flagConditionIdentity); ok {
+		return FlagID(identity)
+	}
+	return 0
+}
 
-func (target conditionTarget) ArgumentForm() ArgumentFormID { return target.form }
+func (t conditionTarget) ArgumentForm() ArgumentFormID {
+	if identity, ok := t.identity.(argumentFormConditionIdentity); ok {
+		return ArgumentFormID(identity)
+	}
+	return 0
+}
 
-func (target conditionTarget) ArgumentTerm() ArgumentTermID { return target.term }
+func (t conditionTarget) ArgumentTerm() ArgumentTermID {
+	if identity, ok := t.identity.(argumentTermConditionIdentity); ok {
+		return ArgumentTermID(identity)
+	}
+	return 0
+}
 
 type conditionPolicyRecord struct {
 	target    conditionTarget
@@ -969,8 +1114,13 @@ type conditionPolicyRecord struct {
 }
 
 func acceptConditionPolicyRecord(target conditionTarget, effect ConditionEffect, condition condition, position declarationPosition) conditionPolicyRecord {
-	if !target.Valid() || !condition.Valid() ||
-		(effect != ConditionEffectAvailability && effect != ConditionEffectVisibility) {
+	if !target.Valid() {
+		panic("semantic: invalid condition policy")
+	}
+	if !condition.Valid() {
+		panic("semantic: invalid condition policy")
+	}
+	if effect != ConditionEffectAvailability && effect != ConditionEffectVisibility {
 		panic("semantic: invalid condition policy")
 	}
 	record := conditionPolicyRecord{
@@ -1006,7 +1156,7 @@ func structuralAvailabilityPhaseLegal(record conditionPolicyRecord, commands map
 			if form.command != owner || !grammarProfilesOverlap(targetProfile, form.meta.profile) {
 				continue
 			}
-			for _, selection := range form.Selections() {
+			for _, selection := range form.selections {
 				if selection.destination == destination {
 					return true
 				}
@@ -1082,7 +1232,7 @@ func positionalDestinationInCommand(destination ValueID, command CommandID, form
 		if form.command != command {
 			continue
 		}
-		for _, selection := range form.Selections() {
+		for _, selection := range form.selections {
 			if selection.destination == destination {
 				return true
 			}
@@ -1097,4 +1247,28 @@ func positionalDestinationInCommand(destination ValueID, command CommandID, form
 		}
 	}
 	return false
+}
+
+func (v condition) snapshot() condition {
+	switch variant := v.value.(type) {
+	case comparisonConditionValue:
+		variant.operand = snapshotMutableValue(variant.operand)
+		v.value = variant
+	case membershipConditionValue:
+		variant.operands = append([]any(nil), variant.operands...)
+		for i := range variant.operands {
+			variant.operands[i] = snapshotMutableValue(variant.operands[i])
+		}
+		v.value = variant
+	case conditionGroupValue:
+		variant.children = append([]condition(nil), variant.children...)
+		for i := range variant.children {
+			variant.children[i] = variant.children[i].snapshot()
+		}
+		v.value = variant
+	case negatedConditionValue:
+		variant.child = variant.child.snapshot()
+		v.value = variant
+	}
+	return v
 }

@@ -73,7 +73,8 @@ type ResponseFileLimits struct {
 // accepted logical source cannot be identified until after its callback returns.
 func responseFileAcquisitionLimit(limits ResponseFileLimits) int {
 	selected := limits.SourceBytes
-	if limits.TotalSourceBytes > 0 && (selected == 0 || limits.TotalSourceBytes < selected) {
+	selectedIsTighter := selected != 0 && selected <= limits.TotalSourceBytes
+	if limits.TotalSourceBytes > 0 && !selectedIsTighter {
 		selected = limits.TotalSourceBytes
 	}
 	return selected
@@ -92,12 +93,28 @@ func responseFileLoad(access ResponseFileAccess, sourceBytes int) analysisRespon
 		var err error
 		file, err = access.Load(ctx, request)
 		if err != nil {
-			return responseFileSnapshot{}, err
+			// The callback result establishes classification independently of
+			// ambient cancellation. Only a bare redundant acknowledgment may
+			// be replaced by the operation cancellation outcome.
+			if ctx.Err() != nil && redundantCancellationValue(ctx, err) {
+				return responseFileSnapshot{}, checkResponseCancellation(ctx, path)
+			}
+			if callbackReturnedCancellation(ctx, err) {
+				failure := &responseFileError{
+					Kind: responseFileErrorCancellation,
+					Path: path,
+					Err:  err,
+				}
+				return responseFileSnapshot{}, failure
+			}
+			failure := responseFileCallbackError{
+				cause: err,
+			}
+			return responseFileSnapshot{}, failure
 		}
-		// The host owns acquisition. Check the full callback result before
-		// expansion snapshots a newly accepted logical source.
+		// A successful callback after cancellation is not an admitted snapshot.
 		if ctx.Err() != nil {
-			return responseFileSnapshot{}, context.Cause(ctx)
+			return responseFileSnapshot{}, checkResponseCancellation(ctx, path)
 		}
 		if sourceBytes > 0 && len(file.Content) > sourceBytes {
 			return responseFileSnapshot{}, errResponseFileSourceBytesExceeded
@@ -114,12 +131,24 @@ func responseFileLoad(access ResponseFileAccess, sourceBytes int) analysisRespon
 	}
 }
 
+type responseFileCallbackError struct{ cause error }
+
+func (e responseFileCallbackError) Error() string { return e.cause.Error() }
+func (e responseFileCallbackError) Unwrap() error { return e.cause }
+
 var errInvalidResponseFileCompletion = errors.New("cli: invalid response-file completion")
 
 func responseFileComplete(ctx context.Context, access ResponseFileAccess, request ResponseFileCompletionRequest) (CompletionContribution, error) {
-	if ctx == nil || request.Cursor < 0 || request.Cursor > len(request.Path) ||
-		request.Replace.Start < 0 || request.Replace.End < request.Replace.Start ||
-		request.Replace.End > len(request.Path) || request.Limit < 0 {
+	if ctx == nil {
+		return CompletionContribution{}, errInvalidResponseFileCompletion
+	}
+	if request.Cursor < 0 || request.Cursor > len(request.Path) {
+		return CompletionContribution{}, errInvalidResponseFileCompletion
+	}
+	if request.Replace.Start < 0 || request.Replace.End < request.Replace.Start || request.Replace.End > len(request.Path) {
+		return CompletionContribution{}, errInvalidResponseFileCompletion
+	}
+	if request.Limit < 0 {
 		return CompletionContribution{}, errInvalidResponseFileCompletion
 	}
 	if access.Complete == nil {
@@ -127,63 +156,67 @@ func responseFileComplete(ctx context.Context, access ResponseFileAccess, reques
 	}
 	contribution, err := access.Complete(ctx, request)
 	if err != nil {
-		return CompletionContribution{}, err
-	}
-	if contribution.Replace != nil {
-		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start ||
-			contribution.Replace.End > len(request.Path) {
-			return CompletionContribution{}, errInvalidCompletionContribution
+		failure := responseFileCallbackError{
+			cause: err,
 		}
+		return CompletionContribution{}, failure
 	}
-	return cloneCompletionContribution(contribution), nil
+	// The immediate contribution consumer owns admission and detachment,
+	// just as for typed callbacks. Do not copy or normalize the draft here.
+	return contribution, nil
 }
 
-func cloneCompletionContribution(input CompletionContribution) CompletionContribution {
-	result := input
-	if input.Replace != nil {
-		replacement := *input.Replace
-		result.Replace = &replacement
+// An unsuccessful response transaction cannot discard failures established
+// in the accepted prefix. Do not publish observations from its rejected child.
+func acceptedResponseFailure(operation *invocation, err error) error {
+	var grammar *grammarResult
+	if prefix, ok := responseExpansionFailurePrefix(err); ok {
+		grammar = &prefix.Grammar
 	}
-	result.Candidates = append([]CompletionCandidate(nil), input.Candidates...)
-	for index := range result.Candidates {
-		result.Candidates[index].Replacement = append([]string(nil), input.Candidates[index].Replacement...)
-		result.Candidates[index].SearchTerms = append([]string(nil), input.Candidates[index].SearchTerms...)
-		result.Candidates[index].CommitCharacters = append([]rune(nil), input.Candidates[index].CommitCharacters...)
-	}
-	result.Groups = append([]CompletionGroup(nil), input.Groups...)
-	result.Messages = append([]CompletionMessage(nil), input.Messages...)
-	if input.Native != nil {
-		native := *input.Native
-		result.Native = &native
-	}
-	return result
+	grammarFailures := operation.establishedGrammarFailures(grammar)
+	responseFailure := responseFileDiagnosticFailure(operation, err)
+	return joinOrdered(grammarFailures, responseFailure)
 }
 
 func responseFileDiagnosticFailure(operation *invocation, err error) error {
-	responseErr, ok := errors.AsType[*responseFileError](err)
+	responseErr, ok := ownedResponseFileError(err)
 	if !ok {
 		return err
+	}
+	if operation != nil && responseErr.event.acquisition != nil {
+		operation.responseFailureMu.Lock()
+		defer operation.responseFailureMu.Unlock()
+		if prior := operation.responseFailures[responseErr.event]; prior != nil {
+			return prior
+		}
 	}
 	code := responseFileDiagnosticCode(responseErr.Kind)
 	if code == "" {
 		return err
 	}
+	message := responseErr.Error()
 	projectedDiagnostic := diagnostic{
 		Code:             string(code),
-		Message:          responseErr.Error(),
+		Message:          message,
 		FrameworkMessage: true,
 	}
 	if responseErr.Kind == responseFileErrorLimit {
 		projectedDiagnostic.Reason = responseErr.Limit
 	}
+	presentation := operation.FrameworkPresentation()
 	failurePayload := payload{
 		Diagnostics:  []diagnostic{projectedDiagnostic},
-		Presentation: operation.FrameworkPresentation(),
+		Presentation: presentation,
 	}
 	if failureSource, ok := responseFileFailureSourceOf(err); ok {
 		text := string(failureSource.Content)
+		id := sourceID(failureSource.identity.id)
+		if id == 0 {
+			id = 1
+		}
 		projectSource := source{
-			ID:        1,
+			scope:     failureSource.identity.scope,
+			ID:        id,
 			Kind:      InputKindResponseFile,
 			Revision:  failureSource.Revision,
 			Key:       failureSource.Key,
@@ -191,25 +224,37 @@ func responseFileDiagnosticFailure(operation *invocation, err error) error {
 			Sensitive: failureSource.Sensitive,
 			FlatText:  &text,
 		}
+		startPosition := responseFilePosition(failureSource.Content, failureSource.Start)
+		endPosition := responseFilePosition(failureSource.Content, failureSource.End)
 		span := span{
-			Source: 1,
+			Source: id,
 			Entry:  -1,
-			Start:  responseFilePosition(failureSource.Content, failureSource.Start),
-			End:    responseFilePosition(failureSource.Content, failureSource.End),
+			Start:  startPosition,
+			End:    endPosition,
 		}
-		failurePayload.Sources = map[sourceID]source{1: projectSource}
-		failurePayload.Diagnostics[0].Source = 1
+		failurePayload.Sources = map[sourceID]source{id: projectSource}
+		failurePayload.Diagnostics[0].Source = id
 		failurePayload.Diagnostics[0].Span = &span
 		failurePayload.Diagnostics[0].Sensitive = failureSource.Sensitive
 	}
-	return retainDiagnosticFailure(failurePayload, err)
+	failure := retainDiagnosticFailure(failurePayload, err)
+	if operation != nil && responseErr.event.acquisition != nil {
+		if operation.responseFailures == nil {
+			operation.responseFailures = make(map[responseFailureEvent]error)
+		}
+		operation.responseFailures[responseErr.event] = failure
+	}
+	return failure
 }
 
 func responseFilePosition(content []byte, offset int) analysisPosition {
 	position := analysisPosition{
 		Offset: offset,
 	}
-	if offset < 0 || offset > len(content) || !utf8.Valid(content) {
+	if offset < 0 || offset > len(content) {
+		return position
+	}
+	if !utf8.Valid(content) {
 		return position
 	}
 	line, column := 1, 1

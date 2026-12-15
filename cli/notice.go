@@ -11,8 +11,8 @@ type noticeCapability[C any] struct {
 
 // SuppressWhen declares Notice suppression evaluated from finalized invocation semantics when
 // condition and match both apply; it does not reread application-mutated execution configuration.
-func (noticeCapability noticeCapability[C]) SuppressWhen(condition Condition, match NoticeMatch) {
-	stageNoticeSuppression(noticeCapability.session, noticeCapability.profile, condition, match)
+func (n noticeCapability[C]) SuppressWhen(condition Condition, match NoticeMatch) {
+	stageNoticeSuppression(n.session, n.profile, condition, match)
 }
 
 func stageNoticeSuppression(session *declarationSession, profile grammarProfileCaseRef, condition Condition, match NoticeMatch) {
@@ -21,29 +21,21 @@ func stageNoticeSuppression(session *declarationSession, profile grammarProfileC
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
+		position := draft.nextPosition()
+		valid := condition.state.validFor(draft.identity)
+		if valid {
+			valid = match.valid()
+		}
 		record := noticeSuppressionDraft{
-			position:  draft.nextPosition(),
+			position:  position,
 			command:   command,
 			profile:   profile,
 			condition: condition,
 			match:     match,
-			valid:     condition.state != nil && condition.state.valid && condition.state.owner == draft.identity && validNoticeMatch(match),
+			valid:     valid,
 		}
 		draft.noticeSuppressions.append(draft, record)
 	})
-}
-
-func validNoticeMatch(match NoticeMatch) bool {
-	if match.Severity != NoticeSeverityUnknown && !match.Severity.valid() {
-		return false
-	}
-	noticeMatchDeclarationValue := noticeMatchDeclaration{
-		All:           match.All,
-		Severity:      match.Severity,
-		FrameworkCode: string(match.Code),
-		AdvisoryCode:  string(match.AdvisoryCode),
-	}
-	return validateNoticeMatch(noticeMatchDeclarationValue)
 }
 
 type noticeMatch struct {
@@ -53,12 +45,12 @@ type noticeMatch struct {
 	AdvisoryCode string
 }
 
-func (match noticeMatch) Valid() bool {
-	if NoticeSeverity(match.Severity) > NoticeSeverityWarning {
+func (m noticeMatch) Valid() bool {
+	if NoticeSeverity(m.Severity) > NoticeSeverityWarning {
 		return false
 	}
-	narrow := match.Severity != 0 || match.Code != "" || match.AdvisoryCode != ""
-	if match.All {
+	narrow := m.Severity != 0 || m.Code != "" || m.AdvisoryCode != ""
+	if m.All {
 		return !narrow
 	}
 	return narrow
@@ -73,7 +65,16 @@ type noticeSuppressionRecord struct {
 }
 
 func acceptNoticeSuppressionRecord(command CommandID, position declarationPosition, match noticeMatch, condition condition) noticeSuppressionRecord {
-	if !command.present() || position == 0 || !match.Valid() || !condition.Valid() {
+	if !command.present() {
+		panic("semantic: invalid Notice suppression record")
+	}
+	if position == 0 {
+		panic("semantic: invalid Notice suppression record")
+	}
+	if !match.Valid() {
+		panic("semantic: invalid Notice suppression record")
+	}
+	if !condition.Valid() {
 		panic("semantic: invalid Notice suppression record")
 	}
 	record := noticeSuppressionRecord{
@@ -86,63 +87,87 @@ func acceptNoticeSuppressionRecord(command CommandID, position declarationPositi
 	return record
 }
 
-type lifecycleNoticeCandidate struct {
-	notice Notice
-}
-
 // projectLifecycleNoticeInspections projects declaration lifecycle warnings from the
 // exact declarations exercised by this invocation. It deliberately reuses the
 // existing Notice suppression contract; lifecycle state remains owned by the
 // declaration and this function only projects an operation-local observation.
-func projectLifecycleNoticeInspections(model *effectiveModel, grammar grammarResult, values valueAnalysis, policy policyAnalysis) []NoticeInspection {
-	candidates := collectLifecycleNoticeCandidates(model, grammar, values)
+func projectLifecycleNoticeInspections(operation *invocation, locale Locale, grammar grammarResult, values valueAnalysis, policy policyAnalysis) []NoticeInspection {
+	model := operation.analysis.model
+	candidates := collectLifecycleNoticeCandidates(operation, locale, grammar, values)
 	result := make([]NoticeInspection, 0, len(candidates))
 	for _, candidate := range candidates {
+		notice := cloneNotice(candidate)
 		item := NoticeInspection{
-			Notice:      cloneNotice(candidate.notice),
-			Suppression: NoticeSuppressionNotSuppressed,
+			Notice: notice,
 		}
-		for _, suppression := range lifecycleNoticeSuppressions(model, policy, candidate.notice) {
+		for _, suppression := range lifecycleNoticeSuppressions(model, policy, candidate) {
 			item.Suppression = NoticeSuppressionSuppressed
 			item.SuppressedBy = append(item.SuppressedBy, suppression)
+		}
+		if len(item.SuppressedBy) == 0 && policy.SuppressionComplete {
+			item.Suppression = NoticeSuppressionNotSuppressed
 		}
 		result = append(result, item)
 	}
 	return result
 }
 
-func buildLifecycleNoticeDeliveryAttempts(model *effectiveModel, grammar grammarResult, values valueAnalysis, policy policyAnalysis) []noticeDeliveryAttempt {
-	inspections := projectLifecycleNoticeInspections(model, grammar, values, policy)
+func (op *invocation) lifecycleAttempts(locale Locale, grammar grammarResult, values valueAnalysis, policy policyAnalysis) []noticeDeliveryAttempt {
+	inspections := projectLifecycleNoticeInspections(op, locale, grammar, values, policy)
 	result := make([]noticeDeliveryAttempt, 0, len(inspections))
 	for index, item := range inspections {
 		if item.Suppression == NoticeSuppressionSuppressed {
 			continue
 		}
-		noticeDeliveryAttemptValue := noticeDeliveryAttempt{
+		attempt := noticeDeliveryAttempt{
 			Index:  index,
 			Phase:  NoticePhaseAnalysis,
 			Notice: item.Notice,
 		}
-		result = append(result, noticeDeliveryAttemptValue)
+		result = append(result, attempt)
 	}
 	return result
 }
 
-func collectLifecycleNoticeCandidates(model *effectiveModel, grammar grammarResult, values valueAnalysis) []lifecycleNoticeCandidate {
-	records, effectiveGrammar, available := model.schemaSnapshot()
-	if !available {
-		panic("cli: lifecycle Notice projection unavailable")
+func collectLifecycleNoticeCandidates(operation *invocation, locale Locale, grammar grammarResult, values valueAnalysis) []Notice {
+	model := operation.analysis.model
+	var source *projectionSource
+	var domainOwners map[ValueDomainEntryID]domainPresentation
+	// Replacement topology and the model schema snapshot are needed only when
+	// a deprecated declaration has actually produced a Notice. An invocation
+	// without warnings performs no static reachability or projection work.
+	ensureSource := func() *projectionSource {
+		if source != nil {
+			return source
+		}
+		records, effectiveGrammar, available := model.schemaSnapshot()
+		if !available {
+			panic("cli: lifecycle Notice projection unavailable")
+		}
+		valid := model.Valid()
+		application := model.Application()
+		prepared, err := prepareProjectionSource(valid, application, records, effectiveGrammar, staticAnalysis{})
+		if err != nil {
+			panic("cli: lifecycle Notice projection invalid")
+		}
+		source = prepared
+		return source
 	}
-	source, err := prepareStaticArtifactSource(model.Valid(), model.Application(), records, effectiveGrammar, analyzeRecordReachability(records))
-	if err != nil {
-		panic("cli: lifecycle Notice projection invalid")
+	ensureDomainOwners := func() map[ValueDomainEntryID]domainPresentation {
+		if domainOwners != nil {
+			return domainOwners
+		}
+		projection := ensureSource()
+		domainOwners = domainEntryPresentationOwners(projection.records.valueDomains)
+		return domainOwners
 	}
 	var seen map[lifecycleNoticeKey]struct{}
-	var result []lifecycleNoticeCandidate
+	var result []Notice
 
 	for _, occurrence := range grammar.Occurrences {
 		spelling, _ := model.FlagSpelling(occurrence.Spelling)
-		state, _ := evaluateLifecycle(model.Application().release, spelling.lifecycle, "")
+		applicationInfo := model.Application()
+		state, _ := evaluateLifecycle(applicationInfo.release, spelling.lifecycle, "")
 		if state != LifecycleStateDeprecated {
 			continue
 		}
@@ -159,34 +184,45 @@ func collectLifecycleNoticeCandidates(model *effectiveModel, grammar grammarResu
 			seen = make(map[lifecycleNoticeKey]struct{})
 		}
 		seen[key] = struct{}{}
-		spellingGrammar, ok := source.spellingGrammar[id]
+		projection := ensureSource()
+		spellingGrammar, ok := projection.spellingGrammar[id]
 		if !ok {
 			panic("cli: lifecycle Notice spelling projection missing")
 		}
-		replacement, _, err := source.genericReplacement(flagSpellingReplacementIdentity(id))
+		identity := flagSpellingReplacementIdentity(id)
+		replacement, _, err := projection.genericReplacement(identity, spelling.lifecycle)
 		if err != nil {
 			panic("cli: lifecycle Notice replacement projection invalid")
 		}
 		command := flag.command
-		result = append(result, lifecycleNoticeCandidate{
-			notice: Notice{
-				Code:        NoticeDeprecatedFlag,
-				Severity:    NoticeSeverityWarning,
-				Reason:      spelling.lifecycle.Reason,
-				Subject:     spellingGrammar.text,
-				Command:     command,
-				CommandPath: commandPathNames(model, command),
-				Declaration: DeclarationIdentity{
-					Kind:         DeclarationKindFlagSpelling,
-					FlagSpelling: id,
-				},
-				Replacement: cloneReplacement(replacement),
-			},
-		})
+		localization := operation.LocalizationForCommand(command)
+		reason := referenceText(localization, string(locale), spelling.lifecycle.Reason)
+		path := model.pathNames(command)
+		declaration := DeclarationIdentity{
+			Kind:         DeclarationKindFlagSpelling,
+			FlagSpelling: id,
+		}
+		owned := cloneReplacement(replacement)
+		notice := Notice{
+			Code:        NoticeDeprecatedFlag,
+			Severity:    NoticeSeverityWarning,
+			Reason:      reason,
+			Subject:     spellingGrammar.text,
+			Command:     command,
+			CommandPath: path,
+			Declaration: declaration,
+			Replacement: owned,
+		}
+		result = append(result, notice)
 	}
 
-	for destination, resolution := range values.Destinations {
-		if resolution.State != destinationStateResolved {
+	// Destination publication order is the declared/provider order retained by
+	// the model. The settled-result map is lookup-only: map iteration must not
+	// define semantic Notice order.
+	for _, ordered := range model.Destinations() {
+		destination := ordered.meta.id
+		resolution, ok := values.Destinations[destination]
+		if !ok || resolution.State != destinationStateResolved {
 			continue
 		}
 		record, _ := model.Destination(destination)
@@ -210,7 +246,8 @@ func collectLifecycleNoticeCandidates(model *effectiveModel, grammar grammarResu
 					seen = make(map[lifecycleNoticeKey]struct{})
 				}
 				seen[key] = struct{}{}
-				replacement, present, err := source.domainEntryReplacement(entry)
+				projection := ensureSource()
+				replacement, present, err := projection.domainEntryReplacement(entry)
 				if err != nil {
 					panic("cli: lifecycle Notice domain replacement projection invalid")
 				}
@@ -222,22 +259,28 @@ func collectLifecycleNoticeCandidates(model *effectiveModel, grammar grammarResu
 				if sensitive {
 					subject = ""
 				}
-				result = append(result, lifecycleNoticeCandidate{
-					notice: Notice{
-						Code:        NoticeDeprecatedValue,
-						Severity:    NoticeSeverityWarning,
-						Reason:      entry.lifecycle.Reason,
-						Subject:     subject,
-						Command:     command,
-						CommandPath: commandPathNames(model, command),
-						Declaration: DeclarationIdentity{
-							Kind:             DeclarationKindValueDomainEntry,
-							ValueDomainEntry: id,
-						},
-						Replacement: cloneReplacement(replacement),
-						Sensitive:   sensitive,
-					},
-				})
+				owners := ensureDomainOwners()
+				application := model.Application()
+				localization := owners[id].localizationOr(application.localization)
+				reason := referenceText(localization, string(locale), entry.lifecycle.Reason)
+				path := model.pathNames(command)
+				declaration := DeclarationIdentity{
+					Kind:             DeclarationKindValueDomainEntry,
+					ValueDomainEntry: id,
+				}
+				owned := cloneReplacement(replacement)
+				notice := Notice{
+					Code:        NoticeDeprecatedValue,
+					Severity:    NoticeSeverityWarning,
+					Reason:      reason,
+					Subject:     subject,
+					Command:     command,
+					CommandPath: path,
+					Declaration: declaration,
+					Replacement: owned,
+					Sensitive:   sensitive,
+				}
+				result = append(result, notice)
 			}
 		}
 	}
@@ -249,33 +292,34 @@ type lifecycleNoticeKey struct {
 	id   uint32
 }
 
-func acceptedDeprecatedDomainEntries(model *effectiveModel, destination ValueID, candidate valueCandidateObservation) []domainEntryRecord {
+func acceptedDeprecatedDomainEntries(model *model, destination ValueID, candidate valueCandidateObservation) []domainEntryRecord {
 	seen := make(map[ValueDomainEntryID]struct{})
-	result := make([]domainEntryRecord, 0)
+	var result []domainEntryRecord
 	for _, index := range model.ValueDomainIndexesForDestination(destination) {
 		domain, ok := model.ValueDomain(index)
 		if !ok {
 			continue
 		}
 
-		for _, use := range domain.Uses() {
+		for _, use := range domain.uses {
 			if use.destination != destination {
 				continue
 			}
-			inputs := acceptedDomainInputs(candidate, use.kind)
-			if len(inputs) == 0 {
+			ids := acceptedDomainMatches(candidate, use.kind)
+			if len(ids) == 0 {
 				continue
 			}
-			inputNames := make(map[string]struct{}, len(inputs))
-			for _, input := range inputs {
-				inputNames[input] = struct{}{}
+			matches := make(map[ValueDomainEntryID]struct{}, len(ids))
+			for _, id := range ids {
+				matches[id] = struct{}{}
 			}
-			for _, id := range domain.Entries() {
+			for _, id := range domain.entries() {
 				entry, _ := model.DomainEntry(id)
-				if _, matched := inputNames[entry.name]; !matched {
+				if _, matched := matches[id]; !matched {
 					continue
 				}
-				state, _ := evaluateLifecycle(model.Application().release, entry.lifecycle, "")
+				applicationInfo := model.Application()
+				state, _ := evaluateLifecycle(applicationInfo.release, entry.lifecycle, "")
 				if state != LifecycleStateDeprecated {
 					continue
 				}
@@ -290,29 +334,29 @@ func acceptedDeprecatedDomainEntries(model *effectiveModel, destination ValueID,
 	return result
 }
 
-func acceptedDomainInputs(candidate valueCandidateObservation, kind ValueDomainUseKind) []string {
-	var result []string
+func acceptedDomainMatches(candidate valueCandidateObservation, kind ValueDomainUseKind) []ValueDomainEntryID {
+	var result []ValueDomainEntryID
 	switch kind {
 	case ValueDomainUseDestination:
-		if candidate.HasInput && candidate.HasValue {
-			result = append(result, candidate.Input)
+		if candidate.HasInput && candidate.HasValue && candidate.DomainEntry.present() {
+			result = append(result, candidate.DomainEntry)
 		}
 	case ValueDomainUseSequenceElement:
 		for _, element := range candidate.Elements {
-			if element.HasInput && element.HasValue {
-				result = append(result, element.Input)
+			if element.HasInput && element.HasValue && element.DomainEntry.present() {
+				result = append(result, element.DomainEntry)
 			}
 		}
 	case ValueDomainUseMapKey:
 		for _, entry := range candidate.Entries {
-			if entry.Key.HasInput && entry.Key.HasValue {
-				result = append(result, entry.Key.Input)
+			if entry.Key.HasInput && entry.Key.HasValue && entry.Key.DomainEntry.present() {
+				result = append(result, entry.Key.DomainEntry)
 			}
 		}
 	case ValueDomainUseMapValue:
 		for _, entry := range candidate.Entries {
-			if entry.Value.HasInput && entry.Value.HasValue {
-				result = append(result, entry.Value.Input)
+			if entry.Value.HasInput && entry.Value.HasValue && entry.Value.DomainEntry.present() {
+				result = append(result, entry.Value.DomainEntry)
 			}
 		}
 	case ValueDomainUseUnknown:
@@ -320,7 +364,7 @@ func acceptedDomainInputs(candidate valueCandidateObservation, kind ValueDomainU
 	return result
 }
 
-func lifecycleNoticeSuppressions(model *effectiveModel, policy policyAnalysis, notice Notice) []NoticeSuppressionLocator {
+func lifecycleNoticeSuppressions(model *model, policy policyAnalysis, notice Notice) []NoticeSuppressionLocator {
 	var result []NoticeSuppressionLocator
 	indexes := make(map[CommandID]int)
 	for _, record := range model.NoticeSuppressions() {
@@ -331,7 +375,13 @@ func lifecycleNoticeSuppressions(model *effectiveModel, policy policyAnalysis, n
 			Index:   index,
 		}
 		runtime, ok := policy.Suppressions[key]
-		if !ok || !runtime.Matched || !lifecycleNoticeMatches(notice, record.match) {
+		if !ok {
+			continue
+		}
+		if !runtime.Matched {
+			continue
+		}
+		if !lifecycleNoticeMatches(notice, record.match) {
 			continue
 		}
 		result = append(result, NoticeSuppressionLocator{
@@ -386,8 +436,8 @@ const (
 // validity, execution eligibility, or delivery ordering.
 type NoticeSeverity uint8
 
-func (severity NoticeSeverity) valid() bool {
-	return severity == NoticeSeverityInformation || severity == NoticeSeverityWarning
+func (s NoticeSeverity) valid() bool {
+	return s == NoticeSeverityInformation || s == NoticeSeverityWarning
 }
 
 const (

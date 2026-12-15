@@ -26,26 +26,31 @@ type SignalEndpointDeclaration[C any] struct {
 }
 
 // Endpoint declares one structured SignalEvent endpoint bound to storage.
-func (signals *Signals[C]) Endpoint[Events ~<-chan SignalEvent](storage *Events) SignalEndpointDeclaration[C] {
-	if signals == nil || signals.session == nil {
+func (s *Signals[C]) Endpoint[Events ~<-chan SignalEvent](storage *Events) SignalEndpointDeclaration[C] {
+	if s == nil || s.session == nil {
 		panicBuilderMisuse()
 	}
-	if signals.Config == nil || storage == nil {
+	if s.Config == nil {
 		return SignalEndpointDeclaration[C]{}
 	}
-	binding, ok := bindConfigurationStorage(signals.Config, storage)
+	if storage == nil {
+		return SignalEndpointDeclaration[C]{}
+	}
+	binding, ok := bindConfigurationStorage(s.Config, storage)
 	var endpoint signalEndpointDraftRef
-	signals.session.use(func(draft *declarationDraft, _ commandRef) {
+	s.session.use(func(draft *declarationDraft, _ commandRef) {
+		valid := ok && !signalEndpointOverlapsDestination(draft, binding)
+		adapt := func(value any) (any, bool) {
+			receive, receiveOK := value.(<-chan SignalEvent)
+			if !receiveOK {
+				return nil, false
+			}
+			return Events(receive), true
+		}
 		record := signalEndpointDraft{
 			binding: binding,
-			adapt: func(value any) (any, bool) {
-				receive, receiveOK := value.(<-chan SignalEvent)
-				if !receiveOK {
-					return nil, false
-				}
-				return Events(receive), true
-			},
-			valid: ok && !signalEndpointOverlapsDestination(draft, binding),
+			adapt:   adapt,
+			valid:   valid,
 		}
 		endpoint = draft.signalEndpoints.append(draft, record)
 	})
@@ -58,13 +63,13 @@ func (signals *Signals[C]) Endpoint[Events ~<-chan SignalEvent](storage *Events)
 // ClearInherited removes every currently surviving signal policy owned by strict ancestors of this
 // command. It preserves local policies, does not reorder survivors, and does not create a
 // persistent clear mode.
-func (signals *Signals[C]) ClearInherited() { stageSignalClear(signals) }
+func (s *Signals[C]) ClearInherited() { stageSignalClear(s) }
 
 // Policy appends one signal policy at the current declaration position. The match and plan are
 // validated together for required source metadata, host capabilities, phase legality, and action
 // grammar before activation.
-func (signals *Signals[C]) Policy(match SignalMatch[C], plan SignalActionPlan[C]) {
-	stageSignalPolicy(signals, match, plan)
+func (s *Signals[C]) Policy(match SignalMatch[C], plan SignalActionPlan[C]) {
+	stageSignalPolicy(s, match, plan)
 }
 
 // signalEndpointAdapter is the typed authoring conversion captured before a named receive-channel
@@ -80,8 +85,9 @@ type signalEndpointRecord struct {
 
 func acceptSignalEndpointRecord(id SignalEndpointID, command CommandID, position declarationPosition) signalEndpointRecord {
 	mustCommand(command)
+	meta := acceptRecordMeta(id, position)
 	record := signalEndpointRecord{
-		meta:    acceptRecordMeta(id, position),
+		meta:    meta,
 		command: command,
 	}
 	return record
@@ -90,17 +96,17 @@ func acceptSignalEndpointRecord(id SignalEndpointID, command CommandID, position
 // WithBinding returns record with its configuration binding and typed endpoint
 // adapter captured before semantic erasure.
 
-func (record signalEndpointRecord) Binding() (configurationBinding, bool) {
-	return record.binding, record.binding.Valid()
+func (r signalEndpointRecord) Binding() (configurationBinding, bool) {
+	return r.binding, r.binding.Valid()
 }
 
 // Adapt converts one erased runtime value through the typed endpoint adapter
 // captured at authoring time.
-func (record signalEndpointRecord) Adapt(value any) (any, bool) {
-	if record.adapt == nil {
+func (r signalEndpointRecord) Adapt(value any) (any, bool) {
+	if r.adapt == nil {
 		return nil, false
 	}
-	return record.adapt(value)
+	return r.adapt(value)
 }
 
 var (
@@ -119,13 +125,15 @@ type signalNotification struct {
 }
 
 func acceptSignalNotification(signal Signal, origin SignalOrigin, sender *SignalSender, observedAt time.Time) (signalNotification, error) {
-	if !signal.valid() || !origin.valid() {
+	if !signal.valid() {
+		return signalNotification{}, errInvalidSignalNotification
+	}
+	if !origin.valid() {
 		return signalNotification{}, errInvalidSignalNotification
 	}
 	var copiedSender *SignalSender
 	if sender != nil {
-		senderCopy := *sender
-		copiedSender = &senderCopy
+		copiedSender = new(*sender)
 	}
 	result := signalNotification{
 		signal:     signal,
@@ -136,23 +144,15 @@ func acceptSignalNotification(signal Signal, origin SignalOrigin, sender *Signal
 	return result, nil
 }
 
-func (notification signalNotification) Valid() bool {
-	return notification.signal.valid() && notification.origin.valid()
+func (n signalNotification) Valid() bool {
+	return n.signal.valid() && n.origin.valid()
 }
 
-// Signal returns the semantic signal identity carried by the notification.
-func (notification signalNotification) Signal() Signal { return notification.signal }
-
-func (notification signalNotification) Origin() SignalOrigin { return notification.origin }
-
-func (notification signalNotification) ObservedAt() time.Time { return notification.observedAt }
-
-func (notification signalNotification) Sender() *SignalSender {
-	if notification.sender == nil {
+func (n signalNotification) Sender() *SignalSender {
+	if n.sender == nil {
 		return nil
 	}
-	senderCopy := *notification.sender
-	return &senderCopy
+	return new(*n.sender)
 }
 
 // Signal is Commandment's opaque semantic identity for one declared control signal.
@@ -162,7 +162,7 @@ type Signal struct {
 	id uint64
 }
 
-func (signal Signal) valid() bool { return signal.id != 0 }
+func (s Signal) valid() bool { return s.id != 0 }
 
 // SignalAggregation selects how one fixed signal routing window is represented
 // as signal deliveries. The zero value is unknown and does not select an
@@ -170,8 +170,8 @@ func (signal Signal) valid() bool { return signal.id != 0 }
 // elapsed time or scheduler turns.
 type SignalAggregation uint8
 
-func (aggregation SignalAggregation) valid() bool {
-	return aggregation >= SignalAggregationEach && aggregation <= SignalAggregationLatest
+func (a SignalAggregation) valid() bool {
+	return a >= SignalAggregationEach && a <= SignalAggregationLatest
 }
 
 const (
@@ -194,8 +194,8 @@ const (
 // scheduling. The zero value is SignalPhaseUnknown.
 type SignalPhase uint8
 
-func (phase SignalPhase) valid() bool {
-	return phase >= SignalPhaseResolution && phase <= SignalPhaseCleanup
+func (p SignalPhase) valid() bool {
+	return p >= SignalPhaseResolution && p <= SignalPhaseCleanup
 }
 
 const (
@@ -214,7 +214,7 @@ const (
 // text. The zero value is SignalOriginUnknown.
 type SignalOrigin uint8
 
-func (origin SignalOrigin) valid() bool { return origin <= SignalOriginRuntime }
+func (o SignalOrigin) valid() bool { return o <= SignalOriginRuntime }
 
 const (
 	// SignalOriginUnknown means the source supplied no more specific origin class.
@@ -362,7 +362,7 @@ type SignalDescriptor[K comparable] struct {
 // established watched-signal state. Zero is invalid.
 type SignalWatchRevision uint64
 
-func (revision SignalWatchRevision) valid() bool { return revision != 0 }
+func (r SignalWatchRevision) valid() bool { return r != 0 }
 
 // SignalSubscriptionEventKind selects the arm of an advanced SignalSubscriptionEvent.
 type SignalSubscriptionEventKind uint8
@@ -431,6 +431,10 @@ type SignalSetWatch[K comparable] func(context.Context, SignalWatchRevision, []K
 // SignalSourceOverflowError identifies terminal source-side delivery pressure.
 // Capacity and Buffered are both zero when exact source occupancy is unavailable.
 // Otherwise Capacity is positive and Buffered equals Capacity.
+// Source failure classification examines up to 65,536 non-nil error
+// occurrences using deterministic fair branch discovery, and recognizes the
+// first exact valid carrier. Custom Is and As do not supply evidence. If no
+// valid carrier is discovered, the original cause remains a source failure.
 type SignalSourceOverflowError struct {
 	Capacity int
 	Buffered int

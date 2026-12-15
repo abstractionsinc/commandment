@@ -1,15 +1,31 @@
 package cli
 
-import "slices"
-
-func projectEffectiveSignalAction(model *effectiveModel, action signalActionDefinition) (SignalAction, error) {
-	result, err := projectSignalActionBase(action)
-	if err != nil {
-		return SignalAction{}, err
+func projectSignalAction(action signalActionDefinition, destinationSensitive func(ValueID) (bool, error)) (SignalAction, error) {
+	actionKind := action.Kind()
+	kind, ok := projectSignalActionKind(actionKind)
+	if !ok {
+		return SignalAction{}, errInvalidModelTopology
+	}
+	name := action.Name()
+	signal := action.Signal()
+	delayed := action.Delayed()
+	delay := action.Delay()
+	exitCode := action.ExitCode()
+	result := SignalAction{
+		Kind:      kind,
+		Name:      name,
+		Signal:    signal,
+		Delayed:   delayed,
+		Delay:     delay,
+		ExitCode:  exitCode,
+		Sensitive: action.sensitive,
+	}
+	if endpoint, present := action.Endpoint(); present {
+		result.EndpointID = endpoint
 	}
 	if destination, present := action.SignalValue(); present {
 		result.SignalValueID = destination
-		sensitive, err := effectiveDestinationSensitive(model, destination)
+		sensitive, err := destinationSensitive(destination)
 		if err != nil {
 			return SignalAction{}, err
 		}
@@ -18,7 +34,7 @@ func projectEffectiveSignalAction(model *effectiveModel, action signalActionDefi
 	}
 	if destination, present := action.DelayValue(); present {
 		result.DelayValueID = destination
-		sensitive, err := effectiveDestinationSensitive(model, destination)
+		sensitive, err := destinationSensitive(destination)
 		if err != nil {
 			return SignalAction{}, err
 		}
@@ -28,54 +44,28 @@ func projectEffectiveSignalAction(model *effectiveModel, action signalActionDefi
 	return result, nil
 }
 
-func projectSignalActionBase(action signalActionDefinition) (SignalAction, error) {
-	kind, ok := projectSignalActionKind(action.Kind())
-	if !ok {
-		return SignalAction{}, errInvalidModelTopology
-	}
-	result := SignalAction{
-		Kind:      kind,
-		Name:      action.Name(),
-		Signal:    action.Signal(),
-		Delayed:   action.Delayed(),
-		Delay:     action.Delay(),
-		ExitCode:  action.ExitCode(),
-		Sensitive: action.Sensitive(),
-	}
-	if endpoint, present := action.Endpoint(); present {
-		result.EndpointID = endpoint
-	}
-	return result, nil
-}
-
 func projectSignalSelector(selector signalSelectorDefinition) (SignalSelector, error) {
-	kind, ok := projectSignalSelectorKind(selector.Kind())
+	selectorKind := selector.Kind()
+	kind, ok := projectSignalSelectorKind(selectorKind)
 	if !ok {
 		return SignalSelector{}, errInvalidModelTopology
 	}
+	var signals []Signal
+	if listed, ok := selector.payload.(listedSignalSelector); ok {
+		signals = append([]Signal(nil), listed.signals...)
+	}
+	excludedSignals := append([]Signal(nil), selector.excludedSignals...)
+	origins := append([]SignalOrigin(nil), selector.origins...)
+	excludedOrigins := append([]SignalOrigin(nil), selector.excludedOrigins...)
+	phases := append([]SignalPhase(nil), selector.phases...)
 	result := SignalSelector{
 		Kind:            kind,
-		Signals:         slices.Clone(selector.Signals()),
-		ExcludedSignals: slices.Clone(selector.ExcludedSignals()),
-		ExcludedSender:  selector.ExcludedSender(),
-	}
-	for _, origin := range selector.Origins() {
-		if !origin.valid() {
-			return SignalSelector{}, errInvalidModelTopology
-		}
-		result.Origins = append(result.Origins, origin)
-	}
-	for _, origin := range selector.ExcludedOrigins() {
-		if !origin.valid() {
-			return SignalSelector{}, errInvalidModelTopology
-		}
-		result.ExcludedOrigins = append(result.ExcludedOrigins, origin)
-	}
-	for _, phase := range selector.Phases() {
-		if !phase.valid() {
-			return SignalSelector{}, errInvalidModelTopology
-		}
-		result.Phases = append(result.Phases, phase)
+		Signals:         signals,
+		ExcludedSignals: excludedSignals,
+		Origins:         origins,
+		ExcludedOrigins: excludedOrigins,
+		ExcludedSender:  selector.excludedSender,
+		Phases:          phases,
 	}
 	return result, nil
 }
@@ -118,4 +108,55 @@ func projectSignalActionKind(kind signalActionKind) (SignalActionKind, bool) {
 	default:
 		return SignalActionUnknown, false
 	}
+}
+
+func (p *projectionSource) projectSignalPolicy(record signalPolicyRecord, origin DeclarationOrigin) (SignalPolicySchema, error) {
+	definition, present := record.Definition()
+	if !present {
+		return SignalPolicySchema{}, errInvalidModelTopology
+	}
+	selector, err := projectSignalSelector(definition.selector)
+	if err != nil {
+		return SignalPolicySchema{}, err
+	}
+	occurrence := SignalOccurrenceRange{
+		Minimum: definition.occurrence.minimum,
+		Maximum: definition.occurrence.maximum,
+	}
+	reachability := p.analysis.SignalPolicy(record.meta.id)
+	result := SignalPolicySchema{
+		ID:                         record.meta.id,
+		Command:                    record.command,
+		Origin:                     origin,
+		Profile:                    record.meta.profile,
+		Selector:                   selector,
+		Occurrence:                 occurrence,
+		Aggregation:                definition.aggregation,
+		Deferred:                   definition.deferred,
+		ContinueMatching:           definition.continueMatching,
+		Hint:                       definition.hint,
+		RequiredSourceCapabilities: definition.requiredSource,
+		RequiredHostCapabilities:   definition.requiredHost,
+		Reachability:               reachability,
+	}
+	if counter, present := record.Counter(); present {
+		result.CounterID = counter
+	}
+	for _, action := range definition.actions {
+		projected, err := projectSignalAction(action, p.destinationSensitive)
+		if err != nil {
+			return SignalPolicySchema{}, err
+		}
+		result.Actions = append(result.Actions, projected)
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	if activation, present := definition.Activation(); present {
+		projected, err := p.projectConditionExpression(activation)
+		if err != nil {
+			return SignalPolicySchema{}, err
+		}
+		result.Activation = &projected
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	return result, nil
 }

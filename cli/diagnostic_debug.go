@@ -24,7 +24,8 @@ func writeDiagnosticDebug(writer io.Writer, err error) bool {
 	if len(report.Diagnostics) == 0 {
 		return false
 	}
-	_, writeErr := io.WriteString(writer, renderDiagnosticDebug(report))
+	rendered := renderDiagnosticDebug(report)
+	_, writeErr := io.WriteString(writer, rendered)
 	return writeErr == nil
 }
 
@@ -71,18 +72,23 @@ func diagnosticDebugDetails(diagnostic Diagnostic) []string {
 		}
 		details = append(details, label+": "+value)
 	}
-	add("command id", debugID(uint64(diagnostic.Command)))
+	commandID := debugID(uint64(diagnostic.Command))
+	add("command id", commandID)
 	if len(diagnostic.CommandPath) != 0 {
-		add("command", strings.Join(diagnostic.CommandPath, " "))
+		commandPathText := strings.Join(diagnostic.CommandPath, " ")
+		add("command", commandPathText)
 	}
 	if diagnostic.Declaration.Kind != DeclarationKindUnknown {
-		add("declaration", debugDeclaration(diagnostic.Declaration))
+		declarationText := debugDeclaration(diagnostic.Declaration)
+		add("declaration", declarationText)
 	}
 	if diagnostic.Subject != "" {
 		add("subject", diagnostic.Subject)
 	}
-	add("provider", debugID(uint64(diagnostic.Provider)))
-	add("default", debugID(uint64(diagnostic.Default)))
+	providerID := debugID(uint64(diagnostic.Provider))
+	add("provider", providerID)
+	defaultID := debugID(uint64(diagnostic.Default))
+	add("default", defaultID)
 	if diagnostic.AdvisoryCode != "" {
 		add("advisory code", string(diagnostic.AdvisoryCode))
 	}
@@ -106,54 +112,69 @@ func diagnosticDebugDetails(diagnostic Diagnostic) []string {
 		if diagnostic.Sensitive {
 			add("rejection expected", "<redacted>")
 		} else if len(diagnostic.Rejection.Expected) != 0 {
-			add("rejection expected", debugList(diagnostic.Rejection.Expected))
+			rejectionExpected := debugList(diagnostic.Rejection.Expected)
+			add("rejection expected", rejectionExpected)
 		}
 		if len(diagnostic.Rejection.Spans) != 0 {
-			add("rejection spans", strconv.Itoa(len(diagnostic.Rejection.Spans)))
+			rejectionSpanCount := strconv.Itoa(len(diagnostic.Rejection.Spans))
+			add("rejection spans", rejectionSpanCount)
 		}
 	}
 	if diagnostic.Rule != nil {
-		add("rule", diagnosticDebugRule(diagnostic.Rule, diagnostic.Sensitive))
+		ruleText := diagnosticDebugRule(diagnostic.Rule, diagnostic.Sensitive)
+		add("rule", ruleText)
 	}
 	if diagnostic.ProviderOutput != nil {
-		add("provider output", diagnosticDebugProviderOutput(diagnostic.ProviderOutput, diagnostic.Sensitive))
+		providerOutputText := diagnosticDebugProviderOutput(diagnostic.ProviderOutput, diagnostic.Sensitive)
+		add("provider output", providerOutputText)
 	}
 	if diagnostic.Replacement != nil {
-		add("replacement", debugDeclaration(diagnostic.Replacement.Target))
+		replacementText := debugDeclaration(diagnostic.Replacement.Target)
+		add("replacement", replacementText)
 	}
 	if diagnostic.InputSource.value != 0 {
-		add("input source", debugID(uint64(diagnostic.InputSource.value)))
+		inputSourceText := debugID(uint64(diagnostic.InputSource.value))
+		add("input source", inputSourceText)
 	}
 	if diagnostic.Span != nil {
-		add("span", debugSpan(*diagnostic.Span))
+		spanText := debugSpan(*diagnostic.Span)
+		add("span", spanText)
 	}
 	if len(diagnostic.Origins) != 0 {
 		ids := make([]string, 0, min(len(diagnostic.Origins), diagnosticDebugListLimit))
 		for _, id := range diagnostic.Origins[:min(len(diagnostic.Origins), diagnosticDebugListLimit)] {
-			ids = append(ids, debugID(uint64(id.value)))
+			originText := debugID(uint64(id.value))
+			ids = append(ids, originText)
 		}
-		add("origins", strings.Join(ids, ", "))
+		originsText := strings.Join(ids, ", ")
+		add("origins", originsText)
 	}
 	if diagnostic.ProducerKind != ValueProducerKindUnknown {
-		add("producer kind", string(projectDiagnosticProducerKind(diagnostic.ProducerKind)))
+		producerKind := projectDiagnosticProducerKind(diagnostic.ProducerKind)
+		add("producer kind", string(producerKind))
 	}
 	if diagnostic.Tier != ResolutionTierUnknown {
-		add("resolution tier", string(projectResolutionTier(diagnostic.Tier)))
+		tier := projectResolutionTier(diagnostic.Tier)
+		add("resolution tier", string(tier))
 	}
 	if diagnostic.Disposition != ValueCandidateDispositionUnknown {
-		add("candidate disposition", string(projectCandidateDisposition(diagnostic.Disposition)))
+		disposition := projectCandidateDisposition(diagnostic.Disposition)
+		add("candidate disposition", string(disposition))
 	}
 	if diagnostic.ExitCode != 0 {
-		add("exit code", strconv.Itoa(diagnostic.ExitCode))
+		exitCodeText := strconv.Itoa(diagnostic.ExitCode)
+		add("exit code", exitCodeText)
 	}
 	if len(diagnostic.Suggestions) != 0 && !diagnostic.Sensitive {
-		add("suggestions", debugList(diagnostic.Suggestions))
+		suggestionsText := debugList(diagnostic.Suggestions)
+		add("suggestions", suggestionsText)
 	}
 	if diagnostic.Hint != "" && !diagnostic.Sensitive {
 		add("hint", diagnostic.Hint)
 	}
 	if len(diagnostic.Usage) != 0 && !diagnostic.Sensitive {
-		add("usage", debugList(diagnostic.Usage))
+		usageText := debugList(diagnostic.Usage)
+		add("usage", usageText)
 	}
 	if diagnostic.SignalAction != nil {
 		add("signal action", string(diagnostic.SignalAction.Action.Kind))
@@ -167,9 +188,11 @@ func diagnosticDebugDetails(diagnostic Diagnostic) []string {
 	if len(diagnostic.RepairIndexes) != 0 {
 		values := make([]string, 0, min(len(diagnostic.RepairIndexes), diagnosticDebugListLimit))
 		for _, index := range diagnostic.RepairIndexes[:min(len(diagnostic.RepairIndexes), diagnosticDebugListLimit)] {
-			values = append(values, strconv.Itoa(index))
+			repairIndexText := strconv.Itoa(index)
+			values = append(values, repairIndexText)
 		}
-		add("repairs", strings.Join(values, ", "))
+		repairsText := strings.Join(values, ", ")
+		add("repairs", repairsText)
 	}
 	if len(details) == 0 {
 		details = append(details, "details: no additional structured fields")
@@ -178,7 +201,8 @@ func diagnosticDebugDetails(diagnostic Diagnostic) []string {
 }
 
 func diagnosticDebugRule(rule *RuleFailure, sensitive bool) string {
-	value := string(diagnosticProjectRuleKind(rule.RuleKind))
+	ruleKind := diagnosticProjectRuleKind(rule.RuleKind)
+	value := string(ruleKind)
 	if rule.RuleID != 0 {
 		value += " #" + strconv.FormatUint(uint64(rule.RuleID), 10)
 	}
@@ -189,13 +213,15 @@ func diagnosticDebugRule(rule *RuleFailure, sensitive bool) string {
 		return value + " <redacted>"
 	}
 	if rule.ViolationKind != ViolationUnknown {
-		value += ", violation " + string(diagnosticProjectViolationKind(rule.ViolationKind))
+		violationKind := diagnosticProjectViolationKind(rule.ViolationKind)
+		value += ", violation " + string(violationKind)
 	}
 	return value
 }
 
 func diagnosticDebugProviderOutput(output *CommandProviderOutputLocator, sensitive bool) string {
-	value := fmt.Sprintf("entry %d (%s)", output.Index, debugCommandEntryKind(output.Kind))
+	entryKind := debugCommandEntryKind(output.Kind)
+	value := fmt.Sprintf("entry %d (%s)", output.Index, entryKind)
 	if sensitive || output.Redacted {
 		return value + " <redacted>"
 	}
@@ -264,10 +290,12 @@ func debugList(values []string) string {
 	limit := min(len(values), diagnosticDebugListLimit)
 	result := make([]string, 0, limit+1)
 	for _, value := range values[:limit] {
-		result = append(result, debugText(value))
+		valueText := debugText(value)
+		result = append(result, valueText)
 	}
 	if omitted := len(values) - limit; omitted > 0 {
-		result = append(result, fmt.Sprintf("+%d more", omitted))
+		omittedText := fmt.Sprintf("+%d more", omitted)
+		result = append(result, omittedText)
 	}
 	return strings.Join(result, ", ")
 }
@@ -281,7 +309,7 @@ func debugID(value uint64) string {
 
 func debugText(text string) string {
 	var result strings.Builder
-	count := 0
+	var count int
 	for _, value := range text {
 		if count == diagnosticDebugTextLimit {
 			result.WriteRune('…')

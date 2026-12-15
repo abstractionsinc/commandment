@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"iter"
 	"slices"
 	"unicode"
 	"unicode/utf8"
@@ -8,9 +9,9 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-const completionComparisonDistanceBeyondOne = 2
+const beyondOneEdit = 2
 
-type completionComparisonUnit struct {
+type matchUnit struct {
 	key   int64
 	start int
 	end   int
@@ -28,15 +29,16 @@ type completionMatcher struct {
 	substringFailure []int
 }
 
-type completionMatchScratch struct {
-	units  []completionComparisonUnit
+type matchScratch struct {
+	units  []matchUnit
 	misses []string
 }
 
-func prepareCompletionMatcher(input completionInput, query string) completionMatcher {
+func prepareMatcher(input completionInput, query string) completionMatcher {
+	caseMode := matchCase(input.client.Match.Case, query)
 	matcher := completionMatcher{
 		mode:             input.client.Match.Mode,
-		caseMode:         effectiveCompletionCaseMode(input.client.Match.Case, query),
+		caseMode:         caseMode,
 		ignoreDiacritics: input.client.Match.IgnoreDiacritics,
 		fields:           append([]CompletionMatchField(nil), input.client.Match.Fields...),
 		matchRanges:      input.client.Capabilities.MatchRanges,
@@ -45,7 +47,7 @@ func prepareCompletionMatcher(input completionInput, query string) completionMat
 		matcher.acceptAll = true
 		return matcher
 	}
-	queryUnits := completionComparisonUnits(query, matcher.caseMode, matcher.ignoreDiacritics, nil)
+	queryUnits := matcher.units(query, nil)
 	if len(queryUnits) == 0 {
 		matcher.rejectAll = true
 		return matcher
@@ -56,20 +58,20 @@ func prepareCompletionMatcher(input completionInput, query string) completionMat
 	}
 	if matcher.mode == CompletionMatchModeSubstring || matcher.mode == CompletionMatchModeFuzzy ||
 		matcher.mode == CompletionMatchModeApproximate {
-		matcher.substringFailure = comparisonSubstringFailure(matcher.queryKeys)
+		matcher.substringFailure = substringTable(matcher.queryKeys)
 	}
 	return matcher
 }
 
-func (matcher completionMatcher) matchCandidate(candidate CompletionCandidate, scratch *completionMatchScratch) (CompletionMatch, bool) {
-	if matcher.acceptAll {
+func (m completionMatcher) matchCandidate(candidate CompletionCandidate, scratch *matchScratch) (CompletionMatch, bool) {
+	if m.acceptAll {
 		return CompletionMatch{}, true
 	}
-	if matcher.rejectAll {
+	if m.rejectAll {
 		return CompletionMatch{}, false
 	}
 	if scratch == nil {
-		scratch = &completionMatchScratch{}
+		scratch = &matchScratch{}
 	}
 	clear(scratch.misses)
 	scratch.misses = scratch.misses[:0]
@@ -78,8 +80,8 @@ func (matcher completionMatcher) matchCandidate(candidate CompletionCandidate, s
 		if slices.Contains(scratch.misses, text) {
 			return CompletionMatch{}, false
 		}
-		scratch.units = completionComparisonUnits(text, matcher.caseMode, matcher.ignoreDiacritics, scratch.units[:0])
-		kind, start, end, edits, ok := matcher.matchUnits(scratch.units)
+		scratch.units = m.units(text, scratch.units)
+		kind, start, end, edits, ok := m.matchUnits(scratch.units)
 		if !ok {
 			scratch.misses = append(scratch.misses, text)
 			return CompletionMatch{}, false
@@ -90,20 +92,22 @@ func (matcher completionMatcher) matchCandidate(candidate CompletionCandidate, s
 			FieldIndex: index,
 			Edits:      edits,
 		}
-		if matcher.matchRanges {
+		if m.matchRanges {
 			if kind == CompletionMatchKindFuzzy {
-				positions, fuzzyOK := comparisonSubsequencePositions(scratch.units, matcher.queryKeys)
-				if fuzzyOK {
-					match.Ranges = comparisonPositionRanges(scratch.units, positions)
+				positions := make([]int, 0, len(m.queryKeys))
+				sequence := m.subsequence(scratch.units)
+				positions = slices.AppendSeq(positions, sequence)
+				if len(positions) == len(m.queryKeys) {
+					match.Ranges = positionRanges(scratch.units, positions)
 				}
 			} else {
-				match.Ranges = comparisonWindowRanges(scratch.units, start, end, text)
+				match.Ranges = windowRanges(scratch.units, start, end, text)
 			}
 		}
 		return match, true
 	}
 
-	fields := matcher.fields
+	fields := m.fields
 	if len(fields) == 0 {
 		fields = []CompletionMatchField{
 			CompletionMatchFieldValue,
@@ -141,43 +145,49 @@ func (matcher completionMatcher) matchCandidate(candidate CompletionCandidate, s
 	return CompletionMatch{}, false
 }
 
-func (matcher completionMatcher) matchUnits(candidate []completionComparisonUnit) (CompletionMatchKind, int, int, int, bool) {
-	query := matcher.queryKeys
-	if equalComparisonUnitsKeys(candidate, query) {
+func (m completionMatcher) matchUnits(candidate []matchUnit) (CompletionMatchKind, int, int, int, bool) {
+	query := m.queryKeys
+	prefix := m.prefix(candidate)
+	if prefix && len(candidate) == len(query) {
 		return CompletionMatchKindExact, 0, len(candidate), 0, true
 	}
-	if matcher.mode == CompletionMatchModeExact {
+	if m.mode == CompletionMatchModeExact {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
-	if hasComparisonUnitPrefix(candidate, query) {
+	if prefix {
 		return CompletionMatchKindPrefix, 0, len(query), 0, true
 	}
-	if matcher.mode == CompletionMatchModePrefix {
+	if m.mode == CompletionMatchModePrefix {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
-	if start, ok := comparisonSubstringUnits(candidate, query, matcher.substringFailure); ok {
-		return CompletionMatchKindSubstring, start, start + len(query), 0, true
+	if start, ok := m.substring(candidate); ok {
+		end := start + len(query)
+		return CompletionMatchKindSubstring, start, end, 0, true
 	}
-	if matcher.mode == CompletionMatchModeSubstring {
+	if m.mode == CompletionMatchModeSubstring {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
-	if comparisonSubsequenceUnits(candidate, query) {
+	var matched int
+	for range m.subsequence(candidate) {
+		matched++
+	}
+	if matched == len(query) {
 		return CompletionMatchKindFuzzy, 0, 0, 0, true
 	}
-	if matcher.mode == CompletionMatchModeFuzzy {
+	if m.mode == CompletionMatchModeFuzzy {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
-	if matcher.mode != CompletionMatchModeApproximate {
+	if m.mode != CompletionMatchModeApproximate {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
-	start, end, edits, ok := approximateComparisonUnitWindow(query, candidate)
+	start, end, edits, ok := m.approximate(candidate)
 	if !ok {
 		return CompletionMatchKindUnknown, 0, 0, 0, false
 	}
 	return CompletionMatchKindApproximate, start, end, edits, true
 }
 
-func effectiveCompletionCaseMode(mode CompletionCaseMode, query string) CompletionCaseMode {
+func matchCase(mode CompletionCaseMode, query string) CompletionCaseMode {
 	if mode != CompletionCaseSmart {
 		return mode
 	}
@@ -195,12 +205,12 @@ func effectiveCompletionCaseMode(mode CompletionCaseMode, query string) Completi
 	return CompletionCaseInsensitive
 }
 
-func completionComparisonUnits(text string, caseMode CompletionCaseMode, ignoreDiacritics bool, storage []completionComparisonUnit) []completionComparisonUnit {
+func (m completionMatcher) units(text string, storage []matchUnit) []matchUnit {
 	units := storage[:0]
 	for offset := 0; offset < len(text); {
 		r, size := utf8.DecodeRuneInString(text[offset:])
 		if r == utf8.RuneError && size == 1 {
-			unit := completionComparisonUnit{
+			unit := matchUnit{
 				key:   int64(utf8.MaxRune) + 1 + int64(text[offset]),
 				start: offset,
 				end:   offset + 1,
@@ -211,17 +221,17 @@ func completionComparisonUnits(text string, caseMode CompletionCaseMode, ignoreD
 		}
 		start, end := offset, offset+size
 		decomposed := string(r)
-		if ignoreDiacritics {
+		if m.ignoreDiacritics {
 			decomposed = norm.NFD.String(decomposed)
 		}
 		for _, unitRune := range decomposed {
-			if ignoreDiacritics && unicode.Is(unicode.Properties["Diacritic"], unitRune) {
+			if m.ignoreDiacritics && unicode.Is(unicode.Properties["Diacritic"], unitRune) {
 				continue
 			}
-			if caseMode == CompletionCaseInsensitive {
-				unitRune = simpleFoldRepresentative(unitRune)
+			if m.caseMode == CompletionCaseInsensitive {
+				unitRune = foldRune(unitRune)
 			}
-			unit := completionComparisonUnit{
+			unit := matchUnit{
 				key:   int64(unitRune),
 				start: start,
 				end:   end,
@@ -233,7 +243,7 @@ func completionComparisonUnits(text string, caseMode CompletionCaseMode, ignoreD
 	return units
 }
 
-func simpleFoldRepresentative(r rune) rune {
+func foldRune(r rune) rune {
 	best := r
 	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
 		if next < best {
@@ -243,19 +253,8 @@ func simpleFoldRepresentative(r rune) rune {
 	return best
 }
 
-func equalComparisonUnitsKeys(candidate []completionComparisonUnit, query []int64) bool {
-	if len(candidate) != len(query) {
-		return false
-	}
-	for i := range query {
-		if candidate[i].key != query[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func hasComparisonUnitPrefix(candidate []completionComparisonUnit, query []int64) bool {
+func (m completionMatcher) prefix(candidate []matchUnit) bool {
+	query := m.queryKeys
 	if len(query) > len(candidate) {
 		return false
 	}
@@ -267,7 +266,7 @@ func hasComparisonUnitPrefix(candidate []completionComparisonUnit, query []int64
 	return true
 }
 
-func comparisonSubstringFailure(query []int64) []int {
+func substringTable(query []int64) []int {
 	failure := make([]int, len(query))
 	for i, matched := 1, 0; i < len(query); {
 		if query[i] == query[matched] {
@@ -285,7 +284,9 @@ func comparisonSubstringFailure(query []int64) []int {
 	return failure
 }
 
-func comparisonSubstringUnits(candidate []completionComparisonUnit, query []int64, failure []int) (int, bool) {
+func (m completionMatcher) substring(candidate []matchUnit) (int, bool) {
+	query := m.queryKeys
+	failure := m.substringFailure
 	if len(query) == 0 {
 		return 0, true
 	}
@@ -297,7 +298,8 @@ func comparisonSubstringUnits(candidate []completionComparisonUnit, query []int6
 			i++
 			matched++
 			if matched == len(query) {
-				return i - matched, true
+				start := i - matched
+				return start, true
 			}
 			continue
 		}
@@ -310,37 +312,23 @@ func comparisonSubstringUnits(candidate []completionComparisonUnit, query []int6
 	return 0, false
 }
 
-func comparisonSubsequenceUnits(candidate []completionComparisonUnit, query []int64) bool {
-	at := 0
-	for _, wanted := range query {
-		for at < len(candidate) && candidate[at].key != wanted {
+func (m completionMatcher) subsequence(candidate []matchUnit) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		var at int
+		for _, wanted := range m.queryKeys {
+			for at < len(candidate) && candidate[at].key != wanted {
+				at++
+			}
+			if at == len(candidate) || !yield(at) {
+				return
+			}
 			at++
 		}
-		if at == len(candidate) {
-			return false
-		}
-		at++
 	}
-	return true
 }
 
-func comparisonSubsequencePositions(candidate []completionComparisonUnit, query []int64) ([]int, bool) {
-	positions := make([]int, 0, len(query))
-	at := 0
-	for _, wanted := range query {
-		for at < len(candidate) && candidate[at].key != wanted {
-			at++
-		}
-		if at == len(candidate) {
-			return nil, false
-		}
-		positions = append(positions, at)
-		at++
-	}
-	return positions, true
-}
-
-func approximateComparisonUnitWindow(query []int64, candidate []completionComparisonUnit) (int, int, int, bool) {
+func (m completionMatcher) approximate(candidate []matchUnit) (int, int, int, bool) {
+	query := m.queryKeys
 	minLength := max(len(query)-1, 0)
 	maxLength := len(query) + 1
 	for start := 0; start <= len(candidate); start++ {
@@ -349,30 +337,32 @@ func approximateComparisonUnitWindow(query []int64, candidate []completionCompar
 			if end > len(candidate) {
 				continue
 			}
-			edits := comparisonDistanceAtMostOne(query, candidate[start:end])
+			edits := oneEditDistance(query, candidate[start:end])
 			if edits == 1 {
 				return start, end, edits, true
 			}
 		}
 	}
-	return 0, 0, completionComparisonDistanceBeyondOne, false
+	return 0, 0, beyondOneEdit, false
 }
 
-func comparisonDistanceAtMostOne(left []int64, right []completionComparisonUnit) int {
+func oneEditDistance(left []int64, right []matchUnit) int {
 	delta := len(left) - len(right)
 	if delta > 1 || delta < -1 {
-		return completionComparisonDistanceBeyondOne
+		return beyondOneEdit
 	}
 	if delta == 0 {
-		return equalLengthComparisonDistanceAtMostOne(left, right)
+		return equalLengthDistance(left, right)
 	}
 	if delta == 1 {
-		return comparisonDeletionDistanceAtMostOne(left, right)
+		return deletionDistance(left, right)
 	}
-	return comparisonInsertionDistanceAtMostOne(left, right)
+	// A shorter candidate is rejected by the approximate-window planner;
+	// a one-unit insertion is already the fuzzy class.
+	return beyondOneEdit
 }
 
-func equalLengthComparisonDistanceAtMostOne(left []int64, right []completionComparisonUnit) int {
+func equalLengthDistance(left []int64, right []matchUnit) int {
 	first := -1
 	for i := range left {
 		if left[i] == right[i].key {
@@ -385,12 +375,12 @@ func equalLengthComparisonDistanceAtMostOne(left []int64, right []completionComp
 		if i == first+1 && left[first] == right[i].key && left[i] == right[first].key {
 			for j := i + 1; j < len(left); j++ {
 				if left[j] != right[j].key {
-					return completionComparisonDistanceBeyondOne
+					return beyondOneEdit
 				}
 			}
 			return 1
 		}
-		return completionComparisonDistanceBeyondOne
+		return beyondOneEdit
 	}
 	if first < 0 {
 		return 0
@@ -398,7 +388,7 @@ func equalLengthComparisonDistanceAtMostOne(left []int64, right []completionComp
 	return 1
 }
 
-func comparisonDeletionDistanceAtMostOne(left []int64, right []completionComparisonUnit) int {
+func deletionDistance(left []int64, right []matchUnit) int {
 	li, ri, edits := 0, 0, 0
 	for li < len(left) && ri < len(right) {
 		if left[li] == right[ri].key {
@@ -408,7 +398,7 @@ func comparisonDeletionDistanceAtMostOne(left []int64, right []completionCompari
 		}
 		edits++
 		if edits > 1 {
-			return completionComparisonDistanceBeyondOne
+			return beyondOneEdit
 		}
 		li++
 	}
@@ -418,33 +408,10 @@ func comparisonDeletionDistanceAtMostOne(left []int64, right []completionCompari
 	if edits == 1 {
 		return 1
 	}
-	return completionComparisonDistanceBeyondOne
+	return beyondOneEdit
 }
 
-func comparisonInsertionDistanceAtMostOne(left []int64, right []completionComparisonUnit) int {
-	li, ri, edits := 0, 0, 0
-	for li < len(left) && ri < len(right) {
-		if left[li] == right[ri].key {
-			li++
-			ri++
-			continue
-		}
-		edits++
-		if edits > 1 {
-			return completionComparisonDistanceBeyondOne
-		}
-		ri++
-	}
-	if ri < len(right) {
-		edits++
-	}
-	if edits == 1 {
-		return 1
-	}
-	return completionComparisonDistanceBeyondOne
-}
-
-func comparisonPositionRanges(units []completionComparisonUnit, positions []int) []CompletionRange {
+func positionRanges(units []matchUnit, positions []int) []CompletionRange {
 	if len(positions) == 0 {
 		return nil
 	}
@@ -453,15 +420,16 @@ func comparisonPositionRanges(units []completionComparisonUnit, positions []int)
 		if position < 0 || position >= len(units) {
 			continue
 		}
-		ranges = appendCoalescedCompletionRange(ranges, CompletionRange{
+		matchRange := CompletionRange{
 			Start: units[position].start,
 			End:   units[position].end,
-		})
+		}
+		ranges = appendMatchRange(ranges, matchRange)
 	}
 	return ranges
 }
 
-func comparisonWindowRanges(units []completionComparisonUnit, start, end int, text string) []CompletionRange {
+func windowRanges(units []matchUnit, start, end int, text string) []CompletionRange {
 	if start < 0 || end < start || end > len(units) {
 		return nil
 	}
@@ -478,15 +446,16 @@ func comparisonWindowRanges(units []completionComparisonUnit, start, end int, te
 	}
 	ranges := make([]CompletionRange, 0, end-start)
 	for i := start; i < end; i++ {
-		ranges = appendCoalescedCompletionRange(ranges, CompletionRange{
+		matchRange := CompletionRange{
 			Start: units[i].start,
 			End:   units[i].end,
-		})
+		}
+		ranges = appendMatchRange(ranges, matchRange)
 	}
 	return ranges
 }
 
-func appendCoalescedCompletionRange(ranges []CompletionRange, next CompletionRange) []CompletionRange {
+func appendMatchRange(ranges []CompletionRange, next CompletionRange) []CompletionRange {
 	if len(ranges) != 0 && ranges[len(ranges)-1].End >= next.Start {
 		if next.End > ranges[len(ranges)-1].End {
 			ranges[len(ranges)-1].End = next.End

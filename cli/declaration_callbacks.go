@@ -15,165 +15,115 @@ type completionCallbacks struct {
 	arguments map[ArgumentTermID]completionCallback
 }
 
-type valueDomainProvider = dynamicDomainEvaluator
-
 type declarationCallbacks struct {
 	valueProducers   map[valueProducerKey]valueProducer
 	completions      completionCallbacks
-	valueDomains     []valueDomainProvider
+	valueDomains     []dynamicDomainEvaluator
 	commandProviders map[CommandProviderID]commandProviderFunc
 }
 
 func cloneDeclarationCallbacks(callbacks declarationCallbacks) declarationCallbacks {
+	valueProducers := maps.Clone(callbacks.valueProducers)
+	flagCallbacks := maps.Clone(callbacks.completions.flags)
+	argumentCallbacks := maps.Clone(callbacks.completions.arguments)
+	valueDomains := slices.Clone(callbacks.valueDomains)
+	commandProviders := maps.Clone(callbacks.commandProviders)
 	result := declarationCallbacks{
-		valueProducers: maps.Clone(callbacks.valueProducers),
+		valueProducers: valueProducers,
 		completions: completionCallbacks{
-			flags:     maps.Clone(callbacks.completions.flags),
-			arguments: maps.Clone(callbacks.completions.arguments),
+			flags:     flagCallbacks,
+			arguments: argumentCallbacks,
 		},
-		valueDomains:     slices.Clone(callbacks.valueDomains),
-		commandProviders: maps.Clone(callbacks.commandProviders),
+		valueDomains:     valueDomains,
+		commandProviders: commandProviders,
 	}
 
 	return result
 }
 
-func (callbacks *declarationCallbacks) valueProducer(destination ValueID, index int) (valueProducer, bool) {
+func (c *declarationCallbacks) valueProducer(destination ValueID, index int) (valueProducer, bool) {
 	if !destination.present() || index < 0 {
 		return nil, false
 	}
-	producer, ok := callbacks.valueProducers[valueProducerKey{
+	producer, ok := c.valueProducers[valueProducerKey{
 		destination: destination,
 		index:       index,
 	}]
 	return producer, ok && producer != nil
 }
 
-func (callbacks *declarationCallbacks) flagCompletion(id FlagID) (completionCallback, bool) {
-	callback, ok := callbacks.completions.flags[id]
+func (c *declarationCallbacks) flagCompletion(id FlagID) (completionCallback, bool) {
+	callback, ok := c.completions.flags[id]
 	return callback, ok && callback.present()
 }
 
-func (callbacks *declarationCallbacks) argumentCompletion(id ArgumentTermID) (completionCallback, bool) {
-	callback, ok := callbacks.completions.arguments[id]
+func (c *declarationCallbacks) argumentCompletion(id ArgumentTermID) (completionCallback, bool) {
+	callback, ok := c.completions.arguments[id]
 	return callback, ok && callback.present()
 }
 
-func (callbacks *declarationCallbacks) valueDomain(index int) (valueDomainProvider, bool) {
-	if index < 0 || index >= len(callbacks.valueDomains) {
+func (c *declarationCallbacks) valueDomain(index int) (dynamicDomainEvaluator, bool) {
+	if index < 0 || index >= len(c.valueDomains) {
 		return nil, false
 	}
-	provider := callbacks.valueDomains[index]
+	provider := c.valueDomains[index]
 	return provider, provider != nil
 }
 
-func (callbacks *declarationCallbacks) commandProvider(id CommandProviderID) (commandProviderFunc, bool) {
-	provider, ok := callbacks.commandProviders[id]
+func (c *declarationCallbacks) commandProvider(id CommandProviderID) (commandProviderFunc, bool) {
+	provider, ok := c.commandProviders[id]
 	return provider, ok && provider != nil
 }
 
-func (callbacks *declarationCallbacks) merge(contribution declarationCallbacks) {
-	if callbacks == nil {
+func (c *declarationCallbacks) merge(contribution declarationCallbacks) {
+	if c == nil {
 		panic("cli: nil operation callback custody")
 	}
 	if len(contribution.valueProducers) != 0 {
-		if callbacks.valueProducers == nil {
-			callbacks.valueProducers = make(map[valueProducerKey]valueProducer, len(contribution.valueProducers))
+		if c.valueProducers == nil {
+			c.valueProducers = make(map[valueProducerKey]valueProducer, len(contribution.valueProducers))
 		}
 		for key, callback := range contribution.valueProducers {
-			if _, exists := callbacks.valueProducers[key]; exists {
+			if _, exists := c.valueProducers[key]; exists {
 				panic("cli: duplicate value producer callback custody")
 			}
-			callbacks.valueProducers[key] = callback
+			c.valueProducers[key] = callback
 		}
 	}
 	if len(contribution.completions.flags) != 0 {
-		if callbacks.completions.flags == nil {
-			callbacks.completions.flags = make(map[FlagID]completionCallback, len(contribution.completions.flags))
+		if c.completions.flags == nil {
+			c.completions.flags = make(map[FlagID]completionCallback, len(contribution.completions.flags))
 		}
 		for id, callback := range contribution.completions.flags {
-			if _, exists := callbacks.completions.flags[id]; exists {
+			if _, exists := c.completions.flags[id]; exists {
 				panic("cli: duplicate flag completion callback custody")
 			}
-			callbacks.completions.flags[id] = callback
+			c.completions.flags[id] = callback
 		}
 	}
 	if len(contribution.completions.arguments) != 0 {
-		if callbacks.completions.arguments == nil {
-			callbacks.completions.arguments = make(map[ArgumentTermID]completionCallback, len(contribution.completions.arguments))
+		if c.completions.arguments == nil {
+			c.completions.arguments = make(map[ArgumentTermID]completionCallback, len(contribution.completions.arguments))
 		}
 		for id, callback := range contribution.completions.arguments {
-			if _, exists := callbacks.completions.arguments[id]; exists {
+			if _, exists := c.completions.arguments[id]; exists {
 				panic("cli: duplicate argument completion callback custody")
 			}
-			callbacks.completions.arguments[id] = callback
+			c.completions.arguments[id] = callback
 		}
 	}
-	callbacks.valueDomains = append(callbacks.valueDomains, contribution.valueDomains...)
+	c.valueDomains = append(c.valueDomains, contribution.valueDomains...)
 	if len(contribution.commandProviders) != 0 {
-		if callbacks.commandProviders == nil {
-			callbacks.commandProviders = make(map[CommandProviderID]commandProviderFunc, len(contribution.commandProviders))
+		if c.commandProviders == nil {
+			c.commandProviders = make(map[CommandProviderID]commandProviderFunc, len(contribution.commandProviders))
 		}
 		for id, callback := range contribution.commandProviders {
-			if _, exists := callbacks.commandProviders[id]; exists {
+			if _, exists := c.commandProviders[id]; exists {
 				panic("cli: duplicate command provider callback custody")
 			}
-			callbacks.commandProviders[id] = callback
+			c.commandProviders[id] = callback
 		}
 	}
-}
-
-func (analysis *analysisState) valueProducerCallback(destination ValueID, index int) (valueProducer, bool) {
-	if analysis == nil {
-		return nil, false
-	}
-	return analysis.callbacks.valueProducer(destination, index)
-}
-
-func (analysis *analysisState) flagCompletionCallback(id FlagID) (completionCallback, bool) {
-	if analysis == nil {
-		return completionCallback{}, false
-	}
-	return analysis.callbacks.flagCompletion(id)
-}
-
-func (analysis *analysisState) argumentCompletionCallback(id ArgumentTermID) (completionCallback, bool) {
-	if analysis == nil {
-		return completionCallback{}, false
-	}
-	return analysis.callbacks.argumentCompletion(id)
-}
-
-func (analysis *analysisState) valueDomainCallback(index int) (valueDomainProvider, bool) {
-	if analysis == nil {
-		return nil, false
-	}
-	return analysis.callbacks.valueDomain(index)
-}
-
-func (analysis *analysisState) commandProviderCallback(id CommandProviderID) (commandProviderFunc, bool) {
-	if analysis == nil {
-		return nil, false
-	}
-	return analysis.callbacks.commandProvider(id)
-}
-
-func (operation *invocation) flagCompletionCallback(id FlagID) (completionCallback, bool) {
-	if operation == nil {
-		return completionCallback{}, false
-	}
-	operation.publication.mu.RLock()
-	defer operation.publication.mu.RUnlock()
-	return operation.analysis.flagCompletionCallback(id)
-}
-
-func (operation *invocation) argumentCompletionCallback(id ArgumentTermID) (completionCallback, bool) {
-	if operation == nil {
-		return completionCallback{}, false
-	}
-	operation.publication.mu.RLock()
-	defer operation.publication.mu.RUnlock()
-	return operation.analysis.argumentCompletionCallback(id)
 }
 
 func staticCallbacksValid(acceptance *declarationCandidate) bool {
@@ -182,9 +132,9 @@ func staticCallbacksValid(acceptance *declarationCandidate) bool {
 	}
 	callbacks := acceptance.callbacks
 
-	producerCount := 0
+	var producerCount int
 	for _, destination := range acceptance.input.Destinations {
-		for index, producer := range destination.Producers() {
+		for index, producer := range destination.producers {
 			if producer.kind == declaredProducerKindDefault {
 				continue
 			}
@@ -199,15 +149,18 @@ func staticCallbacksValid(acceptance *declarationCandidate) bool {
 		return false
 	}
 
-	flagCompletionCount := 0
+	var flagCompletionCount int
 	for _, flag := range acceptance.input.Flags {
 		completion, ok := flag.Completion()
-		if !ok || completion.Kind() == completionDeclarationKindNative {
+		if !ok || completion.kind == completionDeclarationKindNative {
 			continue
 		}
 		flagCompletionCount++
 		callback, ok := callbacks.flagCompletion(flag.meta.id)
-		if !ok || !callback.validFor(completion.Kind()) {
+		if !ok {
+			return false
+		}
+		if !callback.validFor(completion.kind) {
 			return false
 		}
 	}
@@ -215,15 +168,18 @@ func staticCallbacksValid(acceptance *declarationCandidate) bool {
 		return false
 	}
 
-	argumentCompletionCount := 0
+	var argumentCompletionCount int
 	for _, term := range acceptance.input.ArgumentTerms {
 		completion, ok := term.Completion()
-		if !ok || completion.Kind() == completionDeclarationKindNative {
+		if !ok || completion.kind == completionDeclarationKindNative {
 			continue
 		}
 		argumentCompletionCount++
 		callback, ok := callbacks.argumentCompletion(term.meta.id)
-		if !ok || !callback.validFor(completion.Kind()) {
+		if !ok {
+			return false
+		}
+		if !callback.validFor(completion.kind) {
 			return false
 		}
 	}
@@ -237,7 +193,10 @@ func staticCallbacksValid(acceptance *declarationCandidate) bool {
 	for index, domain := range acceptance.input.ValueDomains {
 		_, dynamic := domain.DynamicDefinition()
 		callback, present := callbacks.valueDomain(index)
-		if dynamic != present || dynamic && callback == nil {
+		if dynamic != present {
+			return false
+		}
+		if dynamic && callback == nil {
 			return false
 		}
 	}

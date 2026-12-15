@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -11,8 +12,16 @@ import (
 func TestSynthesizedShellCompletionDeclarationsPreserveFrontendDeclarationOriginAcrossArtifacts(t *testing.T) {
 	t.Parallel()
 
+	providerCalls := 0
 	definition := cli.Definition[struct{}]{
 		Name: "alienctl",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				providerCalls++
+				batch.Command(cli.Command[struct{}]{Name: "remote"})
+				return nil
+			})
+		},
 	}
 	app := clitest.Compile(t, definition)
 
@@ -24,6 +33,19 @@ func TestSynthesizedShellCompletionDeclarationsPreserveFrontendDeclarationOrigin
 	reference, err := app.Reference(cli.ReferenceOptions{})
 	if err != nil {
 		t.Fatalf("Reference() error = %v", err)
+	}
+	for _, command := range schema.Commands {
+		if command.Name == "remote" {
+			t.Fatal("uncommitted provider command leaked into static Schema")
+		}
+	}
+	for _, command := range reference.Commands {
+		if command.Name == "remote" {
+			t.Fatal("uncommitted provider command leaked into static Reference")
+		}
+	}
+	if providerCalls != 0 {
+		t.Fatalf("Compile/Schema/Reference invoked provider %d times", providerCalls)
 	}
 	request := cli.InspectionRequest{
 		Args: []string{"completion", "bash"},
@@ -63,6 +85,22 @@ func TestSynthesizedShellCompletionDeclarationsPreserveFrontendDeclarationOrigin
 	}
 	for id := range schema.ValueDomainEntries {
 		assertOrigins(fmt.Sprintf("value-domain entry %v", id), schema.ValueDomainEntries[id].Origin, reference.ValueDomainEntries[id].Origin, inspection.ValueDomainEntries[id].Origin)
+	}
+	committed, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"remote"}})
+	if err != nil || committed.Status != cli.InspectionStatusReady || providerCalls == 0 {
+		t.Fatalf("provider Inspect: err=%v status=%v provider calls=%d", err, committed.Status, providerCalls)
+	}
+	seen := 0
+	for _, command := range committed.Commands {
+		if command.Name == "remote" {
+			seen++
+			if command.Origin != cli.DeclarationOriginProvider {
+				t.Errorf("committed remote origin = %v, want provider", command.Origin)
+			}
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("provider remote commands=%d, want one", seen)
 	}
 }
 

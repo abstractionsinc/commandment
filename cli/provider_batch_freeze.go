@@ -13,11 +13,12 @@ func freezeProviderDestinationIdentity(draft *providerBatchDraft, identity desti
 		if _, ok := draft.declarations.destinations.resolve(&draft.declarations, identity.ref); !ok {
 			panic("cli: provider destination identity cannot freeze")
 		}
+		destinationRef := batchRefAt[batchDestination](identity.ref.index)
 		target := localDestinationTarget{
-			destination: batchRefAt[batchDestination](identity.ref.index),
+			destination: destinationRef,
 		}
 		return target
-	case acceptedDestinationIdentity:
+	case destinationBinding:
 		return identity
 	case localDestinationTarget:
 		return identity
@@ -38,8 +39,9 @@ func freezeProviderDestinationTarget(draft *providerBatchDraft, identity destina
 func freezeProviderDependencies(draft *providerBatchDraft, input []authoringDestinationDependency) []batchDestinationDependency {
 	result := make([]batchDestinationDependency, len(input))
 	for index, dependency := range input {
+		destination := freezeProviderDestinationTarget(draft, dependency.destination)
 		result[index] = batchDestinationDependency{
-			destination: freezeProviderDestinationTarget(draft, dependency.destination),
+			destination: destination,
 			optional:    dependency.optional,
 		}
 	}
@@ -47,20 +49,22 @@ func freezeProviderDependencies(draft *providerBatchDraft, input []authoringDest
 }
 
 func freezeProviderComputation(draft *providerBatchDraft, input authoringValueComputation) batchValueComputation {
-	frozen, ok := freezeAuthoringValueComputation(&draft.declarations, input)
+	frozen, ok := input.freeze(&draft.declarations)
 	if !ok {
 		panic("cli: invalid provider value computation reached freeze")
 	}
+	dependencies := freezeProviderDependencies(draft, frozen.dependencies)
+	source := frozen.source.snapshot()
 	computation := batchValueComputation{
-		dependencies: freezeProviderDependencies(draft, frozen.dependencies),
-		source:       snapshotProducerSource(frozen.source.Annotations(), frozen.source.Sensitive()),
+		dependencies: dependencies,
+		source:       source,
 	}
 
 	return computation
 }
 
 func freezeProviderCompletion(draft *providerBatchDraft, input authoringCompletion) batchCompletion {
-	frozen, ok := freezeAuthoringCompletion(&draft.declarations, input)
+	frozen, ok := input.freeze(&draft.declarations)
 	if !ok {
 		panic("cli: invalid provider completion reached freeze")
 	}
@@ -68,13 +72,13 @@ func freezeProviderCompletion(draft *providerBatchDraft, input authoringCompleti
 	if !ok {
 		panic("cli: invalid provider completion source reached freeze")
 	}
+	dependencies := freezeProviderDependencies(draft, frozen.dependencies)
 	completion := batchCompletion{
 		kind:         frozen.kind,
-		dependencies: freezeProviderDependencies(draft, frozen.dependencies),
+		dependencies: dependencies,
 		source:       source,
-		nativeKind:   frozen.nativeKind,
-		nativeMode:   frozen.nativeMode,
-		hasNative:    frozen.hasNative,
+		native:       frozen.native,
+		declared:     frozen.declared,
 	}
 
 	return completion
@@ -84,8 +88,9 @@ func freezeProviderCondition(draft *providerBatchDraft, input Condition) Conditi
 	if input.state == nil {
 		return Condition{}
 	}
+	conditionState := freezeProviderConditionState(draft, input.state)
 	condition := Condition{
-		state: freezeProviderConditionState(draft, input.state),
+		state: conditionState,
 	}
 	return condition
 }
@@ -112,8 +117,9 @@ func freezeProviderRuleCondition(draft *providerBatchDraft, input RuleCondition)
 	case Condition:
 		return freezeProviderCondition(draft, input)
 	case validationRuleCondition:
+		state := freezeProviderRuleConditionState(draft, input.state)
 		condition := validationRuleCondition{
-			state: freezeProviderRuleConditionState(draft, input.state),
+			state: state,
 		}
 		return condition
 	default:
@@ -157,11 +163,7 @@ func freezeProviderValueDomain(draft *providerBatchDraft, input declarationPlan,
 		entries: make([]domainEntrySemantics, len(state.entries)),
 	}
 	for index, entry := range state.entries {
-		var ok bool
-		domain.entries[index], ok = acceptDomainEntrySemantics(entry)
-		if !ok {
-			panic("cli: invalid provider value-domain entry reached freeze")
-		}
+		domain.entries[index] = freezeDomainEntrySemantics(entry)
 	}
 	if state.dynamic != nil {
 		owner := state.dynamic.ownerCommandIndex
@@ -172,9 +174,10 @@ func freezeProviderValueDomain(draft *providerBatchDraft, input declarationPlan,
 				panic("cli: provider dynamic-domain owner cannot freeze")
 			}
 		}
+		dependencies := freezeProviderDependencies(draft, state.dynamic.dependencies)
 		domain.dynamic = &batchDynamicValueDomain{
 			commandIndex: owner,
-			dependencies: freezeProviderDependencies(draft, state.dynamic.dependencies),
+			dependencies: dependencies,
 		}
 	}
 	ref := batchRefAt[batchValueDomain](len(domains.frozen))
@@ -187,8 +190,9 @@ func freezeProviderValueDomain(draft *providerBatchDraft, input declarationPlan,
 func freezeProviderDomainUses(draft *providerBatchDraft, input declarationPlan, uses []authoringDomainUse, domains *providerValueDomainFreeze) []batchDomainUse {
 	result := make([]batchDomainUse, len(uses))
 	for index, use := range uses {
+		domain := freezeProviderValueDomain(draft, input, use.state, domains)
 		result[index] = batchDomainUse{
-			domain: freezeProviderValueDomain(draft, input, use.state, domains),
+			domain: domain,
 			kind:   use.kind,
 		}
 	}
@@ -200,16 +204,19 @@ func freezeProviderCommand(draft *providerBatchDraft, value commandDraft) batchC
 	if defaults.state == commandDefaultConditional {
 		defaults.condition = freezeProviderCondition(draft, defaults.condition)
 	}
+	aliases := slices.Clone(value.aliases)
+	examples := slices.Clone(value.examples)
+	middleware := slices.Clone(value.middleware)
 	command := batchCommand{
 		name:              value.name,
-		aliases:           slices.Clone(value.aliases),
+		aliases:           aliases,
 		description:       value.description,
-		examples:          slices.Clone(value.examples),
+		examples:          examples,
 		hidden:            value.hidden,
 		defaults:          defaults,
 		release:           value.release,
 		makeConfig:        value.makeConfig,
-		middleware:        slices.Clone(value.middleware),
+		middleware:        middleware,
 		requireSubcommand: value.requireSubcommand,
 		handler:           value.handler,
 	}
@@ -218,19 +225,21 @@ func freezeProviderCommand(draft *providerBatchDraft, value commandDraft) batchC
 }
 
 func freezeProviderDestination(draft *providerBatchDraft, input declarationPlan, value destinationDraft, domains *providerValueDomainFreeze) batchDestination {
-	accepted, ok := staticDestinationAcceptanceInput(value)
+	accepted, ok := value.acceptance()
 	if !ok {
 		panic("cli: validated provider destination cannot freeze")
 	}
-	definition, ok := prepareDestinationDefinitionForRelease(accepted, draft.release)
+	definition, ok := accepted.forRelease(draft.release)
 	if !ok {
 		panic("cli: validated provider destination cannot freeze")
 	}
+	computation := freezeProviderComputation(draft, value.computation)
+	domainUses := freezeProviderDomainUses(draft, input, value.domainUses, domains)
 	destination := batchDestination{
 		sensitive:   value.sensitive,
-		computation: freezeProviderComputation(draft, value.computation),
+		computation: computation,
 		binding:     value.binding,
-		domainUses:  freezeProviderDomainUses(draft, input, value.domainUses, domains),
+		domainUses:  domainUses,
 		definition:  definition,
 	}
 
@@ -238,12 +247,16 @@ func freezeProviderDestination(draft *providerBatchDraft, input declarationPlan,
 }
 
 func freezeProviderValueDirective(draft *providerBatchDraft, value valueDirectiveDraft) batchValueDirective {
+	destination := freezeProviderDestinationIdentity(draft, value.destination)
+	snapshot := snapshotMutableValue(value.value)
+	computation := freezeProviderComputation(draft, value.computation)
+	policies := slices.Clone(value.policies)
 	directive := batchValueDirective{
 		kind:             value.kind,
-		destination:      freezeProviderDestinationIdentity(draft, value.destination),
-		value:            snapshotMutableValue(value.value),
-		computation:      freezeProviderComputation(draft, value.computation),
-		policies:         slices.Clone(value.policies),
+		destination:      destination,
+		value:            snapshot,
+		computation:      computation,
+		policies:         policies,
 		name:             value.name,
 		sensitive:        value.sensitive,
 		environmentShape: value.environmentShape,
@@ -254,6 +267,7 @@ func freezeProviderValueDirective(draft *providerBatchDraft, value valueDirectiv
 }
 
 func freezeProviderDialectDirective(value dialectDirectiveDraft) dialectDirectiveDefinition {
+	tokens := slices.Clone(value.tokens)
 	directive := dialectDirectiveDefinition{
 		kind:          value.kind,
 		flagOrder:     value.flagOrder,
@@ -261,7 +275,7 @@ func freezeProviderDialectDirective(value dialectDirectiveDraft) dialectDirectiv
 		matching:      value.matching,
 		normalization: value.normalization,
 		dashless:      value.dashless,
-		tokens:        slices.Clone(value.tokens),
+		tokens:        tokens,
 		enabled:       value.enabled,
 		placement:     value.placement,
 	}
@@ -271,14 +285,15 @@ func freezeProviderDialectDirective(value dialectDirectiveDraft) dialectDirectiv
 
 func freezeProviderFlag(draft *providerBatchDraft, value flagDraft) batchFlag {
 	var completion batchCompletion
-	if value.completionSet {
+	if value.completion.declared {
 		completion = freezeProviderCompletion(draft, value.completion)
 	}
+	destinationRef := batchRefAt[batchDestination](value.destination.index)
 	flag := batchFlag{
-		destination:         batchRefAt[batchDestination](value.destination.index),
-		producer:            value.producer,
-		completion:          completion,
-		completionSet:       value.completionSet,
+		destination: destinationRef,
+		producer:    value.producer,
+		completion:  completion,
+
 		tokenLanguage:       value.tokenLanguage,
 		keyedEntriesParser:  value.keyedEntriesParser,
 		tokenCount:          value.tokenCount,
@@ -295,15 +310,12 @@ func freezeProviderFlag(draft *providerBatchDraft, value flagDraft) batchFlag {
 		placement:           value.placement,
 		placementSet:        value.placementSet,
 		required:            value.required,
-		requiredSet:         value.requiredSet,
 		valueName:           value.valueName,
 		valueNameSet:        value.valueNameSet,
 		description:         value.description,
 		descriptionSet:      value.descriptionSet,
 		hidden:              value.hidden,
-		hiddenSet:           value.hiddenSet,
 		localeSelector:      value.localeSelector,
-		localeSelectorSet:   value.localeSelectorSet,
 		release:             value.release,
 		releaseSet:          value.releaseSet,
 	}
@@ -312,8 +324,9 @@ func freezeProviderFlag(draft *providerBatchDraft, value flagDraft) batchFlag {
 }
 
 func freezeProviderFlagSpelling(value flagSpellingDraft) batchFlagSpelling {
+	flagRef := batchRefAt[batchFlag](value.flag.index)
 	spelling := batchFlagSpelling{
-		flag: batchRefAt[batchFlag](value.flag.index),
+		flag: flagRef,
 		kind: value.kind,
 		text: value.text,
 	}
@@ -321,12 +334,16 @@ func freezeProviderFlagSpelling(value flagSpellingDraft) batchFlagSpelling {
 }
 
 func freezeProviderFlagSpellingDirective(value flagSpellingDirectiveDraft) batchFlagSpellingDirective {
+	spellingRef := batchRefAt[batchFlagSpelling](value.spelling.index)
+	forms := slices.Clone(value.forms)
+	snapshot := snapshotMutableValue(value.value)
+	sourceOptions := slices.Clone(value.sourceOptions)
 	directive := batchFlagSpellingDirective{
-		spelling:      batchRefAt[batchFlagSpelling](value.spelling.index),
+		spelling:      spellingRef,
 		kind:          value.kind,
-		forms:         slices.Clone(value.forms),
-		value:         snapshotMutableValue(value.value),
-		sourceOptions: slices.Clone(value.sourceOptions),
+		forms:         forms,
+		value:         snapshot,
+		sourceOptions: sourceOptions,
 		lifecycle:     value.lifecycle,
 	}
 
@@ -339,35 +356,31 @@ func freezeProviderArgumentTerm(draft *providerBatchDraft, value argumentTermDra
 		destination = batchRefAt[batchDestination](value.destination.index)
 	}
 	var completion batchCompletion
-	if value.completionSet {
+	if value.completion.declared {
 		completion = freezeProviderCompletion(draft, value.completion)
 	}
+	formRef := batchRefAt[batchArgumentForm](value.form.index)
 	term := batchArgumentTerm{
-		form:               batchRefAt[batchArgumentForm](value.form.index),
-		destination:        destination,
-		kind:               value.kind,
-		name:               value.name,
-		count:              value.count,
-		tokenLanguage:      value.tokenLanguage,
-		literal:            value.literal,
-		completion:         completion,
-		completionSet:      value.completionSet,
-		optional:           value.optional,
-		optionalSet:        value.optionalSet,
-		allocation:         value.allocation,
-		allocationSet:      value.allocationSet,
-		hyphenValues:       value.hyphenValues,
-		hyphenValuesSet:    value.hyphenValuesSet,
-		description:        value.description,
-		descriptionSet:     value.descriptionSet,
-		hidden:             value.hidden,
-		hiddenSet:          value.hiddenSet,
-		release:            value.release,
-		releaseSet:         value.releaseSet,
-		sourceSensitive:    value.sourceSensitive,
-		sourceSensitiveSet: value.sourceSensitiveSet,
-		endOfOptions:       value.endOfOptions,
-		endOfOptionsSet:    value.endOfOptionsSet,
+		form:          formRef,
+		destination:   destination,
+		kind:          value.kind,
+		name:          value.name,
+		count:         value.count,
+		tokenLanguage: value.tokenLanguage,
+		literal:       value.literal,
+		completion:    completion,
+
+		optional:        value.optional,
+		allocation:      value.allocation,
+		hyphenValues:    value.hyphenValues,
+		hyphenValuesSet: value.hyphenValuesSet,
+		description:     value.description,
+		descriptionSet:  value.descriptionSet,
+		hidden:          value.hidden,
+		release:         value.release,
+		releaseSet:      value.releaseSet,
+		sourceSensitive: value.sourceSensitive,
+		endOfOptions:    value.endOfOptions,
 	}
 
 	return term
@@ -376,27 +389,31 @@ func freezeProviderArgumentTerm(draft *providerBatchDraft, value argumentTermDra
 func freezeProviderConditionTarget(target authoringConditionTarget) batchConditionTarget {
 	switch target := target.(type) {
 	case authoringCommandConditionTarget:
+		commandRef := batchRefAt[batchCommand](target.reference.index)
 		frozenTarget := batchConditionTarget{
 			kind:    batchConditionTargetCommand,
-			command: batchRefAt[batchCommand](target.reference.index),
+			command: commandRef,
 		}
 		return frozenTarget
 	case authoringFlagConditionTarget:
+		flagRef := batchRefAt[batchFlag](target.reference.index)
 		frozenTarget := batchConditionTarget{
 			kind: batchConditionTargetFlag,
-			flag: batchRefAt[batchFlag](target.reference.index),
+			flag: flagRef,
 		}
 		return frozenTarget
 	case authoringArgumentFormConditionTarget:
+		argumentFormRef := batchRefAt[batchArgumentForm](target.reference.index)
 		frozenTarget := batchConditionTarget{
 			kind:         batchConditionTargetArgumentForm,
-			argumentForm: batchRefAt[batchArgumentForm](target.reference.index),
+			argumentForm: argumentFormRef,
 		}
 		return frozenTarget
 	case authoringArgumentTermConditionTarget:
+		argumentTermRef := batchRefAt[batchArgumentTerm](target.reference.index)
 		frozenTarget := batchConditionTarget{
 			kind:         batchConditionTargetArgumentTerm,
-			argumentTerm: batchRefAt[batchArgumentTerm](target.reference.index),
+			argumentTerm: argumentTermRef,
 		}
 		return frozenTarget
 	default:
@@ -407,21 +424,24 @@ func freezeProviderConditionTarget(target authoringConditionTarget) batchConditi
 func freezeProviderLifecycleTarget(target authoringLifecycleTarget) batchLifecycleTarget {
 	switch target := target.(type) {
 	case authoringEnvironmentLifecycleTarget:
+		environmentRef := batchRefAt[batchValueDirective](target.reference.index)
 		frozenTarget := batchLifecycleTarget{
 			kind:        batchLifecycleTargetEnvironment,
-			environment: batchRefAt[batchValueDirective](target.reference.index),
+			environment: environmentRef,
 		}
 		return frozenTarget
 	case authoringArgumentFormLifecycleTarget:
+		argumentFormRef := batchRefAt[batchArgumentForm](target.reference.index)
 		frozenTarget := batchLifecycleTarget{
 			kind:         batchLifecycleTargetArgumentForm,
-			argumentForm: batchRefAt[batchArgumentForm](target.reference.index),
+			argumentForm: argumentFormRef,
 		}
 		return frozenTarget
 	case authoringArgumentTermLifecycleTarget:
+		argumentTermRef := batchRefAt[batchArgumentTerm](target.reference.index)
 		frozenTarget := batchLifecycleTarget{
 			kind:         batchLifecycleTargetArgumentTerm,
-			argumentTerm: batchRefAt[batchArgumentTerm](target.reference.index),
+			argumentTerm: argumentTermRef,
 		}
 		return frozenTarget
 	default:
@@ -434,10 +454,11 @@ func freezeProviderRule(draft *providerBatchDraft, value ruleDraft) batchRule {
 	for index, destination := range value.destinations {
 		destinations[index] = freezeProviderDestinationIdentity(draft, destination)
 	}
+	activation := freezeProviderRuleCondition(draft, value.activation)
 	rule := batchRule{
 		kind:             value.kind,
 		code:             value.code,
-		activation:       freezeProviderRuleCondition(draft, value.activation),
+		activation:       activation,
 		destinations:     destinations,
 		operands:         append([]any(nil), value.operands...),
 		count:            value.count,
@@ -451,12 +472,15 @@ func freezeProviderRule(draft *providerBatchDraft, value ruleDraft) batchRule {
 }
 
 func freezeProviderShortcut(value shortcutDraft) batchShortcut {
+	examples := slices.Clone(value.examples)
+	args := slices.Clone(value.args)
+	appendArgs := slices.Clone(value.appendArgs)
 	shortcut := batchShortcut{
 		name:        value.name,
 		description: value.description,
-		examples:    slices.Clone(value.examples),
-		args:        slices.Clone(value.args),
-		appendArgs:  slices.Clone(value.appendArgs),
+		examples:    examples,
+		args:        args,
+		appendArgs:  appendArgs,
 		hidden:      value.hidden,
 		release:     value.release,
 	}
@@ -464,7 +488,7 @@ func freezeProviderShortcut(value shortcutDraft) batchShortcut {
 	return shortcut
 }
 
-func freezeProviderReplacementTarget(target authoringReplacementTarget, indexes declarationPlanIndex) batchReplacementTarget {
+func freezeProviderReplacementTarget(target authoringReplacementTarget, indexes declarationIndex) batchReplacementTarget {
 	index, ok := declarationReplacementTargetIndex(target, indexes)
 	if !ok {
 		replacementTarget := batchReplacementTarget{
@@ -484,7 +508,8 @@ func freezeProviderSignalDestination(draft *providerBatchDraft, handle *destinat
 	if handle == nil {
 		return nil
 	}
-	return freezeProviderDestinationIdentity(draft, handle.currentIdentity())
+	identity := handle.currentIdentity()
+	return freezeProviderDestinationIdentity(draft, identity)
 }
 
 func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDraft, lineages map[*signalCounterLineage]*batchSignalCounterLineage) batchSignalPolicy {
@@ -500,20 +525,26 @@ func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDra
 	}
 	conditions := make([]signalConditionClause, len(match.conditions))
 	for index, clause := range match.conditions {
+		condition := freezeProviderCondition(draft, clause.condition)
 		conditions[index] = signalConditionClause{
-			condition: freezeProviderCondition(draft, clause.condition),
+			condition: condition,
 			negated:   clause.negated,
 		}
 	}
+	signals := slices.Clone(match.signals)
+	excludedSignals := slices.Clone(match.excludedSignals)
+	origins := slices.Clone(match.origins)
+	excludedOrigins := slices.Clone(match.excludedOrigins)
+	phases := slices.Clone(match.phases)
 	matchData := signalMatchData{
 		kind:            match.kind,
-		signals:         slices.Clone(match.signals),
-		excludedSignals: slices.Clone(match.excludedSignals),
-		origins:         slices.Clone(match.origins),
-		excludedOrigins: slices.Clone(match.excludedOrigins),
+		signals:         signals,
+		excludedSignals: excludedSignals,
+		origins:         origins,
+		excludedOrigins: excludedOrigins,
 		excludedSender:  match.excludedSender,
 		hasSender:       match.hasSender,
-		phases:          slices.Clone(match.phases),
+		phases:          phases,
 		conditions:      conditions,
 		minimum:         match.minimum,
 		maximum:         match.maximum,
@@ -521,10 +552,6 @@ func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDra
 		deferred:        match.deferred,
 		continueMatch:   match.continueMatch,
 		hint:            match.hint,
-	}
-	frozenMatch := &batchSignalMatch{
-		signalMatchData: matchData,
-		lineage:         lineage,
 	}
 	plan := value.plan
 	actions := make([]batchSignalAction, len(plan.actions))
@@ -536,57 +563,59 @@ func freezeProviderSignalPolicy(draft *providerBatchDraft, value signalPolicyDra
 			}
 			endpoint = batchRefAt[batchSignalEndpoint](action.endpoint.index)
 		}
+		signalDestination := freezeProviderSignalDestination(draft, action.signalValue)
+		delayDestination := freezeProviderSignalDestination(draft, action.delayValue)
 		actions[index] = batchSignalAction{
 			kind:        action.kind,
 			name:        action.name,
 			handler:     action.handler,
 			target:      action.target,
 			signal:      action.signal,
-			signalValue: freezeProviderSignalDestination(draft, action.signalValue),
+			signalValue: signalDestination,
 			endpoint:    endpoint,
 			delayed:     action.delayed,
 			delay:       action.delay,
-			delayValue:  freezeProviderSignalDestination(draft, action.delayValue),
+			delayValue:  delayDestination,
 			exitCode:    action.exitCode,
 		}
 	}
-	frozenPlan := &batchSignalActionPlan{
-		actions: actions,
-	}
-
 	policy := batchSignalPolicy{
-		match: frozenMatch,
-		plan:  frozenPlan,
+		match:   matchData,
+		lineage: lineage,
+		actions: actions,
 	}
 
 	return policy
 }
 
-func (draft *providerBatchDraft) freeze() (providerBatch, error) {
+func (d *providerBatchDraft) freeze() (providerBatch, error) {
 	var batch providerBatch
-	if draft == nil {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
-	if err := draft.declarations.rejectionError(); err != nil {
-		return batch, rejectProviderBatch(err)
+	if err := d.declarations.rejectionError(); err != nil {
+		output := d.rejectedOutput()
+		return batch, rejectProviderBatch(err, output)
 	}
-	input, err := draft.declarations.declarationPlan()
+	input, position, err := d.declarations.plan()
 	if err != nil {
-		return batch, rejectProviderBatch(err)
+		contribution := d.contributionAt(position)
+		output := d.outputLocator(contribution)
+		return batch, rejectProviderBatch(err, output)
 	}
-	if err := draft.validate(input); err != nil {
-		return batch, rejectProviderBatch(err)
+	if err := d.validate(input); err != nil {
+		return batch, err
 	}
-	declarations, bindings, domainSources := draft.freezeDeclarations(input)
-	callbacks := draft.freezeCallbacks(input, domainSources)
-	contributions := draft.freezeContributions()
+	declarations, bindings, domainSources := d.freezeDeclarations(input)
+	callbacks := d.freezeCallbacks(input, domainSources)
+	contributions := d.freezeContributions()
 	var localization *localizationSnapshot
-	if draft.localization != nil {
-		snapshot := cloneLocalizationSnapshot(*draft.localization)
+	if d.localization != nil {
+		snapshot := cloneLocalizationSnapshot(*d.localization)
 		localization = &snapshot
 	}
 	batch = providerBatch{
-		scope:         draft.scope,
+		scope:         d.scope,
 		declarations:  declarations,
 		contributions: contributions,
 		callbacks:     callbacks,
@@ -596,8 +625,8 @@ func (draft *providerBatchDraft) freeze() (providerBatch, error) {
 	return batch, nil
 }
 
-func (draft *providerBatchDraft) freezeDeclarations(input declarationPlan) (batchDeclarations, []batchDestinationBinding, []*valueDomainState) {
-	if draft == nil {
+func (d *providerBatchDraft) freezeDeclarations(input declarationPlan) (batchDeclarations, []batchDestinationBinding, []*valueDomainState) {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
 
@@ -607,40 +636,46 @@ func (draft *providerBatchDraft) freezeDeclarations(input declarationPlan) (batc
 	signalLineages := make(map[*signalCounterLineage]*batchSignalCounterLineage)
 	declarations := batchDeclarations{
 		order:                  make([]batchDeclarationOrderEntry, 0, len(input.records)),
-		commands:               make([]batchCommand, len(draft.declarations.commands.entries)),
-		destinations:           make([]batchDestination, len(draft.declarations.destinations.entries)),
-		flags:                  make([]batchFlag, len(draft.declarations.flags.entries)),
-		flagSpellings:          make([]batchFlagSpelling, len(draft.declarations.flagSpellings.entries)),
-		argumentTerms:          make([]batchArgumentTerm, len(draft.declarations.argumentTerms.entries)),
-		providers:              make([]batchProvider, len(draft.declarations.providers.entries)),
-		valueDirectives:        make([]batchValueDirective, len(draft.declarations.valueDirectives.entries)),
-		dialectDirectives:      make([]dialectDirectiveDefinition, len(draft.declarations.dialectDirectives.entries)),
-		flagSpellingDirectives: make([]batchFlagSpellingDirective, len(draft.declarations.flagSpellingDirectives.entries)),
-		argumentForms:          make([]batchArgumentForm, len(draft.declarations.argumentForms.entries)),
-		argumentFormSelections: make([]batchArgumentFormSelection, len(draft.declarations.argumentFormSelections.entries)),
-		conditionPolicies:      make([]batchConditionPolicy, len(draft.declarations.conditionPolicies.entries)),
-		lifecycleDirectives:    make([]batchLifecycleDirective, len(draft.declarations.lifecycleDirectives.entries)),
-		grammarProfileSwitches: make([]batchGrammarProfileSwitch, len(draft.declarations.grammarProfileSwitches.entries)),
-		grammarProfileCases:    make([]batchGrammarProfileCase, len(draft.declarations.grammarProfileCases.entries)),
-		rules:                  make([]batchRule, len(draft.declarations.rules.entries)),
-		ruleDirectives:         make([]batchRuleDirective, len(draft.declarations.ruleDirectives.entries)),
-		advisories:             make([]batchAdvisory, len(draft.declarations.advisories.entries)),
-		advisoryDirectives:     make([]batchAdvisoryDirective, len(draft.declarations.advisoryDirectives.entries)),
-		noticeSuppressions:     make([]batchNoticeSuppression, len(draft.declarations.noticeSuppressions.entries)),
-		shortcuts:              make([]batchShortcut, len(draft.declarations.shortcuts.entries)),
-		shortcutDirectives:     make([]batchShortcutDirective, len(draft.declarations.shortcutDirectives.entries)),
-		signalEndpoints:        make([]batchSignalEndpoint, len(draft.declarations.signalEndpoints.entries)),
-		signalClears:           make([]batchSignalClear, len(draft.declarations.signalClears.entries)),
-		signalPolicies:         make([]batchSignalPolicy, len(draft.declarations.signalPolicies.entries)),
-		helpGroups:             make([]batchHelpGroup, len(draft.declarations.helpGroups.entries)),
-		replacements:           make([]batchReplacement, len(draft.declarations.replacements.entries)),
-		accesses:               make([]accessDefinition, len(draft.declarations.accesses.entries)),
+		commands:               make([]batchCommand, len(d.declarations.commands.entries)),
+		destinations:           make([]batchDestination, len(d.declarations.destinations.entries)),
+		flags:                  make([]batchFlag, len(d.declarations.flags.entries)),
+		flagSpellings:          make([]batchFlagSpelling, len(d.declarations.flagSpellings.entries)),
+		argumentTerms:          make([]batchArgumentTerm, len(d.declarations.argumentTerms.entries)),
+		providers:              make([]batchProvider, len(d.declarations.providers.entries)),
+		valueDirectives:        make([]batchValueDirective, len(d.declarations.valueDirectives.entries)),
+		dialectDirectives:      make([]dialectDirectiveDefinition, len(d.declarations.dialectDirectives.entries)),
+		flagSpellingDirectives: make([]batchFlagSpellingDirective, len(d.declarations.flagSpellingDirectives.entries)),
+		argumentForms:          make([]batchArgumentForm, len(d.declarations.argumentForms.entries)),
+		argumentFormSelections: make([]batchArgumentFormSelection, len(d.declarations.argumentFormSelections.entries)),
+		conditionPolicies:      make([]batchConditionPolicy, len(d.declarations.conditionPolicies.entries)),
+		lifecycleDirectives:    make([]batchLifecycleDirective, len(d.declarations.lifecycleDirectives.entries)),
+		grammarProfileSwitches: make([]batchGrammarProfileSwitch, len(d.declarations.grammarProfileSwitches.entries)),
+		grammarProfileCases:    make([]batchGrammarProfileCase, len(d.declarations.grammarProfileCases.entries)),
+		rules:                  make([]batchRule, len(d.declarations.rules.entries)),
+		ruleDirectives:         make([]batchRuleDirective, len(d.declarations.ruleDirectives.entries)),
+		advisories:             make([]batchAdvisory, len(d.declarations.advisories.entries)),
+		advisoryDirectives:     make([]batchAdvisoryDirective, len(d.declarations.advisoryDirectives.entries)),
+		noticeSuppressions:     make([]batchNoticeSuppression, len(d.declarations.noticeSuppressions.entries)),
+		shortcuts:              make([]batchShortcut, len(d.declarations.shortcuts.entries)),
+		shortcutDirectives:     make([]batchShortcutDirective, len(d.declarations.shortcutDirectives.entries)),
+		signalEndpoints:        make([]batchSignalEndpoint, len(d.declarations.signalEndpoints.entries)),
+		signalClears:           make([]batchSignalClear, len(d.declarations.signalClears.entries)),
+		signalPolicies:         make([]batchSignalPolicy, len(d.declarations.signalPolicies.entries)),
+		helpGroups:             make([]batchHelpGroup, len(d.declarations.helpGroups.entries)),
+		replacements:           make([]batchReplacement, len(d.declarations.replacements.entries)),
+		accesses:               make([]accessDefinition, len(d.declarations.accesses.entries)),
 	}
 
 	destinationForOrder := make([]batchDestinationRef, len(input.records))
-	for index, entry := range draft.declarations.signalEndpoints.entries {
+	for index, entry := range d.declarations.signalEndpoints.entries {
 		value := entry.value
-		if !value.valid || !value.binding.Valid() || value.adapt == nil {
+		if !value.valid {
+			panic("cli: invalid provider signal endpoint reached freeze")
+		}
+		if !value.binding.Valid() {
+			panic("cli: invalid provider signal endpoint reached freeze")
+		}
+		if value.adapt == nil {
 			panic("cli: invalid provider signal endpoint reached freeze")
 		}
 		declarations.signalEndpoints[index] = batchSignalEndpoint{
@@ -649,147 +684,183 @@ func (draft *providerBatchDraft) freezeDeclarations(input declarationPlan) (batc
 		}
 	}
 
-	bindings := make([]batchDestinationBinding, 0, len(draft.declarations.destinations.entries))
+	bindings := make([]batchDestinationBinding, 0, len(d.declarations.destinations.entries))
 	for orderIndex, ref := range input.destinationRefs {
 		if ref.index < 0 || ref.index >= len(declarations.destinations) {
 			panic("cli: provider destination has invalid typed coordinate")
 		}
 		destinationForOrder[orderIndex] = batchRefAt[batchDestination](ref.index)
 	}
-	for index, entry := range draft.declarations.destinations.entries {
-		declarations.destinations[index] = freezeProviderDestination(draft, input, entry.value, &domains)
+	for index, entry := range d.declarations.destinations.entries {
+		declarations.destinations[index] = freezeProviderDestination(d, input, entry.value, &domains)
 		if entry.value.handle == nil {
 			panic("cli: provider destination missing handle")
 		}
-		bindings = append(bindings, batchDestinationBinding{
+		staged, ok := entry.value.handle.currentIdentity().(stagedDestinationIdentity)
+		if !ok {
+			panic("cli: invalid provider destination birth")
+		}
+		if !staged.ref.ownedBy(d.declarations.identity) {
+			panic("cli: invalid provider destination birth")
+		}
+		if staged.ref.index != index {
+			panic("cli: invalid provider destination birth")
+		}
+		if staged.ref.generation != entry.generation {
+			panic("cli: invalid provider destination birth")
+		}
+		declarations.destinations[index].birth = staged.ref
+		destinationRef := batchRefAt[batchDestination](index)
+		binding := batchDestinationBinding{
 			handle:      entry.value.handle,
-			destination: batchRefAt[batchDestination](index),
-		})
+			destination: destinationRef,
+		}
+		bindings = append(bindings, binding)
 	}
 
 	for orderIndex, record := range input.records {
 		switch record.kind {
 		case declarationRecordCommand:
-			declarations.commands[record.familyIndex] = freezeProviderCommand(draft, draft.declarations.commands.entries[record.familyIndex].value)
+			declarations.commands[record.familyIndex] = freezeProviderCommand(d, d.declarations.commands.entries[record.familyIndex].value)
 		case declarationRecordDestination:
 			// Destinations were frozen above so their handles and bindings stay aligned.
 		case declarationRecordValueDirective:
-			value := draft.declarations.valueDirectives.entries[record.familyIndex].value
-			declarations.valueDirectives[record.familyIndex] = freezeProviderValueDirective(draft, value)
+			value := d.declarations.valueDirectives.entries[record.familyIndex].value
+			declarations.valueDirectives[record.familyIndex] = freezeProviderValueDirective(d, value)
 		case declarationRecordDialectDirective:
-			value := draft.declarations.dialectDirectives.entries[record.familyIndex].value
+			value := d.declarations.dialectDirectives.entries[record.familyIndex].value
 			declarations.dialectDirectives[record.familyIndex] = freezeProviderDialectDirective(value)
 		case declarationRecordFlag:
-			declarations.flags[record.familyIndex] = freezeProviderFlag(draft, draft.declarations.flags.entries[record.familyIndex].value)
+			declarations.flags[record.familyIndex] = freezeProviderFlag(d, d.declarations.flags.entries[record.familyIndex].value)
 		case declarationRecordFlagSpelling:
-			declarations.flagSpellings[record.familyIndex] = freezeProviderFlagSpelling(draft.declarations.flagSpellings.entries[record.familyIndex].value)
+			declarations.flagSpellings[record.familyIndex] = freezeProviderFlagSpelling(d.declarations.flagSpellings.entries[record.familyIndex].value)
 		case declarationRecordFlagSpellingDirective:
-			value := draft.declarations.flagSpellingDirectives.entries[record.familyIndex].value
+			value := d.declarations.flagSpellingDirectives.entries[record.familyIndex].value
 			declarations.flagSpellingDirectives[record.familyIndex] = freezeProviderFlagSpellingDirective(value)
 		case declarationRecordArgumentForm:
 			declarations.argumentForms[record.familyIndex] = batchArgumentForm{}
 		case declarationRecordArgumentTerm:
-			declarations.argumentTerms[record.familyIndex] = freezeProviderArgumentTerm(draft, draft.declarations.argumentTerms.entries[record.familyIndex].value)
+			declarations.argumentTerms[record.familyIndex] = freezeProviderArgumentTerm(d, d.declarations.argumentTerms.entries[record.familyIndex].value)
 		case declarationRecordArgumentFormSelection:
-			value := draft.declarations.argumentFormSelections.entries[record.familyIndex].value
+			value := d.declarations.argumentFormSelections.entries[record.familyIndex].value
+			formRef := batchRefAt[batchArgumentForm](value.form.index)
+			destination := freezeProviderDestinationIdentity(d, value.destination)
+			snapshot := snapshotMutableValue(value.value)
 			declarations.argumentFormSelections[record.familyIndex] = batchArgumentFormSelection{
-				form:        batchRefAt[batchArgumentForm](value.form.index),
-				destination: freezeProviderDestinationIdentity(draft, value.destination),
-				value:       snapshotMutableValue(value.value),
+				form:        formRef,
+				destination: destination,
+				value:       snapshot,
 			}
 		case declarationRecordConditionPolicy:
-			value := draft.declarations.conditionPolicies.entries[record.familyIndex].value
+			value := d.declarations.conditionPolicies.entries[record.familyIndex].value
+			target := freezeProviderConditionTarget(value.target)
+			condition := freezeProviderCondition(d, value.condition)
 			declarations.conditionPolicies[record.familyIndex] = batchConditionPolicy{
-				target:    freezeProviderConditionTarget(value.target),
+				target:    target,
 				effect:    value.effect,
-				condition: freezeProviderCondition(draft, value.condition),
+				condition: condition,
 			}
 		case declarationRecordLifecycleDirective:
-			value := draft.declarations.lifecycleDirectives.entries[record.familyIndex].value
+			value := d.declarations.lifecycleDirectives.entries[record.familyIndex].value
+			target := freezeProviderLifecycleTarget(value.target)
 			declarations.lifecycleDirectives[record.familyIndex] = batchLifecycleDirective{
-				target:    freezeProviderLifecycleTarget(value.target),
+				target:    target,
 				lifecycle: value.lifecycle,
 			}
 		case declarationRecordGrammarProfileSwitch:
-			value := draft.declarations.grammarProfileSwitches.entries[record.familyIndex].value
+			value := d.declarations.grammarProfileSwitches.entries[record.familyIndex].value
+			selector := freezeProviderDestinationIdentity(d, value.selector)
 			declarations.grammarProfileSwitches[record.familyIndex] = batchGrammarProfileSwitch{
-				selector: freezeProviderDestinationIdentity(draft, value.selector),
+				selector: selector,
 				equal:    value.equal,
 			}
 		case declarationRecordGrammarProfileCase:
-			value := draft.declarations.grammarProfileCases.entries[record.familyIndex].value
+			value := d.declarations.grammarProfileCases.entries[record.familyIndex].value
+			switchRef := batchRefAt[batchGrammarProfileSwitch](value.switchRef.index)
+			snapshot := snapshotMutableValue(value.value)
 			declarations.grammarProfileCases[record.familyIndex] = batchGrammarProfileCase{
-				switchRef:   batchRefAt[batchGrammarProfileSwitch](value.switchRef.index),
-				value:       snapshotMutableValue(value.value),
+				switchRef:   switchRef,
+				value:       snapshot,
 				defaultCase: value.defaultCase,
 			}
 		case declarationRecordRule:
-			declarations.rules[record.familyIndex] = freezeProviderRule(draft, draft.declarations.rules.entries[record.familyIndex].value)
+			declarations.rules[record.familyIndex] = freezeProviderRule(d, d.declarations.rules.entries[record.familyIndex].value)
 		case declarationRecordRuleDirective:
-			value := draft.declarations.ruleDirectives.entries[record.familyIndex].value
+			value := d.declarations.ruleDirectives.entries[record.familyIndex].value
+			ruleRef := batchRefAt[batchRule](value.rule.index)
+			destination := freezeProviderDestinationIdentity(d, value.destination)
 			declarations.ruleDirectives[record.familyIndex] = batchRuleDirective{
-				rule:        batchRefAt[batchRule](value.rule.index),
+				rule:        ruleRef,
 				kind:        value.kind,
-				destination: freezeProviderDestinationIdentity(draft, value.destination),
+				destination: destination,
 				optional:    value.optional,
 			}
 		case declarationRecordAdvisory:
-			value := draft.declarations.advisories.entries[record.familyIndex].value
+			value := d.declarations.advisories.entries[record.familyIndex].value
+			condition := freezeProviderCondition(d, value.condition)
 			declarations.advisories[record.familyIndex] = batchAdvisory{
 				kind:      value.kind,
 				advisory:  value.advisory,
-				condition: freezeProviderCondition(draft, value.condition),
+				condition: condition,
 				callback:  value.callback,
 			}
 		case declarationRecordAdvisoryDirective:
-			value := draft.declarations.advisoryDirectives.entries[record.familyIndex].value
+			value := d.declarations.advisoryDirectives.entries[record.familyIndex].value
+			advisoryRef := batchRefAt[batchAdvisory](value.advisory.index)
+			destination := freezeProviderDestinationIdentity(d, value.destination)
 			declarations.advisoryDirectives[record.familyIndex] = batchAdvisoryDirective{
-				advisory:    batchRefAt[batchAdvisory](value.advisory.index),
+				advisory:    advisoryRef,
 				kind:        value.kind,
-				destination: freezeProviderDestinationIdentity(draft, value.destination),
+				destination: destination,
 				optional:    value.optional,
 			}
 		case declarationRecordNoticeSuppression:
-			value := draft.declarations.noticeSuppressions.entries[record.familyIndex].value
+			value := d.declarations.noticeSuppressions.entries[record.familyIndex].value
+			condition := freezeProviderCondition(d, value.condition)
 			declarations.noticeSuppressions[record.familyIndex] = batchNoticeSuppression{
-				condition: freezeProviderCondition(draft, value.condition),
+				condition: condition,
 				match:     value.match,
 			}
 		case declarationRecordShortcut:
-			declarations.shortcuts[record.familyIndex] = freezeProviderShortcut(draft.declarations.shortcuts.entries[record.familyIndex].value)
+			declarations.shortcuts[record.familyIndex] = freezeProviderShortcut(d.declarations.shortcuts.entries[record.familyIndex].value)
 		case declarationRecordShortcutDirective:
-			value := draft.declarations.shortcutDirectives.entries[record.familyIndex].value
+			value := d.declarations.shortcutDirectives.entries[record.familyIndex].value
 			var replacement batchShortcutRef
 			if value.replacement.valid() {
 				replacement = batchRefAt[batchShortcut](value.replacement.index)
 			}
+			shortcutRef := batchRefAt[batchShortcut](value.shortcut.index)
+			destination := freezeProviderDestinationIdentity(d, value.destination)
+			snapshot := snapshotMutableValue(value.value)
+			sourceOptions := slices.Clone(value.sourceOptions)
 			declarations.shortcutDirectives[record.familyIndex] = batchShortcutDirective{
-				shortcut:      batchRefAt[batchShortcut](value.shortcut.index),
+				shortcut:      shortcutRef,
 				kind:          value.kind,
-				destination:   freezeProviderDestinationIdentity(draft, value.destination),
-				value:         snapshotMutableValue(value.value),
-				sourceOptions: slices.Clone(value.sourceOptions),
+				destination:   destination,
+				value:         snapshot,
+				sourceOptions: sourceOptions,
 				replacement:   replacement,
 			}
 		case declarationRecordProvider:
-			value := draft.declarations.providers.entries[record.familyIndex].value
+			value := d.declarations.providers.entries[record.familyIndex].value
+			dependencies := freezeProviderDependencies(d, value.dependencies)
 			declarations.providers[record.familyIndex] = batchProvider{
-				dependencies: freezeProviderDependencies(draft, value.dependencies),
+				dependencies: dependencies,
 			}
 		case declarationRecordSignalClear:
 			declarations.signalClears[record.familyIndex] = batchSignalClear{}
 		case declarationRecordSignalPolicy:
-			value := draft.declarations.signalPolicies.entries[record.familyIndex].value
-			declarations.signalPolicies[record.familyIndex] = freezeProviderSignalPolicy(draft, value, signalLineages)
+			value := d.declarations.signalPolicies.entries[record.familyIndex].value
+			declarations.signalPolicies[record.familyIndex] = freezeProviderSignalPolicy(d, value, signalLineages)
 		case declarationRecordHelpGroup:
-			value := draft.declarations.helpGroups.entries[record.familyIndex].value
+			value := d.declarations.helpGroups.entries[record.familyIndex].value
 			declarations.helpGroups[record.familyIndex] = batchHelpGroup{
 				family: value.family,
 				title:  value.title,
 				order:  value.order,
 			}
 		case declarationRecordReplacement:
-			value := draft.declarations.replacements.entries[record.familyIndex].value
+			value := d.declarations.replacements.entries[record.familyIndex].value
 			source := freezeProviderReplacementTarget(value.source, input.indexes)
 			target := freezeProviderReplacementTarget(value.target, input.indexes)
 			if source.index < 0 || target.index < 0 {
@@ -800,10 +871,11 @@ func (draft *providerBatchDraft) freezeDeclarations(input declarationPlan) (batc
 				target: target,
 			}
 		case declarationRecordAccess:
-			value := draft.declarations.accesses.entries[record.familyIndex].value
+			value := d.declarations.accesses.entries[record.familyIndex].value
+			source := freezeProviderDestinationIdentity(d, value.source)
 			declarations.accesses[record.familyIndex] = accessDefinition{
 				kind:    value.kind,
-				source:  freezeProviderDestinationIdentity(draft, value.source),
+				source:  source,
 				target:  value.target,
 				prepare: value.prepare,
 			}
@@ -816,21 +888,24 @@ func (draft *providerBatchDraft) freezeDeclarations(input declarationPlan) (batc
 	return declarations, bindings, domains.sources
 }
 
-func (draft *providerBatchDraft) freezeContributions() []batchContribution {
-	result := make([]batchContribution, len(draft.contributions))
-	for index, contribution := range draft.contributions {
+func (d *providerBatchDraft) freezeContributions() []batchContribution {
+	result := make([]batchContribution, len(d.contributions))
+	for index, contribution := range d.contributions {
 		switch contribution := contribution.(type) {
 		case commandContributionDraft:
-			command := draft.freezeCommandRef(contribution.command)
+			command := d.freezeCommandRef(contribution.command)
+			source := slices.Clone(contribution.source)
 			result[index] = commandContribution{
 				command: command,
-				source:  slices.Clone(contribution.source),
+				source:  source,
 			}
 		case aliasContributionDraft:
+			target := d.freezeCommandTarget(contribution.target)
+			source := slices.Clone(contribution.source)
 			result[index] = aliasContribution{
-				target: draft.freezeCommandTarget(contribution.target),
+				target: target,
 				alias:  contribution.alias,
-				source: slices.Clone(contribution.source),
+				source: source,
 			}
 		case *shortcutContributionDraft:
 			if contribution == nil {
@@ -840,25 +915,32 @@ func (draft *providerBatchDraft) freezeContributions() []batchContribution {
 			for defaultIndex, value := range contribution.defaults {
 				switch value := value.(type) {
 				case destinationDefaultDraft:
+					target := d.freezeDestinationTarget(value.destination)
+					source := slices.Clone(value.source)
 					defaults[defaultIndex] = destinationDefault{
-						destination: draft.freezeDestinationTarget(value.destination),
+						destination: target,
 						value:       value.value,
-						source:      slices.Clone(value.source),
+						source:      source,
 					}
 				case flagDefault:
+					values := slices.Clone(value.values)
+					source := slices.Clone(value.source)
 					defaults[defaultIndex] = flagDefault{
 						spelling: value.spelling,
-						values:   slices.Clone(value.values),
-						source:   slices.Clone(value.source),
+						values:   values,
+						source:   source,
 					}
 				default:
 					panic("cli: invalid provider shortcut default")
 				}
 			}
+			target := d.freezeCommandTarget(contribution.target)
+			shortcut := snapshotProviderShortcut(contribution.shortcut)
+			source := slices.Clone(contribution.source)
 			result[index] = shortcutContribution{
-				target:      draft.freezeCommandTarget(contribution.target),
-				shortcut:    snapshotProviderShortcut(contribution.shortcut),
-				source:      slices.Clone(contribution.source),
+				target:      target,
+				shortcut:    shortcut,
+				source:      source,
 				defaults:    defaults,
 				replacement: contribution.replacement,
 			}
@@ -869,26 +951,28 @@ func (draft *providerBatchDraft) freezeContributions() []batchContribution {
 	return result
 }
 
-func (draft *providerBatchDraft) freezeCommandRef(ref commandRef) batchCommandRef {
-	if draft == nil {
+func (d *providerBatchDraft) freezeCommandRef(ref commandRef) batchCommandRef {
+	if d == nil {
 		panic("cli: nil provider batch draft")
 	}
-	if _, ok := draft.declarations.commands.resolve(&draft.declarations, ref); !ok {
+	if _, ok := d.declarations.commands.resolve(&d.declarations, ref); !ok {
 		panic("cli: provider command reference cannot freeze")
 	}
 	return batchRefAt[batchCommand](ref.index)
 }
 
-func (draft *providerBatchDraft) freezeCommandTarget(target providerCommandTarget) batchCommandTarget {
+func (d *providerBatchDraft) freezeCommandTarget(target providerCommandTarget) batchCommandTarget {
 	switch target := target.(type) {
 	case stagedCommandTarget:
+		command := d.freezeCommandRef(target.command)
 		frozenTarget := localCommandTarget{
-			command: draft.freezeCommandRef(target.command),
+			command: command,
 		}
 		return frozenTarget
 	case pathTarget:
+		path := slices.Clone(target.path)
 		frozenTarget := pathTarget{
-			path: slices.Clone(target.path),
+			path: path,
 		}
 		return frozenTarget
 	default:
@@ -896,17 +980,18 @@ func (draft *providerBatchDraft) freezeCommandTarget(target providerCommandTarge
 	}
 }
 
-func (draft *providerBatchDraft) freezeDestinationTarget(target destinationIdentity) batchDestinationTarget {
+func (d *providerBatchDraft) freezeDestinationTarget(target destinationIdentity) batchDestinationTarget {
 	switch target := target.(type) {
 	case stagedDestinationIdentity:
-		if _, ok := draft.declarations.destinations.resolve(&draft.declarations, target.ref); !ok {
+		if _, ok := d.declarations.destinations.resolve(&d.declarations, target.ref); !ok {
 			panic("cli: provider destination target cannot freeze")
 		}
+		destinationRef := batchRefAt[batchDestination](target.ref.index)
 		frozenTarget := localDestinationTarget{
-			destination: batchRefAt[batchDestination](target.ref.index),
+			destination: destinationRef,
 		}
 		return frozenTarget
-	case acceptedDestinationIdentity:
+	case destinationBinding:
 		return target
 	default:
 		panic("cli: invalid provider destination target")

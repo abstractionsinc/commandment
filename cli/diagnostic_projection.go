@@ -19,111 +19,25 @@ const (
 func diagnosticReportFromError(err error) DiagnosticReport {
 	report, extractionErr := extract(err)
 	if extractionErr != nil {
-		panic("cli: invalid diagnostic payload: " + extractionErr.Error())
+		detail := extractionErr.Error()
+		panic("cli: invalid diagnostic payload: " + detail)
 	}
-	return projectDiagnosticReport(report)
+	return report.public()
 }
 
-func projectDiagnosticFailure(code DiagnosticCode, message string, cause error) error {
-	failurePayload := payload{
-		Diagnostics: []diagnostic{{
-			Code:             string(code),
-			Message:          message,
-			FrameworkMessage: true,
-		}},
-	}
-	return retainDiagnosticFailure(failurePayload, cause)
-}
-
-func operationDiagnosticFailure(operation *invocation, code DiagnosticCode, message string, cause error) error {
-	failurePayload := payload{
-		Diagnostics: []diagnostic{{
-			Code:             string(code),
-			Message:          message,
-			FrameworkMessage: true,
-		}},
-		Presentation: operation.FrameworkPresentation(),
-	}
-	return retainDiagnosticFailure(failurePayload, cause)
-}
-
-func operationDiagnosticPayload(operation *invocation, truncated bool) payload {
-	payload := payload{
-		Sources:      map[sourceID]source{},
-		Origins:      map[originID]origin{},
-		Truncated:    truncated,
-		Presentation: operation.FrameworkPresentation(),
-	}
-	args := operation.Args()
-	env := operation.Env()
-	for _, inputSource := range operation.Sources() {
-		id := sourceID(inputSource.id.uint32())
-		projected := source{
-			ID:              id,
-			Kind:            inputSource.Kind(),
-			Revision:        inputSource.Revision(),
-			Key:             inputSource.Key(),
-			Location:        inputSource.Location(),
-			Sensitive:       inputSource.sensitive,
-			CommandShortcut: inputSource.CommandShortcut(),
-		}
-		if text, ok := inputSource.FlatText(); ok {
-			projected.FlatText = new(text)
-		}
-		switch inputSource.id {
-		case operation.ArgumentSource().ID():
-			projected.Entries = append([]string(nil), args...)
-		case operation.EnvironmentSource().ID():
-			projected.Entries = make([]string, len(env))
-			for i, entry := range env {
-				projected.Entries[i] = entry.Name + "=" + entry.Value
-			}
-		default:
-			if inputSource.Kind() == InputKindShortcut {
-				projected.Entries = operation.ShortcutInputEntries(inputSource.id)
-			}
-		}
-		payload.Sources[id] = projected
-	}
-	for _, inputOrigin := range operation.Origins() {
-		id := originID(inputOrigin.id.uint32())
-		originSpan := inputOrigin.span
-		parents := make([]originID, len(inputOrigin.Parents()))
-		for i, parent := range inputOrigin.Parents() {
-			parents[i] = originID(parent.uint32())
-		}
-		payload.Origins[id] = origin{
-			ID: id,
-			Span: span{
-				Source: sourceID(originSpan.Source.uint32()),
-				Entry:  originSpan.Entry,
-				Start: analysisPosition{
-					Offset: originSpan.Start,
-				},
-				End: analysisPosition{
-					Offset: originSpan.End,
-				},
-			},
-			Parents:   parents,
-			Sensitive: inputOrigin.sensitive,
-		}
-	}
-	return payload
-}
-
-func projectDiagnosticReport(input report) DiagnosticReport {
-	if len(input.Diagnostics) == 0 && len(input.Sources) == 0 && len(input.Origins) == 0 && len(input.Repairs) == 0 &&
-		!input.Truncated {
+func (r report) public() DiagnosticReport {
+	if len(r.Diagnostics) == 0 && len(r.Sources) == 0 && len(r.Origins) == 0 && len(r.Repairs) == 0 &&
+		!r.Truncated {
 		return DiagnosticReport{}
 	}
 	result := DiagnosticReport{
-		Diagnostics: make([]Diagnostic, len(input.Diagnostics)),
-		Sources:     make(map[InputSourceID]InputSource, len(input.Sources)),
-		Origins:     make(map[InputOriginID]InputOrigin, len(input.Origins)),
-		Repairs:     make([]InputRepair, len(input.Repairs)),
-		Truncated:   input.Truncated,
+		Diagnostics: make([]Diagnostic, len(r.Diagnostics)),
+		Sources:     make(map[InputSourceID]InputSource, len(r.Sources)),
+		Origins:     make(map[InputOriginID]InputOrigin, len(r.Origins)),
+		Repairs:     make([]InputRepair, len(r.Repairs)),
+		Truncated:   r.Truncated,
 	}
-	for id, source := range input.Sources {
+	for id, source := range r.Sources {
 		publicID := inputSourceID(id)
 		result.Sources[publicID] = InputSource{
 			ID:   publicID,
@@ -137,38 +51,46 @@ func projectDiagnosticReport(input report) DiagnosticReport {
 			CommandShortcut: source.CommandShortcut,
 		}
 	}
-	for id, origin := range input.Origins {
+	for id, origin := range r.Origins {
 		publicID := inputOriginID(id)
 		parents := make([]InputOriginID, len(origin.Parents))
 		for i, parent := range origin.Parents {
 			parents[i] = inputOriginID(parent)
 		}
+		originSpan := inputSpan(origin.Span)
 		result.Origins[publicID] = InputOrigin{
 			ID:        publicID,
-			Span:      inputSpan(origin.Span),
+			Span:      originSpan,
 			Parents:   parents,
 			Sensitive: origin.Sensitive,
 		}
 	}
-	for i, repair := range input.Repairs {
+	for i, repair := range r.Repairs {
 		result.Repairs[i] = inputRepair(repair)
 	}
-	for i, diagnostic := range input.Diagnostics {
+	for i, diagnostic := range r.Diagnostics {
 		message := diagnostic.Message
 		if diagnostic.FrameworkMessage {
-			message = input.ResolveFrameworkText(message)
+			message = r.ResolveFrameworkText(message)
 		}
 		reason := diagnostic.Reason
 		if diagnostic.FrameworkReason {
-			reason = input.ResolveFrameworkText(reason)
+			reason = r.ResolveFrameworkText(reason)
 		}
 		hint := diagnostic.Hint
 		if diagnostic.FrameworkHint {
-			hint = input.ResolveFrameworkText(hint)
+			hint = r.ResolveFrameworkText(hint)
 		}
+		ruleFailure := diagnosticRuleFailure(diagnostic.Rule)
+		origins := inputOriginIDs(diagnostic.Origins)
+		producerKind := diagnosticProducerKind(diagnostic.ProducerKind)
+		tier := diagnosticResolutionTier(diagnostic.Tier)
+		disposition := diagnosticDisposition(diagnostic.Disposition)
+		declaration := diagnosticDeclarationIdentity(diagnostic.Declaration)
+		inputSource := inputSourceID(diagnostic.Source)
 		result.Diagnostics[i] = Diagnostic{
 			Code:          DiagnosticCode(diagnostic.Code),
-			Rule:          diagnosticRuleFailure(diagnostic.Rule),
+			Rule:          ruleFailure,
 			AdvisoryCode:  AdvisoryCode(diagnostic.AdvisoryCode),
 			Message:       message,
 			Reason:        reason,
@@ -176,26 +98,27 @@ func projectDiagnosticReport(input report) DiagnosticReport {
 			Subject:       diagnostic.Subject,
 			CommandPath:   append([]string(nil), diagnostic.CommandPath...),
 			Command:       diagnostic.Command,
-			Declaration:   diagnosticDeclarationIdentity(diagnostic.Declaration),
+			Declaration:   declaration,
 			Provider:      diagnostic.Provider,
 			Default:       diagnostic.Default,
-			InputSource:   inputSourceID(diagnostic.Source),
-			Origins:       inputOriginIDs(diagnostic.Origins),
+			InputSource:   inputSource,
+			Origins:       origins,
 			Input:         diagnostic.Input,
 			InputRedacted: diagnostic.InputRedacted,
 			Suggestions:   append([]string(nil), diagnostic.Suggestions...),
 			Usage:         append([]string(nil), diagnostic.Usage...),
 			Sensitive:     diagnostic.Sensitive,
 			ExitCode:      diagnostic.ExitCode,
-			ProducerKind:  diagnosticProducerKind(diagnostic.ProducerKind),
-			Tier:          diagnosticResolutionTier(diagnostic.Tier),
-			Disposition:   diagnosticDisposition(diagnostic.Disposition),
+			ProducerKind:  producerKind,
+			Tier:          tier,
+			Disposition:   disposition,
 			RepairIndexes: append([]int(nil), diagnostic.RepairIndexes...),
 		}
 		if diagnostic.Rejection != nil {
+			expected := slices.Clone(diagnostic.Rejection.Expected)
 			rejection := &InputRejectionDiagnostic{
 				Code:     diagnostic.Rejection.Code,
-				Expected: slices.Clone(diagnostic.Rejection.Expected),
+				Expected: expected,
 				Spans:    make([]InputSpan, len(diagnostic.Rejection.Spans)),
 			}
 			for index, rejectionSpan := range diagnostic.Rejection.Spans {
@@ -213,8 +136,9 @@ func projectDiagnosticReport(input report) DiagnosticReport {
 			}
 		}
 		if diagnostic.Replacement != nil {
+			target := diagnosticDeclarationIdentity(diagnostic.Replacement.Target)
 			result.Diagnostics[i].Replacement = &DeclarationReplacement{
-				Target:                          diagnosticDeclarationIdentity(diagnostic.Replacement.Target),
+				Target:                          target,
 				Presentation:                    diagnostic.Replacement.Presentation,
 				TargetDeprecatedDuringMigration: diagnostic.Replacement.TargetDeprecatedDuringMigration,
 			}
@@ -224,15 +148,15 @@ func projectDiagnosticReport(input report) DiagnosticReport {
 			result.Diagnostics[i].Span = &span
 		}
 		if diagnostic.SignalAction != nil {
-			action := projectDiagnosticSignalActionFailure(*diagnostic.SignalAction)
+			action := diagnostic.SignalAction.public()
 			result.Diagnostics[i].SignalAction = &action
 		}
 		if diagnostic.SignalOverflow != nil {
-			overflow := projectDiagnosticSignalOverflowFailure(*diagnostic.SignalOverflow)
+			overflow := diagnostic.SignalOverflow.public()
 			result.Diagnostics[i].SignalOverflow = &overflow
 		}
 		if diagnostic.NoticeDelivery != nil {
-			notice := projectDiagnosticNoticeDeliveryFailure(*diagnostic.NoticeDelivery)
+			notice := diagnostic.NoticeDelivery.public()
 			result.Diagnostics[i].NoticeDelivery = &notice
 		}
 	}
@@ -243,11 +167,13 @@ func diagnosticRuleFailure(input *analysisDiagnosticRuleFailure) *RuleFailure {
 	if input == nil {
 		return nil
 	}
+	ruleKind := diagnosticRuleKind(input.Kind)
+	violationKind := diagnosticViolationKind(input.ViolationKind)
 	result := &RuleFailure{
 		RuleID:        RuleID(input.ID),
-		RuleKind:      diagnosticRuleKind(input.Kind),
+		RuleKind:      ruleKind,
 		RuleCode:      RuleCode(input.Code),
-		ViolationKind: diagnosticViolationKind(input.ViolationKind),
+		ViolationKind: violationKind,
 		Subjects:      make([]ValueID, len(input.Subjects)),
 		Operands:      make([]ValueOperand, len(input.Operands)),
 		Pattern:       input.Pattern,
@@ -258,8 +184,9 @@ func diagnosticRuleFailure(input *analysisDiagnosticRuleFailure) *RuleFailure {
 	for i, operand := range input.Operands {
 		result.Operands[i].Sensitive = operand.Sensitive
 		if operand.Literal != nil {
+			valueType := diagnosticValueType(operand.Literal.Type)
 			result.Operands[i].Literal = &ValueLiteral{
-				Type:      diagnosticValueType(operand.Literal.Type),
+				Type:      valueType,
 				Text:      operand.Literal.Text,
 				Sensitive: operand.Literal.Sensitive,
 				Redacted:  operand.Literal.Redacted,
@@ -304,40 +231,43 @@ func diagnosticValueType(input analysisDiagnosticValueType) ValueType {
 	return valueType
 }
 
-func projectDiagnosticSignalActionFailure(input diagnosticSignalActionFailure) SignalActionFailure {
+func (f diagnosticSignalActionFailure) public() SignalActionFailure {
+	action := f.Action.public()
+	event := f.Event.public()
 	failure := SignalActionFailure{
-		CommandPath: append([]string(nil), input.CommandPath...),
-		PolicyID:    SignalPolicyID(input.PolicyID.uint32()),
-		Index:       input.Index,
-		Action:      projectDiagnosticSignalAction(input.Action),
-		Event:       projectDiagnosticSignalEvent(input.Event),
-		Phase:       input.Phase,
+		CommandPath: append([]string(nil), f.CommandPath...),
+		PolicyID:    f.PolicyID,
+		Index:       f.Index,
+		Action:      action,
+		Event:       event,
+		Phase:       f.Phase,
 	}
 
 	return failure
 }
 
-func projectDiagnosticSignalAction(input diagnosticSignalAction) SignalAction {
+func (a diagnosticSignalAction) public() SignalAction {
+	actionKind := a.Kind.public()
 	action := SignalAction{
-		Kind:           projectDiagnosticSignalActionKind(input.Kind),
-		Name:           input.Name,
-		EndpointID:     SignalEndpointID(input.EndpointID.uint32()),
-		Signal:         input.Signal,
-		SignalValueID:  ValueID(input.SignalValue.uint32()),
-		SignalRedacted: input.SignalRedacted,
-		Delayed:        input.Delayed,
-		Delay:          input.Delay,
-		DelayValueID:   ValueID(input.DelayValue.uint32()),
-		DelayRedacted:  input.DelayRedacted,
-		ExitCode:       input.ExitCode,
-		Sensitive:      input.Sensitive,
+		Kind:           actionKind,
+		Name:           a.Name,
+		EndpointID:     a.EndpointID,
+		Signal:         a.Signal,
+		SignalValueID:  a.SignalValue,
+		SignalRedacted: a.SignalRedacted,
+		Delayed:        a.Delayed,
+		Delay:          a.Delay,
+		DelayValueID:   a.DelayValue,
+		DelayRedacted:  a.DelayRedacted,
+		ExitCode:       a.ExitCode,
+		Sensitive:      a.Sensitive,
 	}
 
 	return action
 }
 
-func projectDiagnosticSignalActionKind(kind diagnosticSignalActionKind) SignalActionKind {
-	switch kind {
+func (k diagnosticSignalActionKind) public() SignalActionKind {
+	switch k {
 	case diagnosticSignalActionIgnore:
 		return SignalActionIgnore
 	case diagnosticSignalActionCancel:
@@ -359,44 +289,45 @@ func projectDiagnosticSignalActionKind(kind diagnosticSignalActionKind) SignalAc
 	}
 }
 
-func projectDiagnosticSignalEvent(input diagnosticSignalEvent) SignalEvent {
+func (e diagnosticSignalEvent) public() SignalEvent {
 	var sender *SignalSender
-	if input.Sender != nil {
+	if e.Sender != nil {
 		sender = &SignalSender{
-			ProcessID: input.Sender.ProcessID,
-			UserID:    input.Sender.UserID,
-			Code:      input.Sender.Code,
+			ProcessID: e.Sender.ProcessID,
+			UserID:    e.Sender.UserID,
+			Code:      e.Sender.Code,
 		}
 	}
 	event := SignalEvent{
-		Signal:          input.Signal,
-		Origin:          input.Origin,
+		Signal:          e.Signal,
+		Origin:          e.Origin,
 		Sender:          sender,
-		Phase:           input.Phase,
-		ObservedAt:      input.ObservedAt,
-		FirstObservedAt: input.FirstObservedAt,
-		LastObservedAt:  input.LastObservedAt,
-		FirstOccurrence: input.FirstOccurrence,
-		LastOccurrence:  input.LastOccurrence,
-		BatchSize:       input.BatchSize,
+		Phase:           e.Phase,
+		ObservedAt:      e.ObservedAt,
+		FirstObservedAt: e.FirstObservedAt,
+		LastObservedAt:  e.LastObservedAt,
+		FirstOccurrence: e.FirstOccurrence,
+		LastOccurrence:  e.LastOccurrence,
+		BatchSize:       e.BatchSize,
 	}
 
 	return event
 }
 
-func projectDiagnosticSignalOverflowFailure(input diagnosticSignalOverflowFailure) SignalOverflowFailure {
+func (f diagnosticSignalOverflowFailure) public() SignalOverflowFailure {
+	boundary := f.Boundary.public()
 	failure := SignalOverflowFailure{
-		Boundary:   projectDiagnosticSignalOverflowBoundary(input.Boundary),
-		EndpointID: SignalEndpointID(input.EndpointID.uint32()),
-		Capacity:   input.Capacity,
-		Buffered:   input.Buffered,
+		Boundary:   boundary,
+		EndpointID: f.EndpointID,
+		Capacity:   f.Capacity,
+		Buffered:   f.Buffered,
 	}
 
 	return failure
 }
 
-func projectDiagnosticSignalOverflowBoundary(boundary diagnosticSignalOverflowBoundary) SignalOverflowBoundary {
-	switch boundary {
+func (b diagnosticSignalOverflowBoundary) public() SignalOverflowBoundary {
+	switch b {
 	case diagnosticSignalOverflowSource:
 		return SignalOverflowBoundarySource
 	case diagnosticSignalOverflowRouting:
@@ -408,19 +339,20 @@ func projectDiagnosticSignalOverflowBoundary(boundary diagnosticSignalOverflowBo
 	}
 }
 
-func projectDiagnosticNoticeDeliveryFailure(input diagnosticNoticeDeliveryFailure) NoticeDeliveryFailure {
+func (f diagnosticNoticeDeliveryFailure) public() NoticeDeliveryFailure {
+	phase := f.Phase.public()
 	failure := NoticeDeliveryFailure{
-		Index:       input.Index,
-		Phase:       projectDiagnosticNoticePhase(input.Phase),
-		Code:        NoticeCode(input.Code),
-		CommandPath: append([]string(nil), input.CommandPath...),
+		Index:       f.Index,
+		Phase:       phase,
+		Code:        NoticeCode(f.Code),
+		CommandPath: append([]string(nil), f.CommandPath...),
 	}
 
 	return failure
 }
 
-func projectDiagnosticNoticePhase(phase analysisDiagnosticNoticePhase) NoticePhase {
-	switch phase {
+func (p analysisDiagnosticNoticePhase) public() NoticePhase {
+	switch p {
 	case diagnosticNoticePhaseAnalysis:
 		return NoticePhaseAnalysis
 	case diagnosticNoticePhaseExecution:
@@ -543,6 +475,39 @@ func diagnosticProducerKind(producerKind analysisDiagnosticProducerKind) ValuePr
 	}
 }
 
+func projectDiagnosticProducerKind(producerKind ValueProducerKind) analysisDiagnosticProducerKind {
+	switch producerKind {
+	case ValueProducerKindFlag:
+		return diagnosticProducerKindFlag
+	case ValueProducerKindArgument:
+		return diagnosticProducerKindArgument
+	case ValueProducerKindRemainder:
+		return diagnosticProducerKindRemainder
+	case ValueProducerKindPassThrough:
+		return diagnosticProducerKindPassThrough
+	case ValueProducerKindShortcutDefault:
+		return diagnosticProducerKindShortcutDefault
+	case ValueProducerKindEnvironment:
+		return diagnosticProducerKindEnvironment
+	case ValueProducerKindInvocationDefault:
+		return diagnosticProducerKindInvocationDefault
+	case ValueProducerKindComputedDefault:
+		return diagnosticProducerKindComputedDefault
+	case ValueProducerKindStaticDefault:
+		return diagnosticProducerKindStaticDefault
+	case ValueProducerKindInitial:
+		return diagnosticProducerKindInitial
+	case ValueProducerKindSuppliedFact:
+		return diagnosticProducerKindSuppliedFact
+	case ValueProducerKindResolvedFact:
+		return diagnosticProducerKindResolvedFact
+	case ValueProducerKindDerived:
+		return diagnosticProducerKindDerived
+	default:
+		return ""
+	}
+}
+
 func diagnosticResolutionTier(tier analysisDiagnosticResolutionTier) ResolutionTier {
 	switch tier {
 	case diagnosticResolutionTierExplicit:
@@ -561,6 +526,27 @@ func diagnosticResolutionTier(tier analysisDiagnosticResolutionTier) ResolutionT
 		return ResolutionTierInitial
 	default:
 		return ResolutionTierUnknown
+	}
+}
+
+func projectResolutionTier(tier ResolutionTier) analysisDiagnosticResolutionTier {
+	switch tier {
+	case ResolutionTierExplicit:
+		return diagnosticResolutionTierExplicit
+	case ResolutionTierShortcutDefault:
+		return diagnosticResolutionTierShortcutDefault
+	case ResolutionTierEnvironment:
+		return diagnosticResolutionTierEnvironment
+	case ResolutionTierInvocationDefault:
+		return diagnosticResolutionTierInvocationDefault
+	case ResolutionTierComputedDefault:
+		return diagnosticResolutionTierComputedDefault
+	case ResolutionTierStaticDefault:
+		return diagnosticResolutionTierStaticDefault
+	case ResolutionTierInitial:
+		return diagnosticResolutionTierInitial
+	default:
+		return ""
 	}
 }
 
@@ -583,35 +569,107 @@ func diagnosticDisposition(disposition analysisDiagnosticDisposition) ValueCandi
 	}
 }
 
-func diagnosticDeclarationIdentity(identity analysisDiagnosticDeclarationIdentity) DeclarationIdentity {
-	result := DeclarationIdentity{}
-	switch identity.Kind {
-	case diagnosticDeclarationCommandEntry:
-		result.Kind = DeclarationKindCommandEntry
-		result.CommandEntry = identity.CommandEntry
-	case diagnosticDeclarationActionEntry:
-		result.Kind = DeclarationKindActionEntry
-		result.ActionEntry = identity.ActionEntry
-	case diagnosticDeclarationFlag:
-		result.Kind = DeclarationKindFlag
-		result.Flag = identity.Flag
-	case diagnosticDeclarationFlagSpelling:
-		result.Kind = DeclarationKindFlagSpelling
-		result.FlagSpelling = identity.FlagSpelling
-	case diagnosticDeclarationArgumentForm:
-		result.Kind = DeclarationKindArgumentForm
-		result.ArgumentForm = identity.ArgumentForm
-	case diagnosticDeclarationArgumentTerm:
-		result.Kind = DeclarationKindArgumentTerm
-		result.ArgumentTerm = identity.ArgumentTerm
-	case diagnosticDeclarationEnvironmentInput:
-		result.Kind = DeclarationKindEnvironmentInput
-		result.EnvironmentInput = identity.EnvironmentInput
-	case diagnosticDeclarationValueDomainEntry:
-		result.Kind = DeclarationKindValueDomainEntry
-		result.ValueDomainEntry = identity.ValueDomainEntry
+func projectCandidateDisposition(disposition ValueCandidateDisposition) analysisDiagnosticDisposition {
+	switch disposition {
+	case ValueCandidateDispositionEffective:
+		return diagnosticDispositionEffective
+	case ValueCandidateDispositionNoEffect:
+		return diagnosticDispositionNoEffect
+	case ValueCandidateDispositionSuppressed:
+		return diagnosticDispositionSuppressed
+	case ValueCandidateDispositionConflicting:
+		return diagnosticDispositionConflicting
+	case ValueCandidateDispositionRejected:
+		return diagnosticDispositionRejected
+	case ValueCandidateDispositionUnresolved:
+		return diagnosticDispositionUnresolved
+	default:
+		return ""
+	}
+}
+
+func diagnosticDeclarationIdentity(identity diagnosticDeclaration) DeclarationIdentity {
+	result := DeclarationIdentity{
+		Kind: identity.kind,
+	}
+	switch identity.kind {
+	case DeclarationKindCommandEntry:
+		result.CommandEntry = CommandEntryID(identity.id)
+	case DeclarationKindActionEntry:
+		result.ActionEntry = ActionEntryID(identity.id)
+	case DeclarationKindFlag:
+		result.Flag = FlagID(identity.id)
+	case DeclarationKindFlagSpelling:
+		result.FlagSpelling = FlagSpellingID(identity.id)
+	case DeclarationKindArgumentForm:
+		result.ArgumentForm = ArgumentFormID(identity.id)
+	case DeclarationKindArgumentTerm:
+		result.ArgumentTerm = ArgumentTermID(identity.id)
+	case DeclarationKindEnvironmentInput:
+		result.EnvironmentInput = EnvironmentInputID(identity.id)
+	case DeclarationKindValueDomainEntry:
+		result.ValueDomainEntry = ValueDomainEntryID(identity.id)
+	default:
+		result.Kind = DeclarationKindUnknown
 	}
 	return result
+}
+
+// The retained report consumes the same declaration decision as the public
+// projection, rather than selecting a candidate again.
+func privateDiagnosticDeclaration(identity DeclarationIdentity) diagnosticDeclaration {
+	switch identity.Kind {
+	case DeclarationKindCommandEntry:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.CommandEntry),
+		}
+		return declaration
+	case DeclarationKindActionEntry:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.ActionEntry),
+		}
+		return declaration
+	case DeclarationKindArgumentForm:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.ArgumentForm),
+		}
+		return declaration
+	case DeclarationKindFlag:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.Flag),
+		}
+		return declaration
+	case DeclarationKindFlagSpelling:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.FlagSpelling),
+		}
+		return declaration
+	case DeclarationKindArgumentTerm:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.ArgumentTerm),
+		}
+		return declaration
+	case DeclarationKindEnvironmentInput:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.EnvironmentInput),
+		}
+		return declaration
+	case DeclarationKindValueDomainEntry:
+		declaration := diagnosticDeclaration{
+			kind: identity.Kind,
+			id:   uint32(identity.ValueDomainEntry),
+		}
+		return declaration
+	default:
+		return diagnosticDeclaration{}
+	}
 }
 
 func inputSourceID(id sourceID) InputSourceID {
@@ -639,19 +697,124 @@ func inputOriginIDs(ids []originID) []InputOriginID {
 	return result
 }
 
-func inputPosition(position analysisPosition) InputPosition {
-	return InputPosition(position)
+func projectOriginIDs(ids []InputOriginID) []originID {
+	result := make([]originID, len(ids))
+	for i, id := range ids {
+		result[i] = originID(id.value)
+	}
+	return result
 }
 
 func inputSpan(span span) InputSpan {
+	projectedSource := inputSourceID(span.Source)
+	start := InputPosition(span.Start)
+	end := InputPosition(span.End)
 	inputSpan := InputSpan{
-		Source: inputSourceID(span.Source),
+		Source: projectedSource,
 		Entry:  span.Entry,
-		Start:  inputPosition(span.Start),
-		End:    inputPosition(span.End),
+		Start:  start,
+		End:    end,
 	}
 
 	return inputSpan
+}
+
+func privateInputRejectionDiagnostic(value *InputRejectionDiagnostic) *inputRejectionDiagnostic {
+	if value == nil {
+		return nil
+	}
+	expected := slices.Clone(value.Expected)
+	result := &inputRejectionDiagnostic{
+		Code:     value.Code,
+		Expected: expected,
+		Spans:    make([]span, len(value.Spans)),
+	}
+	for index, input := range value.Spans {
+		result.Spans[index] = span{
+			Source: sourceID(input.Source.value),
+			Entry:  input.Entry,
+			Start: analysisPosition{
+				Offset: input.Start.Offset,
+				Line:   input.Start.Line,
+				Column: input.Start.Column,
+			},
+			End: analysisPosition{
+				Offset: input.End.Offset,
+				Line:   input.End.Line,
+				Column: input.End.Column,
+			},
+		}
+	}
+	return result
+}
+
+func applyNormalizedInputRejection(operation *invocation, diagnostic *Diagnostic, rejection normalizedInputRejection, contextSensitive bool) {
+	if diagnostic == nil {
+		return
+	}
+	sensitive := diagnostic.Sensitive || contextSensitive || rejection.sensitive
+	diagnostic.Sensitive = sensitive
+	diagnostic.InputSource = rejection.source
+	diagnostic.Origins = slices.Clone(rejection.origins)
+	if rejection.primarySet {
+		diagnostic.Span = &InputSpan{
+			Source: rejection.primarySpan.Source,
+			Entry:  rejection.primarySpan.Entry,
+			Start: InputPosition{
+				Offset: rejection.primarySpan.Start,
+			},
+			End: InputPosition{
+				Offset: rejection.primarySpan.End,
+			},
+		}
+	}
+	projected := &InputRejectionDiagnostic{
+		Code:  rejection.code,
+		Spans: make([]InputSpan, len(rejection.spans)),
+	}
+	for index, rejectionSpan := range rejection.spans {
+		projected.Spans[index] = InputSpan{
+			Source: rejectionSpan.Source,
+			Entry:  rejectionSpan.Entry,
+			Start: InputPosition{
+				Offset: rejectionSpan.Start,
+			},
+			End: InputPosition{
+				Offset: rejectionSpan.End,
+			},
+		}
+	}
+	diagnostic.Rejection = projected
+	if sensitive {
+		diagnostic.Input = ""
+		diagnostic.InputRedacted = true
+		diagnostic.Message = ""
+		diagnostic.Hint = ""
+		diagnostic.Suggestions = nil
+		return
+	}
+	diagnostic.Input = rejection.input
+	projected.Expected = slices.Clone(rejection.expected)
+	diagnostic.Message = resolveOperationDiagnosticText(operation, diagnostic.Command, rejection.message)
+	diagnostic.Hint = resolveOperationDiagnosticText(operation, diagnostic.Command, rejection.hint)
+	diagnostic.Suggestions = slices.Clone(rejection.suggestions)
+}
+
+func resolveOperationDiagnosticText(operation *invocation, command CommandID, source string) string {
+	if operation == nil || source == "" {
+		return source
+	}
+	presentation := operation.FrameworkPresentation()
+	locale, finalized := presentation.Locale()
+	if !finalized {
+		return source
+	}
+	localization := operation.LocalizationForCommand(command)
+	resolved, _, err := localization.Resolve(locale, source)
+	if err != nil {
+		return source
+	}
+	return resolved
 }
 
 func inputRepair(repair repair) InputRepair {
@@ -662,15 +825,18 @@ func inputRepair(repair repair) InputRepair {
 		Sources:          make([]InputRepairSource, len(repair.Sources)),
 	}
 	for i, source := range repair.Sources {
+		sourceIDValue := inputSourceID(source.Source)
 		result.Sources[i] = InputRepairSource{
-			Source:     inputSourceID(source.Source),
+			Source:     sourceIDValue,
 			TextEdits:  make([]InputTextEdit, len(source.TextEdits)),
 			EntryEdits: make([]InputEntryEdit, len(source.EntryEdits)),
 		}
 		for j, edit := range source.TextEdits {
+			replacementValue := inputReplacement(edit.Replacement)
+			spanValue := inputSpan(edit.Span)
 			result.Sources[i].TextEdits[j] = InputTextEdit{
-				Span:        inputSpan(edit.Span),
-				Replacement: inputReplacement(edit.Replacement),
+				Span:        spanValue,
+				Replacement: replacementValue,
 			}
 		}
 		for j, edit := range source.EntryEdits {
@@ -702,39 +868,57 @@ func inputReplacement(replacement replacement) InputReplacement {
 	return result
 }
 
-func finalizeOperationFrameworkPresentation(operation *invocation) {
-	if operation == nil || !operation.analysis.effectiveModel.Valid() {
+func (op *invocation) finalizePresentation() {
+	if op == nil || !op.analysis.model.Valid() {
 		return
 	}
-	requested := operation.input.locale
-	model := operation.analysis.effectiveModel
-	if _, finalized := operation.FrameworkPresentation().Locale(); finalized {
+	requested := op.input.locale
+	model := op.analysis.model
+	presentation := op.FrameworkPresentation()
+	_, finalized := presentation.Locale()
+	if finalized {
 		return
 	}
-	locale, err := selectEffectiveLocale(string(requested), "", model.Application().localization.SourceLocale())
+	application := model.Application()
+	locale, err := selectEffectiveLocale(string(requested), "", application.localization.source)
 	if err != nil {
 		return
 	}
-	operation.FinalizeFrameworkPresentationLocale(locale)
+	op.FinalizeFrameworkPresentationLocale(locale)
 }
 
-func grammarDiagnostics(operation *invocation, grammar grammarResult, tokens []TokenInspection) ([]Diagnostic, bool) {
+func grammarResultFailure(operation *invocation, grammar grammarResult) error {
+	diagnostics, projectionTruncated := grammarDiagnostics(operation, grammar)
+	return grammarDiagnosticFailure(operation, grammar, diagnostics, grammar.Truncated || projectionTruncated)
+}
+
+func grammarDiagnostics(operation *invocation, grammar grammarResult) ([]Diagnostic, bool) {
 	if operation == nil || operation.analysis == nil {
 		panic("cli: grammar Diagnostic projection requires an invocation analysis")
 	}
 	limit := operation.DiagnosticLimit()
 	result := make([]Diagnostic, 0, min(len(grammar.Issues), limit))
-	model := operation.analysis.effectiveModel
-	truncated := false
+	model := operation.analysis.model
+	var truncated bool
 	for _, issue := range grammar.Issues {
+		if !grammarIssueOwnsDiagnostic(issue) {
+			continue
+		}
 		code := grammarIssueDiagnosticCode(issue)
+		subject := grammarIssueSubject(model, issue)
+		commandPath := model.pathNames(issue.Command)
+		declaration := grammarIssueDeclaration(issue)
+		suggestions := grammarIssueSuggestions(model, issue)
 		base := Diagnostic{
 			Code:        code,
-			Subject:     grammarIssueSubject(model, issue),
-			CommandPath: commandPathNames(model, issue.Command),
+			Subject:     subject,
+			CommandPath: commandPath,
 			Command:     issue.Command,
-			Declaration: grammarIssueDeclaration(issue),
-			Suggestions: grammarIssueSuggestions(model, issue),
+			Declaration: declaration,
+			Suggestions: suggestions,
+		}
+		if issue.Kind == grammarIssueBlockedDefault && len(issue.Defaults) == 1 {
+			base.Default = issue.Defaults[0]
 		}
 		if issue.Kind == grammarIssueRejectedArgumentForm {
 			base.ProducerKind = ValueProducerKindArgument
@@ -743,7 +927,19 @@ func grammarDiagnostics(operation *invocation, grammar grammarResult, tokens []T
 		}
 		if tokenIndex, present := issue.TokenIndex.value(); present {
 			base.Origins, base.Span = grammarIssueInputContext(operation, tokenIndex)
-			markGrammarIssueTokenRejection(tokens, grammar.Tokens, tokenIndex, code)
+		}
+		if issue.Kind == grammarIssueArgumentFormFailure && len(issue.parserFailures) != 0 {
+			base.Origins = nil
+			base.Span = nil
+			for _, observation := range issue.parserFailures {
+				for _, origin := range observation.origins {
+					if !slices.Contains(base.Origins, origin) {
+						base.Origins = append(base.Origins, origin)
+					}
+				}
+				base.Sensitive = base.Sensitive || argumentFailureSensitive(operation.analysis, observation)
+			}
+			base.InputSource = operation.analysis.commonOriginSource(base.Origins)
 		}
 		if issue.Kind == grammarIssueRejectedArgumentForm {
 			if rejections, ok := normalizedInputRejections(issue.Err); ok {
@@ -776,8 +972,8 @@ func grammarIssueInputContext(operation *invocation, tokenIndex int) ([]InputOri
 	if !ok {
 		return nil, nil
 	}
-	origins := []InputOriginID{origin.ID()}
-	record, ok := operation.originRecord(origin.ID())
+	origins := []InputOriginID{origin.id}
+	record, ok := operation.originRecord(origin.id)
 	if !ok {
 		return origins, nil
 	}
@@ -794,19 +990,7 @@ func grammarIssueInputContext(operation *invocation, tokenIndex int) ([]InputOri
 	return origins, span
 }
 
-func markGrammarIssueTokenRejection(tokens []TokenInspection, observed []tokenObservation, tokenIndex int, code DiagnosticCode) {
-	for index, token := range observed {
-		if token.PhysicalIndex != tokenIndex || index >= len(tokens) {
-			continue
-		}
-		if tokens[index].Role == TokenRoleUnknown {
-			tokens[index].RejectionCode = code
-		}
-		return
-	}
-}
-
-func grammarIssueSuggestions(model *effectiveModel, issue grammarIssue) []string {
+func grammarIssueSuggestions(model *model, issue grammarIssue) []string {
 	if issue.Kind == grammarIssueMissingFlagValue || issue.Kind == grammarIssueActionConflict {
 		return nil
 	}
@@ -816,7 +1000,10 @@ func grammarIssueSuggestions(model *effectiveModel, issue grammarIssue) []string
 	}
 	var suggestions []string
 	appendSuggestion := func(value string) {
-		if value == "" || slices.Contains(suggestions, value) {
+		if value == "" {
+			return
+		}
+		if slices.Contains(suggestions, value) {
 			return
 		}
 		suggestions = append(suggestions, value)
@@ -845,7 +1032,7 @@ func grammarIssueSuggestions(model *effectiveModel, issue grammarIssue) []string
 	}
 	for _, id := range issue.Flags {
 		for _, flag := range grammar.Flags(issue.Command) {
-			for _, spelling := range flag.Spellings() {
+			for _, spelling := range flag.spellings {
 				if spelling.id == id {
 					appendSuggestion(spelling.text)
 					break
@@ -856,11 +1043,23 @@ func grammarIssueSuggestions(model *effectiveModel, issue grammarIssue) []string
 	return suggestions
 }
 
-func grammarIssueInputSensitive(model *effectiveModel, issue grammarIssue) bool {
-	if model == nil || !issue.ArgumentTerm.present() {
+func argumentFailureSensitive(state *branch, observation argumentFailureObservation) bool {
+	if state.originsSensitive(observation.origins) {
+		return true
+	}
+	sensitive := func(term ArgumentTermID) bool { return argumentTermSensitive(state.model, term) }
+	return slices.ContainsFunc(observation.terms, sensitive)
+}
+
+func grammarIssueInputSensitive(model *model, issue grammarIssue) bool {
+	return argumentTermSensitive(model, issue.ArgumentTerm)
+}
+
+func argumentTermSensitive(model *model, id ArgumentTermID) bool {
+	if model == nil || !id.present() {
 		return false
 	}
-	term, ok := model.ArgumentTerm(issue.ArgumentTerm)
+	term, ok := model.ArgumentTerm(id)
 	if !ok {
 		return false
 	}
@@ -875,7 +1074,7 @@ func grammarIssueInputSensitive(model *effectiveModel, issue grammarIssue) bool 
 	return ok && record.sensitive
 }
 
-func grammarIssueSubject(model *effectiveModel, issue grammarIssue) string {
+func grammarIssueSubject(model *model, issue grammarIssue) string {
 	switch issue.Kind { //nolint:exhaustive // Only issue kinds with a consumer-facing declaration subject are projected here.
 	case grammarIssueMissingFlagValue:
 		if len(issue.Flags) != 1 {
@@ -886,7 +1085,7 @@ func grammarIssueSubject(model *effectiveModel, issue grammarIssue) string {
 			return ""
 		}
 		for _, flag := range grammar.Flags(issue.Command) {
-			for _, spelling := range flag.Spellings() {
+			for _, spelling := range flag.spellings {
 				if spelling.id == issue.Flags[0] {
 					return spelling.text
 				}
@@ -927,46 +1126,79 @@ func grammarIssueSubject(model *effectiveModel, issue grammarIssue) string {
 }
 
 func grammarIssueDeclaration(issue grammarIssue) DeclarationIdentity {
-	return diagnosticDeclarationIdentity(privateGrammarIssueDeclaration(issue))
+	declaration := privateGrammarIssueDeclaration(issue)
+	return diagnosticDeclarationIdentity(declaration)
 }
 
-func privateGrammarIssueDeclaration(issue grammarIssue) analysisDiagnosticDeclarationIdentity {
+func privateGrammarIssueDeclaration(issue grammarIssue) diagnosticDeclaration {
 	switch issue.Kind {
+	case grammarIssueBlockedExplicitEntry, grammarIssueUnavailableCommand, grammarIssueNotIntroducedCommand, grammarIssueRemovedCommand:
+		if len(issue.Entries) == 1 && len(issue.Actions) == 0 {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindCommandEntry,
+				id:   uint32(issue.Entries[0]),
+			}
+			return declaration
+		}
+		if len(issue.Actions) == 1 && len(issue.Entries) == 0 {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindActionEntry,
+				id:   uint32(issue.Actions[0]),
+			}
+			return declaration
+		}
 	case grammarIssueActionConflict:
 		if len(issue.Actions) == 1 {
-			identity := analysisDiagnosticDeclarationIdentity{
-				Kind:        diagnosticDeclarationActionEntry,
-				ActionEntry: issue.Actions[0],
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindActionEntry,
+				id:   uint32(issue.Actions[0]),
 			}
-			return identity
+			return declaration
 		}
-	case grammarIssueNotIntroducedFlag, grammarIssueRemovedFlag, grammarIssueMissingFlagValue:
-		if len(issue.Flags) == 1 && len(issue.Actions) == 0 {
-			identity := analysisDiagnosticDeclarationIdentity{
-				Kind:         diagnosticDeclarationFlagSpelling,
-				FlagSpelling: issue.Flags[0],
+	case grammarIssueUnavailableFlag, grammarIssueNotIntroducedFlag, grammarIssueRemovedFlag,
+		grammarIssueMissingFlagValue, grammarIssuePrematureFlagTerminator, grammarIssueTooManyFlagOccurrences, grammarIssueMisplacedFlag:
+		if len(issue.Flags) == 1 && len(issue.Actions) == 0 && issue.Flags[0].present() {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindFlagSpelling,
+				id:   uint32(issue.Flags[0]),
 			}
-			return identity
+			return declaration
 		}
 		if len(issue.Actions) == 1 && len(issue.Flags) == 0 {
-			identity := analysisDiagnosticDeclarationIdentity{
-				Kind:        diagnosticDeclarationActionEntry,
-				ActionEntry: issue.Actions[0],
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindActionEntry,
+				id:   uint32(issue.Actions[0]),
 			}
-			return identity
+			return declaration
 		}
-	case grammarIssueNoArgumentForm, grammarIssueRejectedArgumentForm:
-		if issue.ArgumentTerm.present() {
-			identity := analysisDiagnosticDeclarationIdentity{
-				Kind:         diagnosticDeclarationArgumentTerm,
-				ArgumentTerm: issue.ArgumentTerm,
+	case grammarIssueMissingFlagOccurrence:
+		if len(issue.FlagDeclarations) == 1 {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindFlag,
+				id:   uint32(issue.FlagDeclarations[0]),
 			}
-			return identity
+			return declaration
+		}
+	case grammarIssueNoArgumentForm, grammarIssueRejectedArgumentForm, grammarIssueArgumentFormFailure,
+		grammarIssueUnavailableArgument, grammarIssueNotIntroducedArgument, grammarIssueRemovedArgument:
+		if issue.ArgumentTerm.present() {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindArgumentTerm,
+				id:   uint32(issue.ArgumentTerm),
+			}
+			return declaration
+		}
+		if len(issue.Forms) == 1 {
+			declaration := diagnosticDeclaration{
+				kind: DeclarationKindArgumentForm,
+				id:   uint32(issue.Forms[0]),
+			}
+			return declaration
 		}
 	default:
-		return analysisDiagnosticDeclarationIdentity{}
+		return diagnosticDeclaration{}
 	}
-	return analysisDiagnosticDeclarationIdentity{}
+	return diagnosticDeclaration{}
 }
 
 func grammarIssueDiagnosticCode(issue grammarIssue) DiagnosticCode {
@@ -1034,10 +1266,13 @@ func grammarDiagnosticCode(kind grammarIssueKind) DiagnosticCode {
 }
 
 func grammarDiagnosticFailure(operation *invocation, grammar grammarResult, diagnostics []Diagnostic, truncated bool) error {
-	payload := operationDiagnosticPayload(operation, truncated)
+	payload := operation.analysis.diagnosticPayload(operation, truncated)
 	payload.Diagnostics = make([]diagnostic, 0, len(diagnostics))
-	projectedIndex := 0
+	var projectedIndex int
 	for _, issue := range grammar.Issues {
+		if !grammarIssueOwnsDiagnostic(issue) {
+			continue
+		}
 		count := 1
 		var rejections []normalizedInputRejection
 		if issue.Kind == grammarIssueRejectedArgumentForm {
@@ -1051,23 +1286,30 @@ func grammarDiagnosticFailure(operation *invocation, grammar grammarResult, diag
 				break
 			}
 			item := diagnostics[projectedIndex]
+			commandPath := slices.Clone(item.CommandPath)
+			declaration := privateDiagnosticDeclaration(item.Declaration)
+			origins := projectOriginIDs(item.Origins)
+			suggestions := slices.Clone(item.Suggestions)
+			usage := slices.Clone(item.Usage)
 			projected := diagnostic{
 				Code:          string(item.Code),
 				Message:       item.Message,
 				Reason:        item.Reason,
 				Hint:          item.Hint,
 				Subject:       item.Subject,
-				CommandPath:   slices.Clone(item.CommandPath),
+				CommandPath:   commandPath,
 				Command:       issue.Command,
-				Declaration:   privateGrammarIssueDeclaration(issue),
+				Declaration:   declaration,
+				Default:       item.Default,
 				Source:        sourceID(item.InputSource.value),
-				Origins:       projectOriginIDs(item.Origins),
+				Origins:       origins,
 				Input:         item.Input,
 				InputRedacted: item.InputRedacted,
-				Suggestions:   slices.Clone(item.Suggestions),
-				Usage:         slices.Clone(item.Usage),
+				Suggestions:   suggestions,
+				Usage:         usage,
 				Sensitive:     item.Sensitive,
 			}
+			projected.Replacement = diagnosticLifecycleReplacement(operation.analysis.model, item.Code, projected.Declaration)
 			if item.Rejection != nil {
 				projected.Rejection = privateInputRejectionDiagnostic(item.Rejection)
 			}
@@ -1099,47 +1341,52 @@ func grammarDiagnosticFailure(operation *invocation, grammar grammarResult, diag
 			projectedIndex++
 		}
 	}
-	var causes []error
+	causes := slices.Clone(grammar.prerequisiteFailures)
 	for _, issue := range grammar.Issues {
 		if issue.Err != nil {
 			causes = append(causes, issue.Err)
 		}
 	}
-	return retainDiagnosticFailure(payload, joinOrdered(causes...))
+	if len(payload.Diagnostics) == 0 && !truncated {
+		return joinOrdered(causes...)
+	}
+	joined := joinOrdered(causes...)
+	return retainDiagnosticFailure(payload, joined)
 }
 
-func destinationDiagnosticSubject(model *effectiveModel, destination ValueID) string {
-	if model == nil || !destination.present() {
+func (m *model) destinationSubject(destination ValueID) string {
+	if m == nil {
 		return ""
 	}
-	grammar, hasGrammar := model.EffectiveGrammar()
-	for _, flag := range model.Flags() {
-		if flag.destination != destination {
-			continue
+	if !destination.present() {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	grammar, available := m.effectiveGrammarLocked()
+	if available {
+		if subject, ok := m.base.flagSubject(grammar, destination); ok {
+			return subject
 		}
-		if hasGrammar {
-			for _, grammarFlag := range grammar.Flags(flag.command) {
-				if grammarFlag.id != flag.meta.id {
-					continue
-				}
-				spellings := grammarFlag.Spellings()
-				if len(spellings) != 0 {
-					return spellings[0].text
-				}
+		for _, publication := range m.providers {
+			if subject, ok := publication.declarations.flagSubject(grammar, destination); ok {
+				return subject
 			}
 		}
 	}
-	for _, term := range model.ArgumentTerms() {
-		termDestination, ok := term.Destination()
-		if !ok || termDestination != destination || term.name == "" {
-			continue
+	if subject, ok := m.base.argumentSubject(destination); ok {
+		return subject
+	}
+	for _, publication := range m.providers {
+		if subject, ok := publication.declarations.argumentSubject(destination); ok {
+			return subject
 		}
-		return "<" + term.name + ">"
 	}
 	return ""
 }
 
-func policyRuleDiagnostic(model *effectiveModel, id RuleID, definition ruleDefinition, violation violation) (Diagnostic, error) {
+func policyRuleDiagnostic(model *model, id RuleID, definition ruleDefinition, violation violation) (Diagnostic, error) {
 	diagnostic, err := policyRuleFailureDiagnostic(model, id, DiagnosticRuleViolation, definition)
 	if err != nil {
 		return Diagnostic{}, err
@@ -1150,17 +1397,24 @@ func policyRuleDiagnostic(model *effectiveModel, id RuleID, definition ruleDefin
 	return diagnostic, nil
 }
 
-func policyRuleFailureDiagnostic(model *effectiveModel, id RuleID, code DiagnosticCode, definition ruleDefinition) (Diagnostic, error) {
-	rule, err := projectEffectiveRuleFailure(model, id, definition)
+func policyRuleFailureDiagnostic(model *model, id RuleID, code DiagnosticCode, definition ruleDefinition) (Diagnostic, error) {
+	rule, err := model.projectRuleFailure(id, definition)
 	if err != nil {
 		return Diagnostic{}, err
 	}
+	record, ok := model.Rule(id)
+	if !ok {
+		return Diagnostic{}, errInvalidModelTopology
+	}
+	path := model.pathNames(record.command)
 	diagnostic := Diagnostic{
-		Code: code,
-		Rule: &rule,
+		Code:        code,
+		Rule:        &rule,
+		Command:     record.command,
+		CommandPath: path,
 	}
 	if len(rule.Subjects) == 1 {
-		diagnostic.Subject = destinationDiagnosticSubject(model, rule.Subjects[0])
+		diagnostic.Subject = model.destinationSubject(rule.Subjects[0])
 	}
 	return diagnostic, nil
 }
@@ -1178,20 +1432,23 @@ func policyViolationKind(kind ruleViolationKind) ViolationKind {
 	}
 }
 
-func policyDiagnosticFailure(operation *invocation, model *effectiveModel, diagnostics []Diagnostic, truncated bool, cause error) error {
-	payload := operationDiagnosticPayload(operation, truncated)
+func policyDiagnosticFailure(operation *invocation, diagnostics []Diagnostic, truncated bool, cause error) error {
+	payload := operation.analysis.diagnosticPayload(operation, truncated)
 	payload.Diagnostics = make([]diagnostic, len(diagnostics))
 	for i, item := range diagnostics {
 		origins := make([]originID, len(item.Origins))
 		for j, sourceOrigin := range item.Origins {
 			origins[j] = originID(sourceOrigin.value)
 		}
+		ruleFailure := diagnosticProjectRuleFailure(item.Rule)
+		commandPath := slices.Clone(item.CommandPath)
 		payload.Diagnostics[i] = diagnostic{
 			Code:         string(item.Code),
-			Rule:         diagnosticProjectRuleFailure(item.Rule),
+			Rule:         ruleFailure,
 			AdvisoryCode: string(item.AdvisoryCode),
 			Subject:      item.Subject,
-			Command:      privatePolicyCommandID(model, item.Command),
+			Command:      item.Command,
+			CommandPath:  commandPath,
 			Origins:      origins,
 		}
 	}
@@ -1202,11 +1459,13 @@ func diagnosticProjectRuleFailure(rule *RuleFailure) *analysisDiagnosticRuleFail
 	if rule == nil {
 		return nil
 	}
+	ruleKind := diagnosticProjectRuleKind(rule.RuleKind)
+	violationKind := diagnosticProjectViolationKind(rule.ViolationKind)
 	result := &analysisDiagnosticRuleFailure{
 		ID:            uint32(rule.RuleID),
-		Kind:          diagnosticProjectRuleKind(rule.RuleKind),
+		Kind:          ruleKind,
 		Code:          string(rule.RuleCode),
-		ViolationKind: diagnosticProjectViolationKind(rule.ViolationKind),
+		ViolationKind: violationKind,
 		Subjects:      make([]uint32, len(rule.Subjects)),
 		Operands:      make([]diagnosticRuleOperand, len(rule.Operands)),
 		Pattern:       rule.Pattern,
@@ -1217,8 +1476,9 @@ func diagnosticProjectRuleFailure(rule *RuleFailure) *analysisDiagnosticRuleFail
 	for i, operand := range rule.Operands {
 		result.Operands[i].Sensitive = operand.Sensitive
 		if operand.Literal != nil {
+			valueType := diagnosticProjectValueType(operand.Literal.Type)
 			result.Operands[i].Literal = &diagnosticValueLiteral{
-				Type:      diagnosticProjectValueType(operand.Literal.Type),
+				Type:      valueType,
 				Text:      operand.Literal.Text,
 				Sensitive: operand.Literal.Sensitive,
 				Redacted:  operand.Literal.Redacted,
@@ -1260,15 +1520,6 @@ func diagnosticProjectValueType(value ValueType) analysisDiagnosticValueType {
 		Name: value.Name,
 	}
 	return valueType
-}
-
-func privatePolicyCommandID(model *effectiveModel, id CommandID) CommandID {
-	for _, record := range model.Commands() {
-		if record.meta.id == id {
-			return record.meta.id
-		}
-	}
-	return CommandID(0)
 }
 
 func diagnosticProjectRuleKind(kind RuleKind) analysisDiagnosticRuleKind {

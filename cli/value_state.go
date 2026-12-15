@@ -5,8 +5,8 @@ package cli
 // producer/candidate history rather than one aggregate ValueState classifier.
 type ValueProducerKind uint8
 
-func (kind ValueProducerKind) valid() bool {
-	return kind >= ValueProducerKindFlag && kind <= ValueProducerKindDerived
+func (k ValueProducerKind) valid() bool {
+	return k >= ValueProducerKindFlag && k <= ValueProducerKindDerived
 }
 
 const (
@@ -142,7 +142,7 @@ type ValueProducer struct {
 // referring to the same candidate in the same detached ValueState snapshot compare equal;
 // comparison does not define semantic equality across distinct snapshots.
 type ValueCandidate struct {
-	id       valueCandidateRef
+	id       int
 	snapshot *valueStateSnapshot
 }
 
@@ -157,37 +157,44 @@ type ValueState struct {
 
 // State returns the destination's finalized ResolutionState, or Unknown for a zero
 // or unavailable ValueState.
-func (state ValueState) State() ResolutionState {
-	if state.snapshot == nil {
+func (s ValueState) State() ResolutionState {
+	if s.snapshot == nil {
 		return ResolutionStateUnknown
 	}
-	return state.snapshot.value.State
+	return s.snapshot.value.State
 }
 
 // Candidates returns retained candidates in canonical candidate order.
-func (state ValueState) Candidates() []ValueCandidate {
-	if state.snapshot == nil {
+func (s ValueState) Candidates() []ValueCandidate {
+	if s.snapshot == nil {
 		return nil
 	}
-	return state.snapshot.candidatesFor(state.snapshot.candidateOrder)
+	result := make([]ValueCandidate, len(s.snapshot.candidates))
+	for index := range result {
+		result[index] = ValueCandidate{
+			id:       index,
+			snapshot: s.snapshot,
+		}
+	}
+	return result
 }
 
 // Contributors returns, in canonical order, the candidates that compose the resolved
 // result. Aggregate values may have more than one contributor.
-func (state ValueState) Contributors() []ValueCandidate {
-	if state.snapshot == nil {
+func (s ValueState) Contributors() []ValueCandidate {
+	if s.snapshot == nil {
 		return nil
 	}
-	return state.snapshot.candidatesFor(state.snapshot.contributors)
+	return s.snapshot.candidatesFor(s.snapshot.contributors)
 }
 
 // Producers returns detached producer history in canonical producer order.
-func (state ValueState) Producers() []ValueProducer {
-	if state.snapshot == nil {
+func (s ValueState) Producers() []ValueProducer {
+	if s.snapshot == nil {
 		return nil
 	}
-	result := make([]ValueProducer, len(state.snapshot.value.Producers))
-	for i, producer := range state.snapshot.value.Producers {
+	result := make([]ValueProducer, len(s.snapshot.value.Producers))
+	for i, producer := range s.snapshot.value.Producers {
 		result[i] = ValueProducer{
 			Kind:      producer.Kind,
 			Tier:      producer.Tier,
@@ -201,11 +208,11 @@ func (state ValueState) Producers() []ValueProducer {
 
 // Representation returns the destination's canonical detached value representation when
 // available. The representation is semantic text/tokens, never arbitrary application memory.
-func (state ValueState) Representation() (ValueRepresentation, bool) {
-	if state.snapshot == nil || state.snapshot.value.Representation == nil {
+func (s ValueState) Representation() (ValueRepresentation, bool) {
+	if s.snapshot == nil || s.snapshot.value.Representation == nil {
 		return ValueRepresentation{}, false
 	}
-	representation := *state.snapshot.value.Representation
+	representation := *s.snapshot.value.Representation
 	representation.Tokens = append([]string(nil), representation.Tokens...)
 	return representation, true
 }
@@ -213,78 +220,84 @@ func (state ValueState) Representation() (ValueRepresentation, bool) {
 // Sensitive reports whether the effective destination value is protected by the
 // frontend redaction contract. It does not imply encryption or restrict application
 // access to its own configuration.
-func (state ValueState) Sensitive() bool {
-	return state.snapshot != nil && state.snapshot.value.Sensitive
+func (s ValueState) Sensitive() bool {
+	return s.snapshot != nil && s.snapshot.value.Sensitive
 }
 
 // ProducerKind returns the candidate producer kind, or ValueProducerKindUnknown when the
 // candidate is unavailable.
-func (candidate ValueCandidate) ProducerKind() ValueProducerKind {
-	value, ok := candidate.inspection()
-	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(candidate.snapshot.value.Producers) {
+func (c ValueCandidate) ProducerKind() ValueProducerKind {
+	value, ok := c.inspection()
+	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(c.snapshot.value.Producers) {
 		return ValueProducerKindUnknown
 	}
-	return candidate.snapshot.value.Producers[value.ProducerIndex].Kind
+	return c.snapshot.value.Producers[value.ProducerIndex].Kind
 }
 
 // Tier returns the candidate producer's ResolutionTier, or ResolutionTierUnknown when
 // the candidate is unavailable.
-func (candidate ValueCandidate) Tier() ResolutionTier {
-	value, ok := candidate.inspection()
-	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(candidate.snapshot.value.Producers) {
+func (c ValueCandidate) Tier() ResolutionTier {
+	value, ok := c.inspection()
+	if !ok || value.ProducerIndex < 0 || value.ProducerIndex >= len(c.snapshot.value.Producers) {
 		return ResolutionTierUnknown
 	}
-	return candidate.snapshot.value.Producers[value.ProducerIndex].Tier
+	return c.snapshot.value.Producers[value.ProducerIndex].Tier
 }
 
 // Disposition returns the candidate's terminal resolution disposition.
-func (candidate ValueCandidate) Disposition() ValueCandidateDisposition {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Disposition() ValueCandidateDisposition {
+	value, _ := c.inspection()
 	return value.Disposition
 }
 
 // Contribution returns the explicit contribution granularity represented by the
 // candidate; it is not inferred from the Go container shape.
-func (candidate ValueCandidate) Contribution() ValueCandidateContribution {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Contribution() ValueCandidateContribution {
+	value, _ := c.inspection()
 	return value.Contribution
 }
 
 // Declaration returns the producer declaration identity when one exists. It is
 // distinct from domain-entry match identity and candidate-local identity.
-func (candidate ValueCandidate) Declaration() DeclarationIdentity {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Declaration() DeclarationIdentity {
+	value, _ := c.inspection()
 	return value.Declaration
 }
 
 // Sensitive reports whether this candidate is protected by the frontend redaction
 // contract.
-func (candidate ValueCandidate) Sensitive() bool {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Sensitive() bool {
+	value, _ := c.inspection()
 	return value.Sensitive
 }
 
 // InputSource returns the artifact-local source that directly produced this candidate,
 // when the candidate has one.
-func (candidate ValueCandidate) InputSource() (InputSourceID, bool) {
-	if candidate.snapshot == nil {
+func (c ValueCandidate) InputSource() (InputSourceID, bool) {
+	if _, ok := c.inspection(); !ok {
 		return InputSourceID{}, false
 	}
-	value, ok := candidate.snapshot.candidateSources[candidate.id]
-	return value, ok
+	value := c.snapshot.candidateSources[c.id]
+	return value, value.present()
 }
 
 // Origins returns the candidate's provenance origins in canonical order.
-func (candidate ValueCandidate) Origins() []InputOriginID {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Origins() []InputOriginID {
+	value, _ := c.inspection()
 	return append([]InputOriginID(nil), value.Origins...)
 }
 
 // Input returns retained source text only when it is present and not redacted. A
 // protected or absent representation returns ok=false rather than a placeholder secret.
-func (candidate ValueCandidate) Input() (string, bool) {
-	value, ok := candidate.inspection()
-	if !ok || value.Input == nil || value.Input.Redacted {
+func (c ValueCandidate) Input() (string, bool) {
+	value, ok := c.inspection()
+	if !ok {
+		return "", false
+	}
+	if value.Input == nil {
+		return "", false
+	}
+	if value.Input.Redacted {
 		return "", false
 	}
 	return value.Input.Text, true
@@ -292,16 +305,16 @@ func (candidate ValueCandidate) Input() (string, bool) {
 
 // InputRedacted reports that source text exists but was intentionally withheld by the
 // redaction contract.
-func (candidate ValueCandidate) InputRedacted() bool {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) InputRedacted() bool {
+	value, _ := c.inspection()
 	return value.Input != nil && value.Input.Redacted
 }
 
 // Representation returns the candidate's canonical detached value representation when
 // available. The representation is semantic text/tokens, not replay argv or arbitrary
 // application memory.
-func (candidate ValueCandidate) Representation() (ValueRepresentation, bool) {
-	value, ok := candidate.inspection()
+func (c ValueCandidate) Representation() (ValueRepresentation, bool) {
+	value, ok := c.inspection()
 	if !ok || value.Representation == nil {
 		return ValueRepresentation{}, false
 	}
@@ -311,78 +324,96 @@ func (candidate ValueCandidate) Representation() (ValueRepresentation, bool) {
 }
 
 // DomainEntry returns the finite-domain entry matched by this candidate, if any.
-func (candidate ValueCandidate) DomainEntry() ValueDomainEntryID {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) DomainEntry() ValueDomainEntryID {
+	value, _ := c.inspection()
 	return value.DomainEntry
 }
 
 // Suppression returns structured information explaining why a suppressed candidate
 // did not become effective.
-func (candidate ValueCandidate) Suppression() ValueCandidateSuppression {
-	value, _ := candidate.inspection()
+func (c ValueCandidate) Suppression() ValueCandidateSuppression {
+	value, _ := c.inspection()
 	return value.Suppression
 }
 
 // SuppressedBy returns suppressing candidates in their recorded deterministic order.
-func (candidate ValueCandidate) SuppressedBy() []ValueCandidate {
-	if _, ok := candidate.inspection(); !ok {
+func (c ValueCandidate) SuppressedBy() []ValueCandidate {
+	if _, ok := c.inspection(); !ok {
 		return nil
 	}
-	return candidate.snapshot.candidatesFor(candidate.snapshot.suppressedBy[candidate.id])
+	return c.snapshot.candidatesFor(c.snapshot.suppressedBy[c.id])
 }
 
 // ConflictsWith returns conflicting candidates in their recorded deterministic order.
-func (candidate ValueCandidate) ConflictsWith() []ValueCandidate {
-	if _, ok := candidate.inspection(); !ok {
+func (c ValueCandidate) ConflictsWith() []ValueCandidate {
+	if _, ok := c.inspection(); !ok {
 		return nil
 	}
-	return candidate.snapshot.candidatesFor(candidate.snapshot.conflictsWith[candidate.id])
+	return c.snapshot.candidatesFor(c.snapshot.conflictsWith[c.id])
 }
 
 type valueStateSnapshot struct {
 	value            ValueInspection
-	candidateOrder   []valueCandidateRef
-	contributors     []valueCandidateRef
-	candidates       map[valueCandidateRef]ValueCandidateInspection
-	candidateSources map[valueCandidateRef]InputSourceID
-	suppressedBy     map[valueCandidateRef][]valueCandidateRef
-	conflictsWith    map[valueCandidateRef][]valueCandidateRef
+	contributors     []int
+	candidates       []ValueCandidateInspection
+	candidateSources []InputSourceID
+	suppressedBy     [][]int
+	conflictsWith    [][]int
 }
 
-func prepareValueState(model *effectiveModel, analysis valueAnalysis, destination ValueID) (ValueState, bool) {
+func prepareValueState(record destinationRecord, analysis valueAnalysis) (ValueState, bool) {
+	destination := record.meta.id
 	resolved, ok := analysis.Destinations[destination]
 	if !ok {
 		return ValueState{}, false
 	}
-	value, present, complete := projectDestinationValue(model, destination, resolved)
+	value, present, complete := projectDestinationValue(record, resolved)
 	if !present || !complete {
 		return ValueState{}, false
 	}
 
-	candidates := make(map[valueCandidateRef]ValueCandidateInspection, len(resolved.Candidates))
-	candidateSources := make(map[valueCandidateRef]InputSourceID, len(resolved.Candidates))
-	suppressedBy := make(map[valueCandidateRef][]valueCandidateRef, len(resolved.Candidates))
-	conflictsWith := make(map[valueCandidateRef][]valueCandidateRef, len(resolved.Candidates))
-	for _, ref := range resolved.Candidates {
-		observed, ok := analysis.Candidates[ref]
-		if !ok || observed.Meta.Destination != destination {
+	// Candidate references belong to an analysis branch, not to a retained
+	// public snapshot. Convert to local ordinals before retaining the result.
+	indices := make(map[valueCandidateRef]int, len(resolved.Candidates))
+	for index, ref := range resolved.Candidates {
+		if !ref.valid() {
 			return ValueState{}, false
 		}
-		candidate, ok := projectObservedValueCandidate(model, observed, nil)
+		if _, duplicate := indices[ref]; duplicate {
+			return ValueState{}, false
+		}
+		indices[ref] = index
+	}
+	candidates := make([]ValueCandidateInspection, len(resolved.Candidates))
+	candidateSources := make([]InputSourceID, len(resolved.Candidates))
+	suppressedBy := make([][]int, len(resolved.Candidates))
+	conflictsWith := make([][]int, len(resolved.Candidates))
+	for index, ref := range resolved.Candidates {
+		observed, ok := analysis.Candidates[ref]
 		if !ok {
 			return ValueState{}, false
 		}
-		candidates[ref] = candidate
-		suppressedBy[ref] = append([]valueCandidateRef(nil), observed.Meta.SuppressedBy...)
-		conflictsWith[ref] = append([]valueCandidateRef(nil), observed.Meta.ConflictsWith...)
+		if observed.Meta.ID != ref {
+			return ValueState{}, false
+		}
+		if observed.Meta.Destination != destination {
+			return ValueState{}, false
+		}
+		candidate, ok := observed.project(record)
+		if !ok {
+			return ValueState{}, false
+		}
+		candidates[index] = candidate
+		suppressedBy[index] = snapshotIndices(observed.Meta.SuppressedBy, indices)
+		conflictsWith[index] = snapshotIndices(observed.Meta.ConflictsWith, indices)
 		if observed.InputSource.present() {
-			candidateSources[ref] = observed.InputSource
+			candidateSources[index] = observed.InputSource
 		}
 	}
+	contributorIndices := snapshotIndices(resolved.Contributors, indices)
 	snapshot := &valueStateSnapshot{
 		value:            value,
-		candidateOrder:   append([]valueCandidateRef(nil), resolved.Candidates...),
-		contributors:     append([]valueCandidateRef(nil), resolved.Contributors...),
+		contributors:     contributorIndices,
 		candidates:       candidates,
 		candidateSources: candidateSources,
 		suppressedBy:     suppressedBy,
@@ -394,23 +425,37 @@ func prepareValueState(model *effectiveModel, analysis valueAnalysis, destinatio
 	return state, true
 }
 
-func (snapshot *valueStateSnapshot) candidatesFor(refs []valueCandidateRef) []ValueCandidate {
-	result := make([]ValueCandidate, 0, len(refs))
+// snapshotIndices resolves only references in this detached
+// destination. A matching index from another branch must not be adopted.
+func snapshotIndices(refs []valueCandidateRef, indices map[valueCandidateRef]int) []int {
+	result := make([]int, 0, len(refs))
 	for _, ref := range refs {
-		if _, ok := snapshot.candidates[ref]; ok {
+		if index, ok := indices[ref]; ok {
+			result = append(result, index)
+		}
+	}
+	return result
+}
+
+func (s *valueStateSnapshot) candidatesFor(indices []int) []ValueCandidate {
+	result := make([]ValueCandidate, 0, len(indices))
+	for _, index := range indices {
+		if index >= 0 && index < len(s.candidates) {
 			result = append(result, ValueCandidate{
-				id:       ref,
-				snapshot: snapshot,
+				id:       index,
+				snapshot: s,
 			})
 		}
 	}
 	return result
 }
 
-func (candidate ValueCandidate) inspection() (ValueCandidateInspection, bool) {
-	if candidate.snapshot == nil {
+func (c ValueCandidate) inspection() (ValueCandidateInspection, bool) {
+	if c.snapshot == nil {
 		return ValueCandidateInspection{}, false
 	}
-	value, ok := candidate.snapshot.candidates[candidate.id]
-	return value, ok
+	if c.id < 0 || c.id >= len(c.snapshot.candidates) {
+		return ValueCandidateInspection{}, false
+	}
+	return c.snapshot.candidates[c.id], true
 }

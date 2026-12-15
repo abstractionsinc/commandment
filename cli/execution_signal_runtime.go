@@ -36,12 +36,12 @@ type signalRuntimeBarrier struct {
 	done     chan error
 }
 
-type signalDelayedArm[C any] struct {
+type signalDelayedArm struct {
 	id          uint64
 	policyID    SignalPolicyID
 	actionIndex int
 	batch       signalDeliveryBatch
-	action      signalDispatchAction[C]
+	action      signalDispatchAction
 	timer       *time.Timer
 	done        sync.Once
 }
@@ -49,15 +49,21 @@ type signalDelayedArm[C any] struct {
 // signalRuntime owns one invocation's source stream, signal routing,
 // serial dispatcher, delayed escalation timers, dynamic deferral count, and
 // committed endpoint resources. It owns one terminal action-admission gate.
-type signalRuntime[C any] struct {
+type signalRuntime struct {
 	mu              sync.Mutex
 	admissionSerial sync.Mutex
 
-	watch      *signalWatch
-	intake     *signalIntake
-	dispatcher *signalDispatcher[C]
-	routing    *signalRouting
-	endpoints  *signalEndpointPreparation[C]
+	watch  *signalWatch
+	intake *signalIntake
+	// Action policy is immutable after preparation; the callback context and
+	// terminal outcome belong to this invocation's action admission lifetime.
+	dispatchPolicies map[SignalPolicyID]signalDispatchPolicy
+	callbackContext  context.Context //nolint:containedctx // Retained across asynchronous invocation-owned Dispatch callbacks.
+	cancelCallbacks  context.CancelCauseFunc
+	terminal         signalTerminalOutcome
+	dispatchClosed   bool
+	routing          *signalRouting
+	endpoints        *signalEndpointPreparation
 
 	cancelPrimary func(error)
 
@@ -72,13 +78,13 @@ type signalRuntime[C any] struct {
 
 	transitioning     bool
 	releaseTransition bool
-	settlementBarrier *signalRuntimeBarrier
+	barrier           *signalRuntimeBarrier
 
 	shutdownCause  error
 	actionFailures []error
 
 	nextArm uint64
-	arms    map[uint64]*signalDelayedArm[C]
+	arms    map[uint64]*signalDelayedArm
 	armWG   sync.WaitGroup
 
 	wake         chan struct{}
@@ -95,339 +101,356 @@ type signalRuntime[C any] struct {
 	primaryCancelOnce sync.Once
 }
 
-func prepareSignalRuntime[C any](watch *signalWatch, intake *signalIntake, dispatcher *signalDispatcher[C], policies []signalDispatchPolicy[C], endpoints *signalEndpointPreparation[C], cancelPrimary func(error)) (*signalRuntime[C], error) {
-	if watch == nil || intake == nil || dispatcher == nil {
-		return nil, errSignalRuntimeState
+func prepareSignalRuntime(callbackParent context.Context, watch *signalWatch, intake *signalIntake, policies []signalDispatchPolicy, endpoints *signalEndpointPreparation, cancelPrimary func(error)) (*signalRuntime, context.Context, error) {
+	if callbackParent == nil {
+		return nil, nil, errSignalRuntimeState
 	}
-	runtime := &signalRuntime[C]{
+	if watch == nil {
+		return nil, nil, errSignalRuntimeState
+	}
+	if intake == nil {
+		return nil, nil, errSignalRuntimeState
+	}
+	indexed, err := indexSignalDispatchPolicies(policies)
+	if err != nil {
+		return nil, nil, err
+	}
+	callbackCtx, cancelCallbacks := context.WithCancelCause(callbackParent)
+	runtime := &signalRuntime{
 		watch:               watch,
 		intake:              intake,
-		dispatcher:          dispatcher,
+		dispatchPolicies:    indexed,
+		callbackContext:     callbackCtx,
+		cancelCallbacks:     cancelCallbacks,
 		endpoints:           endpoints,
 		cancelPrimary:       cancelPrimary,
-		arms:                make(map[uint64]*signalDelayedArm[C]),
+		arms:                make(map[uint64]*signalDelayedArm),
 		wake:                make(chan struct{}, 1),
 		sourceDone:          make(chan struct{}),
 		dispatchDone:        make(chan struct{}),
 		sourceCloseDone:     make(chan struct{}),
 		dispatcherCloseDone: make(chan struct{}),
 	}
-	routing, err := prepareSignalRouting(policies, runtime.admitBatch)
+	routing, err := prepareSignalRouting(indexed, runtime.admitBatch)
 	if err != nil {
-		return nil, err
-	}
-	if err := dispatcher.SetBatchEscalationArm(runtime.armEscalation); err != nil {
-		return nil, err
+		cancelCallbacks(err)
+		return nil, nil, err
 	}
 	runtime.routing = routing
-	return runtime, nil
+	return runtime, callbackCtx, nil
 }
 
 // SetEndpoints attaches the already atomically committed Execution endpoint
 // preparation to the invocation runtime. It may be called once after a
 // Resolution-only runtime has already started.
-func (runtime *signalRuntime[C]) SetEndpoints(endpoints *signalEndpointPreparation[C]) error {
-	if runtime == nil || endpoints == nil {
+func (rt *signalRuntime) SetEndpoints(endpoints *signalEndpointPreparation) error {
+	if rt == nil || endpoints == nil {
 		return errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	defer runtime.mu.Unlock()
-	if runtime.endpoints != nil {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.endpoints != nil {
 		return errSignalRuntimeState
 	}
-	runtime.endpoints = endpoints
+	rt.endpoints = endpoints
 	return nil
 }
 
-func (runtime *signalRuntime[C]) Start(ctx context.Context) error {
-	if runtime == nil {
+func (rt *signalRuntime) Start(ctx context.Context) error {
+	if rt == nil {
 		return errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	if runtime.started {
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if rt.started {
+		rt.mu.Unlock()
 		return errSignalRuntimeState
 	}
-	runtime.started = true
-	runtime.mu.Unlock()
-	go runtime.readSource()
-	go runtime.dispatchAccepted(ctx)
+	rt.started = true
+	rt.mu.Unlock()
+	go rt.readSource()
+	go rt.dispatchAccepted(ctx)
 	return nil
 }
 
-func (runtime *signalRuntime[C]) readSource() {
-	defer close(runtime.sourceDone)
-	defer runtime.signalWake()
+func (rt *signalRuntime) readSource() {
+	defer close(rt.sourceDone)
+	defer rt.signalWake()
 
-	runtime.watch.ReadEvents(func(event signalWatchEvent) {
-		runtime.mu.Lock()
-		closed := runtime.admissionClosed
+	handleEvent := func(event signalWatchEvent) {
+		rt.mu.Lock()
+		closed := rt.admissionClosed
 		routingSnapshot := signalRoutingSnapshot{
-			Blocked:            runtime.actionBusy,
-			Generation:         runtime.actionGeneration,
-			Deferred:           runtime.deferCount != 0,
-			TransitionDeferred: runtime.transitioning,
+			Blocked:            rt.actionBusy,
+			Generation:         rt.actionGeneration,
+			Deferred:           rt.deferCount != 0,
+			TransitionDeferred: rt.transitioning,
 		}
-		if closed && event.Kind() == signalWatchEventNotification {
-			runtime.mu.Unlock()
+		if closed && event.kind == signalWatchEventNotification {
+			rt.mu.Unlock()
 			return
 		}
-		err := runtime.intake.AcceptWithRoutingSnapshot(event, routingSnapshot)
-		runtime.mu.Unlock()
-		runtime.signalWake()
+		err := rt.intake.accept(event, routingSnapshot)
+		rt.mu.Unlock()
+		rt.signalWake()
 		if err == nil {
 			return
 		}
 
-		if _, ok := errors.AsType[*signalRoutingOverflowError](err); ok {
-			runtime.beginTerminalShutdown(err)
+		if _, ok := err.(*signalRoutingOverflowError); ok { //nolint:errorlint // Exact intake-owned routing overflow.
+			rt.beginTerminalShutdown(err)
 			return
 		}
 		// Source failure/protocol failure stops source acceptance but preserves
 		// already accepted notifications for ordered settlement.
-		runtime.requestSourceClose(err)
-	})
+		rt.requestSourceClose(err)
+	}
+	rt.watch.ReadEvents(handleEvent)
 }
 
-func (runtime *signalRuntime[C]) dispatchAccepted(ctx context.Context) {
-	defer close(runtime.dispatchDone)
+func (rt *signalRuntime) dispatchAccepted(ctx context.Context) {
+	defer close(rt.dispatchDone)
 	defer func() {
-		runtime.mu.Lock()
-		cause := runtime.shutdownCause
-		runtime.mu.Unlock()
-		runtime.requestDispatcherClose(cause)
-		<-runtime.dispatcherCloseDone
+		rt.mu.Lock()
+		cause := rt.shutdownCause
+		rt.mu.Unlock()
+		rt.requestDispatcherClose(cause)
+		<-rt.dispatcherCloseDone
 	}()
 
 	for {
 		for {
-			event, ok := runtime.intake.Next()
+			event, ok := rt.intake.Next()
 			if !ok {
 				break
 			}
-			runtime.mu.Lock()
-			discard := runtime.discard
-			runtime.mu.Unlock()
+			rt.mu.Lock()
+			discard := rt.discard
+			rt.mu.Unlock()
 			if discard {
 				continue
 			}
 
-			if err := runtime.routing.Accept(ctx, event); err != nil {
-				runtime.recordRoutingError(err)
+			if err := rt.routing.Accept(ctx, event); err != nil {
+				rt.recordRoutingError(err)
 			}
-			if runtime.dispatchTerminal() {
+			if rt.dispatchTerminal() {
 				return
 			}
 		}
 
-		if terminal := runtime.intake.Terminal(); terminal != nil {
-			runtime.requestSourceClose(terminal)
+		if terminal := rt.intake.Terminal(); terminal != nil {
+			rt.requestSourceClose(terminal)
 		}
 
-		runtime.mu.Lock()
-		closed := runtime.admissionClosed
-		deferred := runtime.deferCount != 0
-		busy := runtime.actionBusy
-		completedGeneration := runtime.completedGeneration
-		releaseTransition := runtime.releaseTransition
+		rt.mu.Lock()
+		closed := rt.admissionClosed
+		deferred := rt.deferCount != 0
+		busy := rt.actionBusy
+		completedGeneration := rt.completedGeneration
+		releaseTransition := rt.releaseTransition
 		if releaseTransition {
-			runtime.releaseTransition = false
+			rt.releaseTransition = false
 		}
-		runtime.mu.Unlock()
+		rt.mu.Unlock()
 
 		if releaseTransition {
-			if err := runtime.routing.ReleaseTransition(ctx); err != nil {
-				runtime.recordRoutingError(err)
+			if err := rt.routing.ReleaseTransition(ctx); err != nil {
+				rt.recordRoutingError(err)
 			}
 		}
 
 		switch {
 		case closed:
-			runtime.routing.CloseAdmission()
+			rt.routing.CloseAdmission()
 		case !busy:
-			if err := runtime.routing.FlushBlockedThrough(ctx, completedGeneration); err != nil {
-				runtime.recordRoutingError(err)
+			if err := rt.routing.FlushBlockedThrough(ctx, completedGeneration); err != nil {
+				rt.recordRoutingError(err)
 			}
 			if !deferred {
-				if err := runtime.routing.FlushDeferred(ctx); err != nil {
-					runtime.recordRoutingError(err)
+				if err := rt.routing.FlushDeferred(ctx); err != nil {
+					rt.recordRoutingError(err)
 				}
 			}
 		}
 
-		runtime.settleSettlementBarrier(ctx)
+		rt.settleBarrier(ctx)
 
-		if runtime.dispatchTerminal() {
+		if rt.dispatchTerminal() {
 			return
 		}
 
-		pendingWindows := runtime.routing.PendingWindows()
-		pendingIntake := runtime.intake.Pending()
-		if terminal := runtime.intake.Terminal(); terminal != nil &&
-			runtime.sourceFinished() && pendingIntake == 0 && pendingWindows == 0 {
-			runtime.beginTerminalShutdown(terminal)
+		pendingWindows := rt.routing.PendingWindows()
+		pendingIntake := rt.intake.Pending()
+		if terminal := rt.intake.Terminal(); terminal != nil &&
+			rt.sourceFinished() && pendingIntake == 0 && pendingWindows == 0 {
+			rt.beginTerminalShutdown(terminal)
 			return
 		}
-		if runtime.sourceFinished() && pendingIntake == 0 && (pendingWindows == 0 || closed) {
-			return
+		if rt.sourceFinished() && pendingIntake == 0 {
+			if pendingWindows == 0 || closed {
+				return
+			}
 		}
 
 		select {
-		case <-runtime.wake:
-		case <-runtime.sourceDone:
+		case <-rt.wake:
+		case <-rt.sourceDone:
 		}
 	}
 }
 
-func (runtime *signalRuntime[C]) recordRoutingError(err error) {
+func (rt *signalRuntime) recordRoutingError(err error) {
 	if err == nil {
 		return
 	}
-	if _, ok := errors.AsType[*signalDispatchActionFailureError](err); ok {
-		// admitBatch already recorded this action failure exactly once.
+	if aggregate, ok := err.(*orderedError); ok { //nolint:errorlint // Only an owned routing aggregate may be flattened.
+		for _, branch := range aggregate.Unwrap() {
+			rt.recordRoutingError(branch)
+		}
 		return
 	}
-	runtime.mu.Lock()
-	runtime.actionFailures = append(runtime.actionFailures, err)
-	runtime.mu.Unlock()
-	runtime.beginTerminalShutdown(err)
+	if _, ok := err.(*signalDispatchActionFailureError); ok { //nolint:errorlint // admitBatch owns the exact failure.
+		return
+	}
+	rt.mu.Lock()
+	rt.actionFailures = append(rt.actionFailures, err)
+	rt.mu.Unlock()
+	rt.beginTerminalShutdown(err)
 }
 
-func (runtime *signalRuntime[C]) dispatchTerminal() bool {
-	if terminal, ok := runtime.dispatcher.TerminalOutcome(); ok {
+func (rt *signalRuntime) dispatchTerminal() bool {
+	if terminal, ok := rt.terminalOutcome(); ok {
 		_ = terminal
-		runtime.beginTerminalShutdown(errSignalRuntimeTerminal)
+		rt.beginTerminalShutdown(errSignalRuntimeTerminal)
 		return true
 	}
 	return false
 }
 
-func (runtime *signalRuntime[C]) admitBatch(_ context.Context, policyID SignalPolicyID, batch signalDeliveryBatch) (bool, error) {
-	runtime.admissionSerial.Lock()
-	defer runtime.admissionSerial.Unlock()
-	admitted, err := runtime.beginActionAdmission()
+func (rt *signalRuntime) admitBatch(policyID SignalPolicyID, batch signalDeliveryBatch) (bool, error) {
+	rt.admissionSerial.Lock()
+	defer rt.admissionSerial.Unlock()
+	admitted, err := rt.beginActionAdmission()
 	if err != nil {
-		runtime.recordActionAdmissionFailure(err)
+		rt.recordActionAdmissionFailure(err)
 		return false, nil
 	}
 	if !admitted {
 		return false, nil
 	}
-	continueMatching, err := runtime.dispatcher.DispatchBatch(policyID, batch)
-	runtime.endActionAdmission()
+	continueMatching, err := rt.DispatchBatch(policyID, batch)
+	rt.endActionAdmission()
 	if err != nil {
-		runtime.mu.Lock()
-		runtime.actionFailures = append(runtime.actionFailures, err)
-		runtime.mu.Unlock()
+		rt.mu.Lock()
+		rt.actionFailures = append(rt.actionFailures, err)
+		rt.mu.Unlock()
 	}
-	if terminal, ok := runtime.dispatcher.TerminalOutcome(); ok {
+	if terminal, ok := rt.terminalOutcome(); ok {
 		_ = terminal
-		runtime.beginTerminalShutdown(errSignalRuntimeTerminal)
+		rt.beginTerminalShutdown(errSignalRuntimeTerminal)
 		return false, err
 	}
 	if err != nil {
-		runtime.beginTerminalShutdown(err)
+		rt.beginTerminalShutdown(err)
 		return false, err
 	}
 	return continueMatching, nil
 }
 
-func (runtime *signalRuntime[C]) beginActionAdmission() (bool, error) {
-	runtime.mu.Lock()
-	if runtime.admissionClosed {
-		runtime.mu.Unlock()
+func (rt *signalRuntime) beginActionAdmission() (bool, error) {
+	rt.mu.Lock()
+	if rt.admissionClosed {
+		rt.mu.Unlock()
 		return false, nil
 	}
-	if runtime.actionGeneration == ^uint64(0) {
-		runtime.closeAdmissionLocked(errSignalActionGenerationExhausted)
-		runtime.mu.Unlock()
-		runtime.signalWake()
+	if rt.actionGeneration == ^uint64(0) {
+		rt.closeAdmissionLocked(errSignalActionGenerationExhausted)
+		rt.mu.Unlock()
+		rt.signalWake()
 		return false, errSignalActionGenerationExhausted
 	}
-	runtime.actionGeneration++
-	runtime.actionBusy = true
-	runtime.mu.Unlock()
+	rt.actionGeneration++
+	rt.actionBusy = true
+	rt.mu.Unlock()
 	return true, nil
 }
 
-func (runtime *signalRuntime[C]) recordActionAdmissionFailure(err error) {
+func (rt *signalRuntime) recordActionAdmissionFailure(err error) {
 	if err == nil {
 		return
 	}
-	runtime.mu.Lock()
-	runtime.actionFailures = append(runtime.actionFailures, err)
-	runtime.mu.Unlock()
-	runtime.beginTerminalShutdown(err)
+	rt.mu.Lock()
+	rt.actionFailures = append(rt.actionFailures, err)
+	rt.mu.Unlock()
+	rt.beginTerminalShutdown(err)
 }
 
-func (runtime *signalRuntime[C]) endActionAdmission() {
-	runtime.mu.Lock()
-	runtime.actionBusy = false
-	runtime.completedGeneration = runtime.actionGeneration
-	runtime.mu.Unlock()
-	runtime.signalWake()
+func (rt *signalRuntime) endActionAdmission() {
+	rt.mu.Lock()
+	rt.actionBusy = false
+	rt.completedGeneration = rt.actionGeneration
+	rt.mu.Unlock()
+	rt.signalWake()
 }
 
-func (runtime *signalRuntime[C]) armEscalation(batch signalDeliveryBatch, policyID SignalPolicyID, actionIndex int, delay time.Duration, action signalDispatchAction[C]) error {
-	if delay <= 0 || !action.valid() || !batch.Valid() {
-		return errSignalDispatchEscalation
-	}
-	runtime.mu.Lock()
-	if runtime.admissionClosed || runtime.shutdownSettling {
-		runtime.mu.Unlock()
+func (rt *signalRuntime) armEscalation(batch signalDeliveryBatch, policyID SignalPolicyID, actionIndex int, delay time.Duration, action signalDispatchAction) error {
+	rt.mu.Lock()
+	if rt.admissionClosed || rt.shutdownSettling {
+		rt.mu.Unlock()
 		return nil
 	}
-	runtime.nextArm++
-	if runtime.nextArm == 0 {
-		runtime.mu.Unlock()
+	rt.nextArm++
+	if rt.nextArm == 0 {
+		rt.mu.Unlock()
 		return errSignalDispatchEscalation
 	}
-	arm := &signalDelayedArm[C]{
-		id:          runtime.nextArm,
+	arm := &signalDelayedArm{
+		id:          rt.nextArm,
 		policyID:    policyID,
 		actionIndex: actionIndex,
 		batch:       batch,
 		action:      action,
 	}
-	runtime.arms[arm.id] = arm
-	runtime.armWG.Add(1)
-	arm.timer = time.AfterFunc(delay, func() { runtime.fireEscalation(arm) })
-	runtime.mu.Unlock()
+	rt.arms[arm.id] = arm
+	rt.armWG.Add(1)
+	onDelay := func() { rt.fireEscalation(arm) }
+	arm.timer = time.AfterFunc(delay, onDelay)
+	rt.mu.Unlock()
 	return nil
 }
 
-func (runtime *signalRuntime[C]) fireEscalation(arm *signalDelayedArm[C]) {
-	defer arm.done.Do(runtime.armWG.Done)
-	runtime.admissionSerial.Lock()
-	defer runtime.admissionSerial.Unlock()
+func (rt *signalRuntime) fireEscalation(arm *signalDelayedArm) {
+	defer arm.done.Do(rt.armWG.Done)
+	rt.admissionSerial.Lock()
+	defer rt.admissionSerial.Unlock()
 
-	runtime.mu.Lock()
-	delete(runtime.arms, arm.id)
-	closed := runtime.admissionClosed || runtime.shutdownSettling
-	runtime.mu.Unlock()
+	rt.mu.Lock()
+	delete(rt.arms, arm.id)
+	closed := rt.admissionClosed || rt.shutdownSettling
+	rt.mu.Unlock()
 	if closed {
 		return
 	}
-	admitted, admissionErr := runtime.beginActionAdmission()
+	admitted, admissionErr := rt.beginActionAdmission()
 	if admissionErr != nil {
-		runtime.recordActionAdmissionFailure(admissionErr)
+		rt.recordActionAdmissionFailure(admissionErr)
 		return
 	}
 	if !admitted {
 		return
 	}
-	err := runtime.dispatcher.DispatchEscalation(arm.policyID, arm.actionIndex, arm.batch, arm.action)
-	runtime.endActionAdmission()
+	err := rt.DispatchEscalation(arm.policyID, arm.actionIndex, arm.batch, arm.action)
+	rt.endActionAdmission()
 	if err != nil {
-		runtime.mu.Lock()
-		runtime.actionFailures = append(runtime.actionFailures, err)
-		runtime.mu.Unlock()
+		rt.mu.Lock()
+		rt.actionFailures = append(rt.actionFailures, err)
+		rt.mu.Unlock()
 	}
-	if runtime.dispatchTerminal() {
+	if rt.dispatchTerminal() {
 		return
 	}
 	if err != nil {
-		runtime.beginTerminalShutdown(err)
+		rt.beginTerminalShutdown(err)
 	}
 }
 
@@ -435,37 +458,40 @@ func (runtime *signalRuntime[C]) fireEscalation(arm *signalDelayedArm[C]) {
 // accepted notifications while preserving source/watch acceptance. It waits
 // until every notification accepted before the gate and every action derived
 // from that frontier has settled.
-func (runtime *signalRuntime[C]) beginExecutionTransitionGate(ctx context.Context) error {
-	if runtime == nil {
+func (rt *signalRuntime) beginExecutionTransitionGate(ctx context.Context) error {
+	if rt == nil {
 		return errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	if runtime.admissionClosed || runtime.transitioning || runtime.settlementBarrier != nil {
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if rt.admissionClosed || rt.transitioning || rt.barrier != nil {
+		rt.mu.Unlock()
 		return errSignalRuntimeState
 	}
-	runtime.transitioning = true
-	frontier := runtime.intake.acceptedThrough()
-	runtime.mu.Unlock()
+	rt.transitioning = true
+	frontier := rt.intake.acceptedThrough()
+	rt.mu.Unlock()
 
 	barrier := &signalRuntimeBarrier{
 		kind:     signalRuntimeBarrierAcceptedThrough,
 		sequence: frontier,
 		done:     make(chan error, 1),
 	}
-	return runtime.waitSettlementBarrier(ctx, barrier)
+	return rt.waitBarrier(ctx, barrier)
 }
 
 // drainTransitionPhase releases and settles transition-gated work belonging to
 // the named pre-handoff phase while leaving later-phase application actions
 // gated.
-func (runtime *signalRuntime[C]) drainTransitionPhase(ctx context.Context, phase SignalPhase) error {
-	if runtime == nil || !phase.valid() {
+func (rt *signalRuntime) drainTransitionPhase(ctx context.Context, phase SignalPhase) error {
+	if rt == nil {
 		return errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	valid := runtime.transitioning && !runtime.admissionClosed && runtime.settlementBarrier == nil
-	runtime.mu.Unlock()
+	if !phase.valid() {
+		return errSignalRuntimeState
+	}
+	rt.mu.Lock()
+	valid := rt.transitioning && !rt.admissionClosed && rt.barrier == nil
+	rt.mu.Unlock()
 	if !valid {
 		return errSignalRuntimeState
 	}
@@ -474,15 +500,15 @@ func (runtime *signalRuntime[C]) drainTransitionPhase(ctx context.Context, phase
 		phase: phase,
 		done:  make(chan error, 1),
 	}
-	return runtime.waitSettlementBarrier(ctx, barrier)
+	return rt.waitBarrier(ctx, barrier)
 }
 
 // drainDispatchableThrough settles accepted work through sequence that is already
 // dispatch-eligible at terminal shutdown. Delayed escalations are intentionally
 // excluded: an arm that has not begun action admission when shutdown starts is
 // not admitted merely because earlier source input was accepted.
-func (runtime *signalRuntime[C]) drainDispatchableThrough(ctx context.Context, sequence uint64) error {
-	if runtime == nil {
+func (rt *signalRuntime) drainDispatchableThrough(ctx context.Context, sequence uint64) error {
+	if rt == nil {
 		return errSignalRuntimeState
 	}
 	barrier := &signalRuntimeBarrier{
@@ -490,40 +516,40 @@ func (runtime *signalRuntime[C]) drainDispatchableThrough(ctx context.Context, s
 		sequence: sequence,
 		done:     make(chan error, 1),
 	}
-	return runtime.waitSettlementBarrier(ctx, barrier)
+	return rt.waitBarrier(ctx, barrier)
 }
 
-func (runtime *signalRuntime[C]) waitSettlementBarrier(ctx context.Context, barrier *signalRuntimeBarrier) error {
+func (rt *signalRuntime) waitBarrier(ctx context.Context, barrier *signalRuntimeBarrier) error {
 	if barrier == nil || barrier.done == nil {
 		return errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	if runtime.admissionClosed || runtime.settlementBarrier != nil {
-		cause := runtime.shutdownCause
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if rt.admissionClosed || rt.barrier != nil {
+		cause := rt.shutdownCause
+		rt.mu.Unlock()
 		if cause != nil {
 			return cause
 		}
 		return errSignalRuntimeState
 	}
-	runtime.settlementBarrier = barrier
-	runtime.mu.Unlock()
-	runtime.signalWake()
+	rt.barrier = barrier
+	rt.mu.Unlock()
+	rt.signalWake()
 
 	select {
 	case err := <-barrier.done:
 		return err
-	case <-runtime.dispatchDone:
-		runtime.mu.Lock()
-		if runtime.settlementBarrier == barrier {
-			runtime.settlementBarrier = nil
+	case <-rt.dispatchDone:
+		rt.mu.Lock()
+		if rt.barrier == barrier {
+			rt.barrier = nil
 		}
-		busy := runtime.actionBusy
-		cause := runtime.shutdownCause
-		runtime.mu.Unlock()
+		busy := rt.actionBusy
+		cause := rt.shutdownCause
+		rt.mu.Unlock()
 		if barrier.kind == signalRuntimeBarrierDispatchableThrough && !busy &&
-			runtime.intake.pendingThrough(barrier.sequence) == 0 &&
-			runtime.routing.PendingThrough(barrier.sequence) == 0 {
+			rt.intake.pendingThrough(barrier.sequence) == 0 &&
+			rt.routing.PendingThrough(barrier.sequence) == 0 {
 			return nil
 		}
 		if cause != nil {
@@ -531,82 +557,82 @@ func (runtime *signalRuntime[C]) waitSettlementBarrier(ctx context.Context, barr
 		}
 		return errSignalRuntimeState
 	case <-ctx.Done():
-		runtime.mu.Lock()
-		if runtime.settlementBarrier == barrier {
-			runtime.settlementBarrier = nil
+		rt.mu.Lock()
+		if rt.barrier == barrier {
+			rt.barrier = nil
 		}
-		runtime.mu.Unlock()
-		runtime.signalWake()
+		rt.mu.Unlock()
+		rt.signalWake()
 		return context.Cause(ctx) //nolint:wrapcheck // Preserve the settlement barrier's originating cancellation cause.
 	}
 }
 
-func (runtime *signalRuntime[C]) settleSettlementBarrier(ctx context.Context) {
-	runtime.mu.Lock()
-	barrier := runtime.settlementBarrier
-	closed := runtime.admissionClosed
-	cause := runtime.shutdownCause
-	busy := runtime.actionBusy
-	runtime.mu.Unlock()
+func (rt *signalRuntime) settleBarrier(ctx context.Context) {
+	rt.mu.Lock()
+	barrier := rt.barrier
+	closed := rt.admissionClosed
+	cause := rt.shutdownCause
+	busy := rt.actionBusy
+	rt.mu.Unlock()
 	if barrier == nil {
 		return
 	}
 	if closed {
-		runtime.completeSettlementBarrier(barrier, cause)
+		rt.completeBarrier(barrier, cause)
 		return
 	}
 
 	var ready bool
 	switch barrier.kind {
 	case signalRuntimeBarrierAcceptedThrough:
-		runtime.mu.Lock()
-		armsPending := runtime.hasArmsThroughLocked(barrier.sequence)
-		runtime.mu.Unlock()
-		ready = !busy && !armsPending && runtime.intake.pendingThrough(barrier.sequence) == 0 &&
-			runtime.routing.PendingThrough(barrier.sequence) == 0
+		rt.mu.Lock()
+		armsPending := rt.hasArmsThroughLocked(barrier.sequence)
+		rt.mu.Unlock()
+		ready = !busy && !armsPending && rt.intake.pendingThrough(barrier.sequence) == 0 &&
+			rt.routing.PendingThrough(barrier.sequence) == 0
 
 	case signalRuntimeBarrierTransitionPhase:
-		if err := runtime.routing.FlushTransitionPhase(ctx, barrier.phase); err != nil {
-			runtime.recordRoutingError(err)
-			runtime.completeSettlementBarrier(barrier, err)
+		if err := rt.routing.FlushTransitionPhase(ctx, barrier.phase); err != nil {
+			rt.recordRoutingError(err)
+			rt.completeBarrier(barrier, err)
 			return
 		}
-		runtime.mu.Lock()
-		armsPending := runtime.hasArmsInPhaseLocked(barrier.phase)
-		busy = runtime.actionBusy
-		runtime.mu.Unlock()
-		ready = !busy && !armsPending && runtime.intake.pendingPhase(barrier.phase) == 0 &&
-			runtime.routing.PendingTransitionPhase(barrier.phase) == 0
+		rt.mu.Lock()
+		armsPending := rt.hasArmsInPhaseLocked(barrier.phase)
+		busy = rt.actionBusy
+		rt.mu.Unlock()
+		ready = !busy && !armsPending && rt.intake.pendingPhase(barrier.phase) == 0 &&
+			rt.routing.PendingTransitionPhase(barrier.phase) == 0
 
 	case signalRuntimeBarrierDispatchableThrough:
-		ready = !busy && runtime.intake.pendingThrough(barrier.sequence) == 0 &&
-			runtime.routing.PendingThrough(barrier.sequence) == 0
+		ready = !busy && rt.intake.pendingThrough(barrier.sequence) == 0 &&
+			rt.routing.PendingThrough(barrier.sequence) == 0
 
 	default:
-		runtime.completeSettlementBarrier(barrier, errSignalRuntimeState)
+		rt.completeBarrier(barrier, errSignalRuntimeState)
 		return
 	}
 
 	if ready {
-		runtime.completeSettlementBarrier(barrier, nil)
+		rt.completeBarrier(barrier, nil)
 	}
 }
 
-func (runtime *signalRuntime[C]) completeSettlementBarrier(barrier *signalRuntimeBarrier, err error) {
+func (rt *signalRuntime) completeBarrier(barrier *signalRuntimeBarrier, err error) {
 	if err == nil {
-		runtime.mu.Lock()
-		if runtime.admissionClosed {
-			err = runtime.shutdownCause
+		rt.mu.Lock()
+		if rt.admissionClosed {
+			err = rt.shutdownCause
 		}
-		runtime.mu.Unlock()
+		rt.mu.Unlock()
 	}
-	runtime.mu.Lock()
-	if runtime.settlementBarrier != barrier {
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if rt.barrier != barrier {
+		rt.mu.Unlock()
 		return
 	}
-	runtime.settlementBarrier = nil
-	runtime.mu.Unlock()
+	rt.barrier = nil
+	rt.mu.Unlock()
 	if err == nil {
 		barrier.done <- nil
 		return
@@ -614,10 +640,11 @@ func (runtime *signalRuntime[C]) completeSettlementBarrier(barrier *signalRuntim
 	barrier.done <- err
 }
 
-func (runtime *signalRuntime[C]) hasArmsThroughLocked(sequence uint64) bool {
-	for _, arm := range runtime.arms {
-		for _, occurrence := range arm.batch.Occurrences() {
-			if occurrence.Event().Sequence() <= sequence {
+func (rt *signalRuntime) hasArmsThroughLocked(sequence uint64) bool {
+	for _, arm := range rt.arms {
+		for _, occurrence := range arm.batch.occurrences {
+			event := occurrence.event
+			if event.sequence <= sequence {
 				return true
 			}
 		}
@@ -625,10 +652,11 @@ func (runtime *signalRuntime[C]) hasArmsThroughLocked(sequence uint64) bool {
 	return false
 }
 
-func (runtime *signalRuntime[C]) hasArmsInPhaseLocked(phase SignalPhase) bool {
-	for _, arm := range runtime.arms {
-		for _, occurrence := range arm.batch.Occurrences() {
-			if occurrence.Event().Phase() == phase {
+func (rt *signalRuntime) hasArmsInPhaseLocked(phase SignalPhase) bool {
+	for _, arm := range rt.arms {
+		for _, occurrence := range arm.batch.occurrences {
+			event := occurrence.event
+			if event.Phase() == phase {
 				return true
 			}
 		}
@@ -639,49 +667,49 @@ func (runtime *signalRuntime[C]) hasArmsInPhaseLocked(phase SignalPhase) bool {
 // commitExecutionTransitionGate is the infallible post-handoff release. Actual
 // application action dispatch resumes on the runtime goroutine after the Run
 // owner has already published Execution phase and handed off configuration.
-func (runtime *signalRuntime[C]) commitExecutionTransitionGate() {
-	if runtime == nil {
+func (rt *signalRuntime) commitExecutionTransitionGate() {
+	if rt == nil {
 		panic("cli: invalid Signal Execution transition gate")
 	}
-	runtime.mu.Lock()
-	if !runtime.transitioning || runtime.settlementBarrier != nil {
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if !rt.transitioning || rt.barrier != nil {
+		rt.mu.Unlock()
 		panic("cli: invalid Signal Execution transition gate")
 	}
-	runtime.transitioning = false
-	if !runtime.admissionClosed {
-		runtime.releaseTransition = true
+	rt.transitioning = false
+	if !rt.admissionClosed {
+		rt.releaseTransition = true
 	}
-	runtime.mu.Unlock()
-	runtime.signalWake()
+	rt.mu.Unlock()
+	rt.signalWake()
 }
 
 // Defer acquires one independent dispatch-only token. The returned release is
 // idempotent. Tokens acquired after terminal closure are inert.
-func (runtime *signalRuntime[C]) Defer() func() {
-	if runtime == nil {
+func (rt *signalRuntime) Defer() func() {
+	if rt == nil {
 		return func() {}
 	}
-	runtime.mu.Lock()
-	if runtime.admissionClosed {
-		runtime.mu.Unlock()
+	rt.mu.Lock()
+	if rt.admissionClosed {
+		rt.mu.Unlock()
 		return func() {}
 	}
-	runtime.deferCount++
-	runtime.mu.Unlock()
+	rt.deferCount++
+	rt.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			runtime.mu.Lock()
-			if runtime.admissionClosed || runtime.deferCount == 0 {
-				runtime.mu.Unlock()
+			rt.mu.Lock()
+			if rt.admissionClosed || rt.deferCount == 0 {
+				rt.mu.Unlock()
 				return
 			}
-			runtime.deferCount--
-			becameEligible := runtime.deferCount == 0
-			runtime.mu.Unlock()
+			rt.deferCount--
+			becameEligible := rt.deferCount == 0
+			rt.mu.Unlock()
 			if becameEligible {
-				runtime.signalWake()
+				rt.signalWake()
 			}
 		})
 	}
@@ -691,102 +719,102 @@ func (runtime *signalRuntime[C]) Defer() func() {
 // transition failure (for example a failed semantic phase watch commit). The
 // caller remains responsible for recording the failure in its canonical
 // SignalRuntime settlement branch.
-func (runtime *signalRuntime[C]) Fail(cause error) {
-	if runtime == nil || cause == nil {
+func (rt *signalRuntime) Fail(cause error) {
+	if rt == nil || cause == nil {
 		return
 	}
-	runtime.beginTerminalShutdown(cause)
+	rt.beginTerminalShutdown(cause)
 }
 
-func (runtime *signalRuntime[C]) sourceFinished() bool {
+func (rt *signalRuntime) sourceFinished() bool {
 	select {
-	case <-runtime.sourceDone:
+	case <-rt.sourceDone:
 		return true
 	default:
 		return false
 	}
 }
 
-func (runtime *signalRuntime[C]) signalWake() {
+func (rt *signalRuntime) signalWake() {
 	select {
-	case runtime.wake <- struct{}{}:
+	case rt.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (runtime *signalRuntime[C]) closeAdmission(cause error) {
-	runtime.mu.Lock()
-	runtime.closeAdmissionLocked(cause)
-	runtime.mu.Unlock()
-	runtime.signalWake()
+func (rt *signalRuntime) closeAdmission(cause error) {
+	rt.mu.Lock()
+	rt.closeAdmissionLocked(cause)
+	rt.mu.Unlock()
+	rt.signalWake()
 }
 
-func (runtime *signalRuntime[C]) closeAdmissionLocked(cause error) {
-	if runtime.shutdownCause == nil && cause != nil {
-		runtime.shutdownCause = cause
+func (rt *signalRuntime) closeAdmissionLocked(cause error) {
+	if rt.shutdownCause == nil && cause != nil {
+		rt.shutdownCause = cause
 	}
-	if runtime.admissionClosed {
+	if rt.admissionClosed {
 		return
 	}
-	runtime.admissionClosed = true
-	runtime.discard = true
-	for id, arm := range runtime.arms {
-		delete(runtime.arms, id)
+	rt.admissionClosed = true
+	rt.discard = true
+	for id, arm := range rt.arms {
+		delete(rt.arms, id)
 		if arm.timer != nil && arm.timer.Stop() {
-			arm.done.Do(runtime.armWG.Done)
+			arm.done.Do(rt.armWG.Done)
 		}
 	}
 }
 
-func (runtime *signalRuntime[C]) beginTerminalShutdown(cause error) {
+func (rt *signalRuntime) beginTerminalShutdown(cause error) {
 	if cause == nil {
 		cause = errSignalRuntimeTerminal
 	}
-	runtime.closeAdmission(cause)
-	runtime.mu.Lock()
-	settledCause := runtime.shutdownCause
-	runtime.mu.Unlock()
-	runtime.primaryCancelOnce.Do(func() {
-		if runtime.cancelPrimary != nil {
-			runtime.cancelPrimary(settledCause)
+	rt.closeAdmission(cause)
+	rt.mu.Lock()
+	settledCause := rt.shutdownCause
+	rt.mu.Unlock()
+	rt.primaryCancelOnce.Do(func() {
+		if rt.cancelPrimary != nil {
+			rt.cancelPrimary(settledCause)
 		}
 	})
-	runtime.requestSourceClose(settledCause)
-	runtime.requestDispatcherClose(settledCause)
+	rt.requestSourceClose(settledCause)
+	rt.requestDispatcherClose(settledCause)
 }
 
-func (runtime *signalRuntime[C]) requestSourceClose(cause error) {
-	if runtime == nil {
+func (rt *signalRuntime) requestSourceClose(cause error) {
+	if rt == nil {
 		return
 	}
-	runtime.mu.Lock()
-	if runtime.shutdownCause == nil && cause != nil {
-		runtime.shutdownCause = cause
+	rt.mu.Lock()
+	if rt.shutdownCause == nil && cause != nil {
+		rt.shutdownCause = cause
 	}
-	runtime.mu.Unlock()
-	runtime.sourceCloseOnce.Do(func() {
+	rt.mu.Unlock()
+	rt.sourceCloseOnce.Do(func() {
 		go func() {
-			err := runtime.watch.Close()
-			runtime.mu.Lock()
-			runtime.sourceCloseErr = err
-			runtime.mu.Unlock()
-			close(runtime.sourceCloseDone)
-			runtime.signalWake()
+			err := rt.watch.Close()
+			rt.mu.Lock()
+			rt.sourceCloseErr = err
+			rt.mu.Unlock()
+			close(rt.sourceCloseDone)
+			rt.signalWake()
 		}()
 	})
 }
 
-func (runtime *signalRuntime[C]) requestDispatcherClose(cause error) {
-	if runtime == nil {
+func (rt *signalRuntime) requestDispatcherClose(cause error) {
+	if rt == nil {
 		return
 	}
-	runtime.dispatcherCloseOnce.Do(func() {
-		runtime.dispatcher.cancelCallbackContext(cause)
+	rt.dispatcherCloseOnce.Do(func() {
+		rt.cancelCallbacks(cause)
 		go func() {
-			runtime.admissionSerial.Lock()
-			runtime.dispatcher.Close(cause)
-			runtime.admissionSerial.Unlock()
-			close(runtime.dispatcherCloseDone)
+			rt.admissionSerial.Lock()
+			rt.closeDispatch(cause)
+			rt.admissionSerial.Unlock()
+			close(rt.dispatcherCloseDone)
 		}()
 	})
 }
@@ -795,76 +823,79 @@ func (runtime *signalRuntime[C]) requestDispatcherClose(cause error) {
 // admission. Work accepted through that frontier is allowed one final dispatch
 // opportunity only when dynamic deferral has already been fully released.
 // Unreleased deferred work and unadmitted delayed escalations remain inert.
-func (runtime *signalRuntime[C]) Shutdown(ctx context.Context, cause error) (signalRuntimeResult, error) {
-	if runtime == nil {
+func (rt *signalRuntime) Shutdown(ctx context.Context, cause error) (signalRuntimeResult, error) {
+	if rt == nil {
 		return signalRuntimeResult{}, errSignalRuntimeState
 	}
-	runtime.mu.Lock()
-	started := runtime.started
-	runtime.shutdownSettling = true
-	for id, arm := range runtime.arms {
+	rt.mu.Lock()
+	started := rt.started
+	rt.shutdownSettling = true
+	for id, arm := range rt.arms {
 		if arm.timer != nil && arm.timer.Stop() {
-			delete(runtime.arms, id)
-			arm.done.Do(runtime.armWG.Done)
+			delete(rt.arms, id)
+			arm.done.Do(rt.armWG.Done)
 		}
 	}
-	runtime.mu.Unlock()
+	rt.mu.Unlock()
 
-	runtime.requestSourceClose(cause)
+	rt.requestSourceClose(cause)
+	<-rt.sourceCloseDone
 	if started {
-		<-runtime.sourceCloseDone
-		<-runtime.sourceDone
+		<-rt.sourceDone
 
-		runtime.mu.Lock()
-		drainDispatchable := !runtime.admissionClosed && runtime.deferCount == 0 &&
-			!runtime.transitioning && runtime.settlementBarrier == nil
-		runtime.mu.Unlock()
+		rt.mu.Lock()
+		drainDispatchable := !rt.admissionClosed && rt.deferCount == 0 &&
+			!rt.transitioning && rt.barrier == nil
+		rt.mu.Unlock()
 		if drainDispatchable {
-			frontier := runtime.intake.acceptedThrough()
+			frontier := rt.intake.acceptedThrough()
 			// Terminal shutdown owns closure even if the final drain loses a race
 			// with another terminal condition. The detached context exists only for
 			// this bounded pre-close settlement frontier.
-			_ = runtime.drainDispatchableThrough(context.WithoutCancel(ctx), frontier)
+			drainCtx := context.WithoutCancel(ctx)
+			_ = rt.drainDispatchableThrough(drainCtx, frontier)
 		}
-		runtime.closeAdmission(cause)
-		runtime.requestDispatcherClose(cause)
-		runtime.signalWake()
-		<-runtime.dispatchDone
-	} else {
-		<-runtime.sourceCloseDone
-		runtime.closeAdmission(cause)
-		runtime.requestDispatcherClose(cause)
-		<-runtime.dispatcherCloseDone
 	}
-	runtime.armWG.Wait()
+	rt.closeAdmission(cause)
+	rt.requestDispatcherClose(cause)
+	if started {
+		rt.signalWake()
+		<-rt.dispatchDone
+	} else {
+		<-rt.dispatcherCloseDone
+	}
+	rt.armWG.Wait()
 
-	runtime.mu.Lock()
-	endpoints := runtime.endpoints
-	sourceCloseErr := runtime.sourceCloseErr
-	runtime.mu.Unlock()
+	rt.mu.Lock()
+	endpoints := rt.endpoints
+	sourceCloseErr := rt.sourceCloseErr
+	rt.mu.Unlock()
 
 	var endpointErr error
 	if endpoints != nil {
 		endpointErr = endpoints.Close()
 	}
-	return runtime.Result(), joinOrdered(sourceCloseErr, endpointErr)
+	result := rt.Result()
+	sourceFailures := rt.watch.settledSourceFailures()
+	result.RuntimeFailures = appendErrors(result.RuntimeFailures, sourceFailures)
+	return result, joinOrdered(sourceCloseErr, endpointErr)
 }
 
-func (runtime *signalRuntime[C]) Result() signalRuntimeResult {
-	if runtime == nil {
+func (rt *signalRuntime) Result() signalRuntimeResult {
+	if rt == nil {
 		return signalRuntimeResult{}
 	}
-	runtime.mu.Lock()
-	actions := append([]error(nil), runtime.actionFailures...)
-	runtime.mu.Unlock()
+	rt.mu.Lock()
+	actions := append([]error(nil), rt.actionFailures...)
+	rt.mu.Unlock()
 
-	runtimeFailures := runtime.intake.Failures()
-	terminal, hasTerminal := runtime.dispatcher.TerminalOutcome()
+	runtimeFailures := rt.intake.Failures()
+	terminal, hasTerminal := rt.terminalOutcome()
 	result := signalRuntimeResult{
 		TerminalOutcome:    terminal,
 		HasTerminalOutcome: hasTerminal,
 		ActionFailures:     actions,
-		RuntimeFailures:    append([]error(nil), runtimeFailures...),
+		RuntimeFailures:    runtimeFailures,
 	}
 
 	return result

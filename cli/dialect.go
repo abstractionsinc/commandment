@@ -37,8 +37,8 @@ func staticDialectDirectiveDefinition(value dialectDirectiveDraft) (dialectDirec
 // them.
 type FlagOrder uint8
 
-func (order FlagOrder) valid() bool {
-	return order == FlagOrderBeforeArguments || order == FlagOrderInterspersed
+func (o FlagOrder) valid() bool {
+	return o == FlagOrderBeforeArguments || o == FlagOrderInterspersed
 }
 
 const (
@@ -56,8 +56,8 @@ const (
 // ShortFlagClustering selects whether adjacent short flag spellings may be parsed as a cluster.
 type ShortFlagClustering uint8
 
-func (clustering ShortFlagClustering) valid() bool {
-	return clustering == ShortFlagClusteringDisabled || clustering == ShortFlagClusteringEnabled
+func (c ShortFlagClustering) valid() bool {
+	return c == ShortFlagClusteringDisabled || c == ShortFlagClusteringEnabled
 }
 
 const (
@@ -74,8 +74,8 @@ const (
 // NameMatching selects how command or flag names are matched after normalization.
 type NameMatching uint8
 
-func (matching NameMatching) valid() bool {
-	return matching == NameMatchingExact || matching == NameMatchingUniquePrefix
+func (m NameMatching) valid() bool {
+	return m == NameMatchingExact || m == NameMatchingUniquePrefix
 }
 
 const (
@@ -93,8 +93,8 @@ const (
 // NameNormalization selects how command or flag names are normalized before matching.
 type NameNormalization uint8
 
-func (normalization NameNormalization) valid() bool {
-	return normalization == NameNormalizationExact || normalization == NameNormalizationASCIICaseFold
+func (n NameNormalization) valid() bool {
+	return n == NameNormalizationExact || n == NameNormalizationASCIICaseFold
 }
 
 const (
@@ -109,8 +109,8 @@ const (
 // DashlessFlagMode selects whether command grammar recognizes dashless short-flag clusters.
 type DashlessFlagMode uint8
 
-func (mode DashlessFlagMode) valid() bool {
-	return mode == DashlessFlagModeDisabled || mode == DashlessFlagModeInitialCluster
+func (m DashlessFlagMode) valid() bool {
+	return m == DashlessFlagModeDisabled || m == DashlessFlagModeInitialCluster
 }
 
 const (
@@ -150,105 +150,105 @@ type Dialect struct {
 }
 
 // FlagOrder sets the command dialect's positional relationship between flags and arguments.
-func (dialect *Dialect) FlagOrder(order FlagOrder) {
+func (d *Dialect) FlagOrder(order FlagOrder) {
 	directive := dialectDirectiveDraft{
 		kind:      dialectDirectiveFlagOrder,
 		flagOrder: order,
 		valid:     true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // ShortFlagClustering sets whether short flag spellings may cluster.
-func (dialect *Dialect) ShortFlagClustering(clustering ShortFlagClustering) {
+func (d *Dialect) ShortFlagClustering(clustering ShortFlagClustering) {
 	directive := dialectDirectiveDraft{
 		kind:       dialectDirectiveShortFlagClustering,
 		clustering: clustering,
 		valid:      true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // FlagMatching sets how normalized flag names are matched.
-func (dialect *Dialect) FlagMatching(matching NameMatching) {
+func (d *Dialect) FlagMatching(matching NameMatching) {
 	directive := dialectDirectiveDraft{
 		kind:     dialectDirectiveFlagMatching,
 		matching: matching,
 		valid:    true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // CommandMatching sets how normalized command names are matched.
-func (dialect *Dialect) CommandMatching(matching NameMatching) {
+func (d *Dialect) CommandMatching(matching NameMatching) {
 	directive := dialectDirectiveDraft{
 		kind:     dialectDirectiveCommandMatching,
 		matching: matching,
 		valid:    true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // FlagNormalization sets name normalization for flags before matching.
-func (dialect *Dialect) FlagNormalization(normalization NameNormalization) {
+func (d *Dialect) FlagNormalization(normalization NameNormalization) {
 	directive := dialectDirectiveDraft{
 		kind:          dialectDirectiveFlagNormalization,
 		normalization: normalization,
 		valid:         true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // CommandNormalization sets name normalization for commands before matching.
-func (dialect *Dialect) CommandNormalization(normalization NameNormalization) {
+func (d *Dialect) CommandNormalization(normalization NameNormalization) {
 	directive := dialectDirectiveDraft{
 		kind:          dialectDirectiveCommandNormalization,
 		normalization: normalization,
 		valid:         true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // DashlessFlags sets the command's dashless short-flag policy.
-func (dialect *Dialect) DashlessFlags(mode DashlessFlagMode) {
+func (d *Dialect) DashlessFlags(mode DashlessFlagMode) {
 	directive := dialectDirectiveDraft{
 		kind:     dialectDirectiveDashlessFlags,
 		dashless: mode,
 		valid:    true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // EndOfOptions replaces the dialect's recognized end-of-options tokens with tokens in the supplied
 // order.
-func (dialect *Dialect) EndOfOptions(tokens ...string) {
+func (d *Dialect) EndOfOptions(tokens ...string) {
 	directive := dialectDirectiveDraft{
 		kind:   dialectDirectiveEndOfOptions,
 		tokens: append([]string(nil), tokens...),
 		valid:  true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // ResponseFiles enables or disables response-file expansion for the command dialect.
-func (dialect *Dialect) ResponseFiles(enabled bool) {
+func (d *Dialect) ResponseFiles(enabled bool) {
 	directive := dialectDirectiveDraft{
 		kind:    dialectDirectiveResponseFiles,
 		enabled: enabled,
 		valid:   true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 // DefaultFlagPlacement sets the placement used by flags that do not declare an explicit placement
 // option.
-func (dialect *Dialect) DefaultFlagPlacement(placement FlagPlacement) {
+func (d *Dialect) DefaultFlagPlacement(placement FlagPlacement) {
 	directive := dialectDirectiveDraft{
 		kind:      dialectDirectiveDefaultFlagPlacement,
 		placement: placement,
 		valid:     true,
 	}
-	stageDialectDirective(dialect.session, dialect.profile, directive)
+	stageDialectDirective(d.session, d.profile, directive)
 }
 
 type dialectDirectiveKind uint8
@@ -273,8 +273,9 @@ func stageDialectDirective(session *declarationSession, profile grammarProfileCa
 	}
 
 	session.use(func(draft *declarationDraft, command commandRef) {
+		position := draft.nextPosition()
 		record := dialectDirectiveDraft{
-			position:      draft.nextPosition(),
+			position:      position,
 			command:       command,
 			profile:       profile,
 			kind:          directive.kind,
@@ -292,13 +293,19 @@ func stageDialectDirective(session *declarationSession, profile grammarProfileCa
 	})
 }
 
-func applyStaticDialectDirectives(initial dialectInput, input declarationPlan, source *declarationDraft, commandIndex, profileIndex int) (dialectInput, error) {
+func (p declarationPlan) dialect(initial dialectInput, commandIndex, profileIndex int) (dialectInput, error) {
+	source := p.draft
 	result := initial
-	endOfOptionsConfigured := false
-	for index := range len(input.records) {
-		record := input.records[index]
-		if record.kind != declarationRecordDialectDirective ||
-			record.commandIndex != commandIndex || record.profileIndex != profileIndex {
+	var endOfOptionsConfigured bool
+	for index := range len(p.records) {
+		record := p.records[index]
+		if record.kind != declarationRecordDialectDirective {
+			continue
+		}
+		if record.commandIndex != commandIndex {
+			continue
+		}
+		if record.profileIndex != profileIndex {
 			continue
 		}
 		directive, ok := staticDialectDirectiveDefinition(source.dialectDirectives.entries[record.familyIndex].value)
@@ -359,25 +366,34 @@ type dialectInput struct {
 }
 
 func validDialectInput(input dialectInput) bool {
-	if input.CommandMatching == NameMatchingUnknown || input.CommandNormalization == NameNormalizationUnknown {
+	if input.CommandMatching == NameMatchingUnknown {
 		return false
 	}
-	if input.FlagMatching == NameMatchingUnknown || input.FlagNormalization == NameNormalizationUnknown {
+	if input.CommandNormalization == NameNormalizationUnknown {
 		return false
 	}
-	if input.FlagOrder == FlagOrderUnknown || input.ShortClustering == ShortFlagClusteringUnknown {
+	if input.FlagMatching == NameMatchingUnknown {
 		return false
 	}
-	if input.DashlessFlags == DashlessFlagModeUnknown || input.DefaultFlagPlacement == FlagPlacementUnknown {
+	if input.FlagNormalization == NameNormalizationUnknown {
+		return false
+	}
+	if input.FlagOrder == FlagOrderUnknown {
+		return false
+	}
+	if input.ShortClustering == ShortFlagClusteringUnknown {
+		return false
+	}
+	if input.DashlessFlags == DashlessFlagModeUnknown {
+		return false
+	}
+	if input.DefaultFlagPlacement == FlagPlacementUnknown {
 		return false
 	}
 	return !slices.Contains(input.EndOfOptions, "")
 }
 
 func acceptDialect(input dialectInput) dialect {
-	if !validDialectInput(input) {
-		panic("semantic: invalid grammar dialect")
-	}
 	end := append([]string(nil), input.EndOfOptions...)
 	result := dialect{
 		commandMatching:      input.CommandMatching,
@@ -395,42 +411,37 @@ func acceptDialect(input dialectInput) dialect {
 	return result
 }
 
-func (dialect dialect) CommandMatching() NameMatching { return dialect.commandMatching }
+func (d dialect) EndOfOptions() []string { return append([]string(nil), d.endOfOptions...) }
 
-func (dialect dialect) CommandNormalization() NameNormalization {
-	return dialect.commandNormalization
+func (d dialect) project() (CommandDialect, error) {
+	if !dialectValid(d) {
+		return CommandDialect{}, errInvalidModelTopology
+	}
+	endOfOptions := slices.Clone(d.endOfOptions)
+	projected := CommandDialect{
+		FlagOrder:            d.flagOrder,
+		ShortFlagClustering:  d.shortClustering,
+		FlagMatching:         d.flagMatching,
+		CommandMatching:      d.commandMatching,
+		FlagNormalization:    d.flagNormalization,
+		CommandNormalization: d.commandNormalization,
+		DashlessFlags:        d.dashlessFlags,
+		EndOfOptions:         endOfOptions,
+		ResponseFiles:        d.responseFiles,
+	}
+	return projected, nil
 }
-
-func (dialect dialect) FlagMatching() NameMatching { return dialect.flagMatching }
-
-func (dialect dialect) FlagNormalization() NameNormalization {
-	return dialect.flagNormalization
-}
-
-func (dialect dialect) FlagOrder() FlagOrder { return dialect.flagOrder }
-
-func (dialect dialect) ShortClustering() ShortFlagClustering { return dialect.shortClustering }
-
-func (dialect dialect) DashlessFlags() DashlessFlagMode { return dialect.dashlessFlags }
-
-func (dialect dialect) DefaultFlagPlacement() FlagPlacement {
-	return dialect.defaultFlagPlacement
-}
-
-func (dialect dialect) EndOfOptions() []string { return append([]string(nil), dialect.endOfOptions...) }
-
-func (dialect dialect) ResponseFiles() bool { return dialect.responseFiles }
 
 // Equal reports semantic equality of two fully resolved dialects.
-func (dialect dialect) Equal(other dialect) bool {
-	return dialect.commandMatching == other.commandMatching &&
-		dialect.commandNormalization == other.commandNormalization &&
-		dialect.flagMatching == other.flagMatching &&
-		dialect.flagNormalization == other.flagNormalization &&
-		dialect.flagOrder == other.flagOrder &&
-		dialect.shortClustering == other.shortClustering &&
-		dialect.dashlessFlags == other.dashlessFlags &&
-		dialect.defaultFlagPlacement == other.defaultFlagPlacement &&
-		slices.Equal(dialect.endOfOptions, other.endOfOptions) &&
-		dialect.responseFiles == other.responseFiles
+func (d dialect) Equal(other dialect) bool {
+	return d.commandMatching == other.commandMatching &&
+		d.commandNormalization == other.commandNormalization &&
+		d.flagMatching == other.flagMatching &&
+		d.flagNormalization == other.flagNormalization &&
+		d.flagOrder == other.flagOrder &&
+		d.shortClustering == other.shortClustering &&
+		d.dashlessFlags == other.dashlessFlags &&
+		d.defaultFlagPlacement == other.defaultFlagPlacement &&
+		slices.Equal(d.endOfOptions, other.endOfOptions) &&
+		d.responseFiles == other.responseFiles
 }

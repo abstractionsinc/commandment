@@ -4,23 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/abstractionsinc/commandment/cli"
 	"github.com/abstractionsinc/commandment/clitest"
 )
 
-var _ = errors.Is
-
 func TestProviderAuthoringProjectsDeclaredSemantics(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[struct{}]) error { return nil })
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	provider := root.ProviderAt(0)
 	clitest.Schema(app).Require(t,
@@ -107,7 +110,7 @@ func TestProviderFailurePartialInspectionIsDetachedAndOperationLocal(t *testing.
 	type config = providerConcurrencyConfig
 	acceptedCalls := 0
 	failedCalls := 0
-	app, err := cli.Compile(cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -125,7 +128,8 @@ func TestProviderFailurePartialInspectionIsDetachedAndOperationLocal(t *testing.
 				return errors.New("provider failure")
 			})
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,9 +207,10 @@ func TestProviderFailurePartialInspectionIsDetachedAndOperationLocal(t *testing.
 	}
 
 	first, firstErr := func() (cli.Inspection, error) {
-		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"survivor"},
-		})
+		}
+		proof := clitest.Inspect(t.Context(), app, request)
 		proof.Require(
 			t,
 			clitest.InspectionRejected(),
@@ -227,9 +232,10 @@ func TestProviderFailurePartialInspectionIsDetachedAndOperationLocal(t *testing.
 	}
 	first.Diagnostics = nil
 
-	second, secondErr := app.Inspect(t.Context(), cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"survivor"},
-	})
+	}
+	second, secondErr := app.Inspect(t.Context(), request)
 	check("second", second, secondErr, 2)
 }
 
@@ -348,9 +354,10 @@ func TestInvalidProviderDeclarationValidationIsOperationLocal(t *testing.T) {
 	}
 	for run := 1; run <= 2; run++ {
 		inspection, err := func() (cli.Inspection, error) {
-			proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+			request := cli.InspectionRequest{
 				Args: []string{"--locale", "fr", "remote"},
-			})
+			}
+			proof := clitest.Inspect(t.Context(), app, request)
 			proof.Require(
 				t,
 				clitest.InspectionRejected(),
@@ -377,7 +384,7 @@ func TestInspectionDemandMaterializesCanonicalProviderProgramWithAccessAndOperat
 	type childConfig = concurrencyProfileChildConfig
 
 	calls := 0
-	app, err := cli.Compile(cli.Definition[rootConfig]{
+	definition := cli.Definition[rootConfig]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[rootConfig]) {
 			profile := root.Values.String(&root.Config.Profile)
@@ -403,7 +410,8 @@ func TestInspectionDemandMaterializesCanonicalProviderProgramWithAccessAndOperat
 				return nil
 			})
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatalf("Compile() error = %v", err)
 	}
@@ -412,9 +420,10 @@ func TestInspectionDemandMaterializesCanonicalProviderProgramWithAccessAndOperat
 	}
 
 	inspection, err := func() (cli.Inspection, error) {
-		proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+		request := cli.InspectionRequest{
 			Args: []string{"remote"},
-		})
+		}
+		proof := clitest.Inspect(t.Context(), app, request)
 		proof.Require(t, clitest.InspectionReady())
 		return proof.Inspection()
 	}()
@@ -465,9 +474,10 @@ func TestInspectionDemandMaterializesCanonicalProviderProgramWithAccessAndOperat
 	// A later public operation owns a fresh provider execution and fresh
 	// operation-local declaration identities; the compiled Application is not a
 	// provider-output cache.
-	second, err := app.Inspect(t.Context(), cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"remote"},
-	})
+	}
+	second, err := app.Inspect(t.Context(), request)
 	if err != nil {
 		t.Fatalf("second Inspect() error = %v", err)
 	}
@@ -559,14 +569,16 @@ func TestRunAndInspectionProviderFailureRemainRejected(t *testing.T) {
 	app := clitest.Compile(t, definition)
 	args := []string{"remote"}
 
-	if err := app.Run(t.Context(), cli.RunRequest{
+	runRequest := cli.RunRequest{
 		Args: args,
-	}); !errors.Is(err, cause) {
+	}
+	if err := app.Run(t.Context(), runRequest); !errors.Is(err, cause) {
 		t.Fatalf("Run() error = %v, want %v", err, cause)
 	}
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: args,
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present()),
@@ -594,14 +606,16 @@ func TestRunAndInspectionFactSupplyFailureRemainRejected(t *testing.T) {
 		cli.FactsFor[config](func(context.Context, *cli.FactSupply[config]) error { return cause }),
 	}
 
-	if err := app.Run(t.Context(), cli.RunRequest{
+	runRequest := cli.RunRequest{
 		Facts: facts,
-	}); !errors.Is(err, cause) {
+	}
+	if err := app.Run(t.Context(), runRequest); !errors.Is(err, cause) {
 		t.Fatalf("Run() error = %v, want %v", err, cause)
 	}
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Facts: facts,
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticFactSupplyFailure).Present()),
@@ -781,7 +795,7 @@ func TestCompletionPreservesLateProviderCauseOnPendingFlagValue(t *testing.T) {
 
 func TestDynamicProviderClassifiesActiveBuilderLifecycleMisuse(t *testing.T) {
 	t.Parallel()
-	app := clitest.Compile(t, cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
@@ -796,7 +810,8 @@ func TestDynamicProviderClassifiesActiveBuilderLifecycleMisuse(t *testing.T) {
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticBuilderMisuse).Present()),
 		clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeRejected),
@@ -852,17 +867,18 @@ func TestDefinitionAuthoringRejectsInvalidCommandProviderDeclarations(t *testing
 	t.Run("nil provider", func(t *testing.T) {
 		t.Parallel()
 		var provider cli.CommandProvider[struct{}]
-		_, err := cli.Compile(cli.Definition[struct{}]{
+		definition := cli.Definition[struct{}]{
 			Name:    providerAuthoringCommandmentName,
 			Declare: func(root *cli.CommandBuilder[struct{}]) { root.Subcommands.CommandsFrom(provider) },
-		})
+		}
+		_, err := cli.Compile(definition)
 		clitest.Diagnostics(err).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
 		providerRequireDiagnosticCode(t, err, cli.DiagnosticInvalidDeclaration)
 	})
 	t.Run("duplicate dependency", func(t *testing.T) {
 		t.Parallel()
 		type config = providerAuthoringValueConfig
-		_, err := cli.Compile(cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: providerAuthoringCommandmentName,
 			Declare: func(root *cli.CommandBuilder[config]) {
 				value := root.Values.String(&root.Config.Value)
@@ -872,7 +888,8 @@ func TestDefinitionAuthoringRejectsInvalidCommandProviderDeclarations(t *testing
 					value,
 				)
 			},
-		})
+		}
+		_, err := cli.Compile(definition)
 		clitest.Diagnostics(err).Require(t, clitest.Diagnostic(cli.DiagnosticInvalidDeclaration).Present())
 		providerRequireDiagnosticCode(t, err, cli.DiagnosticInvalidDeclaration)
 	})
@@ -932,12 +949,16 @@ func TestProviderBatchCaptureRejectsInvalidAtomicContentAndCallbackFailure(t *te
 				Name:    "tool",
 				Declare: func(root *cli.CommandBuilder[config]) { root.Subcommands.CommandsFrom(tc.provider) },
 			})
+			provider := clitest.RootCommand().ProviderAt(0)
 			clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 				Args: []string{"missing"},
 			}).Require(
 				t,
 				clitest.InspectionRejected(),
 				clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
+				// A successfully returned but intrinsically malformed batch is Invalid.
+				// Rejected is reserved for an otherwise valid batch lost in settlement.
+				provider.Outcome(cli.CommandProviderOutcomeInvalid), provider.EntriesExactly(),
 			)
 		})
 	}
@@ -954,9 +975,10 @@ func TestProviderBatchCaptureRejectsInvalidAtomicContentAndCallbackFailure(t *te
 			})
 		},
 	})
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"discarded"},
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(
 		t,
 		clitest.InspectionRejected(),
@@ -1066,9 +1088,10 @@ func TestDynamicDomainDemandLeavesFailureAndCancellationClassificationIntact(t *
 	if err != nil {
 		t.Fatalf("Compile() error = %v", err)
 	}
-	result := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"--value=x"},
-	})
+	}
+	result := clitest.Inspect(t.Context(), app, request)
 	_, gotErr := result.Inspection()
 	if !errors.Is(gotErr, sentinel) {
 		t.Fatalf("Inspect() error = %v, want dynamic-domain failure", gotErr)
@@ -1076,9 +1099,10 @@ func TestDynamicDomainDemandLeavesFailureAndCancellationClassificationIntact(t *
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, gotErr = app.Inspect(ctx, cli.InspectionRequest{
+	inspectionRequest := cli.InspectionRequest{
 		Args: []string{"--value=x"},
-	})
+	}
+	_, gotErr = app.Inspect(ctx, inspectionRequest)
 	if !errors.Is(gotErr, context.Canceled) {
 		t.Fatalf("canceled Inspect() error = %v, want context.Canceled", gotErr)
 	}
@@ -1279,7 +1303,7 @@ func TestProviderAliasWithoutLocalDescriptionInheritsTargetDescriptionOwner(t *t
 func TestProviderPublicationMetadataRejectsInvalidLocalizationWithoutOutcomeIdentity(t *testing.T) {
 	t.Parallel()
 	type config = providerLocalizationConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -1297,7 +1321,8 @@ func TestProviderPublicationMetadataRejectsInvalidLocalizationWithoutOutcomeIden
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	provider := root.ProviderAt(0)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
@@ -1371,7 +1396,7 @@ type providerMaterializationSourceValueConfig struct {
 	Value  string
 }
 
-func TestProviderSettlementConvergesConcurrentDemandWhileSchedulingDoesNotDefineOrder(t *testing.T) {
+func TestProviderSettlementConvergesConcurrentDemandWithoutOrderWinner(t *testing.T) {
 	t.Parallel()
 	type config = providerMaterializationConfig
 	var calls [3]atomic.Int32
@@ -1383,19 +1408,13 @@ func TestProviderSettlementConvergesConcurrentDemandWhileSchedulingDoesNotDefine
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
 				calls[0].Add(1)
-				batch.Command(cli.Command[config]{
-					Name: "first",
-				})
+				batch.Command(cli.Command[config]{Name: "first"})
 				return nil
 			})
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
 				calls[1].Add(1)
-				batch.Command(cli.Command[config]{
-					Name: "second",
-				})
-				batch.Alias(cli.CommandPath{"first"}, cli.CommandAlias{
-					Name: "first-alias",
-				})
+				batch.Command(cli.Command[config]{Name: "second"})
+				batch.Alias(cli.CommandPath{"first"}, cli.CommandAlias{Name: "first-alias"})
 				return nil
 			})
 			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[config]) error {
@@ -1405,26 +1424,86 @@ func TestProviderSettlementConvergesConcurrentDemandWhileSchedulingDoesNotDefine
 		},
 	}
 	app := providerMustCompilePublic(t, definition)
-
-	root := clitest.RootCommand()
-	first := root.Command("first")
-	second := root.Command("second")
-	alias := root.Alias("first-alias")
-	provider0 := root.ProviderAt(0)
-	provider1 := root.ProviderAt(1)
-	provider2 := root.ProviderAt(2)
-	clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
-		clitest.InspectionReady(),
-		clitest.InspectionObservedCommandProvidersExactly(provider0, provider1, provider2),
-		provider0.Outcome(cli.CommandProviderOutcomeAccepted),
-		provider1.Outcome(cli.CommandProviderOutcomeAccepted),
-		provider2.Outcome(cli.CommandProviderOutcomeAccepted),
-		root.EntriesExactly(first.CanonicalEntry(), second.CanonicalEntry(), alias),
-		alias.Kind(cli.CommandEntryAlias),
-		alias.Targets(first),
-	)
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{})
+	if err != nil {
+		t.Fatalf("Inspect() error = %v", err)
+	}
+	inspectedRoot := inspection.Commands[inspection.Selection.Command.Root]
+	for _, id := range inspectedRoot.CommandProviders {
+		if outcome := inspection.CommandProviders[id].Outcome; outcome != cli.CommandProviderOutcomeAccepted {
+			t.Fatalf("provider %d outcome = %v, want accepted", id, outcome)
+		}
+	}
 	if calls[0].Load() != 1 || calls[1].Load() != 1 || calls[2].Load() != 1 {
 		t.Fatalf("provider calls = (%d,%d,%d), want (1,1,1)", calls[0].Load(), calls[1].Load(), calls[2].Load())
+	}
+
+	// Settlement is once per operation, not once per Application. A fresh
+	// operation must execute each provider exactly once again.
+	second, err := app.Inspect(t.Context(), cli.InspectionRequest{})
+	if err != nil {
+		t.Fatalf("second Inspect() error = %v", err)
+	}
+	secondRoot := second.Commands[second.Selection.Command.Root]
+	for _, id := range secondRoot.CommandProviders {
+		if outcome := second.CommandProviders[id].Outcome; outcome != cli.CommandProviderOutcomeAccepted {
+			t.Fatalf("second-operation provider %d outcome = %v, want accepted", id, outcome)
+		}
+	}
+	if calls[0].Load() != 2 || calls[1].Load() != 2 || calls[2].Load() != 2 {
+		t.Fatalf("second-operation provider calls = (%d,%d,%d), want (2,2,2)", calls[0].Load(), calls[1].Load(), calls[2].Load())
+	}
+}
+
+func TestProviderConcurrentSettlementPreservesCanonicalEntryOrder(t *testing.T) {
+	t.Parallel()
+	type config = providerMaterializationConfig
+	definition := cli.Definition[config]{
+		Name: providerMaterializationToolName,
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				batch.Command(cli.Command[config]{Name: "first"})
+				return nil
+			})
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				batch.Command(cli.Command[config]{Name: "second"})
+				batch.Alias(cli.CommandPath{"first"}, cli.CommandAlias{Name: "first-alias"})
+				return nil
+			})
+			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[config]) error { return nil })
+		},
+	}
+	bad := 0
+	for range 256 {
+		app := providerMustCompilePublic(t, definition)
+		inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{})
+		if err != nil {
+			t.Fatalf("Inspect() error = %v", err)
+		}
+		inspectedRoot := inspection.Commands[inspection.Selection.Command.Root]
+		var entries []string
+		for _, id := range inspectedRoot.CommandEntries {
+			entry := inspection.CommandEntries[id]
+			if len(entry.TargetPath) == 0 {
+				t.Fatalf("entry %d has no canonical target path", id)
+			}
+			target := inspection.Commands[entry.TargetPath[len(entry.TargetPath)-1]].Name
+			if entry.Kind == cli.CommandEntryAlias {
+				entries = append(entries, "alias:"+target)
+				continue
+			}
+			entries = append(entries, target)
+		}
+		if got, want := fmt.Sprint(entries), fmt.Sprint([]string{"first", "second", "alias:first"}); got != want {
+			bad++
+			t.Logf("operation %d canonical entry order = %v, want %v", inspection.Selection.Command.Root, got, want)
+		}
+	}
+	if bad != 0 {
+		t.Fatalf("%d/256 concurrent settlements published completion order instead of declaration order", bad)
 	}
 }
 
@@ -1489,7 +1568,7 @@ func TestProviderPublicationScopeClosesSiblingTargetsWithoutOwningSiblingSubtree
 func TestProviderTargetsSettleAgainstCompleteCanonicalProviderNamespace(t *testing.T) {
 	t.Parallel()
 	type config = providerMaterializationConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -1505,7 +1584,8 @@ func TestProviderTargetsSettleAgainstCompleteCanonicalProviderNamespace(t *testi
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	canonical := root.Command("canonical")
 	alias := root.Alias("alias")
@@ -1521,7 +1601,7 @@ func TestProviderTargetsSettleAgainstCompleteCanonicalProviderNamespace(t *testi
 func TestProviderSettlementRejectsSymmetricCollisionAndUnresolvedTargetWithoutOrderWinner(t *testing.T) {
 	t.Parallel()
 	type config = providerMaterializationConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Dialect.CommandNormalization(cli.NameNormalizationASCIICaseFold)
@@ -1550,7 +1630,8 @@ func TestProviderSettlementRejectsSymmetricCollisionAndUnresolvedTargetWithoutOr
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
 		Args: []string{"survivor"},
@@ -1583,9 +1664,10 @@ func TestProviderCanceledOrFailedDemandSettlesOnceWithoutHiddenRetry(t *testing.
 	})
 	root := clitest.RootCommand()
 	provider := root.ProviderAt(0)
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"discarded"},
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure))),
@@ -1604,9 +1686,10 @@ func TestProviderCanceledOrFailedDemandSettlesOnceWithoutHiddenRetry(t *testing.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	before := calls.Load()
-	canceled := clitest.Inspect(ctx, app, cli.InspectionRequest{
+	inspectionRequest := cli.InspectionRequest{
 		Args: []string{"discarded"},
-	})
+	}
+	canceled := clitest.Inspect(ctx, app, inspectionRequest)
 	canceled.Require(t,
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderCancellation).Present()),
 		root.Command("discarded").ObservedDoesNotExist(),
@@ -1686,7 +1769,8 @@ func TestProviderCallbackPanicPropagatesBeforeAnyConcurrentPeerPublication(t *te
 		defer func() { recovered = recover() }()
 		_, _ = clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Inspection()
 	}()
-	if recovered != panicValue { //nolint:errorlint // The public callback panic value itself is the contract under test.
+	//nolint:err113,errorlint // Compare exact recovered panic payload; errors.Is would weaken the observed identity contract.
+	if recovered != panicValue {
 		t.Fatalf("recovered panic = %#v, want exact %#v", recovered, panicValue)
 	}
 	clitest.Schema(app).Require(t, clitest.CommandsExactly(clitest.RootCommand()))
@@ -1698,7 +1782,7 @@ func TestDemandedProviderFailurePreservesIndependentAcceptedPeerAndNoFailedOutpu
 	providerFailure := errors.New("provider failure")
 	failedCalls := 0
 	acceptedCalls := 0
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -1716,13 +1800,15 @@ func TestDemandedProviderFailurePreservesIndependentAcceptedPeerAndNoFailedOutpu
 				return providerFailure
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 	root := clitest.RootCommand()
 	acceptedProvider := root.ProviderAt(0)
 	failedProvider := root.ProviderAt(1)
-	proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{
+	request := cli.InspectionRequest{
 		Args: []string{"survivor"},
-	})
+	}
+	proof := clitest.Inspect(t.Context(), app, request)
 	proof.Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure))),
@@ -1743,7 +1829,7 @@ func TestDemandedProviderFailurePreservesIndependentAcceptedPeerAndNoFailedOutpu
 	}
 }
 
-func TestInvalidProviderPolicyAndAccessRemainRejectedAcrossOperations(t *testing.T) {
+func TestInvalidProviderPolicyAndAccessRemainInvalidAcrossOperations(t *testing.T) {
 	t.Parallel()
 	type config = providerMaterializationValueCopyConfig
 	tests := []struct {
@@ -1769,7 +1855,7 @@ func TestInvalidProviderPolicyAndAccessRemainRejectedAcrossOperations(t *testing
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			providerCalls := 0
-			app := clitest.Compile(t, cli.Definition[config]{
+			definition := cli.Definition[config]{
 				Name: providerMaterializationToolName,
 				Declare: func(root *cli.CommandBuilder[config]) {
 					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -1781,7 +1867,8 @@ func TestInvalidProviderPolicyAndAccessRemainRejectedAcrossOperations(t *testing
 						return nil
 					})
 				},
-			})
+			}
+			app := clitest.Compile(t, definition)
 			root := clitest.RootCommand()
 			provider := root.ProviderAt(0)
 			for run := 1; run <= 2; run++ {
@@ -1791,7 +1878,7 @@ func TestInvalidProviderPolicyAndAccessRemainRejectedAcrossOperations(t *testing
 					clitest.InspectionRejected(),
 					clitest.FailsWith(clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch))),
 					root.Command("remote").ObservedDoesNotExist(),
-					provider.Outcome(cli.CommandProviderOutcomeRejected),
+					provider.Outcome(cli.CommandProviderOutcomeInvalid),
 					provider.EntriesExactly(),
 				)
 				if providerCalls != run {
@@ -1904,6 +1991,49 @@ func TestProviderCancellationAtPublicationBoundariesHasDeterministicVisibility(t
 			provider.EntriesExactly(accepted.CanonicalEntry()),
 			accepted.Exists(),
 		)
+	})
+	t.Run("canceled operation cannot poison two later operations", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		var calls atomic.Int32
+		app := providerMustCompilePublic(t, cli.Definition[config]{
+			Name: providerMaterializationToolName,
+			Declare: func(root *cli.CommandBuilder[config]) {
+				root.Subcommands.CommandsFrom(func(ctx context.Context, batch *cli.CommandBatch[config]) error {
+					if calls.Add(1) == 1 {
+						close(started)
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					batch.Command(cli.Command[config]{Name: "survivor"})
+					return nil
+				})
+			},
+		})
+		root := clitest.RootCommand()
+		provider := root.ProviderAt(0)
+		ctx, cancel := context.WithCancel(t.Context())
+		first := make(chan clitest.InspectionResult, 1)
+		go func() { first <- clitest.Inspect(ctx, app, cli.InspectionRequest{}) }()
+		<-started
+		cancel()
+		proof := <-first
+		proof.Require(t,
+			clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderCancellation).Present()),
+			provider.Outcome(cli.CommandProviderOutcomeCanceled),
+			provider.EntriesExactly(),
+			root.Command("survivor").ObservedDoesNotExist(),
+		)
+		for attempt := 2; attempt <= 3; attempt++ {
+			clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
+				clitest.InspectionReady(),
+				provider.Outcome(cli.CommandProviderOutcomeAccepted),
+				root.Command("survivor").Exists(),
+			)
+			if got := calls.Load(); got != int32(attempt) {
+				t.Fatalf("operation %d provider calls = %d, want %d independent callbacks", attempt, got, attempt)
+			}
+		}
 	})
 }
 
@@ -2106,15 +2236,17 @@ func TestOneOperationModelViewKeepsProviderGrammarDomainPolicyLocalizationAndAcc
 
 func TestRejectedStagedProviderCandidatesLeaveNoPublicationLocalizationOrIdentityResidue(t *testing.T) {
 	t.Parallel()
-	type config = providerMaterializationConfig
+	type config struct{ Name string }
 	for _, test := range []struct {
-		name    string
-		declare func(*cli.CommandBuilder[config])
-		staged  []string
+		name        string
+		declare     func(*cli.CommandBuilder[config])
+		staged      []string
+		wantOutcome cli.CommandProviderOutcome
 	}{
 		{
-			name:   "mixed valid command and unresolved relationship",
-			staged: []string{"candidate", "broken"},
+			name:        "mixed valid command and unresolved relationship",
+			wantOutcome: cli.CommandProviderOutcomeRejected,
+			staged:      []string{"candidate", "broken"},
 			declare: func(root *cli.CommandBuilder[config]) {
 				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
 					batch.Localization(cli.Localization{
@@ -2131,8 +2263,9 @@ func TestRejectedStagedProviderCandidatesLeaveNoPublicationLocalizationOrIdentit
 			},
 		},
 		{
-			name:   "canonical namespace collision",
-			staged: []string{"same", "SAME"},
+			name:        "canonical namespace collision",
+			wantOutcome: cli.CommandProviderOutcomeInvalid,
+			staged:      []string{"same", "SAME"},
 			declare: func(root *cli.CommandBuilder[config]) {
 				root.Dialect.CommandNormalization(cli.NameNormalizationASCIICaseFold)
 				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -2163,7 +2296,7 @@ func TestRejectedStagedProviderCandidatesLeaveNoPublicationLocalizationOrIdentit
 				clitest.InspectionRejected(),
 				clitest.FailsWith(clitest.DiagnosticsExactly(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch))),
 				clitest.InspectionObservedCommandProvidersExactly(provider),
-				provider.Outcome(cli.CommandProviderOutcomeRejected),
+				provider.Outcome(test.wantOutcome),
 				provider.EntriesExactly(),
 			)
 			for _, name := range test.staged {
@@ -2185,14 +2318,15 @@ func TestProviderPanicRemainsOrdinaryPanic(t *testing.T) {
 	panicValue := &struct{ marker string }{
 		marker: "provider panic",
 	}
-	app, err := cli.Compile(cli.Definition[struct{}]{
+	definition := cli.Definition[struct{}]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[struct{}]) {
 			root.Subcommands.CommandsFrom(func(context.Context, *cli.CommandBatch[struct{}]) error {
 				panic(panicValue)
 			})
 		},
-	})
+	}
+	app, err := cli.Compile(definition)
 	if err != nil {
 		t.Fatalf("Compile() error = %v", err)
 	}
@@ -2463,7 +2597,7 @@ func TestProviderAccessSelectedAncestorPolarity(t *testing.T) {
 			proof.Require(t,
 				clitest.InspectionRejected(),
 				clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
-				clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeRejected),
+				clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeInvalid),
 			)
 		})
 	}
@@ -2474,14 +2608,15 @@ func TestProviderAccessRejectsForeignAcceptedDestination(t *testing.T) {
 
 	type config = providerMaterializationSourceValueConfig
 	var foreign cli.Destination[config, string]
-	clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: "foreign",
 		Declare: func(root *cli.CommandBuilder[config]) {
 			foreign = root.Values.String(&root.Config.Source)
 		},
-	})
+	}
+	clitest.Compile(t, definition)
 
-	app := clitest.Compile(t, cli.Definition[config]{
+	appDefinition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -2494,11 +2629,12 @@ func TestProviderAccessRejectsForeignAcceptedDestination(t *testing.T) {
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, appDefinition)
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
-		clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeRejected),
+		clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeInvalid),
 	)
 }
 
@@ -2508,7 +2644,7 @@ func TestProviderAccessRejectsStaleLocalDestinationFromPriorOperation(t *testing
 	type config = providerMaterializationSourceValueConfig
 	var stale cli.Destination[config, string]
 	providerCalls := 0
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
@@ -2531,7 +2667,8 @@ func TestProviderAccessRejectsStaleLocalDestinationFromPriorOperation(t *testing
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	root := clitest.RootCommand()
 	clitest.Inspect(t.Context(), app, cli.InspectionRequest{
@@ -2550,7 +2687,7 @@ func TestProviderAccessRejectsStaleLocalDestinationFromPriorOperation(t *testing
 	}).Require(t,
 		clitest.InspectionRejected(),
 		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
-		root.ProviderAt(0).Outcome(cli.CommandProviderOutcomeRejected),
+		root.ProviderAt(0).Outcome(cli.CommandProviderOutcomeInvalid),
 		root.Command("target").ObservedDoesNotExist(),
 	)
 	if providerCalls != 2 {
@@ -2725,7 +2862,7 @@ func TestProviderRuleAndAdvisoryDestinationPolarityReachesDraft(t *testing.T) {
 						proof.Require(t,
 							clitest.InspectionRejected(),
 							clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
-							clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeRejected),
+							clitest.RootCommand().ProviderAt(0).Outcome(cli.CommandProviderOutcomeInvalid),
 						)
 						return
 					}
@@ -2773,7 +2910,7 @@ func TestProviderRuleGroupAcceptedExternalDestinationReachesDraft(t *testing.T) 
 	t.Parallel()
 
 	type config = providerMaterializationSeedLocalConfig
-	app := clitest.Compile(t, cli.Definition[config]{
+	definition := cli.Definition[config]{
 		Name: providerMaterializationToolName,
 		Declare: func(root *cli.CommandBuilder[config]) {
 			seed := root.Values.String(&root.Config.Seed)
@@ -2788,7 +2925,8 @@ func TestProviderRuleGroupAcceptedExternalDestinationReachesDraft(t *testing.T) 
 				return nil
 			})
 		},
-	})
+	}
+	app := clitest.Compile(t, definition)
 
 	root := clitest.RootCommand()
 	target := root.Command("target")
@@ -2807,7 +2945,7 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 
 	t.Run("completion dependency", func(t *testing.T) {
 		t.Parallel()
-		app := clitest.Compile(t, cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: providerMaterializationToolName,
 			Declare: func(root *cli.CommandBuilder[config]) {
 				seed := root.Values.String(&root.Config.Seed)
@@ -2825,7 +2963,8 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 					return nil
 				})
 			},
-		})
+		}
+		app := clitest.Compile(t, definition)
 		root := clitest.RootCommand()
 		clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
 			clitest.InspectionReady(),
@@ -2836,7 +2975,7 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 
 	t.Run("nested provider dependency", func(t *testing.T) {
 		t.Parallel()
-		app := clitest.Compile(t, cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: providerMaterializationToolName,
 			Declare: func(root *cli.CommandBuilder[config]) {
 				seed := root.Values.String(&root.Config.Seed)
@@ -2859,7 +2998,8 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 					return nil
 				})
 			},
-		})
+		}
+		app := clitest.Compile(t, definition)
 		root := clitest.RootCommand()
 		target := root.Command("target")
 		clitest.Inspect(t.Context(), app, cli.InspectionRequest{
@@ -2875,7 +3015,7 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 
 	t.Run("shortcut default", func(t *testing.T) {
 		t.Parallel()
-		app := clitest.Compile(t, cli.Definition[config]{
+		definition := cli.Definition[config]{
 			Name: providerMaterializationToolName,
 			Declare: func(root *cli.CommandBuilder[config]) {
 				seed := root.Values.String(&root.Config.Seed)
@@ -2889,7 +3029,8 @@ func TestProviderAcceptedExternalDestinationCarrierPaths(t *testing.T) {
 					return nil
 				})
 			},
-		})
+		}
+		app := clitest.Compile(t, definition)
 		root := clitest.RootCommand()
 		shortcut := root.Shortcut("shortcut")
 		clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
@@ -3278,4 +3419,1061 @@ func TestProviderProducedCompletionConservesAvailabilityConditionState(t *testin
 			}
 		}
 	})
+}
+
+func TestProviderAliasPresentationUsesItsSemanticLocalizationOwner(t *testing.T) {
+	t.Parallel()
+	type config = providerLocalizationConfig
+
+	tests := []struct {
+		name              string
+		applicationSource string
+		applicationTarget string
+		providerSource    string
+		aliasDescription  string
+		wantDescription   string
+	}{
+		{
+			name:              "provider-owned alias description",
+			applicationSource: "remote alias",
+			applicationTarget: "application alias translation must not win",
+			providerSource:    "alias distant",
+			aliasDescription:  "remote alias",
+			wantDescription:   "alias distant",
+		},
+		{
+			name:              "target-owned inherited description",
+			applicationSource: "serve command",
+			applicationTarget: "commande servir",
+			providerSource:    "provider translation must not win",
+			wantDescription:   "commande servir",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[config]{
+				Name: "tool",
+				Localization: cli.Localization{
+					DefaultLocale: "en",
+					Bundles: []cli.TranslationBundle{{
+						Locale: "fr",
+						Translations: cli.Translations{
+							test.applicationSource: test.applicationTarget,
+						},
+					}},
+				},
+				Declare: func(root *cli.CommandBuilder[config]) {
+					root.Subcommands.Command(cli.Command[config]{
+						Name: "serve",
+						Description: cli.Description{
+							Short: "serve command",
+						},
+					})
+					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+						batch.Localization(cli.Localization{
+							DefaultLocale: "en",
+							Bundles: []cli.TranslationBundle{{
+								Locale: "fr",
+								Translations: cli.Translations{
+									test.applicationSource: test.providerSource,
+								},
+							}},
+						})
+						batch.Alias(cli.CommandPath{"serve"}, cli.CommandAlias{
+							Name: "remote",
+							Description: cli.Description{
+								Short: test.aliasDescription,
+							},
+						})
+						return nil
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+
+			completionRequest := cli.CompletionRequest{
+				Args: []string{""},
+				Cursor: cli.CompletionCursor{
+					Argument: 0,
+				},
+				Locale: "fr",
+				Client: cli.CompletionClient{
+					Capabilities: cli.CompletionClientCapabilities{
+						Descriptions: true,
+					},
+				},
+			}
+			clitest.Complete(t.Context(), app, completionRequest).Require(t,
+				clitest.CompletionItem("remote").Presentation("remote", test.wantDescription),
+			)
+		})
+	}
+}
+
+func TestDemandedEmptyProviderIsAcceptedNotNotNeededOrFailed(t *testing.T) {
+	t.Parallel()
+	type config = providerMaterializationConfig
+	calls := 0
+	definition := cli.Definition[config]{
+		Name: providerMaterializationToolName,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, _ *cli.CommandBatch[config]) error { calls++; return nil })
+		},
+	}
+	app := clitest.Compile(t, definition)
+	provider := clitest.RootCommand().ProviderAt(0)
+	for i := 1; i <= 2; i++ {
+		clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
+			clitest.InspectionReady(), clitest.DiagnosticsExactly(),
+			provider.Outcome(cli.CommandProviderOutcomeAccepted), provider.EntriesExactly(),
+			clitest.RootCommand().NamespaceCompleteness(cli.CommandNamespaceComplete),
+			clitest.InspectionObservedCommandProvidersExactly(provider),
+		)
+		if calls != i {
+			t.Fatalf("operation %d provider calls=%d, want one per operation", i, calls)
+		}
+	}
+}
+
+func TestProviderGrammarProfilePublicationKeepsSelectionScoped(t *testing.T) {
+	t.Parallel()
+	type config struct{ Name, Input string }
+	providerCalls, loadCalls := 0, 0
+	var executed []string
+	definition := cli.Definition[config]{
+		Name: "tool", Help: cli.HelpConfig{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Dialect.ResponseFiles(false)
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				providerCalls++
+				enabled := batch.Command(cli.Command[config]{
+					Name: "enabled",
+					Declare: func(child *cli.CommandBuilder[config]) {
+						child.Dialect.ResponseFiles(true)
+						child.Flags.String(&child.Config.Name).Long("name")
+					},
+					Run: func(_ context.Context, c *config) error {
+						executed = append(executed, c.Name)
+						return nil
+					},
+				})
+				batch.Alias(enabled, cli.CommandAlias{Name: "alias"})
+				batch.Shortcut(enabled, cli.CommandShortcut{Name: "quick", Args: []string{"--name", "shortcut"}})
+				batch.Command(cli.Command[config]{
+					Name: "disabled",
+					Declare: func(child *cli.CommandBuilder[config]) {
+						child.Dialect.ResponseFiles(false)
+						child.Arguments.String(&child.Config.Input, "input")
+					},
+				})
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	access := cli.ResponseFileAccess{Load: func(_ context.Context, r cli.ResponseFileRequest) (cli.ResponseFile, error) {
+		loadCalls++
+		if r.Path != "cfg" {
+			t.Fatalf("wrong selected loader path %q", r.Path)
+		}
+		return cli.ResponseFile{Key: r.Path, Content: []byte("--name loaded")}, nil
+	}}
+	for _, tc := range []struct {
+		args            []string
+		selected        string
+		loads           int
+		responseEnabled bool
+		wantValue       string
+	}{
+		{args: []string{"enabled", "@cfg"}, selected: "enabled", loads: 1, responseEnabled: true, wantValue: "loaded"},
+		{args: []string{"alias", "@cfg"}, selected: "enabled", loads: 1, responseEnabled: true, wantValue: "loaded"},
+		{args: []string{"disabled", "@cfg"}, selected: "disabled", loads: 0, responseEnabled: false, wantValue: "@cfg"},
+		{args: []string{"quick"}, selected: "enabled", loads: 0, responseEnabled: true, wantValue: "shortcut"},
+	} {
+		before := loadCalls
+		request := cli.InspectionRequest{Args: tc.args, ResponseFiles: access}
+		inspection, err := app.Inspect(t.Context(), request)
+		if err != nil || inspection.Status != cli.InspectionStatusReady {
+			t.Fatalf("Inspect(%q) status=%v err=%v", tc.args, inspection.Status, err)
+		}
+		if loadCalls-before != tc.loads {
+			t.Fatalf("Inspect(%q) loader calls=%d want=%d", tc.args, loadCalls-before, tc.loads)
+		}
+		selected := inspection.Commands[inspection.Selection.Command.Selected]
+		root := inspection.Commands[inspection.Selection.Command.Root]
+		if selected.Name != tc.selected || selected.Dialect == nil || selected.Dialect.ResponseFiles != tc.responseEnabled ||
+			root.Dialect == nil || root.Dialect.ResponseFiles {
+			t.Fatalf("selected=%#v root=%#v want selected %s response=%v", selected, root, tc.selected, tc.responseEnabled)
+		}
+		if len(selected.Values) != 1 || inspection.Values[selected.Values[0]].Representation == nil ||
+			inspection.Values[selected.Values[0]].Representation.Text != tc.wantValue {
+			t.Fatalf("selected %s value=%#v, want %q", tc.selected, selected.Values, tc.wantValue)
+		}
+	}
+	if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"quick"}}); err != nil {
+		t.Fatalf("Run provider shortcut: %v", err)
+	}
+	if len(executed) != 1 || executed[0] != "shortcut" || providerCalls != 5 {
+		t.Fatalf("provider calls=%d typed Run=%#v want five accepted program instances, shortcut", providerCalls, executed)
+	}
+}
+
+// A static lexical owner removed at the current release must not reject an
+// independently contributed provider owner of that spelling. Overlapping
+// recognition lifetimes must still reject the provider batch.
+func TestProviderLexicalCollisionRespectsDisjointStaticLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		withStatic   bool
+		static       cli.ReleaseLifecycle
+		wantAccepted bool
+	}{
+		{name: "disjoint lifetimes", withStatic: true, static: cli.ReleaseLifecycle{IntroducedIn: "1", RemovedIn: "2"}, wantAccepted: true},
+		{name: "overlapping lifetimes", withStatic: true, static: cli.ReleaseLifecycle{IntroducedIn: "1"}, wantAccepted: false},
+		{name: "provider without static peer", wantAccepted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[struct{}]{
+				Name:    "tool",
+				Release: cli.Release.Ordered("2", "1", "2"),
+				Declare: func(root *cli.CommandBuilder[struct{}]) {
+					if tc.withStatic {
+						root.Subcommands.Command(cli.Command[struct{}]{
+							Name: "reused", Release: tc.static,
+							Run: func(context.Context, *struct{}) error { return nil },
+						})
+					}
+					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+						batch.Command(cli.Command[struct{}]{
+							Name: "reused", Release: cli.ReleaseLifecycle{IntroducedIn: "2"},
+							Run: func(context.Context, *struct{}) error { return nil },
+						})
+						return nil
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+			provider := clitest.RootCommand().ProviderAt(0)
+			proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"reused"}})
+			if tc.wantAccepted {
+				inspection, err := proof.Inspection()
+				if err != nil {
+					t.Fatalf("disjoint reuse was rejected: status %v, error %v, providers %#v, diagnostics %#v", inspection.Status, err, inspection.CommandProviders, inspection.Diagnostics)
+				}
+				proof.Require(t,
+					clitest.InspectionReady(),
+					provider.Outcome(cli.CommandProviderOutcomeAccepted),
+					clitest.RootCommand().NamespaceCompleteness(cli.CommandNamespaceComplete),
+				)
+			} else {
+				proof.Require(t,
+					clitest.InspectionRejected(),
+					clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
+					provider.Outcome(cli.CommandProviderOutcomeRejected),
+					clitest.RootCommand().NamespaceCompleteness(cli.CommandNamespaceIncomplete),
+				)
+			}
+		})
+	}
+}
+
+func TestProviderStreamOrderFollowsDeclarationPositionNotCallbackCompletion(t *testing.T) {
+	t.Parallel()
+	entered := make(chan string, 2)
+	finished := make(chan string, 2)
+	release := map[string]chan struct{}{"first": make(chan struct{}), "second": make(chan struct{})}
+	var firstOnce, secondOnce sync.Once
+	releaseFirst := func() { firstOnce.Do(func() { close(release["first"]) }) }
+	releaseSecond := func() { secondOnce.Do(func() { close(release["second"]) }) }
+	t.Cleanup(func() { releaseFirst(); releaseSecond() })
+	provide := func(label, command string) cli.CommandProvider[struct{}] {
+		return func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+			entered <- label
+			<-release[label]
+			batch.Command(cli.Command[struct{}]{Name: command})
+			finished <- label
+			return nil
+		}
+	}
+	definition := cli.Definition[struct{}]{
+		Name:            "tool",
+		Help:            cli.HelpConfig{Disabled: true},
+		ShellCompletion: cli.ShellCompletion{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "before"})
+			root.Subcommands.CommandsFrom(provide("first", "dynamic-first"))
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "middle"})
+			root.Subcommands.CommandsFrom(provide("second", "dynamic-second"))
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "after"})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	type result struct {
+		inspection cli.Inspection
+		err        error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{})
+		done <- result{inspection: inspection, err: err}
+	}()
+	seen := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case label := <-entered:
+			seen[label] = true
+		case <-deadline:
+			t.Fatalf("provider callbacks did not both enter; seen=%v", seen)
+		}
+	}
+	// The later provider must finish before the earlier one is released, so the
+	// canonical declaration order cannot be explained by callback completion order.
+	releaseSecond()
+	select {
+	case label := <-finished:
+		if label != "second" {
+			t.Fatalf("provider %q finished before the deliberately released later provider", label)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("later provider did not finish after its release")
+	}
+	releaseFirst()
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Inspection did not complete after provider release")
+	}
+	if got.err != nil {
+		t.Fatalf("Inspect() error = %v", got.err)
+	}
+	root := got.inspection.Commands[got.inspection.Selection.Command.Root]
+	names := make([]string, 0, len(root.Children))
+	for _, id := range root.Children {
+		names = append(names, got.inspection.Commands[id].Name)
+	}
+	want := []string{"before", "dynamic-first", "middle", "dynamic-second", "after"}
+	if fmt.Sprint(names) != fmt.Sprint(want) {
+		t.Fatalf("canonical child stream = %v, want %v", names, want)
+	}
+}
+
+func TestProviderTargetsRejectNonCanonicalTargetLanguage(t *testing.T) {
+	t.Parallel()
+	type config = providerMaterializationConfig
+	declareChain := func(first, second func(*cli.CommandBatch[config])) func(*cli.CommandBuilder[config]) {
+		return func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				batch.Command(cli.Command[config]{Name: "canonical", Run: func(context.Context, *config) error { return nil }})
+				return nil
+			})
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				first(batch)
+				return nil
+			})
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				second(batch)
+				return nil
+			})
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		declare func(*cli.CommandBuilder[config])
+	}{
+		{
+			name: "alias of alias",
+			declare: declareChain(
+				func(batch *cli.CommandBatch[config]) {
+					batch.Alias(cli.CommandPath{"canonical"}, cli.CommandAlias{Name: "first-alias"})
+				},
+				func(batch *cli.CommandBatch[config]) {
+					batch.Alias(cli.CommandPath{"first-alias"}, cli.CommandAlias{Name: "second-alias"})
+				},
+			),
+		},
+		{
+			name: "shortcut of shortcut",
+			declare: declareChain(
+				func(batch *cli.CommandBatch[config]) {
+					batch.Shortcut(cli.CommandPath{"canonical"}, cli.CommandShortcut{Name: "first-quick"})
+				},
+				func(batch *cli.CommandBatch[config]) {
+					batch.Shortcut(cli.CommandPath{"first-quick"}, cli.CommandShortcut{Name: "second-quick"})
+				},
+			),
+		},
+		{
+			name: "prefix target spelling",
+			declare: func(root *cli.CommandBuilder[config]) {
+				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+					batch.Command(cli.Command[config]{Name: "canonical", Run: func(context.Context, *config) error { return nil }})
+					return nil
+				})
+				root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+					batch.Alias(cli.CommandPath{"canon"}, cli.CommandAlias{Name: "prefix-alias"})
+					return nil
+				})
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			app := providerMustCompilePublic(t, cli.Definition[config]{
+				Name:    providerMaterializationToolName,
+				Declare: test.declare,
+			})
+			clitest.Inspect(t.Context(), app, cli.InspectionRequest{}).Require(t,
+				clitest.InspectionRejected(),
+				clitest.FailsWith(clitest.DiagnosticAt(0).Code(cli.DiagnosticInvalidCommandBatch)),
+			)
+		})
+	}
+}
+
+func TestProviderAliasHandleSurvivesSameNameDecoy(t *testing.T) {
+	t.Parallel()
+	type config = providerMaterializationConfig
+	definition := cli.Definition[config]{
+		Name: providerMaterializationToolName,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				target := batch.Command(cli.Command[config]{Name: "target"})
+				batch.Command(cli.Command[config]{Name: "outer", Declare: func(parent *cli.CommandBuilder[config]) {
+					parent.Subcommands.Command(cli.Command[config]{Name: "target"})
+				}})
+				batch.Alias(target, cli.CommandAlias{Name: "chosen"})
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"chosen"}}).Require(t,
+		clitest.InspectionReady(),
+		clitest.Command("target").Selected(),
+		clitest.RootCommand().Alias("chosen").Selected(),
+	)
+}
+
+func TestActionNamespaceDoesNotDemandUnrelatedChildProvider(t *testing.T) {
+	t.Parallel()
+	type config = providerMaterializationConfig
+	childCalls := 0
+	definition := cli.Definition[config]{
+		Name: "actions",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.Command(cli.Command[config]{Name: "unrelated", Declare: func(child *cli.CommandBuilder[config]) {
+				child.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+					childCalls++
+					batch.Command(cli.Command[config]{Name: "nested"})
+					return nil
+				})
+			}})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"--help"}}).Require(t,
+		clitest.InspectionReady(),
+	)
+	if childCalls != 0 {
+		t.Fatalf("help action materialized unrelated child provider %d times", childCalls)
+	}
+}
+
+func TestProviderTargetsAcceptImmediateCanonicalAliasAndShortcutTargets(t *testing.T) {
+	t.Parallel()
+	type config struct{ Name string }
+	for _, test := range []struct {
+		name  string
+		entry string
+		add   func(*cli.CommandBatch[config])
+	}{
+		{
+			name:  "alias targets canonical command",
+			entry: "canonical-alias",
+			add: func(batch *cli.CommandBatch[config]) {
+				batch.Alias(cli.CommandPath{"canonical"}, cli.CommandAlias{Name: "canonical-alias"})
+			},
+		},
+		{
+			name:  "shortcut targets canonical command",
+			entry: "canonical-quick",
+			add: func(batch *cli.CommandBatch[config]) {
+				batch.Shortcut(cli.CommandPath{"canonical"}, cli.CommandShortcut{Name: "canonical-quick", Args: []string{"--name", "shortcut"}})
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[config]{
+				Name: providerMaterializationToolName,
+				Declare: func(root *cli.CommandBuilder[config]) {
+					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+						batch.Command(cli.Command[config]{Name: "canonical", Declare: func(target *cli.CommandBuilder[config]) {
+							target.Flags.String(&target.Config.Name).Long("name")
+						}})
+						return nil
+					})
+					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+						test.add(batch)
+						return nil
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+			inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{test.entry}})
+			if err != nil {
+				for _, diagnostic := range cli.Diagnostics(err).Diagnostics {
+					t.Logf("observed diagnostic code=%v message=%q", diagnostic.Code, diagnostic.Message)
+				}
+				t.Fatalf("Inspect(%s) status=%v error=%v; want ready selection of the immediate canonical command", test.entry, inspection.Status, err)
+			}
+			clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{test.entry}}).Require(t,
+				clitest.InspectionReady(),
+				clitest.Command("canonical").Exists(),
+				clitest.Command("canonical").Selected(),
+			)
+		})
+	}
+}
+
+func TestProviderInvertedCompletionPreservesCrossFamilyDeclarationOrder(t *testing.T) {
+	t.Parallel()
+	type config struct{ First, Second string }
+	entered := make(chan string, 2)
+	finished := make(chan string, 2)
+	release := map[string]chan struct{}{"first": make(chan struct{}), "second": make(chan struct{})}
+	var firstOnce, secondOnce sync.Once
+	releaseFirst := func() { firstOnce.Do(func() { close(release["first"]) }) }
+	releaseSecond := func() { secondOnce.Do(func() { close(release["second"]) }) }
+	t.Cleanup(func() { releaseFirst(); releaseSecond() })
+	provide := func(label, command string) cli.CommandProvider[config] {
+		return func(_ context.Context, batch *cli.CommandBatch[config]) error {
+			entered <- label
+			<-release[label]
+			batch.Command(cli.Command[config]{Name: command})
+			finished <- label
+			return nil
+		}
+	}
+	definition := cli.Definition[config]{
+		Name:            "tool",
+		Help:            cli.HelpConfig{Disabled: true},
+		ShellCompletion: cli.ShellCompletion{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			first := root.Values.String(&root.Config.First)
+			root.Flags.ValueFor(first).Long("first")
+			second := root.Values.String(&root.Config.Second)
+			root.Flags.ValueFor(second).Long("second")
+			root.Advisory.Always(cli.Advisory{Code: "notice-a", Severity: cli.NoticeSeverityInformation, Message: "a"})
+			root.Advisory.Always(cli.Advisory{Code: "notice-b", Severity: cli.NoticeSeverityInformation, Message: "b"})
+			source := root.Signals.Source(cli.SignalSource[string]{
+				Signals: []cli.SignalDescriptor[string]{{Signal: "reload", Fidelity: cli.SignalSourceDeliveryFidelityExact}},
+				Open: func(context.Context) (cli.SignalStream[string], error) {
+					return cli.SignalStream[string]{Receive: func(ctx context.Context) (cli.SignalNotification[string], error) {
+						<-ctx.Done()
+						return cli.SignalNotification[string]{}, ctx.Err()
+					}}, nil
+				},
+			})
+			signal := source.Signal("reload")
+			root.Signals.Policy(root.Signals.Match.On(signal).Hint("signal-a").Each(), root.Signals.Action.Ignore())
+			root.Signals.Policy(root.Signals.Match.On(signal).Hint("signal-b").Each(), root.Signals.Action.Ignore())
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "before"})
+			root.Subcommands.CommandsFrom(provide("first", "dynamic-first"))
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "middle"})
+			root.Subcommands.CommandsFrom(provide("second", "dynamic-second"))
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "after"})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	type result struct {
+		inspection cli.Inspection
+		err        error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"--first", "one", "--second", "two"}})
+		done <- result{inspection: inspection, err: err}
+	}()
+	seen := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case label := <-entered:
+			seen[label] = true
+		case <-deadline:
+			t.Fatalf("provider callbacks did not both enter; seen=%v", seen)
+		}
+	}
+	releaseSecond()
+	select {
+	case label := <-finished:
+		if label != "second" {
+			t.Fatalf("provider %q finished before the deliberately released later provider", label)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("later provider did not finish after its release")
+	}
+	releaseFirst()
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Inspection did not complete after provider release")
+	}
+	if got.err != nil {
+		t.Fatalf("Inspect() error = %v", got.err)
+	}
+	root := got.inspection.Commands[got.inspection.Selection.Command.Root]
+	commandNames := make([]string, 0, len(root.Children))
+	for _, id := range root.Children {
+		commandNames = append(commandNames, got.inspection.Commands[id].Name)
+	}
+	wantCommands := []string{"before", "dynamic-first", "middle", "dynamic-second", "after"}
+	if fmt.Sprint(commandNames) != fmt.Sprint(wantCommands) {
+		t.Fatalf("cross-family command order = %v, want %v", commandNames, wantCommands)
+	}
+	if len(root.Values) != 2 {
+		t.Fatalf("root value relationships = %v", root.Values)
+	}
+	valueTexts := make([]string, 0, len(root.Values))
+	for _, id := range root.Values {
+		value := got.inspection.Values[id]
+		if value.Representation == nil {
+			t.Fatalf("value %d has no representation: %#v", id, value)
+		}
+		valueTexts = append(valueTexts, value.Representation.Text)
+	}
+	if fmt.Sprint(valueTexts) != fmt.Sprint([]string{"one", "two"}) {
+		t.Fatalf("cross-family value order = %v, want [one two]", valueTexts)
+	}
+	if len(root.SignalPolicies) != 2 {
+		t.Fatalf("signal policy relationships = %v", root.SignalPolicies)
+	}
+	hints := make([]string, 0, len(root.SignalPolicies))
+	for _, id := range root.SignalPolicies {
+		hints = append(hints, got.inspection.SignalPolicies[id].Hint)
+	}
+	if fmt.Sprint(hints) != fmt.Sprint([]string{"signal-a", "signal-b"}) {
+		t.Fatalf("cross-family signal order = %v, want [signal-a signal-b]", hints)
+	}
+	if len(root.Advisories) != 2 {
+		t.Fatalf("advisory relationships = %#v", root.Advisories)
+	}
+	advisoryCodes := make([]string, 0, len(root.Advisories))
+	for _, advisory := range root.Advisories {
+		advisoryCodes = append(advisoryCodes, string(advisory.Code))
+	}
+	if fmt.Sprint(advisoryCodes) != fmt.Sprint([]string{"notice-a", "notice-b"}) {
+		t.Fatalf("cross-family advisory order = %v, want [notice-a notice-b]", advisoryCodes)
+	}
+	noticeCodes := make([]string, 0, len(got.inspection.Notices))
+	for _, notice := range got.inspection.Notices {
+		noticeCodes = append(noticeCodes, string(notice.AdvisoryCode))
+	}
+	if fmt.Sprint(noticeCodes) != fmt.Sprint([]string{"notice-a", "notice-b"}) {
+		t.Fatalf("cross-family notice order = %v, want [notice-a notice-b]", noticeCodes)
+	}
+}
+
+func TestProviderAndDynamicDomainSettleOncePerOperationAndAgainOnFreshOperation(t *testing.T) {
+	t.Parallel()
+	type config struct{ A, B string }
+	var providerCalls, domainCalls atomic.Int32
+	definition := cli.Definition[config]{
+		Name:            "tool",
+		Help:            cli.HelpConfig{Disabled: true},
+		ShellCompletion: cli.ShellCompletion{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			domain := root.Values.Domain(func(_ context.Context, _ *config, _ cli.Dependencies, builder *cli.ValueDomainBuilder[string]) error {
+				domainCalls.Add(1)
+				builder.Value("one", "one")
+				return nil
+			})
+			a := root.Values.Value(&root.Config.A, domain)
+			root.Flags.ValueFor(a).Long("a")
+			b := root.Values.Value(&root.Config.B, domain)
+			root.Flags.ValueFor(b).Long("b")
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				providerCalls.Add(1)
+				batch.Command(cli.Command[struct{}]{Name: "remote"})
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	request := cli.InspectionRequest{Args: []string{"--a", "one", "--b", "one"}}
+	var group sync.WaitGroup
+	inspections := make([]cli.Inspection, 2)
+	for index := range inspections {
+		group.Go(func() {
+			inspection, err := app.Inspect(t.Context(), request)
+			if err != nil {
+				t.Errorf("concurrent Inspect %d error = %v", index, err)
+				return
+			}
+			inspections[index] = inspection
+		})
+	}
+	group.Wait()
+	if t.Failed() {
+		return
+	}
+	if providerCalls.Load() != 2 || domainCalls.Load() != 2 {
+		t.Fatalf("two concurrent operations calls provider/domain = %d/%d, want 2/2 (once per operation)", providerCalls.Load(), domainCalls.Load())
+	}
+	for index, inspection := range inspections {
+		root := inspection.Commands[inspection.Selection.Command.Root]
+		if len(root.Values) != 2 {
+			t.Fatalf("operation %d root values = %v", index, root.Values)
+		}
+		if len(inspection.ValueDomains) == 0 {
+			t.Fatalf("operation %d has no materialized value domain", index)
+		}
+		matched := 0
+		for _, domain := range inspection.ValueDomains {
+			if len(domain.Uses) != 2 {
+				continue
+			}
+			matched++
+			if len(domain.Entries) != 1 {
+				t.Fatalf("operation %d domain entries = %#v", index, domain.Entries)
+			}
+		}
+		if matched != 1 {
+			t.Fatalf("operation %d authored domain projections = %d, want 1 shared domain with two uses", index, matched)
+		}
+	}
+	fresh, err := app.Inspect(t.Context(), request)
+	if err != nil {
+		t.Fatalf("fresh Inspect() error = %v", err)
+	}
+	if providerCalls.Load() != 3 || domainCalls.Load() != 3 {
+		t.Fatalf("fresh-operation calls provider/domain = %d/%d, want 3/3 (once more per operation)", providerCalls.Load(), domainCalls.Load())
+	}
+	if fresh.Status != cli.InspectionStatusReady {
+		t.Fatalf("fresh inspection status = %v", fresh.Status)
+	}
+}
+
+type providerParityConfig struct {
+	Name   string
+	Events <-chan cli.SignalEvent
+}
+
+func declareProviderParityCommand(command *cli.CommandBuilder[providerParityConfig]) {
+	name := command.Values.String(&command.Config.Name)
+	command.Flags.ValueFor(name).Long("name")
+	command.Rule.Require(name)
+	command.Advisory.Always(cli.Advisory{
+		Code:     "parity-notice",
+		Severity: cli.NoticeSeverityInformation,
+		Message:  "parity",
+	})
+	command.Signals.Policy(command.Signals.Match.Interrupt().Each(), command.Signals.Action.Ignore())
+	command.Subcommands.Command(cli.Command[struct{}]{
+		Name:        "leaf",
+		Description: cli.Description{Short: "leaf"},
+	})
+}
+
+func TestStaticAndProviderDeclarationsPreserveCrossFamilyParity(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name:            "tool",
+		Release:         cli.Release.Ordered("1", "1"),
+		Help:            cli.HelpConfig{Disabled: false},
+		ShellCompletion: cli.ShellCompletion{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[providerParityConfig]{
+				Name:    "static",
+				Release: cli.ReleaseLifecycle{IntroducedIn: "1"},
+				Declare: declareProviderParityCommand,
+			})
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				batch.Command(cli.Command[providerParityConfig]{
+					Name:    "dynamic",
+					Release: cli.ReleaseLifecycle{IntroducedIn: "1"},
+					Declare: declareProviderParityCommand,
+				})
+				return nil
+			})
+		},
+	}
+	app, compileErr := cli.Compile(definition)
+	if compileErr != nil {
+		t.Fatalf("Compile() error = %v", compileErr)
+	}
+	schema := app.Schema()
+
+	// Identity and ordering parity: the static Schema command and the accepted
+	// provider command carry the same cross-family declaration shape and order.
+	var staticID cli.CommandID
+	for id, command := range schema.Commands {
+		if command.Name == "static" {
+			staticID = id
+		}
+	}
+	if staticID == 0 {
+		t.Fatal("static parity command missing")
+	}
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"dynamic"}})
+	if err != nil || inspection.Status != cli.InspectionStatusReady {
+		t.Fatalf("dynamic Inspect() status=%v error=%v", inspection.Status, err)
+	}
+	var dynamicID cli.CommandID
+	for id, command := range inspection.Commands {
+		if command.Name == "dynamic" {
+			dynamicID = id
+		}
+	}
+	if dynamicID == 0 {
+		t.Fatal("dynamic parity command missing")
+	}
+	static := schema.Commands[staticID]
+	dynamic := inspection.Commands[dynamicID]
+	if static.Origin != cli.DeclarationOriginApplication || dynamic.Origin != cli.DeclarationOriginProvider {
+		t.Fatalf("parity command origins static=%v dynamic=%v", static.Origin, dynamic.Origin)
+	}
+	if len(static.Values) != 1 || len(dynamic.Values) != 1 ||
+		static.Values[0] == 0 || dynamic.Values[0] == 0 {
+		t.Fatalf("parity values static=%v dynamic=%v", static.Values, dynamic.Values)
+	}
+	if len(static.Flags) != 1 || len(dynamic.Flags) != 1 ||
+		static.Flags[0] == 0 || dynamic.Flags[0] == 0 {
+		t.Fatalf("parity flags static=%v dynamic=%v", static.Flags, dynamic.Flags)
+	}
+	if len(static.Rules) != 1 || len(dynamic.Rules) != 1 ||
+		static.Rules[0].Kind != cli.RuleRequire || dynamic.Rules[0].Kind != cli.RuleRequire {
+		t.Fatalf("parity rules static=%#v dynamic=%#v", static.Rules, dynamic.Rules)
+	}
+	if len(static.Advisories) != 1 || len(dynamic.Advisories) != 1 ||
+		static.Advisories[0].Code != dynamic.Advisories[0].Code ||
+		static.Advisories[0].Severity != dynamic.Advisories[0].Severity {
+		t.Fatalf("parity advisories static=%#v dynamic=%#v", static.Advisories, dynamic.Advisories)
+	}
+	if len(static.SignalPolicies) != 1 || len(dynamic.SignalPolicies) != 1 {
+		t.Fatalf("parity signal policies static=%v dynamic=%v", static.SignalPolicies, dynamic.SignalPolicies)
+	}
+	staticPolicy := schema.SignalPolicies[static.SignalPolicies[0]]
+	dynamicPolicy := inspection.SignalPolicies[dynamic.SignalPolicies[0]]
+	if staticPolicy.Selector.Kind != dynamicPolicy.Selector.Kind ||
+		staticPolicy.Aggregation != dynamicPolicy.Aggregation ||
+		len(staticPolicy.Actions) != len(dynamicPolicy.Actions) ||
+		staticPolicy.Actions[0].Kind != dynamicPolicy.Actions[0].Kind {
+		t.Fatalf("parity signal policy static=%#v dynamic=%#v", staticPolicy, dynamicPolicy)
+	}
+	if static.LifecycleState != dynamic.LifecycleState {
+		t.Fatalf("parity lifecycle static=%v dynamic=%v", static.LifecycleState, dynamic.LifecycleState)
+	}
+	if len(static.Children) != 1 || len(dynamic.Children) != 1 ||
+		schema.Commands[static.Children[0]].Name != inspection.Commands[dynamic.Children[0]].Name {
+		t.Fatalf("parity children static=%v dynamic=%v", static.Children, dynamic.Children)
+	}
+
+	// Help parity: the same semantic command shape renders the same presentation
+	// apart from the selected command spelling.
+	var staticHelp, dynamicHelp strings.Builder
+	request := cli.RunRequest{Args: []string{"static", "--help"}, Stdout: &staticHelp}
+	if err := app.Run(t.Context(), request); err != nil {
+		t.Fatalf("static Help error = %v", err)
+	}
+	runRequest := cli.RunRequest{Args: []string{"dynamic", "--help"}, Stdout: &dynamicHelp}
+	if err := app.Run(t.Context(), runRequest); err != nil {
+		t.Fatalf("dynamic Help error = %v", err)
+	}
+	staticText := strings.ReplaceAll(staticHelp.String(), "static", "parity")
+	dynamicText := strings.ReplaceAll(dynamicHelp.String(), "dynamic", "parity")
+	if staticText == "" || staticText != dynamicText {
+		t.Fatalf("Help parity mismatch:\nstatic:\n%s\ndynamic:\n%s", staticHelp.String(), dynamicHelp.String())
+	}
+
+	// Validation parity: the same invalid policy is rejected for both static
+	// authoring and provider publication.
+	invalid := func(command *cli.CommandBuilder[providerParityConfig]) {
+		name := command.Values.String(&command.Config.Name)
+		command.Rule.Match(name, "[")
+	}
+	if _, err := cli.Compile(cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[providerParityConfig]{Name: "static", Declare: invalid})
+		},
+	}); err == nil {
+		t.Fatal("static invalid provider-parity declaration was accepted")
+	}
+	appDefinition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				batch.Command(cli.Command[providerParityConfig]{Name: "dynamic", Declare: invalid})
+				return nil
+			})
+		},
+	}
+	invalidApp := clitest.Compile(t, appDefinition)
+	clitest.Inspect(t.Context(), invalidApp, cli.InspectionRequest{Args: []string{"dynamic"}}).Require(t,
+		clitest.InspectionRejected(),
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
+	)
+}
+
+// Provider-produced declarations retain their own canonical child-local
+// ordering across values, flags, advisories and Notices.
+// Reversed provider *batch* completion is covered separately by the ART-ORDER
+// regression; this test does not pretend one callback can reorder two batches.
+func TestProviderChildCrossFamilyRecordsPreserveAuthoredOrder(t *testing.T) {
+	t.Parallel()
+	type childConfig struct{ First, Second string }
+	definition := cli.Definition[struct{}]{
+		Name:            "tool",
+		Help:            cli.HelpConfig{Disabled: true},
+		ShellCompletion: cli.ShellCompletion{Disabled: true},
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				batch.Command(cli.Command[childConfig]{
+					Name: "dynamic",
+					Declare: func(child *cli.CommandBuilder[childConfig]) {
+						first := child.Values.String(&child.Config.First)
+						child.Flags.ValueFor(first).Long("first")
+						second := child.Values.String(&child.Config.Second)
+						child.Flags.ValueFor(second).Long("second")
+						child.Advisory.Always(cli.Advisory{Code: "child-first", Severity: cli.NoticeSeverityInformation, Message: "first"})
+						child.Advisory.Always(cli.Advisory{Code: "child-second", Severity: cli.NoticeSeverityInformation, Message: "second"})
+					},
+				})
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	inspection, err := app.Inspect(t.Context(), cli.InspectionRequest{Args: []string{"dynamic", "--first", "one", "--second", "two"}})
+	if err != nil || inspection.Status != cli.InspectionStatusReady {
+		t.Fatalf("Inspect(dynamic) status=%v error=%v", inspection.Status, err)
+	}
+	cmd := inspection.Commands[inspection.Selection.Command.Selected]
+	if cmd.Name != "dynamic" || cmd.Origin != cli.DeclarationOriginProvider || len(cmd.Values) != 2 || len(cmd.Flags) != 2 ||
+		len(cmd.Advisories) != 2 {
+		t.Fatalf("provider child cross-family shape = %#v", cmd)
+	}
+	for i, want := range []string{"one", "two"} {
+		value := inspection.Values[cmd.Values[i]]
+		if value.Representation == nil || value.Representation.Text != want {
+			t.Fatalf("provider value at position %d = %#v, want %q", i, value, want)
+		}
+		if inspection.Flags[cmd.Flags[i]].Destination != cmd.Values[i] {
+			t.Fatalf("provider flag at position %d does not preserve matching value identity", i)
+		}
+	}
+	for i, want := range []cli.AdvisoryCode{"child-first", "child-second"} {
+		if cmd.Advisories[i].Code != want {
+			t.Fatalf("provider advisory at position %d = %#v, want %q", i, cmd.Advisories[i], want)
+		}
+	}
+	noticeCodes := make([]cli.AdvisoryCode, 0, len(inspection.Notices))
+	for _, notice := range inspection.Notices {
+		noticeCodes = append(noticeCodes, notice.AdvisoryCode)
+	}
+	if !slices.Equal(noticeCodes, []cli.AdvisoryCode{"child-first", "child-second"}) {
+		t.Fatalf("provider Notice order = %v, want child-first then child-second", noticeCodes)
+	}
+}
+
+// A provider's own canonical names may be reused when their release lifetimes
+// cannot coexist. An overlapping pair is intrinsically invalid, not a
+// settlement rejection against a separate provider or static declaration.
+func TestProviderBatchCanonicalNameReuseFollowsReleaseLifetimes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		first        cli.ReleaseLifecycle
+		wantAccepted bool
+	}{
+		{
+			name:         "disjoint provider contributions",
+			first:        cli.ReleaseLifecycle{IntroducedIn: "1", RemovedIn: "2"},
+			wantAccepted: true,
+		},
+		{
+			name:  "overlapping provider contributions",
+			first: cli.ReleaseLifecycle{IntroducedIn: "1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			definition := cli.Definition[struct{}]{
+				Name:    "tool",
+				Release: cli.Release.Ordered("2", "1", "2"),
+				Declare: func(root *cli.CommandBuilder[struct{}]) {
+					root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+						batch.Command(cli.Command[struct{}]{
+							Name:    "reused",
+							Release: tc.first,
+						})
+						batch.Command(cli.Command[struct{}]{
+							Name:    "reused",
+							Release: cli.ReleaseLifecycle{IntroducedIn: "2"},
+						})
+						return nil
+					})
+				},
+			}
+			app := clitest.Compile(t, definition)
+			root := clitest.RootCommand()
+			provider := root.ProviderAt(0)
+			proof := clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"reused"}})
+			if tc.wantAccepted {
+				proof.Require(t,
+					clitest.InspectionReady(),
+					provider.Outcome(cli.CommandProviderOutcomeAccepted),
+					root.Command("reused").Exists(),
+				)
+				return
+			}
+			proof.Require(t,
+				clitest.InspectionRejected(),
+				clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
+				provider.Outcome(cli.CommandProviderOutcomeInvalid),
+				provider.EntriesExactly(),
+				root.Command("reused").ObservedDoesNotExist(),
+			)
+		})
+	}
+}
+
+// One intrinsically invalid batch must not convert a separately valid peer
+// into a collision or publish any entry from the invalid batch.
+func TestProviderInvalidBatchDoesNotPoisonIndependentPeer(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				batch.Command(cli.Command[struct{}]{Name: "serve"})
+				batch.Command(cli.Command[struct{}]{Name: "serve"})
+				return nil
+			})
+			root.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[struct{}]) error {
+				batch.Command(cli.Command[struct{}]{Name: "serve"})
+				return nil
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	root := clitest.RootCommand()
+	invalid := root.ProviderAt(0)
+	peer := root.ProviderAt(1)
+	clitest.Inspect(t.Context(), app, cli.InspectionRequest{Args: []string{"serve"}}).Require(t,
+		clitest.InspectionRejected(),
+		clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticInvalidCommandBatch).Present()),
+		invalid.Outcome(cli.CommandProviderOutcomeInvalid),
+		invalid.EntriesExactly(),
+		peer.Outcome(cli.CommandProviderOutcomeAccepted),
+	)
 }

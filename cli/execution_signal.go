@@ -25,11 +25,11 @@ type signalEndpointOverflowError struct {
 	Buffered int
 }
 
-func (overflow *signalEndpointOverflowError) Error() string {
-	if overflow == nil {
+func (o *signalEndpointOverflowError) Error() string {
+	if o == nil {
 		return "signal endpoint overflow"
 	}
-	return fmt.Sprintf("signal endpoint overflow: capacity %d, buffered %d", overflow.Capacity, overflow.Buffered)
+	return fmt.Sprintf("signal endpoint overflow: capacity %d, buffered %d", o.Capacity, o.Buffered)
 }
 
 // runSignalEndpoint is a bounded frontend-owned producer. Delivery never waits
@@ -52,48 +52,48 @@ func openSignalEndpoint[T any](capacity int) (*runSignalEndpoint[T], error) {
 	return endpoint, nil
 }
 
-func (endpoint *runSignalEndpoint[T]) Receive() <-chan T {
-	if endpoint == nil {
+func (e *runSignalEndpoint[T]) Receive() <-chan T {
+	if e == nil {
 		return nil
 	}
-	endpoint.mu.RLock()
-	defer endpoint.mu.RUnlock()
-	return endpoint.channel
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.channel
 }
 
-func (endpoint *runSignalEndpoint[T]) Deliver(value T) error {
-	if endpoint == nil {
+func (e *runSignalEndpoint[T]) Deliver(value T) error {
+	if e == nil {
 		return errSignalEndpointClosed
 	}
 
-	endpoint.mu.RLock()
-	defer endpoint.mu.RUnlock()
-	if endpoint.closed {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
 		return errSignalEndpointClosed
 	}
 	select {
-	case endpoint.channel <- value:
+	case e.channel <- value:
 		return nil
 	default:
 		failure := &signalEndpointOverflowError{
-			Capacity: cap(endpoint.channel),
-			Buffered: len(endpoint.channel),
+			Capacity: cap(e.channel),
+			Buffered: len(e.channel),
 		}
 		return failure
 	}
 }
 
-func (endpoint *runSignalEndpoint[T]) Close() {
-	if endpoint == nil {
+func (e *runSignalEndpoint[T]) Close() {
+	if e == nil {
 		return
 	}
-	endpoint.mu.Lock()
-	defer endpoint.mu.Unlock()
-	if endpoint.closed {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
 		return
 	}
-	endpoint.closed = true
-	close(endpoint.channel)
+	e.closed = true
+	close(e.channel)
 }
 
 // signalEndpointBinding is an execution-plan adapter for one deduplicated
@@ -101,15 +101,24 @@ func (endpoint *runSignalEndpoint[T]) Close() {
 // private. Restore is used only if final watch publication fails. Close owns
 // the private producer/resource and must not depend on the application field
 // still containing the installed endpoint value.
-type signalEndpointBinding[C any] struct {
+type signalEndpointBinding struct {
 	ID      SignalEndpointID
-	Install func(*C)
-	Restore func(*C)
+	Install func()
+	Restore func()
 	Close   func()
 }
 
-func (binding signalEndpointBinding[C]) valid() bool {
-	return binding.ID.present() && binding.Install != nil && binding.Restore != nil && binding.Close != nil
+func (b signalEndpointBinding) valid() bool {
+	if !b.ID.present() {
+		return false
+	}
+	if b.Install == nil {
+		return false
+	}
+	if b.Restore == nil {
+		return false
+	}
+	return b.Close != nil
 }
 
 type signalEndpointPreparationState uint8
@@ -125,22 +134,17 @@ const (
 
 // signalEndpointPreparation owns one complete endpoint set between private
 // configuration preparation and execution handoff.
-type signalEndpointPreparation[C any] struct {
+type signalEndpointPreparation struct {
 	mu sync.Mutex
 
-	config    *C
-	bindings  []signalEndpointBinding[C]
+	bindings  []signalEndpointBinding
 	state     signalEndpointPreparationState
 	closeOnce sync.Once
 	closeDone chan struct{}
 }
 
-func prepareSignalEndpoints[C any](config *C, bindings []signalEndpointBinding[C]) (*signalEndpointPreparation[C], error) {
-	if config == nil {
-		return nil, errSignalEndpointInvalidBinding
-	}
-
-	copied := append([]signalEndpointBinding[C](nil), bindings...)
+func prepareSignalEndpoints(bindings []signalEndpointBinding) (*signalEndpointPreparation, error) {
+	copied := append([]signalEndpointBinding(nil), bindings...)
 	seen := make(map[SignalEndpointID]struct{}, len(copied))
 	for _, binding := range copied {
 		if !binding.valid() {
@@ -153,10 +157,9 @@ func prepareSignalEndpoints[C any](config *C, bindings []signalEndpointBinding[C
 	}
 
 	for _, binding := range copied {
-		binding.Install(config)
+		binding.Install()
 	}
-	result := &signalEndpointPreparation[C]{
-		config:    config,
+	result := &signalEndpointPreparation{
 		bindings:  copied,
 		state:     signalEndpointPreparationPrepared,
 		closeDone: make(chan struct{}),
@@ -164,121 +167,106 @@ func prepareSignalEndpoints[C any](config *C, bindings []signalEndpointBinding[C
 	return result, nil
 }
 
-func (preparation *signalEndpointPreparation[C]) Commit() error {
-	if preparation == nil {
+func (p *signalEndpointPreparation) beginTransition() error {
+	if p == nil {
 		return errSignalEndpointState
 	}
-	preparation.mu.Lock()
-	defer preparation.mu.Unlock()
-	if preparation.state != signalEndpointPreparationPrepared {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != signalEndpointPreparationPrepared {
 		return errSignalEndpointState
 	}
-	preparation.state = signalEndpointPreparationCommitted
+	p.state = signalEndpointPreparationTransitioning
 	return nil
 }
 
-func (preparation *signalEndpointPreparation[C]) beginTransition() error {
-	if preparation == nil {
-		return errSignalEndpointState
-	}
-	preparation.mu.Lock()
-	defer preparation.mu.Unlock()
-	if preparation.state != signalEndpointPreparationPrepared {
-		return errSignalEndpointState
-	}
-	preparation.state = signalEndpointPreparationTransitioning
-	return nil
-}
-
-func (preparation *signalEndpointPreparation[C]) commitTransition() {
-	preparation.mu.Lock()
-	defer preparation.mu.Unlock()
-	if preparation.state != signalEndpointPreparationTransitioning {
+func (p *signalEndpointPreparation) commitTransition() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != signalEndpointPreparationTransitioning {
 		panic("run: signal endpoint preparation lost transition ownership")
 	}
-	preparation.state = signalEndpointPreparationCommitted
+	p.state = signalEndpointPreparationCommitted
 }
 
-func (preparation *signalEndpointPreparation[C]) rollbackTransition() {
-	preparation.mu.Lock()
-	if preparation.state != signalEndpointPreparationTransitioning {
-		preparation.mu.Unlock()
+func (p *signalEndpointPreparation) rollbackTransition() {
+	p.mu.Lock()
+	if p.state != signalEndpointPreparationTransitioning {
+		p.mu.Unlock()
 		panic("run: signal endpoint preparation lost transition ownership")
 	}
-	preparation.state = signalEndpointPreparationRolledBack
-	config := preparation.config
-	bindings := append([]signalEndpointBinding[C](nil), preparation.bindings...)
-	preparation.mu.Unlock()
+	p.state = signalEndpointPreparationRolledBack
+	bindings := append([]signalEndpointBinding(nil), p.bindings...)
+	p.mu.Unlock()
 
 	for _, binding := range slices.Backward(bindings) {
-		binding.Restore(config)
+		binding.Restore()
 	}
-	preparation.closeBindings(bindings)
+	p.closeBindings(bindings)
 }
 
 // Rollback restores private configuration and closes all prepared producers.
 // It is legal only before execution handoff.
-func (preparation *signalEndpointPreparation[C]) Rollback() error {
-	if preparation == nil {
+func (p *signalEndpointPreparation) Rollback() error {
+	if p == nil {
 		return errSignalEndpointState
 	}
-	preparation.mu.Lock()
-	if preparation.state != signalEndpointPreparationPrepared {
-		preparation.mu.Unlock()
+	p.mu.Lock()
+	if p.state != signalEndpointPreparationPrepared {
+		p.mu.Unlock()
 		return errSignalEndpointState
 	}
-	preparation.state = signalEndpointPreparationRolledBack
-	config := preparation.config
-	bindings := append([]signalEndpointBinding[C](nil), preparation.bindings...)
-	preparation.mu.Unlock()
+	p.state = signalEndpointPreparationRolledBack
+	bindings := append([]signalEndpointBinding(nil), p.bindings...)
+	p.mu.Unlock()
 
 	for _, binding := range slices.Backward(bindings) {
-		binding.Restore(config)
+		binding.Restore()
 	}
-	preparation.closeBindings(bindings)
+	p.closeBindings(bindings)
 	return nil
 }
 
 // Close closes committed endpoint producers exactly once without restoring
 // application-owned configuration fields after handoff.
-func (preparation *signalEndpointPreparation[C]) Close() error {
-	if preparation == nil {
+func (p *signalEndpointPreparation) Close() error {
+	if p == nil {
 		return nil
 	}
-	preparation.mu.Lock()
-	switch preparation.state {
+	p.mu.Lock()
+	switch p.state {
 	case signalEndpointPreparationCommitted:
-		preparation.state = signalEndpointPreparationClosed
-		bindings := append([]signalEndpointBinding[C](nil), preparation.bindings...)
-		preparation.mu.Unlock()
-		preparation.closeBindings(bindings)
+		p.state = signalEndpointPreparationClosed
+		bindings := append([]signalEndpointBinding(nil), p.bindings...)
+		p.mu.Unlock()
+		p.closeBindings(bindings)
 		return nil
 	case signalEndpointPreparationClosed, signalEndpointPreparationRolledBack:
-		bindings := append([]signalEndpointBinding[C](nil), preparation.bindings...)
-		preparation.mu.Unlock()
-		preparation.closeBindings(bindings)
+		bindings := append([]signalEndpointBinding(nil), p.bindings...)
+		p.mu.Unlock()
+		p.closeBindings(bindings)
 		return nil
 	default:
-		preparation.mu.Unlock()
+		p.mu.Unlock()
 		return errSignalEndpointState
 	}
 }
 
-func (preparation *signalEndpointPreparation[C]) closeBindings(bindings []signalEndpointBinding[C]) {
-	preparation.closeOnce.Do(func() {
+func (p *signalEndpointPreparation) closeBindings(bindings []signalEndpointBinding) {
+	p.closeOnce.Do(func() {
 		for _, binding := range bindings {
 			binding.Close()
 		}
-		close(preparation.closeDone)
+		close(p.closeDone)
 	})
-	<-preparation.closeDone
+	<-p.closeDone
 }
 
 // commitSignalExecutionWatch performs the final endpoint/watch atomicity seam:
 // endpoints are already installed while config is private; failed watch
 // publication restores/closes them; successful publication commits them before
 // the caller resumes normal dispatch or hands configuration to application code.
-func commitSignalExecutionWatch[C any](ctx context.Context, watch *signalWatch, watched []Signal, acceptance signalAcceptanceSnapshot, endpoints *signalEndpointPreparation[C]) (signalWatchState, error) {
+func commitSignalExecutionWatch(ctx context.Context, watch *signalWatch, watched []Signal, acceptance signalAcceptanceSnapshot, endpoints *signalEndpointPreparation) (signalWatchState, error) {
 	if watch == nil || endpoints == nil {
 		return signalWatchState{}, errSignalEndpointState
 	}
@@ -295,23 +283,22 @@ func commitSignalExecutionWatch[C any](ctx context.Context, watch *signalWatch, 
 }
 
 type runSignals struct {
-	runtime *signalRuntime[struct{}]
+	runtime *signalRuntime
 	watch   *signalWatch
 	plan    resolvedSignalPlan
-	model   *effectiveModel
+	model   *model
 	values  valueAnalysis
 	sources []compiledSignalSource
 
 	cancelPrimary context.CancelCauseFunc
 
-	endpointPlaceholder struct{}
-	endpointProducers   map[SignalEndpointID]*runSignalEndpoint[SignalEvent]
+	endpointProducers map[SignalEndpointID]*runSignalEndpoint[SignalEvent]
 
 	callbackSerial     sync.Mutex
 	mu                 sync.Mutex
 	cancellation       error
 	primaryCancelCause error
-	runtimeFailures    []error
+	phaseFailures      []error // Projected once by the phase-transition owner.
 	phase              SignalPhase
 	cleanupStarted     bool
 	closed             bool
@@ -329,78 +316,91 @@ type preparedSignalExecution struct {
 	release func()
 }
 
-func (prepared *preparedSignalExecution) commit() {
-	if prepared == nil || prepared.state == nil || prepared.release == nil {
+func (p *preparedSignalExecution) commit() {
+	if p == nil {
 		panic("cli: invalid prepared Signal Execution transition")
 	}
-	prepared.state.mu.Lock()
-	if prepared.state.closed || prepared.state.phase != SignalPhaseExecution {
-		prepared.state.mu.Unlock()
+	if p.state == nil {
+		panic("cli: invalid prepared Signal Execution transition")
+	}
+	if p.release == nil {
+		panic("cli: invalid prepared Signal Execution transition")
+	}
+	p.state.mu.Lock()
+	if p.state.closed || p.state.phase != SignalPhaseExecution {
+		p.state.mu.Unlock()
 		panic("cli: Signal Execution actions released before Execution phase")
 	}
-	prepared.state.mu.Unlock()
+	p.state.mu.Unlock()
 
-	release := prepared.release
-	prepared.release = nil
-	prepared.state = nil
+	release := p.release
+	p.release = nil
+	p.state = nil
 	release()
 }
 
-func (state *runSignals) enterExecutionPhase() {
-	if state == nil {
+func (s *runSignals) enterExecutionPhase() {
+	if s == nil {
 		panic("cli: nil Run Signal state")
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.closed || state.phase != SignalPhaseResolution {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.phase != SignalPhaseResolution {
 		panic("cli: invalid Signal Execution phase transition")
 	}
-	state.phase = SignalPhaseExecution
+	s.phase = SignalPhaseExecution
 }
 
 func prepareRunSignals(ctx context.Context, snapshot *runState, selection commandSelection, selectedProfiles map[CommandID]GrammarProfileID, values valueAnalysis) (runSignalPreparation, context.Context, context.Context, error) {
-	model := snapshot.invocation.analysis.effectiveModel
+	model := snapshot.invocation.analysis.model
 	sources := snapshot.signalSources
 	base, ok := buildSignalPlan(model, selection, selectedProfiles, values)
 	if !ok {
 		return runSignalPreparation{}, nil, nil, nil
 	}
-	if len(base.activePolicyIDs()) == 0 {
+	if !base.hasActivePolicy() {
 		preparation := runSignalPreparation{
 			supported: true,
 		}
 		return preparation, nil, nil, nil
 	}
 	description := snapshot.invocation.signalDescription
-	resolved, err := resolveSignalPlan(description, base, availableSignalHostCapabilities(snapshot))
+	hostCapabilities := availableSignalHostCapabilities(snapshot)
+	resolved, err := description.resolvePlan(base, hostCapabilities)
 	if err != nil {
 		preparation := runSignalPreparation{
 			supported: true,
 		}
-		return preparation, nil, nil, signalRunAdmissionFailure(snapshot.invocation, DiagnosticSignalSourceFailure, err)
+		failure := signalRunAdmissionFailure(snapshot.invocation, DiagnosticSignalSourceFailure, err)
+		return preparation, nil, nil, failure
 	}
 	if !resolved.compatibility.compatible() {
 		preparation := runSignalPreparation{
 			supported: true,
 		}
-		return preparation, nil, nil, signalRunAdmissionFailure(snapshot.invocation, DiagnosticIncompatibleSignalSource, nil)
+		failure := signalRunAdmissionFailure(snapshot.invocation, DiagnosticIncompatibleSignalSource, nil)
+		return preparation, nil, nil, failure
 	}
 
-	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseResolution, resolved.activePolicyIDs(SignalPhaseResolution))
+	activePolicyIDs := resolved.activePolicyIDs(SignalPhaseResolution)
+	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseResolution, activePolicyIDs)
 	if err != nil {
 		return runSignalPreparation{}, nil, nil, err
 	}
-	watch, err := prepareSignalWatch(ctx, resolved.watch(SignalPhaseResolution), acceptance, adaptSignalSources(sources))
+	phaseWatch := resolved.watchByPhase[SignalPhaseResolution]
+	adaptedSources := adaptSignalSources(sources)
+	watch, err := prepareSignalWatch(ctx, phaseWatch, acceptance, adaptedSources)
 	if err != nil {
 		preparation := runSignalPreparation{
 			supported: true,
 		}
-		return preparation, nil, nil, signalRunAdmissionFailure(snapshot.invocation, DiagnosticSignalSourceFailure, err)
+		failure := projectSignalSourceFailure(snapshot.invocation, err)
+		return preparation, nil, nil, failure
 	}
 	intake, err := prepareSignalIntake(watch, SignalBacklogCapacity)
 	if err != nil {
-		_ = watch.Close()
-		return runSignalPreparation{}, nil, nil, err
+		failures := settleUnstartedSignalWatch(snapshot.invocation, watch, err)
+		return runSignalPreparation{}, nil, nil, failures
 	}
 	primaryCtx, cancelPrimary := context.WithCancelCause(ctx)
 	state := &runSignals{
@@ -413,20 +413,13 @@ func prepareRunSignals(ctx context.Context, snapshot *runState, selection comman
 		endpointProducers: make(map[SignalEndpointID]*runSignalEndpoint[SignalEvent]),
 		phase:             SignalPhaseResolution,
 	}
-	policies := state.buildSignalDispatchPolicies(snapshot)
+	policies := state.buildDispatchPolicies(snapshot)
 	signalCallbackParent := context.WithValue(ctx, signalDeferralContextKey{}, state)
-	dispatcher, signalCallbackCtx, err := prepareSignalDispatcher(signalCallbackParent, &state.endpointPlaceholder, policies, state.cancelPrimaryFromRuntime)
+	runtime, signalCallbackCtx, err := prepareSignalRuntime(signalCallbackParent, watch, intake, policies, nil, state.cancelPrimaryFromRuntime)
 	if err != nil {
 		cancelPrimary(err)
-		_ = watch.Close()
-		return runSignalPreparation{}, nil, nil, err
-	}
-	runtime, err := prepareSignalRuntime(watch, intake, dispatcher, policies, nil, state.cancelPrimaryFromRuntime)
-	if err != nil {
-		cancelPrimary(err)
-		dispatcher.Close(err)
-		_ = watch.Close()
-		return runSignalPreparation{}, nil, nil, err
+		failures := settleUnstartedSignalWatch(snapshot.invocation, watch, err)
+		return runSignalPreparation{}, nil, nil, failures
 	}
 	state.runtime = runtime
 	preparation := runSignalPreparation{
@@ -436,79 +429,122 @@ func prepareRunSignals(ctx context.Context, snapshot *runState, selection comman
 	return preparation, primaryCtx, signalCallbackCtx, nil
 }
 
-func (state *runSignals) buildSignalDispatchPolicies(snapshot *runState) []signalDispatchPolicy[struct{}] {
-	result := make([]signalDispatchPolicy[struct{}], 0, len(state.plan.policies))
-	for _, planned := range state.plan.policies {
+// settleUnstartedSignalWatch joins the source before projecting its settled
+// failures. The preparation error remains the leading internal failure.
+func settleUnstartedSignalWatch(operation *invocation, watch *signalWatch, preparationErr error) error {
+	cleanup := watch.Close()
+	failures := []error{preparationErr}
+	for _, failure := range watch.settledSourceFailures() {
+		projected := projectSignalSourceFailure(operation, failure)
+		failures = append(failures, projected)
+	}
+	if cleanup != nil {
+		projected := projectSignalSourceFailure(operation, cleanup)
+		failures = append(failures, projected)
+	}
+	return joinOrdered(failures...)
+}
+
+func (s *runSignals) buildDispatchPolicies(snapshot *runState) []signalDispatchPolicy {
+	result := make([]signalDispatchPolicy, 0, len(s.plan.policies))
+	for _, planned := range s.plan.policies {
 		if !planned.active {
 			continue
 		}
 		configuration, ok := snapshot.configurations.configuration(planned.record.command)
-		if !ok || configuration == nil {
+		if !ok {
 			panic("cli: accepted Signal policy has no execution configuration")
 		}
 		counter, ok := planned.record.Counter()
-		if !ok || !counter.present() {
+		if !ok {
 			panic("cli: accepted Signal policy has no counter")
 		}
 		definition := planned.definition
-		occurrence := definition.Occurrence()
-		aggregation := definition.Aggregation()
-		if !occurrence.Valid() || !aggregation.valid() {
-			panic("cli: accepted Signal policy has invalid occurrence or aggregation")
+		occurrence := definition.occurrence
+		minimumOccurrence := uint64(occurrence.minimum) //nolint:gosec // Definition admission in buildSignalPlan establishes nonnegative bounds.
+		maximumOccurrence := uint64(occurrence.maximum) //nolint:gosec // Definition admission in buildSignalPlan establishes nonnegative bounds.
+		selector := definition.selector
+		var signals map[Signal]struct{}
+		if len(planned.resolvedSignals) != 0 {
+			signals = make(map[Signal]struct{}, len(planned.resolvedSignals))
+			for _, signal := range planned.resolvedSignals {
+				signals[signal] = struct{}{}
+			}
 		}
-		minimum := occurrence.Minimum()
-		maximum := occurrence.Maximum()
-		if minimum < 0 || maximum < 0 {
-			panic("cli: accepted Signal policy has invalid occurrence bounds")
+		var origins map[SignalOrigin]struct{}
+		if len(selector.origins) != 0 {
+			origins = make(map[SignalOrigin]struct{}, len(selector.origins))
+			for _, origin := range selector.origins {
+				origins[origin] = struct{}{}
+			}
 		}
-		minimumOccurrence := uint64(minimum)
-		maximumOccurrence := uint64(maximum)
-		resolvedSignals := append([]Signal(nil), planned.resolvedSignals...)
-		policy := signalDispatchPolicy[struct{}]{
-			ID:      planned.record.meta.id,
-			Counter: counter,
-			Match: func(callbackCtx context.Context, event signalAcceptedNotification) (bool, error) {
-				return state.signalDispatchMatches(callbackCtx, definition.Selector(), resolvedSignals, configuration, event)
-			},
-			Occurrence: func(count uint64) bool {
-				if count < minimumOccurrence {
-					return false
+		var excludedOrigins map[SignalOrigin]struct{}
+		if len(selector.excludedOrigins) != 0 {
+			excludedOrigins = make(map[SignalOrigin]struct{}, len(selector.excludedOrigins))
+			for _, origin := range selector.excludedOrigins {
+				excludedOrigins[origin] = struct{}{}
+			}
+		}
+		matchSignal := func(callbackCtx context.Context, event signalAcceptedNotification) (bool, error) {
+			notification := event.notification
+			if _, ok := signals[notification.signal]; !ok {
+				return false, nil
+			}
+			origin := notification.origin
+			if len(origins) != 0 {
+				if _, ok := origins[origin]; !ok {
+					return false, nil
 				}
-				return maximumOccurrence == 0 || count <= maximumOccurrence
-			},
-			Aggregation:      aggregation,
-			Deferred:         definition.Deferred(),
-			ContinueMatching: definition.ContinueMatching(),
+			}
+			if _, excluded := excludedOrigins[origin]; excluded {
+				return false, nil
+			}
+			return s.senderPermitted(callbackCtx, selector, configuration, notification)
 		}
-		actions := definition.Actions()
+		matchOccurrence := func(count uint64) bool {
+			if count < minimumOccurrence {
+				return false
+			}
+			return maximumOccurrence == 0 || count <= maximumOccurrence
+		}
+		policy := signalDispatchPolicy{
+			ID:               planned.record.meta.id,
+			Counter:          counter,
+			Match:            matchSignal,
+			Occurrence:       matchOccurrence,
+			Aggregation:      definition.aggregation,
+			Deferred:         definition.deferred,
+			ContinueMatching: definition.continueMatching,
+		}
+		actions := definition.actions
 		for index, action := range actions {
 			if !action.Delayed() {
-				adapted, ok := state.buildSignalDispatchAction(snapshot, action, configuration)
+				adapted, ok := s.dispatchAction(snapshot, action, configuration, Signal{})
 				if !ok {
 					panic("cli: accepted Signal action cannot bind for Run")
 				}
 				policy.Immediate = append(policy.Immediate, adapted)
 				continue
 			}
-			if policy.Escalation != nil || index != len(actions)-1 {
+			if index != len(actions)-1 {
 				panic("cli: accepted delayed Signal action is not terminal")
 			}
-			delay, ok := state.resolveSignalActionDelay(action)
+			delay, ok := s.resolveActionDelay(action)
 			if !ok {
 				panic("cli: accepted delayed Signal action has unresolved delay")
 			}
 			var fixedSignal Signal
 			if _, present := action.SignalValue(); present {
-				fixedSignal, ok = state.resolveSignalActionSignal(action)
+				fixedSignal, ok = s.resolveActionSignal(action)
 				if !ok {
 					panic("cli: accepted delayed Signal action has unresolved signal")
 				}
 			}
-			adapted, ok := state.buildResolvedSignalDispatchAction(snapshot, action, configuration, fixedSignal)
+			adapted, ok := s.dispatchAction(snapshot, action, configuration, fixedSignal)
 			if !ok {
 				panic("cli: accepted delayed Signal action cannot bind for Run")
 			}
-			policy.Escalation = &signalDispatchEscalation[struct{}]{
+			policy.Escalation = &signalDispatchEscalation{
 				Action:      adapted,
 				Delay:       delay,
 				ActionIndex: index,
@@ -519,85 +555,60 @@ func (state *runSignals) buildSignalDispatchPolicies(snapshot *runState) []signa
 	return result
 }
 
-func (state *runSignals) signalDispatchMatches(ctx context.Context, selector signalSelectorDefinition, resolvedSignals []Signal, configuration any, event signalAcceptedNotification) (bool, error) {
-	notification := event.Notification()
-	listed := false
-	for _, candidate := range resolvedSignals {
-		if candidate == notification.Signal() {
-			listed = true
-			break
-		}
+func (s *runSignals) senderPermitted(ctx context.Context, selector signalSelectorDefinition, configuration any, notification signalNotification) (bool, error) {
+	if selector.excludedSender == "" {
+		return true, nil
 	}
-	if !listed {
+	sender := notification.Sender()
+	if sender == nil {
+		return true, nil
+	}
+	matchSender := selector.excludedSenderTarget.matchesSender
+	if matchSender == nil {
+		panic("cli: accepted Signal sender exclusion has no matcher")
+	}
+	s.callbackSerial.Lock()
+	matched, err := matchSender(ctx, configuration, *sender)
+	s.callbackSerial.Unlock()
+	if cause := context.Cause(ctx); cause != nil {
+		err = suppressConsequentialCancellation(err, cause, cause)
+		return false, err
+	}
+	if err != nil {
+		return false, err
+	}
+	if matched {
 		return false, nil
-	}
-	if origins := selector.Origins(); len(origins) != 0 {
-		matched := false
-		for _, origin := range origins {
-			if origin == notification.Origin() {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false, nil
-		}
-	}
-	for _, excluded := range selector.ExcludedOrigins() {
-		if excluded == notification.Origin() {
-			return false, nil
-		}
-	}
-	if selector.ExcludedSender() != "" && notification.Sender() != nil {
-		target, ok := selector.ExcludedSenderTarget()
-		if !ok || target.MatchesSender() == nil {
-			panic("cli: accepted Signal sender exclusion has no matcher")
-		}
-		state.callbackSerial.Lock()
-		matched, err := target.MatchesSender()(ctx, configuration, *notification.Sender())
-		state.callbackSerial.Unlock()
-		if cause := context.Cause(ctx); cause != nil {
-			err = suppressConsequentialCancellation(err, cause, cause)
-			return false, err
-		}
-		if err != nil {
-			return false, err
-		}
-		if matched {
-			return false, nil
-		}
 	}
 	return true, nil
 }
 
-func (state *runSignals) buildSignalDispatchAction(snapshot *runState, action signalActionDefinition, configuration any) (signalDispatchAction[struct{}], bool) {
-	return state.buildResolvedSignalDispatchAction(snapshot, action, configuration, Signal{})
-}
-
-func (state *runSignals) buildResolvedSignalDispatchAction(snapshot *runState, action signalActionDefinition, configuration any, fixedSignal Signal) (signalDispatchAction[struct{}], bool) {
-	handler := func(ctx context.Context, _ *struct{}, batch signalDeliveryBatch) error {
+func (s *runSignals) dispatchAction(snapshot *runState, action signalActionDefinition, configuration any, fixedSignal Signal) (signalDispatchAction, bool) {
+	handler := func(ctx context.Context, batch signalDeliveryBatch) error {
 		event, ok := projectSignalDeliveryEvent(batch)
 		if !ok {
 			panic("cli: accepted Signal delivery batch cannot project an event")
 		}
-		state.callbackSerial.Lock()
-		defer state.callbackSerial.Unlock()
+		s.callbackSerial.Lock()
+		defer s.callbackSerial.Unlock()
 		switch action.Kind() {
 		case signalActionKindIgnore:
 			return nil
 		case signalActionKindHandle:
-			return action.Handler()(ctx, configuration, event)
+			handler := action.Handler()
+			return handler(ctx, configuration, event)
 		case signalActionKindForward:
 			delivery := SignalDelivery{
 				Event:  event,
 				Signal: event.Signal,
 			}
-			return action.Target().Deliver()(ctx, configuration, delivery)
+			target := action.Target()
+			return target.deliver(ctx, configuration, delivery)
 		case signalActionKindSend:
 			signal := fixedSignal
 			if !signal.valid() {
 				var ok bool
-				signal, ok = state.resolveSignalActionSignal(action)
+				signal, ok = s.resolveActionSignal(action)
 				if !ok {
 					panic("cli: accepted Signal send action has unresolved signal")
 				}
@@ -606,10 +617,11 @@ func (state *runSignals) buildResolvedSignalDispatchAction(snapshot *runState, a
 				Event:  event,
 				Signal: signal,
 			}
-			return action.Target().Deliver()(ctx, configuration, delivery)
+			target := action.Target()
+			return target.deliver(ctx, configuration, delivery)
 		case signalActionKindEmit:
 			endpointID, present := action.Endpoint()
-			endpoint := state.endpointProducers[endpointID]
+			endpoint := s.endpointProducers[endpointID]
 			if !present || endpoint == nil {
 				panic("cli: accepted Signal emit action has no prepared endpoint")
 			}
@@ -621,59 +633,59 @@ func (state *runSignals) buildResolvedSignalDispatchAction(snapshot *runState, a
 
 	switch action.Kind() {
 	case signalActionKindCancel:
-		dispatch := signalDispatchAction[struct{}]{
-			payload: cancelSignalDispatch[struct{}]{},
+		dispatch := signalDispatchAction{
+			actionKind: signalDispatchActionCancel,
 		}
 		return dispatch, true
 	case signalActionKindAbort:
 		if snapshot.abort == nil {
-			return signalDispatchAction[struct{}]{}, false
+			return signalDispatchAction{}, false
 		}
-		dispatch := signalDispatchAction[struct{}]{
-			payload: abortSignalDispatch[struct{}]{
-				run: func(context.Context, *struct{}, signalDeliveryBatch) error {
-					state.callbackSerial.Lock()
-					defer state.callbackSerial.Unlock()
-					return snapshot.abort(action.ExitCode())
-				},
-			},
+		abortRun := func(context.Context, signalDeliveryBatch) error {
+			s.callbackSerial.Lock()
+			defer s.callbackSerial.Unlock()
+			exitCode := action.ExitCode()
+			return snapshot.abort(exitCode)
+		}
+		dispatch := signalDispatchAction{
+			actionKind: signalDispatchActionAbort,
+			run:        abortRun,
 		}
 		return dispatch, true
 	case signalActionKindReraise:
-		dispatch := signalDispatchAction[struct{}]{
-			payload: reraiseSignalDispatch[struct{}]{
-				run: func(ctx context.Context, _ *struct{}, batch signalDeliveryBatch) error {
-					state.callbackSerial.Lock()
-					defer state.callbackSerial.Unlock()
-					event, ok := projectSignalDeliveryEvent(batch)
-					if !ok {
-						panic("cli: accepted Signal reraise batch cannot project an event")
-					}
-					source, ok := sourceForSignal(state.sources, event.Signal)
-					if !ok || source.reraise == nil {
-						panic("cli: accepted Signal reraise action has no source capability")
-					}
-					return source.reraise(ctx, event.Signal)
-				},
-			},
+		reraiseRun := func(ctx context.Context, batch signalDeliveryBatch) error {
+			s.callbackSerial.Lock()
+			defer s.callbackSerial.Unlock()
+			event, ok := projectSignalDeliveryEvent(batch)
+			if !ok {
+				panic("cli: accepted Signal reraise batch cannot project an event")
+			}
+			source, ok := sourceForSignal(s.sources, event.Signal)
+			if !ok || source.reraise == nil {
+				panic("cli: accepted Signal reraise action has no source capability")
+			}
+			return source.reraise(ctx, event.Signal)
+		}
+		dispatch := signalDispatchAction{
+			actionKind: signalDispatchActionReraise,
+			run:        reraiseRun,
 		}
 		return dispatch, true
 	case signalActionKindIgnore, signalActionKindHandle, signalActionKindForward,
 		signalActionKindSend, signalActionKindEmit:
-		dispatch := signalDispatchAction[struct{}]{
-			payload: callbackSignalDispatch[struct{}]{
-				run: handler,
-			},
+		dispatch := signalDispatchAction{
+			actionKind: signalDispatchActionCallback,
+			run:        handler,
 		}
 		return dispatch, true
 	default:
-		return signalDispatchAction[struct{}]{}, false
+		return signalDispatchAction{}, false
 	}
 }
 
-func (state *runSignals) resolveSignalActionSignal(action signalActionDefinition) (Signal, bool) {
+func (s *runSignals) resolveActionSignal(action signalActionDefinition) (Signal, bool) {
 	if destination, present := action.SignalValue(); present {
-		resolution, ok := state.values.Destinations[destination]
+		resolution, ok := s.values.Destinations[destination]
 		if !ok || resolution.State != destinationStateResolved {
 			return Signal{}, false
 		}
@@ -684,123 +696,115 @@ func (state *runSignals) resolveSignalActionSignal(action signalActionDefinition
 	return signal, signal.valid()
 }
 
-func (state *runSignals) resolveSignalActionDelay(action signalActionDefinition) (time.Duration, bool) {
+func (s *runSignals) resolveActionDelay(action signalActionDefinition) (time.Duration, bool) {
 	if destination, present := action.DelayValue(); present {
-		resolution, ok := state.values.Destinations[destination]
+		resolution, ok := s.values.Destinations[destination]
 		if !ok || resolution.State != destinationStateResolved {
 			return 0, false
 		}
 		delay, ok := resolution.Value.(time.Duration)
 		return delay, ok && delay > 0
 	}
-	return action.Delay(), action.Delay() > 0
+	delay := action.Delay()
+	return delay, delay > 0
 }
 
 func projectSignalDeliveryEvent(batch signalDeliveryBatch) (SignalEvent, bool) {
-	if !batch.Valid() || batch.FirstOccurrence() > uint64(^uint(0)>>1) || batch.LastOccurrence() > uint64(^uint(0)>>1) {
+	first := batch.occurrences[0]
+	last := batch.occurrences[len(batch.occurrences)-1]
+	representative := first.event
+	if batch.aggregation == runSignalAggregationLatest {
+		representative = last.event
+	}
+	notification := representative.notification
+	origin := notification.origin
+	if !origin.valid() {
 		return SignalEvent{}, false
 	}
-	representative := batch.FirstEvent()
-	if batch.Aggregation() == runSignalAggregationLatest {
-		representative = batch.LastEvent()
-	}
-	notification := representative.Notification()
-	origin, ok := projectInvocationSignalOrigin(notification.Origin())
-	if !ok {
+	phase := representative.Phase()
+	if !phase.valid() {
 		return SignalEvent{}, false
 	}
-	phase, ok := projectInvocationSignalPhase(representative.Phase())
-	if !ok {
-		return SignalEvent{}, false
-	}
-	var sender *SignalSender
-	if semanticSender := notification.Sender(); semanticSender != nil {
-		sender = &SignalSender{
-			ProcessID: semanticSender.ProcessID,
-			UserID:    semanticSender.UserID,
-			Code:      semanticSender.Code,
-		}
-	}
-	firstOccurrence := batch.FirstOccurrence()
-	lastOccurrence := batch.LastOccurrence()
+	sender := notification.Sender()
+	firstOccurrence := first.occurrence
+	lastOccurrence := last.occurrence
 	if firstOccurrence > uint64(math.MaxInt) || lastOccurrence > uint64(math.MaxInt) {
 		return SignalEvent{}, false
 	}
+	batchSize := len(batch.occurrences)
 	event := SignalEvent{
-		Signal:          notification.Signal(),
+		Signal:          notification.signal,
 		Origin:          origin,
 		Sender:          sender,
 		Phase:           phase,
-		ObservedAt:      notification.ObservedAt(),
-		FirstObservedAt: batch.FirstObservedAt(),
-		LastObservedAt:  batch.LastObservedAt(),
+		ObservedAt:      notification.observedAt,
+		FirstObservedAt: first.event.notification.observedAt,
+		LastObservedAt:  last.event.notification.observedAt,
 		FirstOccurrence: int(firstOccurrence),
 		LastOccurrence:  int(lastOccurrence),
-		BatchSize:       batch.BatchSize(),
+		BatchSize:       batchSize,
 	}
 	return event, true
 }
 
-func projectInvocationSignalPhase(phase SignalPhase) (SignalPhase, bool) {
-	return phase, phase.valid()
-}
-
-func projectInvocationSignalOrigin(origin SignalOrigin) (SignalOrigin, bool) {
-	return origin, origin.valid()
-}
-
-func (state *runSignals) cancelPrimaryFromRuntime(cause error) {
-	if state == nil || cause == nil {
+func (s *runSignals) cancelPrimaryFromRuntime(cause error) {
+	if s == nil || cause == nil {
 		return
 	}
-	signalCause, ok := errors.AsType[*signalCancellationCauseError](cause)
-	if ok && signalCause.Batch.Valid() {
+	signalCause, ok := cause.(*signalCancellationCauseError) //nolint:errorlint // Exact runtime-owned cancellation.
+	if ok {
 		event, ok := projectSignalDeliveryEvent(signalCause.Batch)
 		if ok {
 			cancellation := &SignalCancellation{
 				Event: event,
 			}
-			state.mu.Lock()
-			if state.cancellation == nil {
-				state.cancellation = cancellation
+			s.mu.Lock()
+			if s.cancellation == nil {
+				s.cancellation = cancellation
 			}
-			state.mu.Unlock()
-			state.cancelPrimaryWithCause(cancellation)
+			s.mu.Unlock()
+			s.cancelPrimaryWithCause(cancellation)
 			return
 		}
 	}
-	state.cancelPrimaryWithCause(cause)
+	s.cancelPrimaryWithCause(cause)
 }
 
-func (state *runSignals) cancelPrimaryWithCause(cause error) {
-	state.mu.Lock()
-	shouldCancel := state.primaryCancelCause == nil
+func (s *runSignals) cancelPrimaryWithCause(cause error) {
+	s.mu.Lock()
+	shouldCancel := s.primaryCancelCause == nil
 	if shouldCancel {
-		state.primaryCancelCause = cause
+		s.primaryCancelCause = cause
 	}
-	state.mu.Unlock()
+	s.mu.Unlock()
 	if shouldCancel {
-		state.cancelPrimary(cause)
+		s.cancelPrimary(cause)
 	}
 }
 
-func (state *runSignals) prepareExecutionTransition(ctx context.Context, run *runState) (preparedSignalExecution, error) {
-	if state == nil || state.runtime == nil || state.watch == nil {
+func (s *runSignals) prepareExecutionTransition(ctx context.Context, run *runState) (preparedSignalExecution, error) {
+	if s == nil {
 		panic("cli: invalid Run Signal Execution transition owner")
 	}
-	if err := state.runtime.beginExecutionTransitionGate(ctx); err != nil {
+	if s.runtime == nil {
+		panic("cli: invalid Run Signal Execution transition owner")
+	}
+	if s.watch == nil {
+		panic("cli: invalid Run Signal Execution transition owner")
+	}
+	if err := s.runtime.beginExecutionTransitionGate(ctx); err != nil {
 		return preparedSignalExecution{}, err
 	}
 
-	bindings := make([]signalEndpointBinding[struct{}], 0, len(state.plan.endpoints))
-	created := make([]*runSignalEndpoint[SignalEvent], 0, len(state.plan.endpoints))
+	bindings := make([]signalEndpointBinding, 0, len(s.plan.endpoints))
+	created := make([]*runSignalEndpoint[SignalEvent], 0, len(s.plan.endpoints))
 	closeCreated := func() {
 		for _, endpoint := range created {
 			endpoint.Close()
 		}
 	}
-	for _, endpointID := range state.plan.endpoints {
-		record, ok := state.model.SignalEndpoint(endpointID)
+	for _, endpointID := range s.plan.endpoints {
+		record, ok := s.model.SignalEndpoint(endpointID)
 		if !ok {
 			closeCreated()
 			panic("cli: accepted Signal endpoint cannot resolve")
@@ -825,177 +829,250 @@ func (state *runSignals) prepareExecutionTransition(ctx context.Context, run *ru
 			closeCreated()
 			return preparedSignalExecution{}, err
 		}
-		installed, ok := record.Adapt(endpoint.Receive())
+		receive := endpoint.Receive()
+		installed, ok := record.Adapt(receive)
 		if !ok {
 			endpoint.Close()
 			closeCreated()
 			panic("cli: accepted Signal endpoint cannot adapt producer")
 		}
 		created = append(created, endpoint)
-		state.endpointProducers[endpointID] = endpoint
-		composite := signalEndpointBinding[struct{}]{
-			ID: endpointID,
-			Install: func(*struct{}) {
-				if !binding.Write(configuration, installed) {
-					panic("cli: signal endpoint binding lost typed relationship")
-				}
-			},
-			Restore: func(*struct{}) {
-				if !binding.Write(configuration, original) {
-					panic("cli: signal endpoint binding lost typed relationship")
-				}
-			},
-			Close: endpoint.Close,
+		s.endpointProducers[endpointID] = endpoint
+		installBinding := func() {
+			if !binding.Write(configuration, installed) {
+				panic("cli: signal endpoint binding lost typed relationship")
+			}
+		}
+		restoreBinding := func() {
+			if !binding.Write(configuration, original) {
+				panic("cli: signal endpoint binding lost typed relationship")
+			}
+		}
+		composite := signalEndpointBinding{
+			ID:      endpointID,
+			Install: installBinding,
+			Restore: restoreBinding,
+			Close:   endpoint.Close,
 		}
 		bindings = append(bindings, composite)
 	}
-	preparation, err := prepareSignalEndpoints(&state.endpointPlaceholder, bindings)
+	preparation, err := prepareSignalEndpoints(bindings)
 	if err != nil {
 		closeCreated()
 		return preparedSignalExecution{}, err
 	}
-	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseExecution, state.plan.activePolicyIDs(SignalPhaseExecution))
+	activeExecutionPolicies := s.plan.activePolicyIDs(SignalPhaseExecution)
+	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseExecution, activeExecutionPolicies)
 	if err != nil {
 		_ = preparation.Rollback()
 		return preparedSignalExecution{}, err
 	}
-	_, err = commitSignalExecutionWatch(ctx, state.watch, state.plan.watch(SignalPhaseExecution), acceptance, preparation)
+	watched := s.plan.watchByPhase[SignalPhaseExecution]
+	_, err = commitSignalExecutionWatch(ctx, s.watch, watched, acceptance, preparation)
 	if err != nil {
 		return preparedSignalExecution{}, err
 	}
-	if err := state.runtime.SetEndpoints(preparation); err != nil {
+	if err := s.runtime.SetEndpoints(preparation); err != nil {
 		panic("cli: committed Signal Execution endpoints cannot attach to runtime")
 	}
-	if err := state.runtime.drainTransitionPhase(ctx, SignalPhaseResolution); err != nil {
+	if err := s.runtime.drainTransitionPhase(ctx, SignalPhaseResolution); err != nil {
 		return preparedSignalExecution{}, err
 	}
 	prepared := preparedSignalExecution{
-		state:   state,
-		release: state.runtime.commitExecutionTransitionGate,
+		state:   s,
+		release: s.runtime.commitExecutionTransitionGate,
 	}
 	return prepared, nil
 }
 
-func (state *runSignals) beginCleanup(ctx context.Context) {
-	if state == nil || state.runtime == nil {
+// retainTransitionFailure preserves a settled transition failure even if caller
+// cancellation wins admission. Runtime barrier failures already owned by the
+// runtime are not recorded a second time.
+func (s *runSignals) retainTransitionFailure(ctx context.Context, operation *invocation, err error) {
+	if ctx.Err() != nil {
+		if redundantCancellationValue(ctx, err) || exactErrorIdentity(err, errSignalWatchClosed) {
+			return
+		}
+	}
+	result := s.runtime.Result()
+	for _, failure := range slices.Concat(result.ActionFailures, result.RuntimeFailures) {
+		if exactBranchContains(failure, err) {
+			return
+		}
+	}
+	failure := projectSignalRuntimeFailure(operation, err)
+	s.mu.Lock()
+	s.phaseFailures = append(s.phaseFailures, failure)
+	s.mu.Unlock()
+}
+
+func (s *runSignals) beginCleanup(ctx context.Context, operation *invocation) {
+	if s == nil || s.runtime == nil {
 		return
 	}
-	state.mu.Lock()
-	if state.closed || state.phase == SignalPhaseCleanup || state.cleanupStarted {
-		state.mu.Unlock()
+	s.mu.Lock()
+	if s.closed || s.phase == SignalPhaseCleanup || s.cleanupStarted {
+		s.mu.Unlock()
 		return
 	}
-	state.cleanupStarted = true
-	state.mu.Unlock()
+	s.cleanupStarted = true
+	s.mu.Unlock()
 
 	if ctx.Err() != nil {
 		return
 	}
-	result := state.runtime.Result()
-	if result.HasTerminalOutcome || len(result.ActionFailures) != 0 || len(result.RuntimeFailures) != 0 {
+	result := s.runtime.Result()
+	if result.HasTerminalOutcome {
+		return
+	}
+	if len(result.ActionFailures) != 0 {
+		return
+	}
+	if len(result.RuntimeFailures) != 0 {
 		return
 	}
 
-	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseCleanup, state.plan.activePolicyIDs(SignalPhaseCleanup))
+	cleanupPolicyIDs := s.plan.activePolicyIDs(SignalPhaseCleanup)
+	acceptance, err := acceptSignalAcceptanceSnapshot(SignalPhaseCleanup, cleanupPolicyIDs)
 	if err == nil {
-		_, err = state.watch.Transition(ctx, state.plan.watch(SignalPhaseCleanup), acceptance)
+		cleanupWatch := s.plan.watchByPhase[SignalPhaseCleanup]
+		_, err = s.watch.Transition(ctx, cleanupWatch, acceptance)
 	}
 	if err != nil {
-		if errors.Is(err, errSignalWatchClosed) {
+		if exactErrorIdentity(err, errSignalWatchClosed) {
 			return
 		}
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		if ctx.Err() != nil && redundantCancellationValue(ctx, err) {
 			return
 		}
 	}
-	state.mu.Lock()
+	// Settle the diagnostic shape before retaining or publishing the phase
+	// failure. The exact projected compound is the cancellation cause and
+	// the final settlement branch, not two independently built aggregates.
 	if err != nil {
-		state.runtimeFailures = append(state.runtimeFailures, err)
+		err = projectSignalRuntimeFailure(operation, err)
+	}
+	s.mu.Lock()
+	if err != nil {
+		s.phaseFailures = append(s.phaseFailures, err)
 	} else {
-		state.phase = SignalPhaseCleanup
+		s.phase = SignalPhaseCleanup
 	}
-	state.mu.Unlock()
+	s.mu.Unlock()
 	if err != nil {
 		// Fail synchronously cancels primary execution through state callbacks.
 		// Never invoke it while state.mu is held.
-		state.runtime.Fail(err)
+		s.runtime.Fail(err)
 	}
 }
 
-func (state *runSignals) executionContext(primaryCtx context.Context) context.Context {
-	return context.WithValue(primaryCtx, signalDeferralContextKey{}, state)
+func (s *runSignals) executionContext(primaryCtx context.Context) context.Context {
+	return context.WithValue(primaryCtx, signalDeferralContextKey{}, s)
 }
 
 func deferSignals(ctx context.Context) func() {
 	state, ok := ctx.Value(signalDeferralContextKey{}).(*runSignals)
-	if !ok || state == nil || state.runtime == nil {
+	if !ok {
+		panic("cli: DeferSignalActions requires an active Run Execution/Cleanup context")
+	}
+	if state == nil {
+		panic("cli: DeferSignalActions requires an active Run Execution/Cleanup context")
+	}
+	if state.runtime == nil {
 		panic("cli: DeferSignalActions requires an active Run Execution/Cleanup context")
 	}
 	state.mu.Lock()
 	phase := state.phase
 	closed := state.closed
 	state.mu.Unlock()
-	if closed || (phase != SignalPhaseExecution && phase != SignalPhaseCleanup) {
+	if closed {
+		panic("cli: DeferSignalActions requires an active Run Execution/Cleanup context")
+	}
+	if phase != SignalPhaseExecution && phase != SignalPhaseCleanup {
 		panic("cli: DeferSignalActions requires an active Run Execution/Cleanup context")
 	}
 	return state.runtime.Defer()
 }
 
-func (state *runSignals) settle(ctx context.Context, operation *invocation, primary error) runFailures {
+// closeIfUnsettled guarantees that an acquired signal runtime is torn down
+// when ordinary Go panic unwinding skips the returned-error settlement path.
+// It does not convert or recover a panic, nor project cleanup into an error.
+func (s *runSignals) closeIfUnsettled(ctx context.Context) {
+	if s == nil || s.runtime == nil {
+		return
+	}
+	s.mu.Lock()
+	closeNeeded := !s.closed
+	s.closed = true
+	s.mu.Unlock()
+	if closeNeeded {
+		_, _ = s.runtime.Shutdown(ctx, nil)
+	}
+}
+
+func (s *runSignals) settle(ctx context.Context, operation *invocation, primary error) runFailures {
 	set := runFailures{
 		primary: primary,
 	}
-	if state == nil || state.runtime == nil {
+	if s == nil || s.runtime == nil {
 		return set
 	}
-	state.mu.Lock()
-	state.closed = true
-	state.mu.Unlock()
-	result, cleanupErr := state.runtime.Shutdown(ctx, primary)
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	result, cleanupErr := s.runtime.Shutdown(ctx, primary)
 	for _, failure := range result.ActionFailures {
-		set.signalActionFailures = append(set.signalActionFailures, projectSignalActionFailure(operation, state.model, state.plan.base, failure))
+		projected := projectSignalActionFailure(operation, s.model, s.plan.base, failure)
+		set.signalActionFailures = append(set.signalActionFailures, projected)
 	}
 	for _, failure := range result.RuntimeFailures {
-		set.signalRuntimeFailures = append(set.signalRuntimeFailures, projectSignalRuntimeFailure(operation, failure))
+		projected := projectSignalRuntimeFailure(operation, failure)
+		set.signalRuntimeFailures = append(set.signalRuntimeFailures, projected)
 	}
-	state.mu.Lock()
-	phaseFailures := append([]error(nil), state.runtimeFailures...)
-	cancellation := state.cancellation
-	cancelCause := state.primaryCancelCause
-	state.mu.Unlock()
-	for _, failure := range phaseFailures {
-		set.signalRuntimeFailures = append(set.signalRuntimeFailures, projectSignalRuntimeFailure(operation, failure))
-	}
+	s.mu.Lock()
+	phaseFailures := append([]error(nil), s.phaseFailures...)
+	cancellation := s.cancellation
+	cancelCause := s.primaryCancelCause
+	s.mu.Unlock()
+	set.signalRuntimeFailures = append(set.signalRuntimeFailures, phaseFailures...)
 	if cleanupErr != nil {
-		set.lifecycleCleanupFailures = append(set.lifecycleCleanupFailures, projectSignalRuntimeFailure(operation, cleanupErr))
+		projected := projectSignalRuntimeFailure(operation, cleanupErr)
+		set.lifecycleCleanupFailures = append(set.lifecycleCleanupFailures, projected)
 	}
 	if result.HasTerminalOutcome {
-		set.terminal = state.terminalError(result.TerminalOutcome)
+		set.terminal = s.terminalError(result.TerminalOutcome)
 	}
 	if cancellation != nil {
 		set.signalActionFailures = append(set.signalActionFailures, cancellation)
 	}
 	if cancelCause != nil {
-		preserved := errors.Join(set.terminal, errors.Join(set.signalActionFailures...), errors.Join(set.signalRuntimeFailures...))
+		// Preserve the failure-population boundaries used by the bounded containment proof.
+		actionFailures := errors.Join(set.signalActionFailures...)
+		runtimeFailures := errors.Join(set.signalRuntimeFailures...)
+		preserved := errors.Join(set.terminal, actionFailures, runtimeFailures)
 		set.primary = suppressConsequentialCancellation(set.primary, cancelCause, preserved)
 	}
 	return set
 }
 
-func (state *runSignals) terminalError(terminal signalTerminalOutcome) error {
-	for _, policy := range state.plan.base.policies {
-		if policy.record.meta.id != terminal.PolicyID || terminal.ActionIndex < 0 {
+func (s *runSignals) terminalError(terminal signalTerminalOutcome) error {
+	for _, policy := range s.plan.base.policies {
+		if policy.record.meta.id != terminal.PolicyID {
 			continue
 		}
-		actions := policy.definition.Actions()
+		if terminal.ActionIndex < 0 {
+			continue
+		}
+		actions := policy.definition.actions
 		if terminal.ActionIndex >= len(actions) {
 			panic("cli: terminal Signal action index exceeds accepted policy")
 		}
 		action := actions[terminal.ActionIndex]
 		switch terminal.Kind {
 		case signalDispatchActionAbort:
+			code := action.ExitCode()
 			failure := abortError{
-				code: action.ExitCode(),
+				code: code,
 			}
 			return failure
 		case signalDispatchActionReraise:
@@ -1003,23 +1080,38 @@ func (state *runSignals) terminalError(terminal signalTerminalOutcome) error {
 			if !ok {
 				panic("cli: terminal Signal batch cannot project an event")
 			}
-			return TerminatedBy(event.Signal)
+			failure := TerminatedBy(event.Signal)
+			return failure
 		case signalDispatchActionInvalid, signalDispatchActionCallback, signalDispatchActionCancel:
 		}
 	}
 	panic("cli: terminal Signal outcome does not match an accepted action")
 }
 
+// signalIntegrationCause preserves a settled signal integration cause without
+// admitting nested application policy into invocation exit selection.
+func signalIntegrationCause(code DiagnosticCode, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	failure := &integrationFailureError{
+		message: "commandment: " + string(code),
+		err:     cause,
+	}
+	return failure
+}
+
 func signalRunAdmissionFailure(operation *invocation, code DiagnosticCode, cause error) error {
-	payload := operationDiagnosticPayload(operation, false)
+	payload := operation.analysis.diagnosticPayload(operation, false)
 	payload.Diagnostics = []diagnostic{{
 		Code: string(code),
 	}}
-	return retainDiagnosticFailure(payload, cause)
+	integrationCause := signalIntegrationCause(code, cause)
+	return retainDiagnosticFailure(payload, integrationCause)
 }
 
-func projectSignalActionFailure(operation *invocation, model *effectiveModel, plan signalPlan, failure error) error {
-	actionFailure, ok := errors.AsType[*signalDispatchActionFailureError](failure)
+func projectSignalActionFailure(operation *invocation, model *model, plan signalPlan, failure error) error {
+	actionFailure, ok := failure.(*signalDispatchActionFailureError) //nolint:errorlint // Exact dispatch-owned failure.
 	if !ok {
 		return signalRunAdmissionFailure(operation, DiagnosticSignalActionFailure, failure)
 	}
@@ -1027,11 +1119,12 @@ func projectSignalActionFailure(operation *invocation, model *effectiveModel, pl
 		if policy.record.meta.id != actionFailure.PolicyID {
 			continue
 		}
-		actions := policy.definition.Actions()
+		actions := policy.definition.actions
 		if actionFailure.Index < 0 || actionFailure.Index >= len(actions) {
 			break
 		}
-		publicAction, err := projectEffectiveSignalAction(model, actions[actionFailure.Index])
+		action := actions[actionFailure.Index]
+		publicAction, err := projectSignalAction(action, model.destinationSensitive)
 		if err != nil {
 			break
 		}
@@ -1039,65 +1132,127 @@ func projectSignalActionFailure(operation *invocation, model *effectiveModel, pl
 		if !ok {
 			break
 		}
-		if endpointOverflow, ok := errors.AsType[*signalEndpointOverflowError](actionFailure.Err); ok {
-			endpointID, present := actions[actionFailure.Index].Endpoint()
+		if endpointOverflow, ok := actionFailure.Err.(*signalEndpointOverflowError); ok { //nolint:errorlint // Exact endpoint owner.
+			endpointID, present := action.Endpoint()
 			if !present {
 				break
 			}
-			wrapped := &integrationFailureError{
-				message: signalEndpointOverflowErrorText(endpointOverflow.Capacity, endpointOverflow.Buffered),
-				err:     actionFailure.Err,
-				policy:  integrationExitPolicyBarrier,
+			payload := operation.analysis.diagnosticPayload(operation, false)
+			signalAction := buildDiagnosticSignalActionFailure(actionFailure.PolicyID, actionFailure.Index, action, publicAction, event)
+			overflow := &diagnosticSignalOverflowFailure{
+				Boundary:   diagnosticSignalOverflowEndpoint,
+				EndpointID: endpointID,
+				Capacity:   endpointOverflow.Capacity,
+				Buffered:   endpointOverflow.Buffered,
 			}
-			payload := operationDiagnosticPayload(operation, false)
 			payload.Diagnostics = []diagnostic{
 				{
-					Code:         string(DiagnosticSignalOverflow),
-					SignalAction: buildDiagnosticSignalActionFailure(actionFailure.PolicyID, actionFailure.Index, actions[actionFailure.Index], publicAction, event),
-					SignalOverflow: &diagnosticSignalOverflowFailure{
-						Boundary:   diagnosticSignalOverflowEndpoint,
-						EndpointID: endpointID,
-						Capacity:   endpointOverflow.Capacity,
-						Buffered:   endpointOverflow.Buffered,
-					},
+					Code:           string(DiagnosticSignalOverflow),
+					SignalAction:   signalAction,
+					SignalOverflow: overflow,
 				},
 			}
-			return retainDiagnosticFailure(payload, wrapped)
+			return retainDiagnosticFailure(payload, actionFailure)
 		}
-		wrapped := &integrationFailureError{
-			message: signalActionErrorText(actionFailure.Index),
-			err:     actionFailure.Err,
-			policy:  integrationExitPolicyBarrier,
-		}
-		payload := operationDiagnosticPayload(operation, false)
+		payload := operation.analysis.diagnosticPayload(operation, false)
+		signalAction := buildDiagnosticSignalActionFailure(actionFailure.PolicyID, actionFailure.Index, action, publicAction, event)
 		payload.Diagnostics = []diagnostic{
 			{
 				Code:         string(DiagnosticSignalActionFailure),
-				SignalAction: buildDiagnosticSignalActionFailure(actionFailure.PolicyID, actionFailure.Index, actions[actionFailure.Index], publicAction, event),
+				SignalAction: signalAction,
 			},
 		}
-		return retainDiagnosticFailure(payload, wrapped)
+		return retainDiagnosticFailure(payload, actionFailure)
 	}
 	return signalRunAdmissionFailure(operation, DiagnosticSignalActionFailure, failure)
 }
 
-func projectSignalRuntimeFailure(operation *invocation, failure error) error {
-	sourceOverflow, ok := errors.AsType[*SignalSourceOverflowError](failure)
-	if ok && validSignalSourceOverflow(sourceOverflow) {
-		payload := operationDiagnosticPayload(operation, false)
-		payload.Diagnostics = []diagnostic{{
-			Code: string(DiagnosticSignalOverflow),
-			SignalOverflow: &diagnosticSignalOverflowFailure{
-				Boundary: diagnosticSignalOverflowSource,
-				Capacity: sourceOverflow.Capacity,
-				Buffered: sourceOverflow.Buffered,
-			},
-		}}
-		return retainDiagnosticFailure(payload, failure)
+// discoverSignalSourceOverflow classifies a source failure using the separately
+// bounded structural evidence contract. The first valid carrier in the fair
+// schedule wins. Exhaustion retains the original cause as source failure.
+func discoverSignalSourceOverflow(failure error) *SignalSourceOverflowError {
+	const maximumOverflowEvidenceOccurrences = 1 << 16
+	var overflow *SignalSourceOverflowError
+	visit := func(current error, _ int) errorVisit {
+		candidate, ok := current.(*SignalSourceOverflowError) //nolint:errorlint // Exact structural evidence.
+		if !ok {
+			return errorVisitDescend
+		}
+		if !validSignalSourceOverflow(candidate) {
+			return errorVisitDescend
+		}
+		overflow = candidate
+		return errorVisitStop
 	}
+	walkErrorBranches(failure, maximumOverflowEvidenceOccurrences, errorTraversalProof, visit)
+	return overflow
+}
 
-	if overflow, ok := errors.AsType[*signalRoutingOverflowError](failure); ok {
-		payload := operationDiagnosticPayload(operation, false)
+// signalSourceFailureError retains classification at the callback owner. Its
+// exact identity is also the integration policy boundary.
+type signalSourceFailureError struct {
+	cause       error
+	overflow    SignalSourceOverflowError
+	hasOverflow bool
+}
+
+func (f *signalSourceFailureError) Error() string {
+	if f.hasOverflow {
+		return "commandment: " + string(DiagnosticSignalOverflow)
+	}
+	return "commandment: " + string(DiagnosticSignalSourceFailure)
+}
+
+func (f *signalSourceFailureError) Unwrap() error { return f.cause }
+
+func ownSignalSourceFailure(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	failure := &signalSourceFailureError{
+		cause: cause,
+	}
+	if overflow := discoverSignalSourceOverflow(cause); overflow != nil {
+		failure.overflow = *overflow
+		failure.hasOverflow = true
+	}
+	return failure
+}
+
+func projectSignalSourceFailure(operation *invocation, failure error) error {
+	// Only framework-owned source aggregates are flattened. Application
+	// aggregates remain intact inside the source carrier.
+	if aggregate, ok := failure.(*orderedError); ok { //nolint:errorlint // Exact owner.
+		projected := make([]error, len(aggregate.errors))
+		for i, branch := range aggregate.errors {
+			projected[i] = projectSignalSourceFailure(operation, branch)
+		}
+		return joinOrdered(projected...)
+	}
+	if source, ok := failure.(*signalSourceFailureError); ok { //nolint:errorlint // Exact owner.
+		payload := operation.analysis.diagnosticPayload(operation, false)
+		d := diagnostic{
+			Code: string(DiagnosticSignalSourceFailure),
+		}
+		if source.hasOverflow {
+			d.Code = string(DiagnosticSignalOverflow)
+			d.SignalOverflow = &diagnosticSignalOverflowFailure{
+				Boundary: diagnosticSignalOverflowSource,
+				Capacity: source.overflow.Capacity,
+				Buffered: source.overflow.Buffered,
+			}
+		}
+		payload.Diagnostics = []diagnostic{d}
+		return retainDiagnosticFailure(payload, source)
+	}
+	// Framework-owned admission/protocol failures have no source callback
+	// payload. Never infer source pressure from an unrelated runtime cause.
+	return signalRunAdmissionFailure(operation, DiagnosticSignalSourceFailure, failure)
+}
+
+func projectSignalRuntimeFailure(operation *invocation, failure error) error {
+	if overflow, ok := failure.(*signalRoutingOverflowError); ok { //nolint:errorlint // Exact runtime-owned routing overflow.
+		payload := operation.analysis.diagnosticPayload(operation, false)
 		payload.Diagnostics = []diagnostic{{
 			Code: string(DiagnosticSignalOverflow),
 			SignalOverflow: &diagnosticSignalOverflowFailure{
@@ -1106,13 +1261,13 @@ func projectSignalRuntimeFailure(operation *invocation, failure error) error {
 				Buffered: overflow.Buffered,
 			},
 		}}
-		return retainDiagnosticFailure(payload, failure)
+		return retainDiagnosticFailure(payload, overflow)
 	}
-	return signalRunAdmissionFailure(operation, DiagnosticSignalSourceFailure, failure)
+	return projectSignalSourceFailure(operation, failure)
 }
 
 func buildDiagnosticSignalActionFailure(policyID SignalPolicyID, index int, input signalActionDefinition, publicAction SignalAction, event SignalEvent) *diagnosticSignalActionFailure {
-	kind := diagnosticSignalActionKind("")
+	var kind diagnosticSignalActionKind
 	switch input.Kind() {
 	case signalActionKindIgnore:
 		kind = diagnosticSignalActionIgnore
@@ -1135,25 +1290,32 @@ func buildDiagnosticSignalActionFailure(policyID SignalPolicyID, index int, inpu
 	endpoint, _ := input.Endpoint()
 	signalValue, _ := input.SignalValue()
 	delayValue, _ := input.DelayValue()
+	name := input.Name()
+	signal := input.Signal()
+	delayed := input.Delayed()
+	delay := input.Delay()
+	exitCode := input.ExitCode()
+	diagnosticEvent := buildDiagnosticSignalEvent(event)
+	action := diagnosticSignalAction{
+		Kind:           kind,
+		Name:           name,
+		EndpointID:     endpoint,
+		Signal:         signal,
+		SignalValue:    signalValue,
+		SignalRedacted: publicAction.SignalRedacted,
+		Delayed:        delayed,
+		Delay:          delay,
+		DelayValue:     delayValue,
+		DelayRedacted:  publicAction.DelayRedacted,
+		ExitCode:       exitCode,
+		Sensitive:      input.sensitive,
+	}
 	failure := &diagnosticSignalActionFailure{
 		PolicyID: policyID,
 		Index:    index,
-		Action: diagnosticSignalAction{
-			Kind:           kind,
-			Name:           input.Name(),
-			EndpointID:     endpoint,
-			Signal:         input.Signal(),
-			SignalValue:    signalValue,
-			SignalRedacted: publicAction.SignalRedacted,
-			Delayed:        input.Delayed(),
-			Delay:          input.Delay(),
-			DelayValue:     delayValue,
-			DelayRedacted:  publicAction.DelayRedacted,
-			ExitCode:       input.ExitCode(),
-			Sensitive:      input.Sensitive(),
-		},
-		Event: buildDiagnosticSignalEvent(event),
-		Phase: event.Phase,
+		Action:   action,
+		Event:    diagnosticEvent,
+		Phase:    event.Phase,
 	}
 
 	return failure

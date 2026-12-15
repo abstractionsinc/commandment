@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
+	"time"
 )
 
 type executionConfigurations struct {
@@ -11,7 +13,7 @@ type executionConfigurations struct {
 	handedOff bool
 }
 
-func prepareExecutionConfigurations(model *effectiveModel, path []CommandID) (*executionConfigurations, bool) {
+func prepareExecutionConfigurations(model *model, path []CommandID) (*executionConfigurations, bool) {
 	if len(path) == 0 {
 		return nil, false
 	}
@@ -27,12 +29,8 @@ func prepareExecutionConfigurations(model *effectiveModel, path []CommandID) (*e
 		if !ok {
 			return nil, false
 		}
-		factory, ok := record.Configuration()
+		configuration, ok := record.newConfiguration()
 		if !ok {
-			return nil, false
-		}
-		configuration := factory.New()
-		if configuration == nil {
 			return nil, false
 		}
 		values[command] = configuration
@@ -43,20 +41,26 @@ func prepareExecutionConfigurations(model *effectiveModel, path []CommandID) (*e
 	return configurations, true
 }
 
-func (configurations *executionConfigurations) configuration(command CommandID) (any, bool) {
-	if configurations == nil || configurations.handedOff || !command.present() {
+func (c *executionConfigurations) configuration(command CommandID) (any, bool) {
+	if c == nil {
 		return nil, false
 	}
-	configuration, ok := configurations.values[command]
+	if c.handedOff {
+		return nil, false
+	}
+	if !command.present() {
+		return nil, false
+	}
+	configuration, ok := c.values[command]
 	return configuration, ok && configuration != nil
 }
 
-func (configurations *executionConfigurations) handoff() {
-	if configurations == nil || configurations.handedOff {
+func (c *executionConfigurations) handoff() {
+	if c == nil || c.handedOff {
 		panic("cli: invalid execution configuration handoff")
 	}
-	configurations.handedOff = true
-	configurations.values = nil
+	c.handedOff = true
+	c.values = nil
 }
 
 // Handler is the selected command's innermost application execution callback. It receives the
@@ -74,18 +78,18 @@ type MiddlewareNext = func(context.Context) error
 // after it settles or returns a non-nil application error without calling next.
 type Middleware[C any] func(context.Context, *C, MiddlewareNext) error
 
-func stageStaticExecution(input declarationPlan, source *declarationDraft, draft *declarationCandidate, state *staticAcceptanceState, rootExecution commandExecution) {
-	if state == nil {
+func (s *staticAcceptance) stageExecution(rootExecution commandExecution) {
+	if s == nil {
 		panic("cli: nil static acceptance state")
 	}
-	rootAccess := make([]accessDefinition, 0)
-	accessByCommand := make([][]accessDefinition, len(input.records))
-	for index := range len(input.records) {
-		record := input.records[index]
+	var rootAccess []accessDefinition
+	accessByCommand := make([][]accessDefinition, len(s.plan.records))
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordAccess {
 			continue
 		}
-		access := source.accesses.entries[record.familyIndex].value
+		access := s.plan.draft.accesses.entries[record.familyIndex].value
 		value := accessDefinition{
 			kind:    access.kind,
 			source:  access.source,
@@ -96,39 +100,41 @@ func stageStaticExecution(input declarationPlan, source *declarationDraft, draft
 			rootAccess = append(rootAccess, value)
 			continue
 		}
-		if record.commandIndex < 0 || record.commandIndex >= len(input.records) {
+		if record.commandIndex < 0 || record.commandIndex >= len(s.plan.records) {
 			panic("cli: validated static access has invalid command index")
 		}
 		accessByCommand[record.commandIndex] = append(accessByCommand[record.commandIndex], value)
 	}
 	if len(rootAccess) != 0 {
-		access, valid := prepareExecutionAccess(rootAccess, state)
+		access, valid := prepareExecutionAccess(rootAccess, s)
 		if !valid {
 			panic("cli: validated root access cannot be accepted")
 		}
-		draft.CommandAccess(state.root, access, 0)
+		s.candidate.CommandAccess(s.root, access, 0)
 	}
 	for index, declarations := range accessByCommand {
 		if len(declarations) == 0 {
 			continue
 		}
-		command := state.mustCommand(index)
-		access, valid := prepareExecutionAccess(declarations, state)
+		command := s.mustCommand(index)
+		access, valid := prepareExecutionAccess(declarations, s)
 		if !valid {
 			panic("cli: validated command access cannot be accepted")
 		}
-		draft.CommandAccess(command, access, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.CommandAccess(command, access, position)
 	}
-	draft.CommandExecution(state.root, rootExecution, 0)
-	for index := range len(input.records) {
-		record := input.records[index]
+	s.candidate.CommandExecution(s.root, rootExecution, 0)
+	for index := range len(s.plan.records) {
+		record := s.plan.records[index]
 		if record.kind != declarationRecordCommand {
 			continue
 		}
-		command := state.mustCommand(index)
-		value := source.commands.entries[record.familyIndex].value
+		command := s.mustCommand(index)
+		value := s.plan.draft.commands.entries[record.familyIndex].value
 		execution := acceptCommandExecution(value.middleware, value.handler)
-		draft.CommandExecution(command, execution, input.positionFor(index))
+		position := s.plan.positionFor(index)
+		s.candidate.CommandExecution(command, execution, position)
 	}
 }
 
@@ -157,26 +163,14 @@ func acceptCommandExecution(middleware []commandMiddleware, handler commandHandl
 	return execution
 }
 
-func (execution commandExecution) Middleware() []commandMiddleware {
-	return append([]commandMiddleware(nil), execution.middleware...)
+func (e commandExecution) Handler() (commandHandler, bool) {
+	return e.handler, e.handler != nil
 }
 
-func (execution commandExecution) Handler() (commandHandler, bool) {
-	return execution.handler, execution.handler != nil
-}
+func (e commandExecution) Runnable() bool { return e.handler != nil }
 
-func (execution commandExecution) Runnable() bool { return execution.handler != nil }
-
-func execute(ctx context.Context, prepared preparedExecution) error {
-	return executePrepared(ctx, prepared, nil)
-}
-
-func executeSignaled(ctx context.Context, prepared preparedExecution, onCleanup func()) error {
-	return executePrepared(ctx, prepared, onCleanup)
-}
-
-func executePrepared(ctx context.Context, prepared preparedExecution, onCleanup func()) error {
-	if ctx == nil || prepared.handler == nil {
+func (p preparedExecution) run(ctx context.Context, onCleanup func()) error {
+	if ctx == nil || p.handler == nil {
 		panic("cli: invalid prepared execution")
 	}
 
@@ -187,14 +181,14 @@ func executePrepared(ctx context.Context, prepared preparedExecution, onCleanup 
 		}
 	}
 	downstream := func(callCtx context.Context) error {
-		err := prepared.handler(callCtx)
+		err := p.handler(callCtx)
 		beginCleanup()
 		return err
 	}
-	for _, middleware := range slices.Backward(prepared.middleware) {
+	for _, middleware := range slices.Backward(p.middleware) {
 		next := downstream
 		downstream = func(callCtx context.Context) error {
-			return executePreparedMiddleware(callCtx, middleware, next, beginCleanup, prepared.presentation)
+			return executePreparedMiddleware(callCtx, middleware, next, beginCleanup, p.presentation)
 		}
 	}
 	return downstream(ctx)
@@ -205,8 +199,17 @@ func executePreparedMiddleware(ctx context.Context, middleware boundMiddleware, 
 	next := func(supplied context.Context) error {
 		return state.call(ctx, supplied, downstream)
 	}
-	middlewareErr := middleware(ctx, next)
-	called, downstreamErr, protocolErr := state.finish()
+	var called bool
+	var downstreamErr, protocolErr error
+	middlewareErr := func() error {
+		// Settlement is callback-scoped, not normal-return-scoped. Expiring the
+		// continuation before panic unwinds prevents a retained token from
+		// admitting work after the callback has exited.
+		defer func() {
+			called, downstreamErr, protocolErr = state.finish()
+		}()
+		return middleware(ctx, next)
+	}()
 	if !called && beginCleanup != nil {
 		beginCleanup()
 	}
@@ -214,12 +217,6 @@ func executePreparedMiddleware(ctx context.Context, middleware boundMiddleware, 
 		protocolErr = middlewareProtocolFailure(presentation)
 	}
 	return preserveMiddlewareErrors(protocolErr, downstreamErr, middlewareErr)
-}
-
-type middlewareProtocolError struct{}
-
-func (err *middlewareProtocolError) Error() string {
-	return "commandment: middleware protocol violation"
 }
 
 // continuationState owns one middleware continuation token. The erased live
@@ -246,73 +243,76 @@ func prepareContinuationState(presentation *frameworkPresentationState) *continu
 	return state
 }
 
-func (state *continuationState) call(authoritative, supplied context.Context, downstream func(context.Context) error) error {
-	state.mu.Lock()
-	if state.expired {
-		err := state.recordViolationLocked()
-		state.mu.Unlock()
+func (s *continuationState) call(authoritative, supplied context.Context, downstream func(context.Context) error) error {
+	s.mu.Lock()
+	if s.expired {
+		err := s.recordViolationLocked()
+		s.mu.Unlock()
 		return err
 	}
-	if state.used {
-		err := state.recordViolationLocked()
-		state.mu.Unlock()
+	if s.used {
+		err := s.recordViolationLocked()
+		s.mu.Unlock()
 		return err
 	}
-	state.used = true
+	s.used = true
 	if supplied == nil {
-		err := state.recordViolationLocked()
-		state.mu.Unlock()
+		err := s.recordViolationLocked()
+		s.mu.Unlock()
 		return err
 	}
-	state.active = true
-	state.called = true
-	state.mu.Unlock()
+	s.active = true
+	s.called = true
+	s.mu.Unlock()
 
 	linked, release := linkCancellation(authoritative, supplied)
 	var err error
 	defer func() {
 		release()
-		state.mu.Lock()
-		state.active = false
-		close(state.done)
-		state.mu.Unlock()
+		s.mu.Lock()
+		s.active = false
+		close(s.done)
+		s.mu.Unlock()
 	}()
 	err = downstream(linked)
-	state.mu.Lock()
-	state.downstreamErr = err
-	state.mu.Unlock()
+	s.mu.Lock()
+	s.downstreamErr = err
+	s.mu.Unlock()
 	return err
 }
 
-func (state *continuationState) finish() (bool, error, error) {
-	state.mu.Lock()
-	state.expired = true
-	active := state.active
+func (s *continuationState) finish() (bool, error, error) {
+	s.mu.Lock()
+	s.expired = true
+	active := s.active
 	if active {
-		_ = state.recordViolationLocked()
+		_ = s.recordViolationLocked()
 	}
-	state.mu.Unlock()
+	s.mu.Unlock()
 
 	// If middleware returned while an admitted downstream call is still active,
 	// settle that work before determining the invocation result.
 	if active {
-		<-state.done
+		<-s.done
 	}
 
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	return state.called, state.downstreamErr, state.protocolErr
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.called, s.downstreamErr, s.protocolErr
 }
 
-func (state *continuationState) recordViolationLocked() error {
-	if state.protocolErr == nil {
-		state.protocolErr = middlewareProtocolFailure(state.presentation)
+func (s *continuationState) recordViolationLocked() error {
+	if s.protocolErr == nil {
+		s.protocolErr = middlewareProtocolFailure(s.presentation)
 	}
-	return state.protocolErr
+	return s.protocolErr
 }
+
+// errMiddlewareProtocol identifies malformed continuation use without
+// constructing a separate private error type for each occurrence.
+var errMiddlewareProtocol = errors.New("commandment: middleware protocol violation")
 
 func middlewareProtocolFailure(presentation *frameworkPresentationState) error {
-	cause := &middlewareProtocolError{}
 	failure := payload{
 		Diagnostics: []diagnostic{{
 			Code:             string(DiagnosticMiddlewareProtocolViolation),
@@ -321,19 +321,48 @@ func middlewareProtocolFailure(presentation *frameworkPresentationState) error {
 		}},
 		Presentation: presentation,
 	}
-	return retainDiagnosticFailure(failure, cause)
+	return retainDiagnosticFailure(failure, errMiddlewareProtocol)
 }
+
+// continuationDeadline exposes an earlier authoritative deadline on a context
+// whose values and cancellation remain those of the supplied child. The actual
+// cancellation still comes from the authoritative context; this wrapper adds
+// deadline metadata only and introduces no second timer.
+type continuationDeadline struct {
+	context.Context //nolint:containedctx // Context wrapper exposing an earlier authoritative deadline.
+
+	deadline time.Time
+}
+
+func (c continuationDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
 
 func linkCancellation(authoritative, supplied context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(supplied)
-	stop := context.AfterFunc(authoritative, func() {
+	propagate := func() {
+		// Cancel with the cause actually established by the authoritative
+		// context. A bare cancellation remains context.Canceled; do not invent
+		// an application cause for it.
 		cause := context.Cause(authoritative)
-		if cause == nil {
-			cause = authoritative.Err()
-		}
 		cancel(cause)
-	})
-	return ctx, func() {
+	}
+	stop := context.AfterFunc(authoritative, propagate)
+	if authoritative.Err() != nil {
+		// An invocation may already be canceled when a middleware admits its
+		// next stage. Apply that established fact before downstream observes the
+		// linked context.
+		propagate()
+	}
+	linked := ctx
+	if deadline, ok := authoritative.Deadline(); ok {
+		suppliedDeadline, suppliedHasDeadline := supplied.Deadline()
+		if !suppliedHasDeadline || deadline.Before(suppliedDeadline) {
+			linked = continuationDeadline{
+				Context:  ctx,
+				deadline: deadline,
+			}
+		}
+	}
+	return linked, func() {
 		stop()
 		cancel(nil)
 	}
@@ -369,30 +398,18 @@ func exactBranchContains(root, target error) bool {
 	if root == nil || target == nil {
 		return false
 	}
-	const maximumErrorGraphNodes = 4096
-	stack := []error{root}
-	for visited := 0; len(stack) != 0 && visited < maximumErrorGraphNodes; {
-		current := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if current == nil {
-			continue
-		}
-		visited++
+	// This is the separate containment proof allowance, not ExitCode eligibility.
+	const maximumContainmentOccurrences = 65536
+	var found bool
+	visit := func(current error, _ int) errorVisit {
 		if exactErrorIdentity(current, target) {
-			return true
+			found = true
+			return errorVisitStop
 		}
-		if many, ok := current.(interface{ Unwrap() []error }); ok {
-			children := many.Unwrap()
-			for _, child := range slices.Backward(children) {
-				stack = append(stack, child)
-			}
-			continue
-		}
-		if one, ok := current.(interface{ Unwrap() error }); ok {
-			stack = append(stack, one.Unwrap())
-		}
+		return errorVisitDescend
 	}
-	return false
+	walkErrorBranches(root, maximumContainmentOccurrences, errorTraversalProof, visit)
+	return found
 }
 
 type boundMiddleware func(context.Context, MiddlewareNext) error
@@ -401,23 +418,4 @@ type preparedExecution struct {
 	middleware   []boundMiddleware
 	handler      func(context.Context) error
 	presentation *frameworkPresentationState
-}
-
-func bindExecution(middleware []func(context.Context, func(context.Context) error) error, handler func(context.Context) error, presentation *frameworkPresentationState) preparedExecution {
-	if handler == nil {
-		panic("cli: accepted execution has no handler")
-	}
-	bound := make([]boundMiddleware, len(middleware))
-	for index, item := range middleware {
-		if item == nil {
-			panic("cli: accepted execution has nil middleware")
-		}
-		bound[index] = boundMiddleware(item)
-	}
-	prepared := preparedExecution{
-		middleware:   bound,
-		handler:      handler,
-		presentation: presentation,
-	}
-	return prepared
 }

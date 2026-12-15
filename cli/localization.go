@@ -31,53 +31,53 @@ func prepareFrameworkPresentationState(localization localizationSnapshot, applic
 
 // FinalizeLocale records the already-validated effective locale. Repeating the
 // same value is harmless; a conflicting second value is rejected.
-func (state *frameworkPresentationState) FinalizeLocale(locale string) bool {
-	if state == nil {
+func (s *frameworkPresentationState) FinalizeLocale(locale string) bool {
+	if s == nil {
 		return false
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.finalized {
-		return state.locale == locale
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finalized {
+		return s.locale == locale
 	}
-	state.locale = locale
-	state.finalized = true
+	s.locale = locale
+	s.finalized = true
 	return true
 }
 
 // Locale returns the finalized effective locale and whether it has been
 // established for this operation.
-func (state *frameworkPresentationState) Locale() (string, bool) {
-	if state == nil {
+func (s *frameworkPresentationState) Locale() (string, bool) {
+	if s == nil {
 		return "", false
 	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.locale, state.finalized
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.locale, s.finalized
 }
 
 // ApplicationName returns the already-validated application name retained for
 // delayed human Diagnostic presentation.
-func (state *frameworkPresentationState) ApplicationName() string {
-	if state == nil {
+func (s *frameworkPresentationState) ApplicationName() string {
+	if s == nil {
 		return ""
 	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.applicationName
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.applicationName
 }
 
 // Resolve resolves one finite Commandment-owned source phrase through the
 // framework localization owner. Before locale finalization, source text is
 // preserved rather than guessing an operation locale.
-func (state *frameworkPresentationState) Resolve(source string) string {
-	if state == nil || source == "" {
+func (s *frameworkPresentationState) Resolve(source string) string {
+	if s == nil || source == "" {
 		return source
 	}
-	state.mu.RLock()
-	locale, finalized := state.locale, state.finalized
-	localization := state.localization
-	state.mu.RUnlock()
+	s.mu.RLock()
+	locale, finalized := s.locale, s.finalized
+	localization := s.localization
+	s.mu.RUnlock()
 	if !finalized {
 		return source
 	}
@@ -91,20 +91,20 @@ func (state *frameworkPresentationState) Resolve(source string) string {
 // FrameworkPresentation returns the operation-local framework presentation
 // context. The returned state owns only compiled immutable localization input
 // plus this operation's once-finalized effective locale.
-func (operation *invocation) FrameworkPresentation() *frameworkPresentationState {
-	if operation == nil {
+func (op *invocation) FrameworkPresentation() *frameworkPresentationState {
+	if op == nil {
 		return nil
 	}
-	return operation.presentation
+	return op.presentation
 }
 
 // FinalizeFrameworkPresentationLocale binds the already-selected effective
 // locale to this operation's delayed Diagnostic presentation context.
-func (operation *invocation) FinalizeFrameworkPresentationLocale(locale string) bool {
-	if operation == nil {
+func (op *invocation) FinalizeFrameworkPresentationLocale(locale string) bool {
+	if op == nil {
 		return false
 	}
-	return operation.presentation.FinalizeLocale(locale)
+	return op.presentation.FinalizeLocale(locale)
 }
 
 var (
@@ -128,7 +128,6 @@ const (
 	localeVariantMinLength     = 5
 	localeVariantMaxLength     = 8
 	localeNumericVariantLength = 4
-	minimumDedupeLength        = 2
 )
 
 type translationBundleInput struct {
@@ -175,7 +174,10 @@ func freezeLocalizationSnapshot(source string, bundles []translationBundleInput)
 	}
 	for _, bundle := range bundles {
 		locale, err := canonicalStoredLocale(bundle.Locale)
-		if err != nil || locale == canonicalSource {
+		if err != nil {
+			return localizationSnapshot{}, errInvalidLocalization
+		}
+		if locale == canonicalSource {
 			return localizationSnapshot{}, errInvalidLocalization
 		}
 		target := result.bundles[locale]
@@ -196,23 +198,19 @@ func freezeLocalizationSnapshot(source string, bundles []translationBundleInput)
 	return result, nil
 }
 
-func (localization localizationSnapshot) Enabled() bool { return localization.enabled }
-
-func (localization localizationSnapshot) SourceLocale() string { return localization.source }
-
-func (localization localizationSnapshot) Bundles() []translationBundleInput {
-	if !localization.enabled {
+func (l localizationSnapshot) Bundles() []translationBundleInput {
+	if !l.enabled {
 		return nil
 	}
-	locales := make([]string, 0, len(localization.bundles))
-	for locale := range localization.bundles {
+	locales := make([]string, 0, len(l.bundles))
+	for locale := range l.bundles {
 		locales = append(locales, locale)
 	}
 	slices.Sort(locales)
 	result := make([]translationBundleInput, 0, len(locales))
 	for _, locale := range locales {
-		translations := make(map[string]string, len(localization.bundles[locale]))
-		maps.Copy(translations, localization.bundles[locale])
+		translations := make(map[string]string, len(l.bundles[locale]))
+		maps.Copy(translations, l.bundles[locale])
 		result = append(result, translationBundleInput{
 			Locale:       locale,
 			Translations: translations,
@@ -224,14 +222,14 @@ func (localization localizationSnapshot) Bundles() []translationBundleInput {
 // Resolve performs exact-source translation lookup over structural locale
 // parents. The bool reports translation presence, including a present empty
 // target. Source fallback returns translated=false.
-func (localization localizationSnapshot) Resolve(effectiveLocale, sourceText string) (string, bool, error) {
+func (l localizationSnapshot) Resolve(effectiveLocale, sourceText string) (string, bool, error) {
 	if sourceText == "" {
 		return "", false, nil
 	}
 	if effectiveLocale == "C" || effectiveLocale == posixLocale {
 		return sourceText, false, nil
 	}
-	if !localization.enabled {
+	if !l.enabled {
 		return sourceText, false, nil
 	}
 	selected, err := canonicalSelectedLocale(effectiveLocale)
@@ -246,10 +244,10 @@ func (localization localizationSnapshot) Resolve(effectiveLocale, sourceText str
 		return "", false, err
 	}
 	for _, locale := range localeParents(lookup) {
-		if locale == localization.source {
+		if locale == l.source {
 			return sourceText, false, nil
 		}
-		if bundle := localization.bundles[locale]; bundle != nil {
+		if bundle := l.bundles[locale]; bundle != nil {
 			if target, ok := bundle[sourceText]; ok {
 				return target, true, nil
 			}
@@ -280,18 +278,19 @@ func settleInvocationLocaleSelector(ctx context.Context, operation *invocation, 
 	if operation == nil || operation.analysis == nil {
 		panic("cli: locale selection requires an invocation analysis")
 	}
-	if operation.input.locale != "" || len(grammar.Issues) != 0 || len(grammar.IncompleteNamespaces) != 0 {
+	if operation.input.locale != "" || grammar.failed() || len(grammar.IncompleteNamespaces) != 0 {
 		return "", nil
 	}
 
-	model := operation.analysis.effectiveModel
+	model := operation.analysis.model
 	requirements := make([]dependencyRequirement, 0, 1)
 	for _, command := range grammar.Selection.Path {
 		for _, flag := range model.FlagsForCommand(command) {
 			if !flag.localeSelector || !grammarProfileApplies(grammar.SelectedProfiles, flag.command, flag.meta.profile) {
 				continue
 			}
-			requirements = append(requirements, acceptDependencyRequirement(flag.destination, true))
+			requirement := acceptDependencyRequirement(flag.destination, true)
+			requirements = append(requirements, requirement)
 		}
 	}
 	if len(requirements) == 0 {
@@ -303,12 +302,22 @@ func settleInvocationLocaleSelector(ctx context.Context, operation *invocation, 
 	}
 	selector, err := resolvedLocaleSelector(model, grammar, values)
 	if err != nil {
-		return "", operationDiagnosticFailure(operation, DiagnosticInvalidValue, "invalid locale selector", err)
+		presentation := operation.FrameworkPresentation()
+		localeReport := payload{
+			Presentation: presentation,
+			Diagnostics: []diagnostic{{
+				Code:             string(DiagnosticInvalidValue),
+				Message:          "invalid locale selector",
+				FrameworkMessage: true,
+			}},
+		}
+		failure := retainDiagnosticFailure(localeReport, err)
+		return "", failure
 	}
 	return selector, nil
 }
 
-func resolvedLocaleSelector(model *effectiveModel, grammar grammarResult, values valueAnalysis) (Locale, error) {
+func resolvedLocaleSelector(model *model, grammar grammarResult, values valueAnalysis) (Locale, error) {
 	var selector Locale
 	var found bool
 	for _, command := range grammar.Selection.Path {
@@ -387,37 +396,45 @@ func parseLocale(value string) (parsedLocale, bool) {
 	i := 1
 	if len(parts[0]) <= localeExtlangLength {
 		for len(result.extlangs) < localeExtlangMaxCount && i < len(parts) && alphaBetween(parts[i], localeExtlangLength, localeExtlangLength) {
-			result.extlangs = append(result.extlangs, strings.ToLower(parts[i]))
+			extlang := strings.ToLower(parts[i])
+			result.extlangs = append(result.extlangs, extlang)
 			i++
 		}
 	}
 	if i < len(parts) && alphaBetween(parts[i], localeScriptLength, localeScriptLength) {
 		part := strings.ToLower(parts[i])
-		result.script = strings.ToUpper(part[:1]) + part[1:]
+		initial := strings.ToUpper(part[:1])
+		result.script = initial + part[1:]
 		i++
 	}
-	if i < len(parts) && (alphaBetween(parts[i], localeAlphaRegionLength, localeAlphaRegionLength) || digitBetween(parts[i], localeNumericRegionLength, localeNumericRegionLength)) {
-		if alphaBetween(parts[i], localeAlphaRegionLength, localeAlphaRegionLength) {
-			result.region = strings.ToUpper(parts[i])
-		} else {
-			result.region = parts[i]
+	if i < len(parts) {
+		alphaRegion := alphaBetween(parts[i], localeAlphaRegionLength, localeAlphaRegionLength)
+		numericRegion := digitBetween(parts[i], localeNumericRegionLength, localeNumericRegionLength)
+		if alphaRegion || numericRegion {
+			if alphaRegion {
+				result.region = strings.ToUpper(parts[i])
+			} else {
+				result.region = parts[i]
+			}
+			i++
 		}
-		i++
 	}
 	for i < len(parts) && validVariant(parts[i]) {
-		result.variants = append(result.variants, strings.ToLower(parts[i]))
+		variant := strings.ToLower(parts[i])
+		result.variants = append(result.variants, variant)
 		i++
 	}
-	seenExtension := map[byte]struct{}{}
+	seenExtension := make(map[byte]struct{})
 	for i < len(parts) && len(parts[i]) == 1 && asciiAlnum(parts[i][0]) && !strings.EqualFold(parts[i], "x") {
-		singleton := strings.ToLower(parts[i])[0]
+		part := strings.ToLower(parts[i])
+		singleton := part[0]
 		if _, duplicate := seenExtension[singleton]; duplicate {
 			return parsedLocale{}, false
 		}
 		seenExtension[singleton] = struct{}{}
 		start := i
 		i++
-		count := 0
+		var count int
 		for i < len(parts) && alnumBetween(parts[i], localeExtensionMinLength, localeExtensionMaxLength) {
 			count++
 			i++
@@ -425,7 +442,8 @@ func parseLocale(value string) (parsedLocale, bool) {
 		if count == 0 {
 			return parsedLocale{}, false
 		}
-		extension := strings.ToLower(strings.Join(parts[start:i], "-"))
+		joinedExtension := strings.Join(parts[start:i], "-")
+		extension := strings.ToLower(joinedExtension)
 		result.extensions = append(result.extensions, extension)
 	}
 	if i < len(parts) && strings.EqualFold(parts[i], "x") {
@@ -437,7 +455,8 @@ func parseLocale(value string) (parsedLocale, bool) {
 			if !alnumBetween(parts[i], localePrivateMinLength, localePrivateMaxLength) {
 				return parsedLocale{}, false
 			}
-			result.private = append(result.private, strings.ToLower(parts[i]))
+			privatePart := strings.ToLower(parts[i])
+			result.private = append(result.private, privatePart)
 			i++
 		}
 	}
@@ -447,21 +466,21 @@ func parseLocale(value string) (parsedLocale, bool) {
 	return result, true
 }
 
-func (tag parsedLocale) canonical(includeLookupIrrelevant bool) string {
-	parts := []string{tag.language}
-	parts = append(parts, tag.extlangs...)
-	if tag.script != "" {
-		parts = append(parts, tag.script)
+func (t parsedLocale) canonical(includeLookupIrrelevant bool) string {
+	parts := []string{t.language}
+	parts = append(parts, t.extlangs...)
+	if t.script != "" {
+		parts = append(parts, t.script)
 	}
-	if tag.region != "" {
-		parts = append(parts, tag.region)
+	if t.region != "" {
+		parts = append(parts, t.region)
 	}
-	parts = append(parts, tag.variants...)
+	parts = append(parts, t.variants...)
 	if includeLookupIrrelevant {
-		parts = append(parts, tag.extensions...)
-		if len(tag.private) != 0 {
+		parts = append(parts, t.extensions...)
+		if len(t.private) != 0 {
 			parts = append(parts, "x")
-			parts = append(parts, tag.private...)
+			parts = append(parts, t.private...)
 		}
 	}
 	return strings.Join(parts, "-")
@@ -481,7 +500,10 @@ func localeParents(value string) []string {
 		return nil
 	}
 	var result []string
-	appendCurrent := func() { result = append(result, tag.canonical(false)) }
+	appendCurrent := func() {
+		parent := tag.canonical(false)
+		result = append(result, parent)
+	}
 	appendCurrent()
 	for len(tag.variants) > 0 {
 		tag.variants = tag.variants[:len(tag.variants)-1]
@@ -498,7 +520,7 @@ func localeParents(value string) []string {
 	// extlangs are part of the language identity for this bounded parser; they
 	// are not stripped independently because doing so would invent fallback not
 	// established by this implementation.
-	return dedupeStrings(result)
+	return slices.Compact(result)
 }
 
 func validVariant(value string) bool {
@@ -545,22 +567,14 @@ func alnumBetween(value string, minimum, maximum int) bool {
 }
 
 func asciiAlpha(value byte) bool {
-	return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
+	uppercase := value >= 'A' && value <= 'Z'
+	lowercase := value >= 'a' && value <= 'z'
+	return uppercase || lowercase
 }
 
-func asciiAlnum(value byte) bool { return asciiAlpha(value) || (value >= '0' && value <= '9') }
-
-func dedupeStrings(values []string) []string {
-	if len(values) < minimumDedupeLength {
-		return values
-	}
-	result := values[:0]
-	for _, value := range values {
-		if len(result) == 0 || result[len(result)-1] != value {
-			result = append(result, value)
-		}
-	}
-	return result
+func asciiAlnum(value byte) bool {
+	digit := value >= '0' && value <= '9'
+	return asciiAlpha(value) || digit
 }
 
 const (
@@ -690,12 +704,12 @@ func snapshotFrameworkLocalization(bundles []TranslationBundle) (localizationSna
 }
 
 func publicLocalization(localization localizationSnapshot) Localization {
-	if !localization.Enabled() {
+	if !localization.enabled {
 		return Localization{}
 	}
 	bundles := localization.Bundles()
 	result := Localization{
-		DefaultLocale: Locale(localization.SourceLocale()),
+		DefaultLocale: Locale(localization.source),
 		Bundles:       make([]TranslationBundle, len(bundles)),
 	}
 	for index, bundle := range bundles {

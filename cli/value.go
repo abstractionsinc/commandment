@@ -20,7 +20,6 @@ func prepareExecutableValueProducer(kind declaredProducerKind, computation autho
 		return valueProducerRecord{}, nil, false
 	}
 	evaluator := func(ctx context.Context, configuration any, dependencies Dependencies) (valueEvaluation, error) {
-		dependencies = dependencies.withStateAliases(resolved.keys)
 		value, present, err := computation.evaluate(ctx, configuration, dependencies)
 		if err != nil {
 			return valueEvaluation{}, err
@@ -30,11 +29,11 @@ func prepareExecutableValueProducer(kind declaredProducerKind, computation autho
 		}
 		return valuePresent(value), nil
 	}
-	return acceptValueProducer(kind, resolved.requirements, computation.source), evaluator, true
+	return acceptValueProducer(kind, resolved, computation.source), evaluator, true
 }
 
-func prepareIntrinsicDestinationProducer(draft *declarationCandidate, resolver destinationAcceptanceResolver, destinationValue destinationAcceptanceInput, destination acceptanceDestinationRef, position declarationPosition) error {
-	definition, ok := prepareDestinationDefinition(destinationValue)
+func (c *declarationCandidate) intrinsicProducer(resolver destinationAcceptanceResolver, destinationValue destinationAcceptanceInput, destination acceptanceDestinationRef, position declarationPosition) error {
+	definition, ok := destinationValue.prepareDefinition()
 	if !ok {
 		return errInvalidValueDomainDeclaration
 	}
@@ -53,7 +52,7 @@ func prepareIntrinsicDestinationProducer(draft *declarationCandidate, resolver d
 	if !ok {
 		return errInvalidValueDomainDeclaration
 	}
-	draft.DestinationProducer(destination, producer, callback, position)
+	c.DestinationProducer(destination, producer, callback, position)
 	return nil
 }
 
@@ -61,9 +60,8 @@ func prepareResolutionPolicy(policies []ResolutionPolicy, destination destinatio
 	if len(policies) == 0 {
 		return semanticResolutionPolicy{}, false
 	}
-	if destination.Kind() != destinationKindScalar &&
-		destination.Kind() != destinationKindSequence &&
-		destination.Kind() != destinationKindKeyed {
+	kind := destination.Kind()
+	if kind != destinationKindScalar && kind != destinationKindSequence && kind != destinationKindKeyed {
 		return semanticResolutionPolicy{}, false
 	}
 	var result semanticResolutionPolicy
@@ -71,40 +69,28 @@ func prepareResolutionPolicy(policies []ResolutionPolicy, destination destinatio
 		if !policy.valid {
 			return semanticResolutionPolicy{}, false
 		}
-		var addition semanticResolutionPolicy
 		var ok bool
 		switch policy.kind {
 		case resolutionPolicyKeepFirst:
-			if destination.Kind() == destinationKindSequence {
+			if kind == destinationKindSequence {
 				return semanticResolutionPolicy{}, false
 			}
-			addition, ok = withDuplicateResolution(addition, duplicateResolutionKeepFirst)
+			result, ok = result.withDuplicate(duplicateResolutionKeepFirst)
 		case resolutionPolicyKeepLast:
-			if destination.Kind() == destinationKindSequence {
+			if kind == destinationKindSequence {
 				return semanticResolutionPolicy{}, false
 			}
-			addition, ok = withDuplicateResolution(addition, duplicateResolutionKeepLast)
+			result, ok = result.withDuplicate(duplicateResolutionKeepLast)
 		case resolutionPolicyRejectMultipleTiers:
-			addition, ok = withRejectMultipleTiers(addition)
+			result, ok = result.withRejectMultipleTiers()
 		case resolutionPolicyCombineTiers:
-			if destination.Kind() != destinationKindSequence {
+			if kind != destinationKindSequence {
 				return semanticResolutionPolicy{}, false
 			}
-			switch policy.order {
-			case ResolutionTierLowerFirst:
-				addition, ok = withTierCombination(addition, ResolutionTierLowerFirst)
-			case ResolutionTierHigherFirst:
-				addition, ok = withTierCombination(addition, ResolutionTierHigherFirst)
-			default:
-				return semanticResolutionPolicy{}, false
-			}
+			result, ok = result.withTierCombination(policy.order)
 		default:
 			return semanticResolutionPolicy{}, false
 		}
-		if !ok {
-			return semanticResolutionPolicy{}, false
-		}
-		result, ok = mergeResolutionPolicies(result, addition)
 		if !ok {
 			return semanticResolutionPolicy{}, false
 		}
@@ -123,21 +109,26 @@ type Values[C any] struct {
 }
 
 // Value declares a scalar destination parsed according to language and bound to storage.
-func (values *Values[C]) Value[T any](storage *T, language ValueLanguage[T]) Destination[C, T] {
-	_, languageErr := normalizeValueLanguage(language)
-	definition, definitionComplete, domainUses := scalarDestinationDefinition(language)
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
+func (v *Values[C]) Value[T any](storage *T, language ValueLanguage[T]) Destination[C, T] {
+	normalized, languageErr := normalizeValueLanguage(language)
+	var definition destinationDefinition
+	var definitionComplete bool
+	var domainUses []authoringDomainUse
+	if languageErr == nil {
+		definition, definitionComplete, domainUses = normalized.scalarDefinition()
+	}
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationValue,
 		storage:            storage,
-		language:           language,
+		languageValid:      languageErr == nil,
 		binding:            binding,
 		definition:         definition,
 		definitionComplete: definitionComplete,
 		domainUses:         domainUses,
 		valid:              storage != nil && bindingOK && languageErr == nil,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
@@ -145,42 +136,51 @@ func (values *Values[C]) Value[T any](storage *T, language ValueLanguage[T]) Des
 }
 
 // String declares a string destination using the built-in string value language.
-func (values *Values[C]) String(storage *string) Destination[C, string] {
-	return values.Value(storage, Value.String())
+func (v *Values[C]) String(storage *string) Destination[C, string] {
+	language := Value.String()
+	return v.Value(storage, language)
 }
 
 // Int declares an int destination using the built-in integer value language.
-func (values *Values[C]) Int(storage *int) Destination[C, int] {
-	return values.Value(storage, Value.Int())
+func (v *Values[C]) Int(storage *int) Destination[C, int] {
+	language := Value.Int()
+	return v.Value(storage, language)
 }
 
 // Uint declares a uint destination using the built-in unsigned-integer value language.
-func (values *Values[C]) Uint(storage *uint) Destination[C, uint] {
-	return values.Value(storage, Value.Uint())
+func (v *Values[C]) Uint(storage *uint) Destination[C, uint] {
+	language := Value.Uint()
+	return v.Value(storage, language)
 }
 
 // Bool declares a bool destination using the built-in Boolean value language.
-func (values *Values[C]) Bool(storage *bool) Destination[C, bool] {
-	return values.Value(storage, Value.Bool())
+func (v *Values[C]) Bool(storage *bool) Destination[C, bool] {
+	language := Value.Bool()
+	return v.Value(storage, language)
 }
 
 // Sequence declares an ordered sequence destination whose element values use the supplied element language and preserve
 // semantic contribution order.
-func (values *Values[C]) Sequence[T any](storage *[]T, element ValueLanguage[T]) Destination[C, []T] {
-	_, languageErr := normalizeValueLanguage(element)
-	definition, definitionComplete, domainUses := sequenceDestinationDefinition(element)
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
+func (v *Values[C]) Sequence[T any](storage *[]T, element ValueLanguage[T]) Destination[C, []T] {
+	normalized, languageErr := normalizeValueLanguage(element)
+	var definition destinationDefinition
+	var definitionComplete bool
+	var domainUses []authoringDomainUse
+	if languageErr == nil {
+		definition, definitionComplete, domainUses = normalized.sequenceDefinition()
+	}
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationSequence,
 		storage:            storage,
-		language:           element,
+		languageValid:      languageErr == nil,
 		binding:            binding,
 		definition:         definition,
 		definitionComplete: definitionComplete,
 		domainUses:         domainUses,
 		valid:              storage != nil && bindingOK && languageErr == nil,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, []T]{
 		handle: state,
 	}
@@ -188,21 +188,22 @@ func (values *Values[C]) Sequence[T any](storage *[]T, element ValueLanguage[T])
 }
 
 // Keyed declares a keyed destination using the supplied key/value language.
-func (values *Values[C]) Keyed[K comparable, V any](storage *map[K]V, language KeyValueLanguage[K, V]) Destination[C, map[K]V] {
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
-	valid := storage != nil && bindingOK && language.state != nil && language.state.valid
-	definition, definitionComplete, domainUses := keyedDestinationDefinition(language)
+func (v *Values[C]) Keyed[K comparable, V any](storage *map[K]V, language KeyValueLanguage[K, V]) Destination[C, map[K]V] {
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
+	languageValid := language.state != nil && language.state.valid
+	valid := storage != nil && bindingOK && languageValid
+	definition, definitionComplete, domainUses := language.definition()
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationKeyed,
 		storage:            storage,
-		language:           language,
+		languageValid:      languageValid,
 		binding:            binding,
 		definition:         definition,
 		definitionComplete: definitionComplete,
 		domainUses:         domainUses,
 		valid:              valid,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, map[K]V]{
 		handle: state,
 	}
@@ -211,17 +212,18 @@ func (values *Values[C]) Keyed[K comparable, V any](storage *map[K]V, language K
 
 // Destination declares an opaque typed destination for semantic producers that do not parse CLI
 // text directly.
-func (values *Values[C]) Destination[T any](storage *T, snapshot func(T) T) Destination[C, T] {
-	binding, bindingOK := bindConfigurationStorage(values.Config, storage)
-	definition := mustOpaqueDestinationDefinition(destinationDeclarationOpaque)
+func (v *Values[C]) Destination[T any](storage *T, snapshot func(T) T) Destination[C, T] {
+	binding, bindingOK := bindConfigurationStorage(v.Config, storage)
+	var definition destinationDefinition
 	if snapshot != nil {
-		definition = definition.WithSnapshot(func(value any) (any, bool) {
-			typed, ok := value.(T)
+		snapshotValue := func(value any) (any, bool) {
+			typed, ok := erasedValue[T](value)
 			if !ok {
 				return nil, false
 			}
 			return snapshot(typed), true
-		})
+		}
+		definition = destinationDeclarationOpaque.opaqueDefinition(snapshotValue)
 	}
 	destinationValue := destinationDraft{
 		kind:               destinationDeclarationOpaque,
@@ -231,7 +233,7 @@ func (values *Values[C]) Destination[T any](storage *T, snapshot func(T) T) Dest
 		definitionComplete: snapshot != nil,
 		valid:              storage != nil && bindingOK && snapshot != nil,
 	}
-	state := stageDestination(values.session, values.profile, destinationValue)
+	state := v.session.stageDestination(v.profile, destinationValue)
 	destination := Destination[C, T]{
 		handle: state,
 	}
@@ -244,19 +246,20 @@ type staticDefaultDeclaration struct {
 	producer valueDirectiveRef
 }
 
-func (declaration staticDefaultDeclaration) Sensitive() staticDefaultDeclaration {
-	mutateValueDirective(declaration.state, declaration.producer, func(producer *valueDirectiveDraft) {
+func (d staticDefaultDeclaration) Sensitive() staticDefaultDeclaration {
+	setSensitive := func(producer *valueDirectiveDraft) {
 		producer.sensitive = true
-	})
-	return declaration
+	}
+	mutateValueDirective(d.state, d.producer, setSensitive)
+	return d
 }
 
 // Default adds a static default contribution for destination.
-func (values *Values[C]) Default[T any](destination destinationLike[C, T], value T) staticDefaultDeclaration {
+func (v *Values[C]) Default[T any](destination destinationLike[C, T], value T) staticDefaultDeclaration {
 	state := destinationHandleOf(destination)
 	if state != nil && state.snapshot != nil {
 		if snapshot, ok := state.snapshotValue(value); ok {
-			if typed, typedOK := snapshot.(T); typedOK {
+			if typed, typedOK := erasedValue[T](snapshot); typedOK {
 				value = typed
 			}
 		}
@@ -266,29 +269,29 @@ func (values *Values[C]) Default[T any](destination destinationLike[C, T], value
 		value: value,
 		valid: state != nil,
 	}
-	producer := stageValueDirective(values.session, values.profile, directive, state)
+	producer := stageValueDirective(v.session, v.profile, directive, state)
 	declaration := staticDefaultDeclaration{
-		state:    values.session,
+		state:    v.session,
 		producer: producer,
 	}
 	return declaration
 }
 
 // ResolveWith sets the explicit resolution policy sequence for destination.
-func (values *Values[C]) ResolveWith[T any](destination destinationLike[C, T], policies ...ResolutionPolicy) {
+func (v *Values[C]) ResolveWith[T any](destination destinationLike[C, T], policies ...ResolutionPolicy) {
 	state := destinationHandleOf(destination)
 	directive := valueDirectiveDraft{
 		kind:     valueDirectiveResolution,
 		policies: append([]ResolutionPolicy(nil), policies...),
 		valid:    state != nil && len(policies) != 0,
 	}
-	stageValueDirective(values.session, values.profile, directive, state)
+	stageValueDirective(v.session, v.profile, directive, state)
 }
 
 // Domain declares a dynamic finite value domain produced from read-only configuration and the
 // listed dependencies.
-func (values *Values[C]) Domain[T comparable](provide func(context.Context, *C, Dependencies, *ValueDomainBuilder[T]) error, dependencies ...Dependency) ValueDomain[T] {
-	return stageDynamicValueDomain(values, provide, dependencies)
+func (v *Values[C]) Domain[T comparable](provide func(context.Context, *C, Dependencies, *ValueDomainBuilder[T]) error, dependencies ...Dependency) ValueDomain[T] {
+	return stageDynamicValueDomain(v, provide, dependencies)
 }
 
 func mutateValueDirective(session *declarationSession, ref valueDirectiveRef, mutate func(*valueDirectiveDraft)) {
@@ -446,227 +449,44 @@ func (valueConstructors) CombineTiers(order ResolutionTierOrder) ResolutionPolic
 	return result
 }
 
-func mustOpaqueDestinationDefinition(kind destinationDeclarationKind) destinationDefinition {
-	var destinationKind destinationKind
-	switch kind {
+func (k destinationDeclarationKind) opaqueDefinition(snapshot func(any) (any, bool)) destinationDefinition {
+	if snapshot == nil {
+		panic("cli: invalid destination snapshot")
+	}
+	var kind destinationKind
+	switch k {
 	case destinationDeclarationOpaque:
-		destinationKind = destinationKindOpaque
+		kind = destinationKindOpaque
 	case destinationDeclarationDerived:
-		destinationKind = destinationKindDerived
+		kind = destinationKindDerived
 	case destinationDeclarationOptionalDerived:
-		destinationKind = destinationKindOptionalDerived
+		kind = destinationKindOptionalDerived
 	case destinationDeclarationFactRequired:
-		destinationKind = destinationKindFactRequired
+		kind = destinationKindFactRequired
 	case destinationDeclarationFactResolved:
-		destinationKind = destinationKindFactResolved
+		kind = destinationKindFactResolved
 	default:
 		panic("cli: invalid destination definition")
 	}
-	definition := acceptOpaqueDestinationDefinition(destinationKind)
-	if !definition.Valid() {
-		panic("cli: invalid destination definition")
+	payload := opaqueDestinationPayload{
+		kind: kind,
+	}
+	definition := destinationDefinition{
+		payload:  payload,
+		snapshot: snapshot,
 	}
 	return definition
 }
 
-func typedAssignmentDestinationDefinition[T any](kind destinationDeclarationKind) destinationDefinition {
-	return mustOpaqueDestinationDefinition(kind).WithSnapshot(func(value any) (any, bool) {
-		typed, ok := value.(T)
+func assignmentDefinition[T any](kind destinationDeclarationKind) destinationDefinition {
+	snapshotValue := func(value any) (any, bool) {
+		typed, ok := erasedValue[T](value)
 		if !ok {
 			return nil, false
 		}
 		return typed, true
-	})
-}
-
-func scalarDestinationDefinition[T any](language ValueLanguage[T]) (destinationDefinition, bool, []authoringDomainUse) {
-	normalized, err := normalizeValueLanguage(language)
-	if err != nil {
-		return destinationDefinition{}, false, nil
 	}
-	erased, complete := eraseNormalizedValueLanguage(normalized)
-	if !complete {
-		return destinationDefinition{}, false, nil
-	}
-	var uses []authoringDomainUse
-	if normalized.kind == normalizedValueLanguageDomain {
-		uses = []authoringDomainUse{{
-			state: normalized.domain,
-			kind:  ValueDomainUseDestination,
-		}}
-	}
-	return acceptScalarDestinationDefinition(erased), true, uses
-}
-
-func sequenceDestinationDefinition[T any](language ValueLanguage[T]) (destinationDefinition, bool, []authoringDomainUse) {
-	normalized, err := normalizeValueLanguage(language)
-	if err != nil {
-		return destinationDefinition{}, false, nil
-	}
-	erased, complete := eraseNormalizedValueLanguage(normalized)
-	if !complete {
-		return destinationDefinition{}, false, nil
-	}
-	var uses []authoringDomainUse
-	if normalized.kind == normalizedValueLanguageDomain {
-		uses = []authoringDomainUse{{
-			state: normalized.domain,
-			kind:  ValueDomainUseSequenceElement,
-		}}
-	}
-	definition := acceptSequenceDestinationDefinition(erased).WithSequenceShape(
-		func(values []any) (any, bool) {
-			result := make([]T, len(values))
-			for i, value := range values {
-				typed, ok := value.(T)
-				if !ok {
-					return nil, false
-				}
-				result[i] = typed
-			}
-			return result, true
-		},
-		func(value any) ([]any, bool) {
-			typed, ok := value.([]T)
-			if !ok {
-				return nil, false
-			}
-			result := make([]any, len(typed))
-			for i := range typed {
-				result[i] = typed[i]
-			}
-			return result, true
-		},
-	).WithSnapshot(func(value any) (any, bool) {
-		typed, ok := value.([]T)
-		if !ok {
-			return nil, false
-		}
-		result := make([]T, len(typed))
-		for i := range typed {
-			result[i] = normalized.snapshot(typed[i])
-		}
-		return result, true
-	})
-	return definition, true, uses
-}
-
-func keyedDestinationDefinition[K comparable, V any](language KeyValueLanguage[K, V]) (destinationDefinition, bool, []authoringDomainUse) {
-	if language.state == nil || !language.state.valid {
-		return destinationDefinition{}, false, nil
-	}
-	key, ok := language.state.key.(ValueLanguage[K])
-	if !ok {
-		return destinationDefinition{}, false, nil
-	}
-	value, ok := language.state.value.(ValueLanguage[V])
-	if !ok {
-		return destinationDefinition{}, false, nil
-	}
-	keyNormalized, err := normalizeValueLanguage(key)
-	if err != nil {
-		return destinationDefinition{}, false, nil
-	}
-	valueNormalized, err := normalizeValueLanguage(value)
-	if err != nil {
-		return destinationDefinition{}, false, nil
-	}
-	keyErased, keyComplete := eraseNormalizedValueLanguage(keyNormalized)
-	valueErased, valueComplete := eraseNormalizedValueLanguage(valueNormalized)
-	if !keyComplete || !valueComplete {
-		return destinationDefinition{}, false, nil
-	}
-	keyed := acceptKeyedValueLanguage(keyErased, valueErased, language.state.separator)
-	if language.state.keyOnly {
-		keyOnly, ok := language.state.keyOnlyValue.(V)
-		if !ok {
-			return destinationDefinition{}, false, nil
-		}
-		keyed = acceptKeyedValueLanguageWithKeyOnly(keyErased, valueErased, language.state.separator, keyOnly)
-	}
-	uses := make([]authoringDomainUse, 0, keyedDestinationDomainUseCapacity)
-	if keyNormalized.kind == normalizedValueLanguageDomain {
-		uses = append(uses, authoringDomainUse{
-			state: keyNormalized.domain,
-			kind:  ValueDomainUseMapKey,
-		})
-	}
-	if valueNormalized.kind == normalizedValueLanguageDomain {
-		uses = append(uses, authoringDomainUse{
-			state: valueNormalized.domain,
-			kind:  ValueDomainUseMapValue,
-		})
-	}
-	definition := acceptKeyedDestinationDefinition(keyed).WithKeyedShape(
-		func(entries []keyedValueEntry) (any, bool) {
-			result := make(map[K]V, len(entries))
-			for _, entry := range entries {
-				key, ok := entry.Key.(K)
-				if !ok {
-					return nil, false
-				}
-				value, ok := entry.Value.(V)
-				if !ok {
-					return nil, false
-				}
-				result[key] = value
-			}
-			return result, true
-		},
-		func(value any) ([]keyedValueEntry, bool) {
-			typed, ok := value.(map[K]V)
-			if !ok {
-				return nil, false
-			}
-			type orderedEntry struct {
-				text  string
-				entry keyedValueEntry
-			}
-			ordered := make([]orderedEntry, 0, len(typed))
-			seen := make(map[string]K, len(typed))
-			for key, item := range typed {
-				text, err := keyErased.Format(key)
-				if err != nil {
-					return nil, false
-				}
-				if previous, exists := seen[text]; exists && previous != key {
-					return nil, false
-				}
-				seen[text] = key
-				ordered = append(ordered, orderedEntry{
-					text: text,
-					entry: keyedValueEntry{
-						Key:   key,
-						Value: item,
-					},
-				})
-			}
-			slices.SortFunc(ordered, func(left, right orderedEntry) int { return cmp.Compare(left.text, right.text) })
-			result := make([]keyedValueEntry, len(ordered))
-			for i := range ordered {
-				result[i] = ordered[i].entry
-			}
-			return result, true
-		},
-		func(left, right any) bool {
-			leftKey, leftOK := left.(K)
-			rightKey, rightOK := right.(K)
-			return leftOK && rightOK && leftKey == rightKey
-		},
-	).WithSnapshot(func(value any) (any, bool) {
-		typed, ok := value.(map[K]V)
-		if !ok {
-			return nil, false
-		}
-		result := make(map[K]V, len(typed))
-		for key, item := range typed {
-			snapshotKey := keyNormalized.snapshot(key)
-			snapshotValue := valueNormalized.snapshot(item)
-			result[snapshotKey] = snapshotValue
-		}
-		return result, true
-	})
-	return definition, true, uses
+	return kind.opaqueDefinition(snapshotValue)
 }
 
 type valueDirectiveKind uint8
@@ -691,15 +511,17 @@ func stageValueDirective(session *declarationSession, profile grammarProfileCase
 
 	var ref valueDirectiveRef
 	session.use(func(draft *declarationDraft, command commandRef) {
-		relation, relationOK := captureAuthoringDestinationIdentity(draft, destination)
-		frozen, computationOK := freezeAuthoringValueComputation(draft, directive.computation)
+		relation, relationOK := draft.captureDestination(destination)
+		frozen, computationOK := directive.computation.freeze(draft)
+		position := draft.nextPosition()
+		directiveValue := snapshotMutableValue(directive.value)
 		record := valueDirectiveDraft{
-			position:         draft.nextPosition(),
+			position:         position,
 			command:          command,
 			profile:          profile,
 			kind:             directive.kind,
 			destination:      relation,
-			value:            snapshotMutableValue(directive.value),
+			value:            directiveValue,
 			computation:      frozen,
 			policies:         append([]ResolutionPolicy(nil), directive.policies...),
 			name:             directive.name,
@@ -713,18 +535,18 @@ func stageValueDirective(session *declarationSession, profile grammarProfileCase
 	return ref
 }
 
-func (draft *declarationCandidate) validateDestinationProducers(commands map[CommandID]commandRecord, destinations map[ValueID]destinationRecord, ordered []destinationRecord) []rejection {
+func (c *declarationCandidate) validateDestinationProducers(commands map[CommandID]commandRecord, destinations map[ValueID]destinationRecord, ordered []destinationRecord) []rejection {
 	var rejections []rejection
 	type producerEdge struct {
 		target      ValueID
 		constraints map[CommandID]GrammarProfileID
 	}
 	adjacency := make(map[ValueID][]producerEdge, len(ordered))
-	profiles := make(map[GrammarProfileID]grammarProfileRecord, len(draft.input.GrammarProfiles))
-	for _, profile := range draft.input.GrammarProfiles {
+	profiles := make(map[GrammarProfileID]grammarProfileRecord, len(c.input.GrammarProfiles))
+	for _, profile := range c.input.GrammarProfiles {
 		profiles[profile.meta.id] = profile
 	}
-	activationProfiles := draft.commandActivationProfiles(commands)
+	activationProfiles := c.commandActivationProfiles(commands)
 	constraintsFor := func(command CommandID, profile GrammarProfileID) (map[CommandID]GrammarProfileID, bool) {
 		constraints := make(map[CommandID]GrammarProfileID)
 		add := func(candidate GrammarProfileID) bool {
@@ -752,29 +574,33 @@ func (draft *declarationCandidate) validateDestinationProducers(commands map[Com
 		return constraints, true
 	}
 	for _, record := range ordered {
-		for _, producer := range record.Producers() {
+		for _, producer := range record.producers {
 			ownerProfile := producer.profile
 			if !ownerProfile.present() {
 				ownerProfile = record.meta.profile
 			}
 			constraints, constraintsOK := constraintsFor(record.command, ownerProfile)
 			if !constraintsOK {
-				rejections = append(rejections, semanticRejection(record.meta.position))
+				rejection := semanticRejection(record.meta.position)
+				rejections = append(rejections, rejection)
 			}
 			seen := make(map[ValueID]struct{})
-			for _, dependency := range producer.Dependencies() {
-				target, ok := destinations[dependency.Destination()]
+			for _, dependency := range producer.requirements() {
+				target, ok := destinations[dependency.destination]
 				if !ok {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+					rejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejection)
 					continue
 				}
 				if _, duplicate := seen[target.meta.id]; duplicate {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+					rejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejection)
 					continue
 				}
 				seen[target.meta.id] = struct{}{}
 				if !commandSameOrAncestor(commands, target.command, record.command) {
-					rejections = append(rejections, semanticRejection(record.meta.position))
+					rejection := semanticRejection(record.meta.position)
+					rejections = append(rejections, rejection)
 					continue
 				}
 				if constraintsOK {
@@ -783,6 +609,36 @@ func (draft *declarationCandidate) validateDestinationProducers(commands map[Com
 						constraints: constraints,
 					})
 				}
+			}
+		}
+	}
+
+	// A domain-backed destination cannot settle until its domain callback has
+	// obtained the declared dependencies. These are edges in the same graph
+	// as computed producers, not a separate declaration-cycle policy.
+	for _, domain := range c.input.ValueDomains {
+		definition, dynamic := domain.DynamicDefinition()
+		if !dynamic {
+			continue
+		}
+		for _, use := range domain.uses {
+			record, ok := destinations[use.destination]
+			if !ok {
+				continue
+			}
+			constraints, valid := constraintsFor(record.command, record.meta.profile)
+			if !valid {
+				continue
+			}
+			for _, dependency := range definition.dependencies {
+				if _, ok := destinations[dependency.destination]; !ok {
+					continue
+				}
+				edge := producerEdge{
+					target:      dependency.destination,
+					constraints: constraints,
+				}
+				adjacency[record.meta.id] = append(adjacency[record.meta.id], edge)
 			}
 		}
 	}
@@ -822,7 +678,8 @@ func (draft *declarationCandidate) validateDestinationProducers(commands map[Com
 	for _, record := range ordered {
 		path := map[ValueID]struct{}{record.meta.id: {}}
 		if cycleFrom(record.meta.id, record.meta.id, path, nil) {
-			rejections = append(rejections, semanticRejection(record.meta.position))
+			rejection := semanticRejection(record.meta.position)
+			rejections = append(rejections, rejection)
 			break
 		}
 	}
@@ -842,16 +699,16 @@ type valueEquality func(any, any) bool
 // comparableValueEquality captures == for T while T is still known.
 func comparableValueEquality[T comparable]() valueEquality {
 	return func(left, right any) bool {
-		leftTyped, leftOK := left.(T)
-		rightTyped, rightOK := right.(T)
+		leftTyped, leftOK := erasedValue[T](left)
+		rightTyped, rightOK := erasedValue[T](right)
 		return leftOK && rightOK && leftTyped == rightTyped
 	}
 }
 
 // Equal compares two erased values using the typed equality relation captured
 // at authoring time.
-func (equal valueEquality) Equal(left, right any) bool {
-	return equal != nil && equal(left, right)
+func (e valueEquality) Equal(left, right any) bool {
+	return e != nil && e(left, right)
 }
 
 type destinationKind uint8
@@ -869,7 +726,9 @@ const (
 )
 
 func acceptValueType(kind ValueKind, name string) ValueType {
-	if kind == ValueKindUnknown || (kind != ValueKindCustom && name != "") {
+	unknownKind := kind == ValueKindUnknown
+	namedNonCustom := kind != ValueKindCustom && name != ""
+	if unknownKind || namedNonCustom {
 		panic("semantic: invalid value type")
 	}
 	valueType := ValueType{
@@ -879,8 +738,10 @@ func acceptValueType(kind ValueKind, name string) ValueType {
 	return valueType
 }
 
-func (valueType ValueType) valid() bool {
-	return valueType.Kind != ValueKindUnknown && (valueType.Kind == ValueKindCustom || valueType.Name == "")
+func (v ValueType) valid() bool {
+	knownKind := v.Kind != ValueKindUnknown
+	completeType := v.Kind == ValueKindCustom || v.Name == ""
+	return knownKind && completeType
 }
 
 type valueLanguageKind uint8
@@ -895,19 +756,20 @@ const (
 // valueLanguage is the destination-bound erased form of a typed language.
 // Dynamic domains carry only a marker until materialization; executable
 // languages retain their already-typed callback and snapshot policy.
-type valueLanguagePayload interface{ isValueLanguagePayload() }
+type valueLanguagePayload interface{ valueLanguagePayload() }
 
 type executableValueLanguage struct {
-	parse    func(string) (any, error)
 	evaluate func(string) conversionOutcome
-	format   func(any) (string, bool)
+	format   func(any) (formattedValue, bool)
 	snapshot func(any) (any, bool)
 }
 
-type deferredDomainValueLanguage struct{}
+type deferredDomainValueLanguage struct {
+	snapshot func(any) (any, bool)
+}
 
-func (executableValueLanguage) isValueLanguagePayload()     {}
-func (deferredDomainValueLanguage) isValueLanguagePayload() {}
+func (*executableValueLanguage) valueLanguagePayload()    {}
+func (deferredDomainValueLanguage) valueLanguagePayload() {}
 
 type valueLanguage struct {
 	kind    valueLanguageKind
@@ -915,144 +777,150 @@ type valueLanguage struct {
 	payload valueLanguagePayload
 }
 
-func acceptValueLanguage(kind valueLanguageKind, name string, parse func(string) (any, error), format func(any) (string, bool)) valueLanguage {
-	if kind == valueLanguageKindUnknown || parse == nil || format == nil {
-		panic("semantic: invalid value language")
-	}
-	evaluate := func(text string) conversionOutcome {
-		value, err := parse(text)
-		if err != nil {
-			if kind == valueLanguageKindBuiltin || kind == valueLanguageKindDomain {
-				return rejectedConversion(err)
-			}
-			return failedConversion(err)
-		}
-		return acceptedConversion(value)
-	}
-	payload := executableValueLanguage{
-		parse:    parse,
-		evaluate: evaluate,
-		format:   format,
-		snapshot: func(value any) (any, bool) { return snapshotMutableValue(value), true },
-	}
-	result := valueLanguage{
-		kind:    kind,
-		name:    name,
-		payload: payload,
-	}
-	return result
-}
-
-func acceptValueLanguageWithEvaluation(kind valueLanguageKind, name string, evaluate func(string) conversionOutcome, format func(any) (string, bool)) valueLanguage {
-	if kind == valueLanguageKindUnknown || evaluate == nil || format == nil {
-		panic("semantic: invalid value language")
-	}
-	parse := func(text string) (any, error) {
-		outcome := evaluate(text)
-		if value, ok := outcome.Value(); ok {
-			return value, nil
-		}
-		return nil, outcome.Err()
-	}
-	payload := executableValueLanguage{
-		parse:    parse,
-		evaluate: evaluate,
-		format:   format,
-		snapshot: func(value any) (any, bool) { return snapshotMutableValue(value), true },
-	}
-	result := valueLanguage{
-		kind:    kind,
-		name:    name,
-		payload: payload,
-	}
-	return result
-}
-
-//nolint:gochecknoglobals // Immutable language marker for unmaterialized domains.
-var dynamicDomainValueLanguage = valueLanguage{
-	kind:    valueLanguageKindDomain,
-	payload: deferredDomainValueLanguage{},
-}
-
-func (language valueLanguage) Valid() bool {
-	if language.kind == valueLanguageKindUnknown {
+func (p *executableValueLanguage) valid() bool {
+	if p.evaluate == nil {
 		return false
 	}
-	switch payload := language.payload.(type) {
-	case executableValueLanguage:
-		return payload.parse != nil && payload.evaluate != nil && payload.format != nil && payload.snapshot != nil
+	if p.format == nil {
+		return false
+	}
+	return p.snapshot != nil
+}
+
+func (p *executableValueLanguage) snapshotOutcome(outcome conversionOutcome) conversionOutcome {
+	if outcome.kind != conversionOutcomeAccepted {
+		return outcome
+	}
+
+	snapshot, valid := p.snapshot(outcome.value)
+	if !valid {
+		return failedConversion(errValueLanguageTypeMismatch)
+	}
+
+	outcome.value = snapshot
+	return outcome
+}
+
+func acceptValueLanguage(kind valueLanguageKind, name string, evaluate func(string) conversionOutcome, format func(any) (formattedValue, bool), snapshot func(any) (any, bool)) valueLanguage {
+	if kind == valueLanguageKindUnknown {
+		panic("semantic: invalid value language")
+	}
+	payload := &executableValueLanguage{
+		evaluate: evaluate,
+		format:   format,
+		snapshot: snapshot,
+	}
+	if !payload.valid() {
+		panic("semantic: invalid value language")
+	}
+	language := valueLanguage{
+		kind:    kind,
+		name:    name,
+		payload: payload,
+	}
+	return language
+}
+
+func (l valueLanguage) Valid() bool {
+	if l.kind == valueLanguageKindUnknown {
+		return false
+	}
+	switch payload := l.payload.(type) {
+	case *executableValueLanguage:
+		return payload.valid()
 	case deferredDomainValueLanguage:
-		return language.kind == valueLanguageKindDomain
+		if l.kind != valueLanguageKindDomain {
+			return false
+		}
+		return payload.snapshot != nil
 	default:
 		return false
 	}
 }
 
-func (language valueLanguage) DynamicDomain() bool {
-	_, ok := language.payload.(deferredDomainValueLanguage)
-	return language.kind == valueLanguageKindDomain && ok
+func (l valueLanguage) DynamicDomain() bool {
+	_, ok := l.payload.(deferredDomainValueLanguage)
+	return l.kind == valueLanguageKindDomain && ok
 }
 
-// WithSnapshot returns a copy using the typed executable snapshot policy.
-func (language valueLanguage) WithSnapshot(snapshot func(any) (any, bool)) valueLanguage {
-	if !language.Valid() || snapshot == nil {
-		return valueLanguage{}
-	}
-	payload, ok := language.payload.(executableValueLanguage)
-	if !ok {
-		return valueLanguage{}
-	}
-	payload.snapshot = snapshot
-	language.payload = payload
-	return language
-}
-
-func (language valueLanguage) Snapshot(value any) (any, bool) {
-	if !language.Valid() {
+func (l valueLanguage) Snapshot(value any) (any, bool) {
+	if l.kind == valueLanguageKindUnknown {
 		return nil, false
 	}
-	payload, ok := language.payload.(executableValueLanguage)
+	switch payload := l.payload.(type) {
+	case *executableValueLanguage:
+		if !payload.valid() {
+			return nil, false
+		}
+		return payload.snapshot(value)
+	case deferredDomainValueLanguage:
+		if l.kind != valueLanguageKindDomain {
+			return nil, false
+		}
+		if payload.snapshot == nil {
+			return nil, false
+		}
+		return payload.snapshot(value)
+	default:
+		return nil, false
+	}
+}
+
+func (*executableValueLanguage) conversionExecutable() {}
+
+func (l valueLanguage) executable() (*executableValueLanguage, bool) {
+	if l.kind == valueLanguageKindUnknown {
+		return nil, false
+	}
+	payload, ok := l.payload.(*executableValueLanguage)
 	if !ok {
 		return nil, false
 	}
-	return payload.snapshot(value)
+	valid := payload.valid()
+	return payload, valid
 }
 
-func (language valueLanguage) Kind() valueLanguageKind { return language.kind }
-func (language valueLanguage) Name() string            { return language.name }
-
-func (language valueLanguage) Parse(text string) (any, error) {
-	payload, ok := language.payload.(executableValueLanguage)
-	if !language.Valid() || !ok {
-		return nil, errInvalidValueLanguageInput
-	}
-	return payload.parse(text)
+// A finite-domain formatter establishes the canonical declaration as well as
+// its spelling. Other languages establish text only.
+type formattedValue struct {
+	text  string
+	match domainEntryMatch
 }
 
-func (language valueLanguage) Evaluate(text string) conversionOutcome {
-	payload, ok := language.payload.(executableValueLanguage)
-	if !language.Valid() || !ok {
-		return failedConversion(errInvalidValueLanguageInput)
-	}
-	return payload.evaluate(text).Clone()
+func (l valueLanguage) Format(value any) (string, error) {
+	formatted, err := l.formatValue(value)
+	return formatted.text, err
 }
 
-func (language valueLanguage) Format(value any) (string, error) {
-	payload, ok := language.payload.(executableValueLanguage)
-	if !language.Valid() || !ok {
-		return "", errInvalidValueLanguageInput
-	}
-	text, ok := payload.format(value)
+// canonicalRepresentation is the typed representation lookup owned by the
+// accepted language. For a finite domain the formatter is an exact captured
+// equality membership test; for a built-in or codec language it is the
+// canonical formatter. A missing result is a valid negative representation
+// outcome, not an inferred topology error.
+func (l valueLanguage) canonicalRepresentation(value any) (formattedValue, bool) {
+	payload, ok := l.executable()
 	if !ok {
-		return "", errValueLanguageTypeMismatch
+		return formattedValue{}, false
 	}
-	return text, nil
+	return payload.format(value)
 }
 
-func valueTypeForLanguage(language valueLanguage) ValueType {
-	switch language.Kind() {
+func (l valueLanguage) formatValue(value any) (formattedValue, error) {
+	payload, ok := l.executable()
+	if !ok {
+		return formattedValue{}, errInvalidValueLanguageInput
+	}
+	formatted, ok := payload.format(value)
+	if !ok {
+		return formattedValue{}, errValueLanguageTypeMismatch
+	}
+	return formatted, nil
+}
+
+func (l valueLanguage) valueType() ValueType {
+	switch l.kind {
 	case valueLanguageKindBuiltin:
-		switch language.Name() {
+		switch l.name {
 		case "bool":
 			return acceptValueType(ValueKindBool, "")
 		case "int":
@@ -1065,7 +933,7 @@ func valueTypeForLanguage(language valueLanguage) ValueType {
 			panic("semantic: unsupported builtin value language")
 		}
 	case valueLanguageKindCodec:
-		return acceptValueType(ValueKindCustom, language.Name())
+		return acceptValueType(ValueKindCustom, l.name)
 	case valueLanguageKindDomain:
 		// A finite domain is a custom CLI-level value whose canonical domain
 		// identity, rather than a codec name, is carried separately by the
@@ -1084,38 +952,31 @@ type keyedValueLanguage struct {
 	keyOnlyValue any
 }
 
-func acceptKeyedValueLanguage(key, value valueLanguage, separator string) keyedValueLanguage {
-	if !key.Valid() || !value.Valid() || separator == "" {
-		panic("semantic: invalid keyed value language")
+// rebind preserves the accepted keyed shape and key-only operand while replacing
+// the two languages at the effective-domain boundary.
+func (l keyedValueLanguage) rebind(key, value valueLanguage) (keyedValueLanguage, bool) {
+	if l.keyOnly && value.kind == valueLanguageKindDomain {
+		if _, err := value.Format(l.keyOnlyValue); err != nil {
+			return keyedValueLanguage{}, false
+		}
 	}
-	result := keyedValueLanguage{
-		key:       key,
-		value:     value,
-		separator: separator,
+	l.key = key
+	l.value = value
+	return l, true
+}
+
+func (l keyedValueLanguage) Valid() bool {
+	if !l.key.Valid() {
+		return false
 	}
-
-	return result
+	if !l.value.Valid() {
+		return false
+	}
+	return l.separator != ""
 }
 
-func acceptKeyedValueLanguageWithKeyOnly(key, value valueLanguage, separator string, keyOnlyValue any) keyedValueLanguage {
-	language := acceptKeyedValueLanguage(key, value, separator)
-	language.keyOnly = true
-	language.keyOnlyValue = keyOnlyValue
-	return language
-}
-
-func (language keyedValueLanguage) Valid() bool {
-	return language.key.Valid() && language.value.Valid() && language.separator != ""
-}
-
-func (language keyedValueLanguage) Key() valueLanguage { return language.key }
-
-func (language keyedValueLanguage) Value() valueLanguage { return language.value }
-
-func (language keyedValueLanguage) Separator() string { return language.separator }
-
-func (language keyedValueLanguage) KeyOnly() (any, bool) {
-	return language.keyOnlyValue, language.keyOnly
+func (l keyedValueLanguage) KeyOnly() (any, bool) {
+	return l.keyOnlyValue, l.keyOnly
 }
 
 type duplicateResolutionPolicy uint8
@@ -1134,63 +995,53 @@ type semanticResolutionPolicy struct {
 	combination         ResolutionTierOrder
 }
 
-func (policy semanticResolutionPolicy) Duplicate() duplicateResolutionPolicy { return policy.duplicate }
-
-func (policy semanticResolutionPolicy) RejectMultipleTiers() bool {
-	return policy.rejectMultipleTiers
-}
-
-func (policy semanticResolutionPolicy) Combination() ResolutionTierOrder {
-	return policy.combination
-}
-
-func withDuplicateResolution(policy semanticResolutionPolicy, duplicate duplicateResolutionPolicy) (semanticResolutionPolicy, bool) {
+func (p semanticResolutionPolicy) withDuplicate(duplicate duplicateResolutionPolicy) (semanticResolutionPolicy, bool) {
 	if duplicate != duplicateResolutionKeepFirst && duplicate != duplicateResolutionKeepLast {
 		return semanticResolutionPolicy{}, false
 	}
-	if policy.duplicate != duplicateResolutionDefault {
+	if p.duplicate != duplicateResolutionDefault {
 		return semanticResolutionPolicy{}, false
 	}
-	policy.duplicate = duplicate
-	return policy, true
+	p.duplicate = duplicate
+	return p, true
 }
 
-func withRejectMultipleTiers(policy semanticResolutionPolicy) (semanticResolutionPolicy, bool) {
-	if policy.rejectMultipleTiers {
+func (p semanticResolutionPolicy) withRejectMultipleTiers() (semanticResolutionPolicy, bool) {
+	if p.rejectMultipleTiers {
 		return semanticResolutionPolicy{}, false
 	}
-	policy.rejectMultipleTiers = true
-	return policy, true
+	p.rejectMultipleTiers = true
+	return p, true
 }
 
-func withTierCombination(policy semanticResolutionPolicy, order ResolutionTierOrder) (semanticResolutionPolicy, bool) {
+func (p semanticResolutionPolicy) withTierCombination(order ResolutionTierOrder) (semanticResolutionPolicy, bool) {
 	if order != ResolutionTierLowerFirst && order != ResolutionTierHigherFirst {
 		return semanticResolutionPolicy{}, false
 	}
-	if policy.combination != resolutionTierOrderUnknown {
+	if p.combination != resolutionTierOrderUnknown {
 		return semanticResolutionPolicy{}, false
 	}
-	policy.combination = order
-	return policy, true
+	p.combination = order
+	return p, true
 }
 
-func mergeResolutionPolicies(base, addition semanticResolutionPolicy) (semanticResolutionPolicy, bool) {
-	result := base
+func (p semanticResolutionPolicy) merge(addition semanticResolutionPolicy) (semanticResolutionPolicy, bool) {
+	result := p
 	var ok bool
 	if addition.duplicate != duplicateResolutionDefault {
-		result, ok = withDuplicateResolution(result, addition.duplicate)
+		result, ok = result.withDuplicate(addition.duplicate)
 		if !ok {
 			return semanticResolutionPolicy{}, false
 		}
 	}
 	if addition.rejectMultipleTiers {
-		result, ok = withRejectMultipleTiers(result)
+		result, ok = result.withRejectMultipleTiers()
 		if !ok {
 			return semanticResolutionPolicy{}, false
 		}
 	}
 	if addition.combination != resolutionTierOrderUnknown {
-		result, ok = withTierCombination(result, addition.combination)
+		result, ok = result.withTierCombination(addition.combination)
 		if !ok {
 			return semanticResolutionPolicy{}, false
 		}
@@ -1207,7 +1058,7 @@ type keyedValueEntry struct {
 // Accepted destination definitions preserve the independent resolution and
 // snapshot policies while making their scalar, sequence, keyed and opaque
 // payloads mutually exclusive. Authoring drafts remain malformed-capable.
-type destinationPayload interface{ isDestinationPayload() }
+type destinationPayload interface{ destinationPayload() }
 
 type scalarDestinationPayload struct {
 	language valueLanguage
@@ -1228,10 +1079,10 @@ type keyedDestinationPayload struct {
 
 type opaqueDestinationPayload struct{ kind destinationKind }
 
-func (scalarDestinationPayload) isDestinationPayload()   {}
-func (sequenceDestinationPayload) isDestinationPayload() {}
-func (keyedDestinationPayload) isDestinationPayload()    {}
-func (opaqueDestinationPayload) isDestinationPayload()   {}
+func (scalarDestinationPayload) destinationPayload()   {}
+func (sequenceDestinationPayload) destinationPayload() {}
+func (keyedDestinationPayload) destinationPayload()    {}
+func (opaqueDestinationPayload) destinationPayload()   {}
 
 type destinationDefinition struct {
 	payload    destinationPayload
@@ -1240,191 +1091,214 @@ type destinationDefinition struct {
 	snapshot   func(any) (any, bool)
 }
 
-func acceptScalarDestinationDefinition(language valueLanguage) destinationDefinition {
-	if !language.Valid() {
-		panic("semantic: invalid scalar destination language")
-	}
-	definition := destinationDefinition{
-		payload: scalarDestinationPayload{
-			language: language,
-		},
-		valueType: valueTypeForLanguage(language),
-		snapshot:  language.Snapshot,
-	}
-	return definition
-}
-
-func acceptSequenceDestinationDefinition(language valueLanguage) destinationDefinition {
-	if !language.Valid() {
-		panic("semantic: invalid sequence destination language")
-	}
-	definition := destinationDefinition{
-		payload: sequenceDestinationPayload{
-			language: language,
-		},
-		valueType: acceptValueType(ValueKindSequence, ""),
-		snapshot:  func(value any) (any, bool) { return snapshotMutableValue(value), true },
-	}
-	return definition
-}
-
-func acceptKeyedDestinationDefinition(language keyedValueLanguage) destinationDefinition {
-	if !language.Valid() {
-		panic("semantic: invalid keyed destination language")
-	}
-	definition := destinationDefinition{
-		payload: keyedDestinationPayload{
-			language: language,
-		},
-		valueType: acceptValueType(ValueKindKeyed, ""),
-		snapshot:  func(value any) (any, bool) { return snapshotMutableValue(value), true },
-	}
-	return definition
-}
-
 // countDestinationDefinition is immutable by use; each declaration receives its own value copy.
 var countDestinationDefinition = destinationDefinition{ //nolint:gochecknoglobals // Immutable-by-use count declaration.
 	payload: opaqueDestinationPayload{
 		kind: destinationKindOpaque,
 	},
-	valueType: acceptValueType(ValueKindCount, ""),
-	snapshot:  func(value any) (any, bool) { return snapshotMutableValue(value), true },
-}
-
-func acceptOpaqueDestinationDefinition(kind destinationKind) destinationDefinition {
-	switch kind {
-	case destinationKindOpaque, destinationKindDerived, destinationKindOptionalDerived,
-		destinationKindFactRequired, destinationKindFactResolved:
-		definition := destinationDefinition{
-			payload: opaqueDestinationPayload{
-				kind: kind,
-			},
-			snapshot: func(value any) (any, bool) { return snapshotMutableValue(value), true },
-		}
-		return definition
-	default:
-		panic("semantic: invalid opaque destination kind")
-	}
-}
-
-// WithSnapshot returns a copy of definition using snapshot at semantic retention boundaries.
-func (definition destinationDefinition) WithSnapshot(snapshot func(any) (any, bool)) destinationDefinition {
-	if !definition.Valid() || snapshot == nil {
-		panic("semantic: invalid destination snapshot")
-	}
-	definition.snapshot = snapshot
-	return definition
+	valueType: ValueType{
+		Kind: ValueKindCount,
+	},
+	snapshot: func(value any) (any, bool) { return snapshotMutableValue(value), true },
 }
 
 // Snapshot detaches a destination value according to its typed ownership policy.
-func (definition destinationDefinition) Snapshot(value any) (any, bool) {
-	if !definition.Valid() || definition.snapshot == nil {
+func (d destinationDefinition) Snapshot(value any) (any, bool) {
+	if !d.Valid() {
 		return nil, false
 	}
-	return definition.snapshot(value)
-}
-
-func (definition destinationDefinition) WithSequenceShape(pack func([]any) (any, bool), unpack func(any) ([]any, bool)) destinationDefinition {
-	shape, ok := definition.payload.(sequenceDestinationPayload)
-	if !ok || pack == nil || unpack == nil {
-		panic("semantic: invalid sequence destination shape")
-	}
-	shape.pack, shape.unpack = pack, unpack
-	definition.payload = shape
-	return definition
-}
-
-func (definition destinationDefinition) WithKeyedShape(pack func([]keyedValueEntry) (any, bool), unpack func(any) ([]keyedValueEntry, bool), equal func(any, any) bool) destinationDefinition {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !ok || pack == nil || unpack == nil || equal == nil {
-		panic("semantic: invalid keyed destination shape")
-	}
-	shape.pack, shape.unpack, shape.equal = pack, unpack, equal
-	definition.payload = shape
-	return definition
-}
-
-func (definition destinationDefinition) PackSequence(values []any) (any, bool) {
-	shape, ok := definition.payload.(sequenceDestinationPayload)
-	if !ok || shape.pack == nil {
+	if d.snapshot == nil {
 		return nil, false
 	}
-	return shape.pack(append([]any(nil), values...))
+	return d.snapshot(value)
 }
 
-func (definition destinationDefinition) UnpackSequence(value any) ([]any, bool) {
-	shape, ok := definition.payload.(sequenceDestinationPayload)
-	if !ok || shape.unpack == nil {
+func (d destinationDefinition) PackSequence(values []any) (any, bool) {
+	shape, ok := d.payload.(sequenceDestinationPayload)
+	if !ok {
 		return nil, false
 	}
-	values, ok := shape.unpack(value)
-	return append([]any(nil), values...), ok
-}
-
-func (definition destinationDefinition) PackKeyed(entries []keyedValueEntry) (any, bool) {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !ok || shape.pack == nil {
+	if shape.pack == nil {
 		return nil, false
 	}
-	return shape.pack(append([]keyedValueEntry(nil), entries...))
+	return shape.pack(values)
 }
 
-func (definition destinationDefinition) UnpackKeyed(value any) ([]keyedValueEntry, bool) {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !ok || shape.unpack == nil {
+func (d destinationDefinition) UnpackSequence(value any) ([]any, bool) {
+	shape, ok := d.payload.(sequenceDestinationPayload)
+	if !ok {
 		return nil, false
 	}
-	entries, ok := shape.unpack(value)
-	return append([]keyedValueEntry(nil), entries...), ok
-}
-
-func (definition destinationDefinition) EqualKey(left, right any) bool {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	return ok && shape.equal != nil && shape.equal(left, right)
-}
-
-// WithLanguage changes the release-effective language, not its collection shape.
-func (definition destinationDefinition) WithLanguage(language valueLanguage) destinationDefinition {
-	if !language.Valid() {
-		panic("semantic: invalid destination language replacement")
+	if shape.unpack == nil {
+		return nil, false
 	}
-	switch shape := definition.payload.(type) {
+	return shape.unpack(value)
+}
+
+func (d destinationDefinition) PackKeyed(entries []keyedValueEntry) (any, bool) {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
+		return nil, false
+	}
+	if shape.pack == nil {
+		return nil, false
+	}
+	return shape.pack(entries)
+}
+
+func (d destinationDefinition) unpackKeyedEntries(value any) ([]keyedValueEntry, bool) {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
+		return nil, false
+	}
+	if shape.unpack == nil {
+		return nil, false
+	}
+	return shape.unpack(value)
+}
+
+type canonicalKeyedEntry struct {
+	index int
+	text  string
+	entry keyedValueEntry
+}
+
+// canonicalKeyedEntries establishes effective-language uniqueness and order
+// once. Static projection consumes the same canonical text used for ordering.
+func (d destinationDefinition) canonicalKeyedEntries(value any) ([]canonicalKeyedEntry, error) {
+	entries, ok := d.unpackKeyedEntries(value)
+	if !ok {
+		return nil, errValueLanguageTypeMismatch
+	}
+	ordered, _, err := d.canonicalKeyedEntriesFor(entries)
+	if err != nil {
+		return nil, err
+	}
+	compareOrdered := func(left, right canonicalKeyedEntry) int { return cmp.Compare(left.text, right.text) }
+	slices.SortFunc(ordered, compareOrdered)
+	return ordered, nil
+}
+
+// Preserve input order until the caller actually needs canonical ordering.
+// The collision indices name the two distinct entries in that input.
+func (d destinationDefinition) canonicalKeyedEntriesFor(entries []keyedValueEntry) ([]canonicalKeyedEntry, []int, error) {
+	language, ok := d.KeyedLanguage()
+	if !ok {
+		return nil, nil, errValueLanguageTypeMismatch
+	}
+	for i, entry := range entries {
+		if !d.EqualKey(entry.Key, entry.Key) {
+			return nil, []int{i}, errInvalidKeyedKey
+		}
+	}
+	canonical := make([]canonicalKeyedEntry, len(entries))
+	seen := make(map[string]int, len(entries))
+	keyLanguage := language.key
+	for i, entry := range entries {
+		text, err := keyLanguage.Format(entry.Key)
+		if err != nil {
+			if keyLanguage.kind == valueLanguageKindDomain && !keyLanguage.DynamicDomain() {
+				return nil, []int{i}, errDomainContributionMembership
+			}
+			return nil, []int{i}, err
+		}
+		if first, duplicate := seen[text]; duplicate {
+			indices := []int{first, i}
+			failure := canonicalKeyCollisionError{
+				first:  first,
+				second: i,
+			}
+			return nil, indices, failure
+		}
+		seen[text] = i
+		canonical[i] = canonicalKeyedEntry{
+			index: i,
+			text:  text,
+			entry: entry,
+		}
+	}
+	return canonical, nil, nil
+}
+
+func (d destinationDefinition) UnpackKeyed(value any) ([]keyedValueEntry, error) {
+	ordered, err := d.canonicalKeyedEntries(value)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]keyedValueEntry, len(ordered))
+	for i, item := range ordered {
+		entries[i] = item.entry
+	}
+	return entries, nil
+}
+
+func (d destinationDefinition) EqualKey(left, right any) bool {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
+		return false
+	}
+	if shape.equal == nil {
+		return false
+	}
+	return shape.equal(left, right)
+}
+
+// rebindLanguage changes the release-effective language, not its collection shape.
+func (d destinationDefinition) rebindLanguage(language valueLanguage) destinationDefinition {
+	switch shape := d.payload.(type) {
 	case scalarDestinationPayload:
 		shape.language = language
-		definition.payload = shape
-		definition.valueType = valueTypeForLanguage(language)
-		definition.snapshot = language.Snapshot
+		d.payload = shape
+		d.valueType = language.valueType()
+		d.snapshot = language.Snapshot
 	case sequenceDestinationPayload:
 		shape.language = language
-		definition.payload = shape
+		d.payload = shape
 	default:
 		panic("semantic: invalid destination language replacement")
 	}
-	return definition
+	return d
 }
 
-func (definition destinationDefinition) WithKeyedLanguage(language keyedValueLanguage) destinationDefinition {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !language.Valid() || !ok {
+func (d destinationDefinition) rebindKeyedLanguage(language keyedValueLanguage) destinationDefinition {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
 		panic("semantic: invalid keyed destination language replacement")
 	}
 	shape.language = language
-	definition.payload = shape
-	return definition
+	d.payload = shape
+	return d
 }
 
-func (definition destinationDefinition) Resolution() semanticResolutionPolicy {
-	return definition.resolution
-}
-
-func (definition destinationDefinition) Valid() bool {
-	switch shape := definition.payload.(type) {
+func (d destinationDefinition) Valid() bool {
+	switch shape := d.payload.(type) {
 	case scalarDestinationPayload:
 		return shape.language.Valid()
 	case sequenceDestinationPayload:
-		return shape.language.Valid()
+		if !shape.language.Valid() {
+			return false
+		}
+		if shape.pack == nil {
+			return false
+		}
+		if shape.unpack == nil {
+			return false
+		}
+		return d.snapshot != nil
 	case keyedDestinationPayload:
-		return shape.language.Valid()
+		if !shape.language.Valid() {
+			return false
+		}
+		if shape.pack == nil {
+			return false
+		}
+		if shape.unpack == nil {
+			return false
+		}
+		if shape.equal == nil {
+			return false
+		}
+		return d.snapshot != nil
 	case opaqueDestinationPayload:
 		switch shape.kind {
 		case destinationKindOpaque, destinationKindDerived, destinationKindOptionalDerived, destinationKindFactRequired, destinationKindFactResolved:
@@ -1437,8 +1311,8 @@ func (definition destinationDefinition) Valid() bool {
 	}
 }
 
-func (definition destinationDefinition) Kind() destinationKind {
-	switch shape := definition.payload.(type) {
+func (d destinationDefinition) Kind() destinationKind {
+	switch shape := d.payload.(type) {
 	case scalarDestinationPayload:
 		return destinationKindScalar
 	case sequenceDestinationPayload:
@@ -1452,12 +1326,13 @@ func (definition destinationDefinition) Kind() destinationKind {
 	}
 }
 
-func (definition destinationDefinition) ValueType() (ValueType, bool) {
-	return definition.valueType, definition.valueType.valid()
+func (d destinationDefinition) ValueType() (ValueType, bool) {
+	valid := d.valueType.valid()
+	return d.valueType, valid
 }
 
-func (definition destinationDefinition) Language() (valueLanguage, bool) {
-	switch shape := definition.payload.(type) {
+func (d destinationDefinition) Language() (valueLanguage, bool) {
+	switch shape := d.payload.(type) {
 	case scalarDestinationPayload:
 		return shape.language, true
 	case sequenceDestinationPayload:
@@ -1467,39 +1342,51 @@ func (definition destinationDefinition) Language() (valueLanguage, bool) {
 	}
 }
 
-func (definition destinationDefinition) KeyedLanguage() (keyedValueLanguage, bool) {
-	shape, ok := definition.payload.(keyedDestinationPayload)
+func (d destinationDefinition) KeyedLanguage() (keyedValueLanguage, bool) {
+	shape, ok := d.payload.(keyedDestinationPayload)
 	if !ok {
 		return keyedValueLanguage{}, false
 	}
 	return shape.language, true
 }
 
-func (definition destinationDefinition) ElementType() (ValueType, bool) {
-	shape, ok := definition.payload.(sequenceDestinationPayload)
-	if !ok || !shape.language.Valid() {
+func (d destinationDefinition) ElementType() (ValueType, bool) {
+	shape, ok := d.payload.(sequenceDestinationPayload)
+	if !ok {
 		return ValueType{}, false
 	}
-	valueType := valueTypeForLanguage(shape.language)
-	return valueType, valueType.valid()
+	if !shape.language.Valid() {
+		return ValueType{}, false
+	}
+	valueType := shape.language.valueType()
+	valid := valueType.valid()
+	return valueType, valid
 }
 
-func (definition destinationDefinition) KeyType() (ValueType, bool) {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !ok || !shape.language.Valid() {
+func (d destinationDefinition) KeyType() (ValueType, bool) {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
 		return ValueType{}, false
 	}
-	valueType := valueTypeForLanguage(shape.language.Key())
-	return valueType, valueType.valid()
+	if !shape.language.Valid() {
+		return ValueType{}, false
+	}
+	valueType := shape.language.key.valueType()
+	valid := valueType.valid()
+	return valueType, valid
 }
 
-func (definition destinationDefinition) KeyedValueType() (ValueType, bool) {
-	shape, ok := definition.payload.(keyedDestinationPayload)
-	if !ok || !shape.language.Valid() {
+func (d destinationDefinition) KeyedValueType() (ValueType, bool) {
+	shape, ok := d.payload.(keyedDestinationPayload)
+	if !ok {
 		return ValueType{}, false
 	}
-	valueType := valueTypeForLanguage(shape.language.Value())
-	return valueType, valueType.valid()
+	if !shape.language.Valid() {
+		return ValueType{}, false
+	}
+	valueType := shape.language.value.valueType()
+	valid := valueType.valid()
+	return valueType, valid
 }
 
 type sourceAnnotationKind uint8
@@ -1511,20 +1398,13 @@ const (
 	sourceAnnotationKindText
 )
 
+func (k sourceAnnotationKind) valid() bool {
+	return k == sourceAnnotationKindKey || k == sourceAnnotationKindLocation || k == sourceAnnotationKindText
+}
+
 type sourceAnnotation struct {
 	kind  sourceAnnotationKind
 	value string
-}
-
-func acceptSourceAnnotation(kind sourceAnnotationKind, value string) sourceAnnotation {
-	if kind != sourceAnnotationKindKey && kind != sourceAnnotationKindLocation && kind != sourceAnnotationKindText {
-		panic("semantic: invalid source annotation")
-	}
-	annotation := sourceAnnotation{
-		kind:  kind,
-		value: value,
-	}
-	return annotation
 }
 
 type semanticProducerSource struct {
@@ -1532,19 +1412,10 @@ type semanticProducerSource struct {
 	sensitive   bool
 }
 
-func snapshotProducerSource(annotations []sourceAnnotation, sensitive bool) semanticProducerSource {
-	source := semanticProducerSource{
-		annotations: append([]sourceAnnotation(nil), annotations...),
-		sensitive:   sensitive,
-	}
-	return source
+func (s semanticProducerSource) snapshot() semanticProducerSource {
+	s.annotations = append([]sourceAnnotation(nil), s.annotations...)
+	return s
 }
-
-func (source semanticProducerSource) Annotations() []sourceAnnotation {
-	return append([]sourceAnnotation(nil), source.annotations...)
-}
-
-func (source semanticProducerSource) Sensitive() bool { return source.sensitive }
 
 type declaredProducerKind uint8
 
@@ -1572,10 +1443,6 @@ func acceptDependencyRequirement(destination ValueID, optional bool) dependencyR
 	return requirement
 }
 
-func (requirement dependencyRequirement) Destination() ValueID { return requirement.destination }
-
-func (requirement dependencyRequirement) Optional() bool { return requirement.optional }
-
 type valueEvaluation struct {
 	value   any
 	present bool
@@ -1589,21 +1456,21 @@ func valuePresent(value any) valueEvaluation {
 	return evaluation
 }
 
-func (evaluation valueEvaluation) Value() (any, bool) { return evaluation.value, evaluation.present }
+func (e valueEvaluation) Value() (any, bool) { return e.value, e.present }
 
 type valueProducer func(context.Context, any, Dependencies) (valueEvaluation, error)
 
 // valueProducerRecord is an immutable canonical producer plan. The authoring
 // boundary has already erased the exact typed callback relationship.
-type valueProducerPayload interface{ isValueProducerPayload() }
+type valueProducerPayload interface{ valueProducerPayload() }
 
 type (
 	staticProducerValue            struct{ value any }
 	executableProducerDependencies struct{ dependencies []dependencyRequirement }
 )
 
-func (staticProducerValue) isValueProducerPayload()            {}
-func (executableProducerDependencies) isValueProducerPayload() {}
+func (staticProducerValue) valueProducerPayload()             {}
+func (*executableProducerDependencies) valueProducerPayload() {}
 
 type valueProducerRecord struct {
 	kind    declaredProducerKind
@@ -1634,7 +1501,7 @@ func acceptValueProducer(kind declaredProducerKind, dependencies []dependencyReq
 	default:
 		panic("semantic: invalid executable value producer")
 	}
-	payload := executableProducerDependencies{
+	payload := &executableProducerDependencies{
 		dependencies: append([]dependencyRequirement(nil), dependencies...),
 	}
 	record := valueProducerRecord{
@@ -1645,31 +1512,34 @@ func acceptValueProducer(kind declaredProducerKind, dependencies []dependencyReq
 	return record
 }
 
-func (producer valueProducerRecord) Valid() bool {
-	switch producer.kind {
+func (p valueProducerRecord) Valid() bool {
+	switch p.kind {
 	case declaredProducerKindDefault:
-		_, ok := producer.payload.(staticProducerValue)
+		_, ok := p.payload.(staticProducerValue)
 		return ok
 	case declaredProducerKindComputedDefault, declaredProducerKindOptionalComputedDefault,
 		declaredProducerKindDerived, declaredProducerKindOptionalDerived, declaredProducerKindFact:
-		_, ok := producer.payload.(executableProducerDependencies)
-		return ok
+		payload, ok := p.payload.(*executableProducerDependencies)
+		return ok && payload != nil
 	default:
 		return false
 	}
 }
 
-func (producer valueProducerRecord) Dependencies() []dependencyRequirement {
-	payload, ok := producer.payload.(executableProducerDependencies)
+func (p valueProducerRecord) requirements() []dependencyRequirement {
+	payload, ok := p.payload.(*executableProducerDependencies)
 	if !ok {
 		return nil
 	}
-	return append([]dependencyRequirement(nil), payload.dependencies...)
+	if payload == nil {
+		return nil
+	}
+	return payload.dependencies
 }
 
-func (producer valueProducerRecord) Static() (any, bool) {
-	payload, ok := producer.payload.(staticProducerValue)
-	if !ok || producer.kind != declaredProducerKindDefault {
+func (p valueProducerRecord) Static() (any, bool) {
+	payload, ok := p.payload.(staticProducerValue)
+	if !ok || p.kind != declaredProducerKindDefault {
 		return nil, false
 	}
 	return payload.value, true
