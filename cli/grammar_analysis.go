@@ -1063,6 +1063,18 @@ func (s *grammarScanner) scanHelpPathToken(view grammarView, dialect dialect, to
 		s.ownershipCertain = false
 		return tokenScanStop
 	}
+	if s.rejectsLeadingFlags(match.entry.id) {
+		first := s.result.Occurrences[0]
+		issue := grammarIssue{
+			Kind:       grammarIssueMisplacedFlag,
+			TokenIndex: grammarTokenAt(first.TokenIndex),
+			Command:    s.current,
+			Flags:      []FlagSpellingID{first.Spelling},
+		}
+		s.appendIssue(issue)
+		s.ownershipCertain = false
+		return tokenScanStop
+	}
 	s.recordUnevaluatedDefaults()
 	ownership := tokenOwnership{
 		Role:         tokenRoleCommand,
@@ -1244,6 +1256,23 @@ func (s *grammarScanner) shortcutAuthoredSelector() bool {
 	return false
 }
 
+func (s *grammarScanner) rejectsLeadingFlags(entry CommandEntryID) bool {
+	if len(s.result.Occurrences) == 0 {
+		return false
+	}
+	provider, ok := s.analysis.model.ProviderForCommandEntry(entry)
+	if !ok {
+		return false
+	}
+	namespace := s.analysis.providers.outcomes()[s.current]
+	for _, result := range namespace.results {
+		if result.provider == provider && result.status == providerOutcomeReady {
+			return result.batch.entriesFirst
+		}
+	}
+	return false
+}
+
 func (s *grammarScanner) acceptSelectingMatch(view grammarView, match childMatch) tokenScanFlow {
 	if kind := commandMatchLifecycleIssue(s.analysis, match); kind != grammarIssueNone {
 		tokenIndex := grammarTokenAt(s.index)
@@ -1288,6 +1317,18 @@ func (s *grammarScanner) acceptSelectingMatch(view grammarView, match childMatch
 			s.route = grammarRouteHelpPath
 		}
 		return tokenScanContinue
+	}
+	if s.rejectsLeadingFlags(match.entry.id) {
+		first := s.result.Occurrences[0]
+		issue := grammarIssue{
+			Kind:       grammarIssueMisplacedFlag,
+			TokenIndex: grammarTokenAt(first.TokenIndex),
+			Command:    s.current,
+			Flags:      []FlagSpellingID{first.Spelling},
+		}
+		s.appendIssue(issue)
+		s.ownershipCertain = false
+		return tokenScanStop
 	}
 	s.recordUnevaluatedDefaults()
 	ownership := tokenOwnership{

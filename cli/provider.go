@@ -45,6 +45,17 @@ func (b *CommandBatch[C]) Shortcut(target CommandTarget, shortcut CommandShortcu
 	return providerBatchShortcut(b, target, shortcut, source)
 }
 
+// EntriesBeforeFlags requires entries supplied by this batch to precede
+// explicit flags. Built-ins and other providers keep their own placement.
+func (b *CommandBatch[C]) EntriesBeforeFlags() {
+	if b == nil || b.session == nil {
+		panicBuilderMisuse()
+	}
+	b.session.useProvider(func(_ *declarationDraft, batch *providerBatchDraft, _ commandRef) {
+		batch.entriesFirst = true
+	})
+}
+
 func declareCommandProvider[C any](subcommands *Subcommands[C], provider CommandProvider[C], dependencies []Dependency) {
 	if subcommands == nil || subcommands.session == nil {
 		panicBuilderMisuse()

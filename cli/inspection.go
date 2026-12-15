@@ -618,6 +618,8 @@ type CommandDefaultInspection struct {
 // dependencies, retained localization snapshot when independently configured, and committed
 // CommandEntries. Rejected staged output is not assigned committed declaration identity.
 type CommandProviderInspection struct {
+	EntriesBeforeFlags bool
+
 	ID     CommandProviderID
 	Parent CommandID
 

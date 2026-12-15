@@ -319,6 +319,7 @@ func applyProviderMaterialization(result *Inspection, namespaces map[CommandID]p
 			switch outcome.status {
 			case providerOutcomeReady:
 				provider.Outcome = CommandProviderOutcomeAccepted
+				provider.EntriesBeforeFlags = outcome.batch.entriesFirst
 			case providerOutcomeBuilderMisuse, providerOutcomeRejected:
 				provider.Outcome = CommandProviderOutcomeRejected
 			case providerOutcomeInvalid:

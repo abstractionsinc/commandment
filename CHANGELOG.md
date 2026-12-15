@@ -11,7 +11,7 @@ before publication. The maintainer selects the version according to
 
 - Added local long spelling shadowing, immediate argument delegation, first-argument wrapper Help and longest executable subcommand selection.
 
-- Added nested shortcuts without injected input.
+- Added nested shortcuts without injected input and batch-scoped entry placement.
 
 ## [v1.0.0-rc.2] - 2026-10-25
 

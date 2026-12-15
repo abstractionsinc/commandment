@@ -624,6 +624,7 @@ func (d *providerBatchDraft) freeze() (providerBatch, error) {
 		localization = &snapshot
 	}
 	batch = providerBatch{
+		entriesFirst:  d.entriesFirst,
 		scope:         d.scope,
 		declarations:  declarations,
 		contributions: contributions,

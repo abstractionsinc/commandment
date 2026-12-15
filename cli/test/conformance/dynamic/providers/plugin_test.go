@@ -164,3 +164,32 @@ func TestCompletionTransfersAnOperandThatCannotNameAChild(t *testing.T) {
 	request.Cursor.Byte = 2
 	clitest.Complete(t.Context(), app, request).Require(t, delegation.Absent())
 }
+
+func TestProviderEntryPlacementLeavesSiblingCommandsUnchanged(t *testing.T) {
+	t.Parallel()
+	type config struct{ Namespace string }
+	run := func(context.Context, *struct{}) error { return nil }
+	provide := func(_ context.Context, batch *cli.CommandBatch[config]) error {
+		batch.EntriesBeforeFlags()
+		batch.Command(cli.Command[struct{}]{Name: "external", Run: run})
+		return nil
+	}
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[config]) {
+			flag := root.Flags.String(&root.Config.Namespace)
+			flag.Placement(cli.FlagPlacementSubtree).Long("namespace")
+			root.Subcommands.Command(cli.Command[struct{}]{Name: "local", Run: run})
+			root.Subcommands.CommandsFrom(provide)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	for _, args := range [][]string{{"--namespace", "prod", "local"}, {"external", "--namespace", "prod"}} {
+		if err := app.Run(t.Context(), cli.RunRequest{Args: args}); err != nil {
+			t.Fatalf("Run(%q) failed: %v", args, err)
+		}
+	}
+	request := cli.RunRequest{Args: []string{"--namespace", "prod", "external"}}
+	err := app.Run(t.Context(), request)
+	clitest.Diagnostics(err).Require(t, clitest.DiagnosticAt(0).Code(cli.DiagnosticMisplacedFlag))
+}

@@ -624,6 +624,8 @@ type batchCallbacks struct {
 }
 
 type providerBatchDraft struct {
+	entriesFirst bool
+
 	provider CommandProviderID
 	parent   CommandID
 	scope    identityScope
@@ -636,6 +638,8 @@ type providerBatchDraft struct {
 }
 
 type providerBatch struct {
+	entriesFirst bool
+
 	scope identityScope
 
 	declarations  batchDeclarations
