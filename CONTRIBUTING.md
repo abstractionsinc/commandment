@@ -14,10 +14,54 @@ Commandment requires Go 1.27.4. Clone the repository, then run `make` to see the
 | `make test` | Run the complete ordinary repository test suite. |
 | `make test-coverage` | Report separate coverage profiles for the production owners `cli`, `clitest`, `clibench`, and `shelltest`. |
 | `make test-race` | Run the broad race campaign. |
-| `make bench` | Screen the permanent CLI benchmark suite in `cli/test/benchmark` with the repository's bounded settings; this is not decision-grade performance evidence. |
+| `make bench-cli` | Screen the permanent CLI benchmark suite in `cli/test/benchmark` with the repository's bounded settings; this is not decision-grade performance evidence. |
+| `make check-clitest-snapshot` | Check that the committed Clitest snapshot source matches fresh generator output. |
 | `make tidy` | Tidy the main module and the tooling module. |
 
-Before submitting a change, run the commands that are relevant to the files and behavior you changed. Changes that affect concurrency should include appropriate race evidence; during iteration that may begin with a focused package race run before the broad `make test-race` campaign. Performance-sensitive changes may use `make bench` for broad screening; consequential performance conclusions should use the focused protocol appropriate to the decision.
+For a package-focused development cycle, use the same targets with
+`PACKAGE=cli`, `PACKAGE=clitest`, `PACKAGE=clibench`, or `PACKAGE=shelltest`.
+For example:
+
+```sh
+make fmt PACKAGE=clitest
+make verify PACKAGE=clitest
+```
+
+`verify` runs lint (including a non-mutating format check), vet, ordinary
+and race tests, and the owner's coverage diagnostic sequentially. It also
+runs the existing snapshot check for clitest and the managed real-shell
+matrix for cli and shelltest, including runtime preparation. Each gate can
+be run separately using the same package selector. Package selection includes
+subdirectories for formatting and recursive Go package selection for lint,
+vet and tests. Coverage runs each selected owner's ordinary tests and
+instruments only that owner's production package. Without `PACKAGE`, general
+operations use repository-wide scope; coverage reports each of the four
+production owners separately. Run `make test PACKAGE=cli` for CLI conformance
+and ordinary integration checks. Run `make test-cli-shell-completion` to
+activate the managed real-shell completion tests.
+
+Name command targets in action-owner-subject order. Omit the owner or
+subject when the remaining name is unambiguous. Use `PACKAGE` to select
+package scope for general operations; do not add redundant target aliases.
+
+The Makefile selects the exact Go release declared in `go.mod` for development
+commands, rather than implicitly using a newer compiler that the pinned
+lint importer may not support. Go may acquire the declared toolchain if it
+is not installed. For an intentional compatibility experiment, override
+`GOTOOLCHAIN` on the make command line. This does not change the consumer
+Go requirement or the lint configuration.
+
+Before submitting a change, run the commands that are relevant to the files and behavior you changed. Changes that affect concurrency should include appropriate race evidence; during iteration that may begin with a focused package race run before the broad `make test-race` campaign. Performance-sensitive changes may use `make bench-cli` for broad screening; consequential performance conclusions should use the focused protocol appropriate to the decision.
+
+Ordinary, race and coverage campaigns use one Go runner policy for all
+owners: `-p=1`, `TEST_PARALLEL` (default 12) and `TEST_TIMEOUT` (default 30m).
+These flags bound package concurrency and parallel test admission and allow
+time for native editor tests. Existing failure-proof subprocesses retain their
+parent test's slot. These are campaign settings, not native operation or
+subprocess deadlines. On a resource-limited host, adjust `TEST_PARALLEL` and
+`TEST_TIMEOUT` as necessary; do not omit tests.
+
+Real Bash shelltest proofs on Unix require a C compiler (`cc`) and Bash loadable builtin support. The test fixture builds a native Readline binding that preserves the completion presentation while the editor is held. Production packages do not require a C compiler.
 
 ## Contributions and reporting
 
