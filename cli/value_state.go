@@ -264,6 +264,18 @@ func (c ValueCandidate) Declaration() DeclarationIdentity {
 	return value.Declaration
 }
 
+// SourceKey returns the unique non-sensitive key of a batch default, if available.
+func (c ValueCandidate) SourceKey() string {
+	value, _ := c.inspection()
+	return value.SourceKey
+}
+
+// SourceLocation returns the unique non-sensitive location of a batch default, if available.
+func (c ValueCandidate) SourceLocation() string {
+	value, _ := c.inspection()
+	return value.SourceLocation
+}
+
 // Sensitive reports whether this candidate is protected by the frontend redaction
 // contract.
 func (c ValueCandidate) Sensitive() bool {

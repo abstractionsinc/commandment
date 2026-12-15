@@ -229,4 +229,15 @@ clitest.Inspect(t.Context(), app, request).Require(t,
 
 Use an ordinary Go test for application-owned computation after the configuration reaches the handler. Use `clitest` when the fact belongs to Commandment's value model.
 
+## Supply a preference for a specific command
+
+Inside a command provider, target the canonical path relative to the provider owner. The preference also applies when the user reaches that target through a shortcut.
+
+```go
+target := cli.CommandPath{"get"}
+batch.DefaultFlag(target, "--output", []string{"wide"}, cli.Source.Key("preferences.get.output"))
+```
+
+Both `get -o json` and `get --output=json` override the preference when the spellings share a destination. Supply the spelling and values separately. An unknown spelling on the selected target fails default supply. Unrelated commands do not need to resolve that spelling.
+
 Continue with [Conditions, Validation, and Diagnostics](05-conditions-validation-and-diagnostics.md) when the next question is whether an otherwise well-typed invocation is allowed, invalid, repairable, or advisory.

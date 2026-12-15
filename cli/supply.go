@@ -657,12 +657,15 @@ func (b *branch) valueSupplySnapshot() []valueSupply {
 // the canonical target used to resolve provider textual flag defaults without
 // creating synthetic grammar input.
 type shortcutDefaultOccurrence struct {
-	definition *shortcutDefinition
-	selector   inputOccurrenceIdentity
-	index      int
+	definition    *shortcutDefinition
+	selector      inputOccurrenceIdentity
+	batchProvider CommandProviderID
+	index         int
 }
 
-func (o shortcutDefaultOccurrence) valid() bool { return o.definition != nil && o.selector.valid() }
+func (o shortcutDefaultOccurrence) valid() bool {
+	return (o.definition != nil && o.selector.valid()) || o.batchProvider.present()
+}
 
 type shortcutDefaultContribution struct {
 	occurrence shortcutDefaultOccurrence

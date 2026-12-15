@@ -95,6 +95,8 @@ type valueCandidateEntryObservation struct {
 }
 
 type valueCandidateObservation struct {
+	Provider      CommandProviderID
+	BatchSource   semanticProducerSource
 	DomainEntry   ValueDomainEntryID
 	Meta          valueCandidateMeta
 	ProducerIndex int
@@ -234,6 +236,7 @@ func (b *branch) resolveValues(ctx context.Context, operation *invocation, gramm
 	builder.addGrammar(ctx, model, grammar)
 	builder.addEnvironment(operation)
 	builder.addSupplies(ctx)
+	builder.addBatchFlagDefaults(ctx, b.batchDefaults)
 	builder.addShortcutDefaults(ctx, model)
 
 	effectiveRecords := view.destinationsForCommandsOrdered(grammar.Selection.Path)

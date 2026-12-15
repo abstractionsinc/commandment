@@ -618,6 +618,15 @@ func (d *providerBatchDraft) freeze() (providerBatch, error) {
 	declarations, bindings, domainSources := d.freezeDeclarations(input)
 	callbacks := d.freezeCallbacks(input, domainSources)
 	contributions := d.freezeContributions()
+	defaultFlags := make([]batchDefaultFlag, len(d.defaultFlags))
+	for index, flagDefault := range d.defaultFlags {
+		defaultFlags[index] = batchDefaultFlag{
+			target:   slices.Clone(flagDefault.target),
+			spelling: flagDefault.spelling,
+			values:   slices.Clone(flagDefault.values),
+			source:   slices.Clone(flagDefault.source),
+		}
+	}
 	var localization *localizationSnapshot
 	if d.localization != nil {
 		snapshot := cloneLocalizationSnapshot(*d.localization)
@@ -628,6 +637,7 @@ func (d *providerBatchDraft) freeze() (providerBatch, error) {
 		scope:         d.scope,
 		declarations:  declarations,
 		contributions: contributions,
+		defaultFlags:  defaultFlags,
 		callbacks:     callbacks,
 		bindings:      bindings,
 		localization:  localization,

@@ -993,6 +993,8 @@ func (s *destinationSettlement) observeScalars(candidates []scalarValueCandidate
 			Input:         plan.input,
 			HasInput:      plan.hasInput,
 			InputSource:   plan.inputSource,
+			Provider:      plan.authored.batchProvider,
+			BatchSource:   plan.batchSource,
 		}
 		if candidate, ok := evaluated[meta.ID]; ok && candidate.evaluated {
 			observation.Value, observation.HasValue = snapshotMutableValue(candidate.value.value), candidate.err == nil
@@ -1030,6 +1032,8 @@ func (s *destinationSettlement) observeSequence(plans []valueCandidatePlan, cand
 			Input:         plan.input,
 			HasInput:      plan.hasInput,
 			InputSource:   plan.inputSource,
+			Provider:      plan.authored.batchProvider,
+			BatchSource:   plan.batchSource,
 		}
 		var inputs []valueCandidateComponentInput
 		if sequence, ok := plan.contribution.(sequenceValueContribution); ok {
@@ -1090,6 +1094,8 @@ func (s *destinationSettlement) observeKeyed(plans []valueCandidatePlan, candida
 			Input:         input,
 			HasInput:      hasInput,
 			InputSource:   plan.inputSource,
+			Provider:      plan.authored.batchProvider,
+			BatchSource:   plan.batchSource,
 		}
 		var entries []keyedEntryPlan
 		switch keyed := plan.contribution.(type) {

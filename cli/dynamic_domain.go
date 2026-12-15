@@ -705,6 +705,11 @@ func (op *invocation) prepareValues(ctx context.Context, grammar grammarResult) 
 	if err != nil {
 		return nil, nil, err
 	}
+	defaults, err := op.analysis.selectedFlagDefaults(op, grammar)
+	if err != nil {
+		return nil, nil, op.supplyError(DiagnosticDefaultSupplyFailure, err)
+	}
+	op.analysis.batchDefaults = defaults
 	destinations := op.analysis.valueDemand(op, grammar)
 	demanded := op.analysis.model.dynamicDomains(destinations, grammar.Selection.Path)
 	op.analysis.materializeDomains(ctx, op, grammar, demanded)

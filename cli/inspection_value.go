@@ -255,6 +255,7 @@ func (o valueCandidateObservation) project(record destinationRecord) (ValueCandi
 	declaration := publicCandidateDeclaration(o.Declaration)
 	origins := slices.Clone(meta.Origins)
 	candidate := ValueCandidateInspection{
+		Provider:      o.Provider,
 		DomainEntry:   o.DomainEntry,
 		Destination:   meta.Destination,
 		ProducerIndex: o.ProducerIndex,
@@ -264,6 +265,10 @@ func (o valueCandidateObservation) project(record destinationRecord) (ValueCandi
 		Origins:       origins,
 		Sensitive:     sensitive,
 		Suppression:   meta.Suppression,
+	}
+	if !sensitive && o.Provider.present() {
+		candidate.SourceKey = singleProviderSourceAnnotation(o.BatchSource.annotations, sourceAnnotationKindKey)
+		candidate.SourceLocation = singleProviderSourceAnnotation(o.BatchSource.annotations, sourceAnnotationKindLocation)
 	}
 
 	switch definition.Kind() {

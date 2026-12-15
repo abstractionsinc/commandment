@@ -636,6 +636,134 @@ func (b *valuePlanBuilder) addSupplies(ctx context.Context) {
 	}
 }
 
+type selectedFlagDefault struct {
+	provider CommandProviderID
+	index    int
+	rule     batchDefaultFlag
+	match    flagMatch
+}
+
+// Resolve only defaults aimed at the final canonical command. An invalid
+// selected spelling is a supply error, never an implicit request for fallback.
+func (b *branch) selectedFlagDefaults(op *invocation, grammar grammarResult) ([]selectedFlagDefault, error) {
+	outcomes := b.providers.outcomes()
+	selected := grammar.Selection.Selected
+	if len(outcomes) == 0 || !selected.present() {
+		return nil, nil
+	}
+	view, ok := operationGrammarScope(op, b, grammar.SelectedProfiles)
+	if !ok {
+		return nil, errInvalidInvocationSupply
+	}
+	dialect, ok := view.Dialect(selected)
+	if !ok {
+		return nil, errInvalidInvocationSupply
+	}
+	var defaults []selectedFlagDefault
+	for _, owner := range grammar.Selection.Path {
+		namespace := outcomes[owner]
+		for _, outcome := range namespace.results {
+			if outcome.status != providerOutcomeReady || len(outcome.batch.defaultFlags) == 0 {
+				continue
+			}
+			ownerPath := b.model.pathNames(owner)
+			selectedPath := b.model.pathNames(selected)
+			for index, rule := range outcome.batch.defaultFlags {
+				if !slices.Equal(selectedPath, slices.Concat(ownerPath, rule.target)) {
+					continue
+				}
+				match := matchFlag(view, grammar.Selection.Path, dialect, rule.spelling)
+				if !match.found || match.ambiguous || match.match != nameMatchKindExact || !match.flag.id.present() || !match.spelling.id.present() {
+					return nil, errInvalidInvocationSupply
+				}
+				name, valid := normalizeName(dialect.flagNormalization, match.spelling.text)
+				requested, exact := normalizeName(dialect.flagNormalization, rule.spelling)
+				if !valid || !exact || name != requested {
+					return nil, errInvalidInvocationSupply
+				}
+				item := selectedFlagDefault{
+					provider: outcome.provider,
+					index:    index,
+					rule:     rule,
+					match:    match,
+				}
+				defaults = append(defaults, item)
+			}
+		}
+	}
+	return defaults, nil
+}
+
+func (b *valuePlanBuilder) addBatchFlagDefaults(ctx context.Context, defaults []selectedFlagDefault) {
+	if len(defaults) == 0 {
+		return
+	}
+	var maxSupplyOrder uint64
+	for _, contribution := range b.state.valueSupplySnapshot() {
+		maxSupplyOrder = max(maxSupplyOrder, contribution.Order)
+	}
+	nextOrder := maxSupplyOrder + 1
+	for _, item := range defaults {
+		match := item.match
+		destination := match.flag.destination
+		record, ok := b.state.model.Destination(destination)
+		if !ok || !b.includesDestination(record) {
+			continue
+		}
+		definition, ok := record.Definition()
+		if !ok {
+			b.analysis.Unsupported = true
+			continue
+		}
+		source, validSource := producerSource(item.rule.source)
+		if !validSource {
+			continue
+		}
+		plan := valueCandidatePlan{
+			batchSource:   source,
+			producerIndex: -1,
+			producerKind:  ValueProducerKindInvocationDefault,
+			tier:          ResolutionTierInvocationDefault,
+			order:         nextOrder,
+			authored: shortcutDefaultOccurrence{
+				batchProvider: item.provider,
+				index:         item.index,
+			},
+			sensitive: source.sensitive || match.spelling.sensitive,
+			declaration: candidateFlagDeclaration{
+				flag:     match.flag.id,
+				spelling: match.spelling.id,
+			},
+		}
+		nextOrder++
+		texts := item.rule.values
+		plan.shortcutTexts = slices.Clone(texts)
+		inputs := make([]valueCandidateComponentInput, len(texts))
+		coordinates := make([]conversionRangeCoordinate, len(texts))
+		for i, text := range texts {
+			inputs[i] = valueCandidateComponentInput{
+				text:          text,
+				present:       true,
+				authoredIndex: i,
+			}
+			coordinates[i] = conversionRangeCoordinate{
+				text: text,
+				end:  len(text),
+			}
+		}
+		plan.input = strings.Join(texts, "\x00")
+		plan.hasInput = true
+		if language, present := match.flag.TokenLanguage(); present {
+			convert := b.state.bindTokens(ctx, plan.authored, language, texts, coordinates)
+			plan.contribution = b.state.tokenContribution(destination, definition, match.flag.valuesPerOccurrence, convert)
+		} else if !b.planFlag(&plan, match.flag, definition, inputs) {
+			b.analysis.Unsupported = true
+			continue
+		}
+		b.plans[destination] = append(b.plans[destination], plan)
+	}
+}
+
 func (b *valuePlanBuilder) addShortcutDefaults(ctx context.Context, model grammarView) {
 	if !b.state.shortcutDefaultsActive() {
 		return

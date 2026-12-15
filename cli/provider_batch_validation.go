@@ -1600,6 +1600,17 @@ func (v *batchValidation) contributions() (int, bool) {
 			current = next
 		}
 	}
+	for _, flagDefault := range v.draft.defaultFlags {
+		if len(flagDefault.target) == 0 || slices.Contains(flagDefault.target, "") {
+			return -1, false
+		}
+		if flagDefault.spelling == "" || len(flagDefault.values) == 0 {
+			return -1, false
+		}
+		if !validBatchSource(flagDefault.source) {
+			return -1, false
+		}
+	}
 	return -1, true
 }
 

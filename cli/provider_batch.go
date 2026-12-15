@@ -624,6 +624,21 @@ type batchCallbacks struct {
 	commandProviders map[batchProviderRef]commandProviderFunc
 }
 
+type batchDefaultFlagDraft struct {
+	position declarationPosition
+	target   CommandPath
+	spelling string
+	values   []string
+	source   []SourceOption
+}
+
+type batchDefaultFlag struct {
+	target   CommandPath
+	spelling string
+	values   []string
+	source   []SourceOption
+}
+
 type providerBatchDraft struct {
 	entriesFirst bool
 
@@ -634,6 +649,7 @@ type providerBatchDraft struct {
 
 	declarations  declarationDraft
 	contributions []batchContributionDraft
+	defaultFlags  []batchDefaultFlagDraft
 
 	localization *localizationSnapshot
 }
@@ -645,6 +661,7 @@ type providerBatch struct {
 
 	declarations  batchDeclarations
 	contributions []batchContribution
+	defaultFlags  []batchDefaultFlag
 	callbacks     batchCallbacks
 	bindings      []batchDestinationBinding
 
@@ -1135,6 +1152,26 @@ func snapshotProviderShortcut(shortcut CommandShortcut) CommandShortcut {
 	shortcut.Args = slices.Clone(shortcut.Args)
 	shortcut.AppendArgs = slices.Clone(shortcut.AppendArgs)
 	return shortcut
+}
+
+func providerBatchDefaultFlag[C any](batch *CommandBatch[C], target CommandPath, spelling string, values []string, source []SourceOption) {
+	if batch == nil || batch.session == nil {
+		panicBuilderMisuse()
+	}
+	targetSnapshot := slices.Clone(target)
+	valuesSnapshot := slices.Clone(values)
+	sourceSnapshot := slices.Clone(source)
+	batch.session.useProvider(func(declarations *declarationDraft, transaction *providerBatchDraft, _ commandRef) {
+		position := declarations.nextPosition()
+		flagDefault := batchDefaultFlagDraft{
+			position: position,
+			target:   targetSnapshot,
+			spelling: spelling,
+			values:   valuesSnapshot,
+			source:   sourceSnapshot,
+		}
+		transaction.defaultFlags = append(transaction.defaultFlags, flagDefault)
+	})
 }
 
 func (d *batchDeclarations) appendRecord(record declarationRecord, destination batchDestinationRef) {

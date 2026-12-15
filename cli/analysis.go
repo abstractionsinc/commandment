@@ -353,6 +353,7 @@ type branch struct {
 	shortcuts  shortcutState
 
 	args          []string
+	batchDefaults []selectedFlagDefault
 	valueSupplies []valueSupply
 	supplies      supplies
 

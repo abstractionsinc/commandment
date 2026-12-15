@@ -921,6 +921,11 @@ type ValueProducerInspection struct {
 // producer order, disposition, contribution granularity, input/representation, provenance,
 // sensitivity, component structure, suppression/conflict relationships, and diagnostics.
 type ValueCandidateInspection struct {
+	// Provider identifies a batch default. Sensitive candidates omit source annotations.
+	Provider       CommandProviderID
+	SourceKey      string
+	SourceLocation string
+
 	ID          ValueCandidateID
 	Destination ValueID
 

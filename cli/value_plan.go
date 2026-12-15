@@ -102,6 +102,7 @@ type keyedReplacementContribution struct {
 func (keyedReplacementContribution) valueContribution() {}
 
 type valueCandidatePlan struct {
+	batchSource      semanticProducerSource
 	authored         shortcutDefaultOccurrence
 	supply           *suppliedValue
 	deferredProducer bool
