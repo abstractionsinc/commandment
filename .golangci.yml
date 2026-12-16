@@ -190,7 +190,7 @@ linters:
       - path: ^cli/release\.go$
         source: '^var Release releaseSchemes$'
         linters: [gochecknoglobals]
-      - path: ^cli/shell_completion\.go$
+      - path: ^cli/shell\.go$
         source: '^var Shell shellNamespace$'
         linters: [gochecknoglobals]
       # Standalone examples intentionally expose their static application as one

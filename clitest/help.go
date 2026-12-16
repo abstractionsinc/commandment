@@ -262,3 +262,116 @@ func (e helpRequestedPath) evaluateHelp(p cli.HelpPage) evaluationResult {
 	subject := evaluationText("help requested path")
 	return compareSequence(subject, "requested path", e.expected, p.RequestedPath)
 }
+
+// The group parent is shared by mutually exclusive title and order coordinates.
+type helpGroupCoordinate interface{ helpGroupCoordinate() }
+
+type (
+	helpGroupByTitle struct{ title string }
+	helpGroupByIndex struct{ index int }
+)
+
+func (helpGroupByTitle) helpGroupCoordinate() {}
+func (helpGroupByIndex) helpGroupCoordinate() {}
+
+type helpGroupLocator struct {
+	command    CommandLocator
+	coordinate helpGroupCoordinate
+}
+
+// Static command and flag Help groups have the same complete title/index
+// selection semantics. The group record stays typed, including its distinct
+// membership representation. Only the title projection differs.
+func selectHelpGroup[G any](coordinate helpGroupCoordinate, groups []G, commandLabel evaluationField, subject semanticSubject, title func(G) string) resolution[G] {
+	switch coordinate := coordinate.(type) {
+	case helpGroupByIndex:
+		name := subjectAt(subject, coordinate.index)
+		label := qualifySubject(commandLabel, name)
+		if coordinate.index >= len(groups) {
+			detail := observed(subject, observationAbsent)
+			result := resolution[G]{
+				status:  resolutionAbsent,
+				subject: label,
+				detail:  detail,
+			}
+			return result
+		}
+		result := resolution[G]{
+			value:   groups[coordinate.index],
+			status:  resolutionFound,
+			subject: label,
+		}
+		return result
+	case helpGroupByTitle:
+		name := subjectNamed(subject, coordinate.title)
+		label := qualifySubject(commandLabel, name)
+		var first, count int
+		for index, group := range groups {
+			if title(group) == coordinate.title {
+				if count == 0 {
+					first = index
+				}
+				count++
+			}
+		}
+		if count == 1 {
+			result := resolution[G]{
+				value:   groups[first],
+				status:  resolutionFound,
+				subject: label,
+			}
+			return result
+		}
+		if count > 1 {
+			detail := cardinalityField{
+				name:  "matches title indexes",
+				count: count,
+			}
+			result := resolution[G]{
+				status:  resolutionAmbiguous,
+				subject: label,
+				detail:  detail,
+			}
+			return result
+		}
+		detail := observed(subject, observationAbsent)
+		result := resolution[G]{
+			status:  resolutionAbsent,
+			subject: label,
+			detail:  detail,
+		}
+		return result
+	default:
+		detail := observed(subject, observationInvalidLocator)
+		result := resolution[G]{
+			status:  resolutionInvalid,
+			subject: subject,
+			detail:  detail,
+		}
+		return result
+	}
+}
+
+// The common coordinate has no command-group or flag-group identity of its
+// own. Its typed expectation supplies the corresponding failure subject.
+func (c helpGroupLocator) valid() bool {
+	if !c.command.valid() {
+		return false
+	}
+	switch coordinate := c.coordinate.(type) {
+	case helpGroupByIndex:
+		return coordinate.index >= 0
+	case helpGroupByTitle:
+		return true
+	default:
+		return false
+	}
+}
+
+// A static Help group has a Boolean existence witness when membership is settled.
+func staticGroupExistence[T any](r resolution[T], expected bool) evaluationResult {
+	if r.status == resolutionAbsent {
+		r.detail = evaluationText("exists=false")
+	}
+	return r.existence(expected)
+}

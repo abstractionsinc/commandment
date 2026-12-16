@@ -1682,3 +1682,1102 @@ func (e valueEntries) evaluateInspection(i cli.Inspection) evaluationResult {
 	c := compareOrder(ids, e.entries, resolve)
 	return c.compareAs(r.subject, expected, "entry references")
 }
+
+// ValueComponentLocator identifies one structural value component in Inspection
+// for clitest semantic expectation. Its zero value is invalid.
+type ValueComponentLocator struct {
+	_          [0]func()
+	coordinate componentCoordinate
+}
+
+// ValueElementLocator identifies one sequence element through its
+// value-component relationship for clitest semantic expectation. Its zero value is
+// invalid.
+type ValueElementLocator struct{ ValueComponentLocator }
+
+// ValueEntryLocator identifies one keyed value entry in Inspection for clitest
+// semantic expectation. Its zero value is invalid.
+type ValueEntryLocator struct {
+	_        [0]func()
+	position *entryPosition
+}
+
+type entryPosition struct {
+	candidate ValueCandidateLocator
+	index     int
+}
+
+// ElementsExactly returns an expectation that checks the located value has exactly the
+// requested resolved sequence elements in authoritative public order.
+func (l ValueLocator) ElementsExactly(elements ...ValueElementLocator) InspectionExpectation {
+	elements = slices.Clone(elements)
+	e := valueElements{
+		value:    l,
+		elements: elements,
+	}
+	return e
+}
+
+// InputText returns an Inspection expectation that the located value component has raw input text exactly equal to
+// expected.
+// Mismatch reporting suppresses observed text when the component or input is sensitive/redacted.
+func (l ValueComponentLocator) InputText(expected string) InspectionExpectation {
+	e := componentInputText{
+		component: l,
+		text:      expected,
+	}
+	return e
+}
+
+// Text returns an expectation that checks the component has the exact unredacted text
+// representation; secret mismatch data remains redacted.
+func (l ValueComponentLocator) Text(text string) InspectionExpectation {
+	e := componentText{
+		component: l,
+		text:      text,
+	}
+	return e
+}
+
+// Tokens returns an expectation that checks the component has exactly the requested unredacted
+// token representation; secret mismatch data remains redacted.
+func (l ValueComponentLocator) Tokens(tokens ...string) InspectionExpectation {
+	tokens = slices.Clone(tokens)
+	e := componentTokens{
+		component: l,
+		tokens:    tokens,
+	}
+	return e
+}
+
+// Redacted returns an expectation that checks the component representation is redacted,
+// distinct from its sensitivity flag.
+func (l ValueComponentLocator) Redacted() InspectionExpectation {
+	e := componentRedacted{
+		component: l,
+	}
+	return e
+}
+
+// DomainEntry returns an expectation that checks the component is related to the exact
+// requested value-domain entry.
+func (l ValueComponentLocator) DomainEntry(entry ValueDomainEntryLocator) InspectionExpectation {
+	expectation := componentDomainEntry{
+		component: l,
+		entry:     entry,
+	}
+	return expectation
+}
+
+// OriginsExactly returns an expectation that checks the component's public input origins are
+// exactly the requested origins in authoritative order.
+func (l ValueComponentLocator) OriginsExactly(origins ...InputOriginLocator) InspectionExpectation {
+	origins = slices.Clone(origins)
+	e := componentOrigins{
+		component: l,
+		origins:   origins,
+	}
+	return e
+}
+
+// Sensitive returns an expectation that checks the component is sensitive; mismatch reporting
+// preserves redaction.
+func (l ValueComponentLocator) Sensitive() InspectionExpectation {
+	e := componentSensitive{
+		component: l,
+	}
+	return e
+}
+
+// Key follows the public relationship to the keyed entry's key component.
+func (l ValueEntryLocator) Key() ValueComponentLocator {
+	coordinate := &componentInEntryKey{
+		entry: l,
+	}
+	result := ValueComponentLocator{
+		coordinate: coordinate,
+	}
+	return result
+}
+
+// Value follows the public relationship to the keyed entry's value component.
+func (l ValueEntryLocator) Value() ValueComponentLocator {
+	coordinate := &componentInEntryValue{
+		entry: l,
+	}
+	result := ValueComponentLocator{
+		coordinate: coordinate,
+	}
+	return result
+}
+
+type componentCoordinate interface{ componentCoordinate() }
+
+type componentInElement struct {
+	candidate ValueCandidateLocator
+	index     int
+}
+
+type (
+	componentInEntryKey   struct{ entry ValueEntryLocator }
+	componentInEntryValue struct{ entry ValueEntryLocator }
+)
+
+func (*componentInElement) componentCoordinate()    {}
+func (*componentInEntryKey) componentCoordinate()   {}
+func (*componentInEntryValue) componentCoordinate() {}
+
+type componentDomainEntry struct {
+	component ValueComponentLocator
+	entry     ValueDomainEntryLocator
+}
+
+type entryRecord struct {
+	ref    cli.ValueEntryReference
+	record cli.ValueEntryInspection
+}
+
+type elementRecord struct {
+	ref    cli.ValueElementReference
+	record cli.ValueComponentInspection
+}
+
+type entryAdmission uint8
+
+const (
+	entryInvalid entryAdmission = iota
+	entryCandidateInvalid
+	entryAdmitted
+)
+
+func (p *entryPosition) admission() entryAdmission {
+	if p == nil {
+		return entryInvalid
+	}
+	if p.candidate.coordinate == nil {
+		return entryInvalid
+	}
+	if p.index < 0 {
+		return entryInvalid
+	}
+
+	if !p.candidate.valid() {
+		return entryCandidateInvalid
+	}
+	return entryAdmitted
+}
+
+func (l ValueEntryLocator) label() evaluationField {
+	if l.position == nil {
+		return evaluationText("value entry")
+	}
+	subject := l.position.candidate.label()
+	text := fmt.Sprintf("entry at index %d", l.position.index)
+	entry := evaluationText(text)
+	return qualifySubject(subject, entry)
+}
+
+func (l ValueEntryLocator) invalid() (evaluationField, evaluationField) {
+	if l.position.admission() == entryAdmitted {
+		return nil, nil
+	}
+	subject := l.label()
+	detail := evaluationText("invalid value-entry locator")
+	return subject, detail
+}
+
+// inspection consumes a previously admitted Entry coordinate.
+func (l ValueEntryLocator) inspection(i cli.Inspection) resolution[entryRecord] {
+	subject := l.label()
+	candidate := l.position.candidate.inspection(i)
+	if candidate.status != resolutionFound {
+		return candidate.project(entryRecord{}, subject)
+	}
+	index := l.position.index
+	if index >= len(candidate.value.Entries) {
+		detail := evaluationText("entry is absent")
+		r := resolution[entryRecord]{
+			status:  resolutionAbsent,
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	ref := cli.ValueEntryReference{
+		Candidate: candidate.value.ID,
+		Index:     index,
+	}
+	entry := entryRecord{
+		ref:    ref,
+		record: candidate.value.Entries[index],
+	}
+	r := resolution[entryRecord]{
+		status:  resolutionFound,
+		value:   entry,
+		subject: subject,
+	}
+	return r
+}
+
+func (l ValueEntryLocator) inspectionReference(i cli.Inspection) resolution[cli.ValueEntryReference] {
+	r := l.inspection(i)
+	return r.identity(r.value.ref)
+}
+
+func (c *componentInElement) positioned() bool {
+	return c != nil && c.candidate.coordinate != nil && c.index >= 0
+}
+
+func (c *componentInElement) label() evaluationField {
+	subject := c.candidate.label()
+	text := fmt.Sprintf("element at index %d", c.index)
+	element := evaluationText(text)
+	return qualifySubject(subject, element)
+}
+
+func (c *componentInElement) inspection(i cli.Inspection) resolution[elementRecord] {
+	subject := c.label()
+	candidate := c.candidate.inspection(i)
+	if candidate.status != resolutionFound {
+		return candidate.project(elementRecord{}, subject)
+	}
+	if c.index >= len(candidate.value.Elements) {
+		detail := evaluationText("element is absent")
+		r := resolution[elementRecord]{
+			status:  resolutionAbsent,
+			subject: subject,
+			detail:  detail,
+		}
+		return r
+	}
+	ref := cli.ValueElementReference{
+		Candidate: candidate.value.ID,
+		Index:     c.index,
+	}
+	element := elementRecord{
+		ref:    ref,
+		record: candidate.value.Elements[c.index],
+	}
+	r := resolution[elementRecord]{
+		status:  resolutionFound,
+		value:   element,
+		subject: subject,
+	}
+	return r
+}
+
+func (l ValueComponentLocator) label() evaluationField {
+	switch c := l.coordinate.(type) {
+	case *componentInElement:
+		return c.label()
+	case *componentInEntryKey:
+		subject := c.entry.label()
+		key := evaluationText("key")
+		return qualifySubject(subject, key)
+	case *componentInEntryValue:
+		subject := c.entry.label()
+		value := evaluationText("value")
+		return qualifySubject(subject, value)
+	default:
+		return evaluationText("value component")
+	}
+}
+
+func (l ValueComponentLocator) invalid() (evaluationField, evaluationField) {
+	switch c := l.coordinate.(type) {
+	case *componentInElement:
+		if c.positioned() {
+			return c.candidate.invalid()
+		}
+	case *componentInEntryKey:
+		return c.entry.componentInvalid()
+	case *componentInEntryValue:
+		return c.entry.componentInvalid()
+	case nil:
+		detail := evaluationText("invalid value-component locator")
+		return nil, detail
+	}
+	subject := evaluationText("value component")
+	detail := evaluationText("invalid value-component locator")
+	return subject, detail
+}
+
+// The entry's own invalidity and a key/value coordinate's inherited invalidity
+// have distinct witnesses. Preserve the actual entry owner in either case.
+func (l ValueEntryLocator) componentInvalid() (evaluationField, evaluationField) {
+	switch l.position.admission() {
+	case entryAdmitted:
+		return nil, nil
+	case entryCandidateInvalid:
+		subject := l.label()
+		detail := evaluationText("invalid value-candidate locator")
+		return subject, detail
+	default:
+		subject := l.label()
+		detail := evaluationText("invalid value-entry locator")
+		return subject, detail
+	}
+}
+
+// The seven property/relationship expectations admit the component first.
+func (l ValueComponentLocator) inspection(i cli.Inspection) resolution[cli.ValueComponentInspection] {
+	switch c := l.coordinate.(type) {
+	case *componentInElement:
+		r := c.inspection(i)
+		return r.project(r.value.record, r.subject)
+	case *componentInEntryKey:
+		r := c.entry.inspection(i)
+		key := evaluationText("key")
+		subject := qualifySubject(r.subject, key)
+		return r.project(r.value.record.Key, subject)
+	case *componentInEntryValue:
+		r := c.entry.inspection(i)
+		value := evaluationText("value")
+		subject := qualifySubject(r.subject, value)
+		return r.project(r.value.record.Value, subject)
+	default:
+		panic("clitest: invalid admitted component coordinate")
+	}
+}
+
+// An embedded component can be replaced by the caller. An element relationship
+// admits only a component whose coordinate actually selects an element.
+func (l ValueElementLocator) invalid() (evaluationField, evaluationField) {
+	c, ok := l.coordinate.(*componentInElement)
+	if !ok || !c.positioned() {
+		label := l.label()
+		subject := relationCoordinate(label)
+		detail := evaluationText("invalid value-element locator")
+		return subject, detail
+	}
+	return c.candidate.invalid()
+}
+
+func (l ValueElementLocator) inspectionReference(i cli.Inspection) resolution[cli.ValueElementReference] {
+	c, ok := l.coordinate.(*componentInElement)
+	if !ok {
+		panic("clitest: invalid admitted element coordinate")
+	}
+	r := c.inspection(i)
+	return r.identity(r.value.ref)
+}
+
+type componentInputText struct {
+	component ValueComponentLocator
+	text      string
+}
+
+func (componentInputText) inspectionExpectation() {}
+
+func (e componentInputText) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := evaluationText("requested raw input text")
+	missing := evaluationText("invalid value-component locator")
+	return operandFailure(subject, expected, missing, e.component)
+}
+
+func (e componentInputText) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := evaluationText("requested raw input text")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	return proveRawInputText(r.subject, e.text, r.value.Input, r.value.Sensitive)
+}
+
+type componentText struct {
+	component ValueComponentLocator
+	text      string
+}
+
+func (componentText) inspectionExpectation() {}
+
+func (e componentText) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := evaluationText("requested canonical text")
+	missing := evaluationText("invalid value-component locator")
+	return operandFailure(subject, expected, missing, e.component)
+}
+
+func (e componentText) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := evaluationText("requested canonical text")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	return proveCanonicalText(r.subject, e.text, r.value.Representation, r.value.Sensitive)
+}
+
+type componentTokens struct {
+	component ValueComponentLocator
+	tokens    []string
+}
+
+func (componentTokens) inspectionExpectation() {}
+
+func (e componentTokens) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := requirementExactCanonicalTokens
+	missing := evaluationText("invalid value-component locator")
+	return operandFailure(subject, expected, missing, e.component)
+}
+
+func (e componentTokens) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := requirementExactCanonicalTokens
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	return proveCanonicalTokens(r.subject, e.tokens, r.value.Representation, r.value.Sensitive)
+}
+
+type componentRedacted struct {
+	component ValueComponentLocator
+}
+
+func (componentRedacted) inspectionExpectation() {}
+
+func (e componentRedacted) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := evaluationText("redacted canonical representation")
+	missing := evaluationText("invalid value-component locator")
+	return operandFailure(subject, expected, missing, e.component)
+}
+
+func (e componentRedacted) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := evaluationText("redacted canonical representation")
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.Representation == nil {
+		return disprovedResult(r.subject, expected, requirementNoCanonicalRepresentation)
+	}
+	if r.value.Representation.Redacted {
+		return provedResult
+	}
+	name := evaluationText("redacted")
+	value := evaluationBool(false)
+	actual := property(name, value)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type componentOrigins struct {
+	component ValueComponentLocator
+	origins   []InputOriginLocator
+}
+
+func (componentOrigins) inspectionExpectation() {}
+
+func (e componentOrigins) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := requirementExactOrigins
+	missing := evaluationText("invalid value-component locator")
+	if outcome, invalid := operandFailure(subject, expected, missing, e.component); invalid {
+		return outcome, true
+	}
+	missing = evaluationText("invalid origin locator in expected collection")
+	return originsInvalid(subject, expected, missing, e.origins)
+}
+
+func (e componentOrigins) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := requirementExactOrigins
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	comparison := compareOrigins(r.value.Origins, e.origins, i)
+	return comparison.compareAs(r.subject, expected, originIDsLabel)
+}
+
+type componentSensitive struct {
+	component ValueComponentLocator
+}
+
+func (componentSensitive) inspectionExpectation() {}
+
+func (e componentSensitive) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	expected := requirementSensitive
+	missing := evaluationText("invalid value-component locator")
+	return operandFailure(subject, expected, missing, e.component)
+}
+
+func (e componentSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	expected := requirementSensitive
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.Sensitive {
+		return provedResult
+	}
+	name := evaluationText("sensitive")
+	value := evaluationBool(false)
+	actual := property(name, value)
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (componentDomainEntry) inspectionExpectation() {}
+
+func (e componentDomainEntry) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.component.inspection(i)
+	match := domainMatch{
+		id:        r.value.DomainEntry,
+		sensitive: r.value.Sensitive,
+	}
+	actual := r.project(match, r.subject)
+	return e.entry.match(actual, i)
+}
+
+func (e componentDomainEntry) invalid() (evaluationResult, bool) {
+	subject := e.component.label()
+	requirement := e.entry.relationRequirement()
+	missing := evaluationText("invalid value-component locator")
+	if outcome, invalid := operandFailure(subject, requirement, missing, e.component); invalid {
+		return outcome, true
+	}
+	return e.entry.relationInvalid(subject, requirement)
+}
+
+// ValueProducerLocator identifies one producer record for a value in Inspection
+// for clitest semantic expectation. Its zero value is invalid.
+type ValueProducerLocator struct {
+	_        [0]func()
+	position *producerPosition
+}
+
+// ProducerAt returns the producer at index in the value's authoritative producer order.
+func (l ValueLocator) ProducerAt(index int) ValueProducerLocator {
+	position := &producerPosition{
+		value: l,
+		index: index,
+	}
+	result := ValueProducerLocator{
+		position: position,
+	}
+	return result
+}
+
+// ProducersExactly returns an expectation that checks the located value has exactly the
+// requested producer records in authoritative public order.
+func (l ValueLocator) ProducersExactly(producers ...ValueProducerLocator) InspectionExpectation {
+	producers = slices.Clone(producers)
+	e := valueProducers{
+		value:     l,
+		producers: producers,
+	}
+	return e
+}
+
+// Kind returns an expectation that checks the producer has the requested ValueProducerKind.
+func (l ValueProducerLocator) Kind(source cli.ValueProducerKind) InspectionExpectation {
+	e := producerKind{
+		producer: l,
+		kind:     source,
+	}
+	return e
+}
+
+// Tier returns an expectation that checks the producer occupies the requested ResolutionTier.
+func (l ValueProducerLocator) Tier(tier cli.ResolutionTier) InspectionExpectation {
+	e := producerTier{
+		producer: l,
+		tier:     tier,
+	}
+	return e
+}
+
+// Outcome returns an expectation that checks the producer has the requested
+// ValueProducerOutcome.
+func (l ValueProducerLocator) Outcome(outcome cli.ValueProducerOutcome) InspectionExpectation {
+	e := producerOutcome{
+		producer: l,
+		outcome:  outcome,
+	}
+	return e
+}
+
+// Sensitive returns an expectation that checks the producer is sensitive; mismatch reporting
+// preserves redaction.
+func (l ValueProducerLocator) Sensitive() InspectionExpectation {
+	e := producerSensitive{
+		producer: l,
+	}
+	return e
+}
+
+// BlockedByExactly returns an expectation that checks the producer's blocking value IDs are
+// exactly the requested values in authoritative order.
+func (l ValueProducerLocator) BlockedByExactly(values ...ValueLocator) InspectionExpectation {
+	values = slices.Clone(values)
+	e := producerBlockers{
+		producer: l,
+		values:   values,
+	}
+	return e
+}
+
+// OriginsExactly returns an expectation that checks the producer's public input-origin
+// relationship is exactly the requested origins in authoritative order.
+func (l ValueProducerLocator) OriginsExactly(origins ...InputOriginLocator) InspectionExpectation {
+	origins = slices.Clone(origins)
+	e := producerOrigins{
+		producer: l,
+		origins:  origins,
+	}
+	return e
+}
+
+// DependenciesExactly returns an expectation that checks the producer's value dependencies are
+// exactly the requested values in authoritative order.
+func (l ValueProducerLocator) DependenciesExactly(values ...ValueLocator) InspectionExpectation {
+	values = slices.Clone(values)
+	e := producerDependencies{
+		producer: l,
+		values:   values,
+	}
+	return e
+}
+
+type producerPosition struct {
+	value ValueLocator
+	index int
+}
+
+// A producer is identified by its destination and its position in that
+// destination's producer list, not by a new globally assigned ID.
+type producerRef struct {
+	owner cli.ValueID
+	index int
+}
+
+type producerRecord struct {
+	ref    producerRef
+	record cli.ValueProducerInspection
+}
+
+func (l ValueProducerLocator) label() evaluationField {
+	if l.position == nil {
+		return evaluationText("value producer")
+	}
+	owner := l.position.value.label()
+	text := fmt.Sprintf("producer at index %d", l.position.index)
+	name := evaluationText(text)
+	return qualifySubject(owner, name)
+}
+
+func (l ValueProducerLocator) relationLabel() evaluationField {
+	label := l.label()
+	return relationCoordinate(label)
+}
+
+func (l ValueProducerLocator) invalid() (evaluationField, evaluationField) {
+	if l.position == nil {
+		return nil, evaluationText("invalid value-producer locator")
+	}
+	if l.position.index < 0 || !l.position.value.valid() {
+		label := l.label()
+		return label, evaluationText("invalid value-producer locator")
+	}
+	return nil, nil
+}
+
+func (l ValueProducerLocator) inspection(i cli.Inspection) resolution[producerRecord] {
+	subject := l.label()
+	parent := l.position.value.inspectionRecord(i)
+	if parent.status != resolutionFound {
+		return parent.project(producerRecord{}, subject)
+	}
+	index := l.position.index
+	if index < len(parent.value.Producers) {
+		ref := producerRef{
+			owner: parent.value.ID,
+			index: index,
+		}
+		record := producerRecord{
+			ref:    ref,
+			record: parent.value.Producers[index],
+		}
+		r := resolution[producerRecord]{
+			status:  resolutionFound,
+			value:   record,
+			subject: subject,
+		}
+		return r
+	}
+	r := resolution[producerRecord]{
+		subject: subject,
+	}
+	if parent.value.State == cli.ResolutionStateUnknown {
+		r.status = resolutionNotProvable
+		r.detail = evaluationText("value resolution is incomplete")
+		return r
+	}
+	r.status = resolutionAbsent
+	r.detail = evaluationText("producer is absent")
+	return r
+}
+
+func (l ValueProducerLocator) inspectionRef(i cli.Inspection) resolution[producerRef] {
+	r := l.inspection(i)
+	return r.identity(r.value.ref)
+}
+
+// The producer's sensitivity protects either role of a property mismatch.
+// Comparison is complete before this witness is constructed.
+func producerMismatch(r resolution[producerRecord], expected, actual evaluationField) evaluationResult {
+	if r.value.record.Sensitive {
+		expected = evaluationText("redacted expected producer property")
+		actual = evaluationText("redacted observed producer property")
+	}
+	return disprovedResult(r.subject, expected, actual)
+}
+
+type producerKind struct {
+	producer ValueProducerLocator
+	kind     cli.ValueProducerKind
+}
+
+func (producerKind) inspectionExpectation() {}
+
+func (e producerKind) requirement() evaluationField {
+	text := fmt.Sprintf("producer kind %v", e.kind)
+	return evaluationText(text)
+}
+
+func (e producerKind) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	return operandFailure(subject, expected, missing, e.producer)
+}
+
+func (e producerKind) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.Kind == e.kind {
+		return provedResult
+	}
+	text := fmt.Sprintf("producer kind %v", r.value.record.Kind)
+	actual := evaluationText(text)
+	return producerMismatch(r, expected, actual)
+}
+
+type producerTier struct {
+	producer ValueProducerLocator
+	tier     cli.ResolutionTier
+}
+
+func (producerTier) inspectionExpectation() {}
+
+func (e producerTier) requirement() evaluationField {
+	text := fmt.Sprintf("tier %v", e.tier)
+	return evaluationText(text)
+}
+
+func (e producerTier) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	return operandFailure(subject, expected, missing, e.producer)
+}
+
+func (e producerTier) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.Tier == e.tier {
+		return provedResult
+	}
+	text := fmt.Sprintf("tier %v", r.value.record.Tier)
+	actual := evaluationText(text)
+	return producerMismatch(r, expected, actual)
+}
+
+type producerOutcome struct {
+	producer ValueProducerLocator
+	outcome  cli.ValueProducerOutcome
+}
+
+func (producerOutcome) inspectionExpectation() {}
+
+func (e producerOutcome) requirement() evaluationField {
+	text := fmt.Sprintf("outcome %v", e.outcome)
+	return evaluationText(text)
+}
+
+func (e producerOutcome) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	return operandFailure(subject, expected, missing, e.producer)
+}
+
+func (e producerOutcome) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.Outcome == e.outcome {
+		return provedResult
+	}
+	text := fmt.Sprintf("outcome %v", r.value.record.Outcome)
+	actual := evaluationText(text)
+	return producerMismatch(r, expected, actual)
+}
+
+type producerSensitive struct {
+	producer ValueProducerLocator
+}
+
+func (producerSensitive) inspectionExpectation() {}
+
+func (e producerSensitive) requirement() evaluationField {
+	return requirementSensitive
+}
+
+func (e producerSensitive) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	return operandFailure(subject, expected, missing, e.producer)
+}
+
+func (e producerSensitive) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	if r.value.record.Sensitive {
+		return provedResult
+	}
+	actual := evaluationText("sensitive=false")
+	return producerMismatch(r, expected, actual)
+}
+
+type producerBlockers struct {
+	producer ValueProducerLocator
+	values   []ValueLocator
+}
+
+func (producerBlockers) inspectionExpectation() {}
+
+func (e producerBlockers) requirement() evaluationField {
+	return evaluationText("exact blocked by")
+}
+
+func (e producerBlockers) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	if outcome, invalid := operandFailure(subject, expected, missing, e.producer); invalid {
+		return outcome, true
+	}
+	missing = evaluationText("invalid value locator in expected collection")
+	return listFailure(subject, expected, missing, e.values)
+}
+
+func (e producerBlockers) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	ids := r.value.record.BlockedBy
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.inspectionID(i)
+	}
+	c := compareOrder(ids, e.values, resolve)
+	return producerOrderResult(r, expected, "blocked by IDs", c)
+}
+
+type producerDependencies struct {
+	producer ValueProducerLocator
+	values   []ValueLocator
+}
+
+func (producerDependencies) inspectionExpectation() {}
+
+func (e producerDependencies) requirement() evaluationField {
+	return evaluationText("exact dependencies")
+}
+
+func (e producerDependencies) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	if outcome, invalid := operandFailure(subject, expected, missing, e.producer); invalid {
+		return outcome, true
+	}
+	missing = evaluationText("invalid value locator in expected collection")
+	return listFailure(subject, expected, missing, e.values)
+}
+
+func (e producerDependencies) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	ids := r.value.record.Dependencies
+	resolve := func(l ValueLocator) resolution[cli.ValueID] {
+		return l.inspectionID(i)
+	}
+	c := compareOrder(ids, e.values, resolve)
+	return producerOrderResult(r, expected, "dependencies IDs", c)
+}
+
+type producerOrigins struct {
+	producer ValueProducerLocator
+	origins  []InputOriginLocator
+}
+
+func (producerOrigins) inspectionExpectation() {}
+
+func (e producerOrigins) requirement() evaluationField {
+	return requirementExactOrigins
+}
+
+func (e producerOrigins) invalid() (evaluationResult, bool) {
+	subject := e.producer.label()
+	expected := e.requirement()
+	missing := evaluationText("invalid value-producer locator")
+	if outcome, invalid := operandFailure(subject, expected, missing, e.producer); invalid {
+		return outcome, true
+	}
+	missing = evaluationText("invalid origin locator in expected collection")
+	return originsInvalid(subject, expected, missing, e.origins)
+}
+
+func (e producerOrigins) evaluateInspection(i cli.Inspection) evaluationResult {
+	r := e.producer.inspection(i)
+	expected := e.requirement()
+	if r.status != resolutionFound {
+		return r.failure(expected)
+	}
+	ids := r.value.record.Origins
+	c := compareOrigins(ids, e.origins, i)
+	return producerOrderResult(r, expected, originIDsLabel, c)
+}
+
+func producerOrderResult[ID comparable](r resolution[producerRecord], expected evaluationField, name string, c orderedComparison[ID]) evaluationResult {
+	if c.unresolved != nil {
+		return c.unresolved.result(r.subject, expected)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	actual := cardinalityField{
+		name:  name,
+		count: c.actualCount,
+	}
+	return producerMismatch(r, expected, actual)
+}
+
+func proveCanonicalText(subject evaluationField, expected string, r *cli.ValueRepresentation, sensitive bool) evaluationResult {
+	requirement := evaluationText("requested canonical text")
+	if r == nil {
+		return disprovedResult(subject, requirement, requirementNoCanonicalRepresentation)
+	}
+	if r.Kind == cli.ValueRepresentationText && !r.Redacted {
+		matches := r.Text == expected
+		if matches {
+			return provedResult
+		}
+	}
+	if r.Redacted {
+		detail := evaluationText("protected canonical representation (redacted)")
+		return disprovedResult(subject, requirement, detail)
+	}
+	if sensitive {
+		detail := evaluationText("protected canonical representation")
+		return disprovedResult(subject, requirement, detail)
+	}
+	if r.Kind == cli.ValueRepresentationUnknown {
+		return disprovedResult(subject, requirement, requirementNoCanonicalRepresentation)
+	}
+	if r.Kind != cli.ValueRepresentationText {
+		text := fmt.Sprintf("canonical representation kind %v", r.Kind)
+		actual := evaluationText(text)
+		return disprovedResult(subject, requirement, actual)
+	}
+	return publicTextMismatch(subject, "canonical text", expected, r.Text)
+}
+
+func proveCanonicalTokens(subject evaluationField, expected []string, r *cli.ValueRepresentation, sensitive bool) evaluationResult {
+	requirement := requirementExactCanonicalTokens
+	if r == nil {
+		return disprovedResult(subject, requirement, requirementNoCanonicalRepresentation)
+	}
+	if r.Kind == cli.ValueRepresentationTokens && !r.Redacted {
+		matches := slices.Equal(r.Tokens, expected)
+		if matches {
+			return provedResult
+		}
+	}
+	if r.Redacted {
+		detail := evaluationText("protected canonical representation (redacted)")
+		return disprovedResult(subject, requirement, detail)
+	}
+	if sensitive {
+		detail := evaluationText("protected canonical representation")
+		return disprovedResult(subject, requirement, detail)
+	}
+	if r.Kind == cli.ValueRepresentationUnknown {
+		return disprovedResult(subject, requirement, requirementNoCanonicalRepresentation)
+	}
+	if r.Kind != cli.ValueRepresentationTokens {
+		text := fmt.Sprintf("canonical representation kind %v", r.Kind)
+		actual := evaluationText(text)
+		return disprovedResult(subject, requirement, actual)
+	}
+	if len(expected) != len(r.Tokens) {
+		want := cardinalityField{
+			name:  "canonical tokens",
+			count: len(expected),
+		}
+		actual := cardinalityField{
+			name:  "canonical tokens",
+			count: len(r.Tokens),
+		}
+		return disprovedResult(subject, want, actual)
+	}
+	for index, token := range expected {
+		if token != r.Tokens[index] {
+			name := fmt.Sprintf("canonical token %d", index)
+			return publicTextMismatch(subject, name, token, r.Tokens[index])
+		}
+	}
+	return provedResult
+}
+
+func proveRawInputText(subject evaluationField, expected string, input *cli.ValueInputInspection, sensitive bool) evaluationResult {
+	requirement := evaluationText("requested input text")
+	if input == nil {
+		actual := observed(subjectRawInput, observationAbsent)
+		return disprovedResult(subject, requirement, actual)
+	}
+	if !input.Redacted {
+		matches := input.Text == expected
+		if matches {
+			return provedResult
+		}
+	}
+	if input.Redacted {
+		actual := evaluationText("protected input text (redacted)")
+		return disprovedResult(subject, requirement, actual)
+	}
+	if sensitive {
+		actual := evaluationText("protected input text")
+		return disprovedResult(subject, requirement, actual)
+	}
+	return publicTextMismatch(subject, "raw input text", expected, input.Text)
+}

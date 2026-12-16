@@ -50,7 +50,7 @@ func Complete(b *testing.B, app cli.Application, request cli.CompletionRequest) 
 func Schema(b *testing.B, app cli.Application) {
 	b.Helper()
 	for b.Loop() {
-		_ = app.Schema()
+		app.Schema()
 	}
 }
 

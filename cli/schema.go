@@ -1,6 +1,10 @@
 package cli
 
-import "time"
+import (
+	"slices"
+	"strconv"
+	"time"
+)
 
 // ArgumentTermKind classifies positional-term ownership grammar. Its zero value is the
 // unknown/unset classification.
@@ -1336,4 +1340,2022 @@ type CompletionDeclarationCapabilities struct {
 	Dependencies []ValueID
 
 	Native *CompletionNativeIntent
+}
+
+func (p *projectionSource) newSchema() *Schema {
+	localization := publicLocalization(p.application.localization)
+	commandOrder := slices.Clone(p.commandOrder)
+	result := &Schema{
+		Localization:       localization,
+		Root:               p.root,
+		CommandOrder:       commandOrder,
+		Commands:           make(map[CommandID]CommandSchema, len(p.records.commands)),
+		CommandEntries:     make(map[CommandEntryID]CommandEntrySchema, len(p.records.commandEntries)),
+		ActionEntries:      make(map[ActionEntryID]ActionEntrySchema, len(p.records.actionEntries)),
+		CommandDefaults:    make(map[CommandDefaultID]CommandDefaultSchema, len(p.records.defaults)),
+		CommandProviders:   make(map[CommandProviderID]CommandProviderSchema, len(p.records.providers)),
+		Flags:              make(map[FlagID]FlagSchema, len(p.records.flags)),
+		FlagSpellings:      make(map[FlagSpellingID]FlagSpellingSchema, len(p.records.flagSpellings)),
+		ArgumentForms:      make(map[ArgumentFormID]ArgumentFormSchema, len(p.records.argumentForms)),
+		ArgumentTerms:      make(map[ArgumentTermID]ArgumentTermSchema, len(p.records.argumentTerms)),
+		Values:             make(map[ValueID]ValueSchema, len(p.records.destinations)),
+		Facts:              make(map[ValueID]FactSchema),
+		EnvironmentInputs:  make(map[EnvironmentInputID]EnvironmentInputSchema, len(p.records.environmentInputs)),
+		ValueDomains:       make([]ValueDomainSchema, 0, len(p.records.valueDomains)),
+		ValueDomainEntries: make(map[ValueDomainEntryID]ValueDomainEntrySchema, len(p.records.domainEntries)),
+		SignalPolicies:     make(map[SignalPolicyID]SignalPolicySchema, len(p.records.signalPolicies)),
+		SignalEndpoints:    make(map[SignalEndpointID]SignalEndpoint, len(p.records.signalEndpoints)),
+	}
+	result.EvaluatedRelease = p.application.release.current()
+	return result
+}
+
+func (p *projectionSource) projectSchema() (*Schema, error) {
+	result := p.newSchema()
+	if err := p.projectCommands(result); err != nil {
+		return nil, err
+	}
+	if err := p.projectCommandEntries(result); err != nil {
+		return nil, err
+	}
+	if err := p.projectActionsAndGrammar(result); err != nil {
+		return nil, err
+	}
+	if err := p.projectValuesAndDomains(result); err != nil {
+		return nil, err
+	}
+	if err := p.projectStaticRelations(result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (p *projectionSource) lifecycleState(lifecycle ReleaseLifecycle) (LifecycleState, error) {
+	state, err := evaluateLifecycle(p.application.release, lifecycle, "")
+	if err != nil {
+		return LifecycleStateUnknown, err
+	}
+	switch state {
+	case LifecycleStateNotIntroduced, LifecycleStateCurrent, LifecycleStateDeprecated, LifecycleStateRemoved:
+		return state, nil
+	default:
+		return LifecycleStateUnknown, errInvalidModelTopology
+	}
+}
+
+func (p *projectionSource) projectCommands(result *Schema) error {
+	for _, id := range p.commandOrder {
+		flags := slices.Clone(p.flagsByCommand[id])
+		entries := slices.Clone(p.entriesByParent[id])
+		if err := p.projectCommand(result, id, flags, entries); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *projectionSource) projectCommand(result *Schema, id CommandID, flags []FlagID, entries []CommandEntryID) error {
+	record, _ := p.command(id)
+	path, err := p.commandPath(id)
+	if err != nil {
+		return err
+	}
+	name := p.application.name
+	var canonicalEntry CommandEntryID
+	state := LifecycleStateCurrent
+	if id != p.root {
+		entryID, ok := p.canonicalEntries[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		entry, _ := p.commandEntry(entryID)
+		grammar := p.entryGrammar[entryID]
+		canonicalEntry = entryID
+		name = grammar.name
+		state, err = p.lifecycleState(entry.lifecycle)
+		if err != nil {
+			return err
+		}
+	}
+	dialect, _ := p.grammar.Dialect(id)
+	publicDialect, err := dialect.project()
+	if err != nil {
+		return err
+	}
+	profiles, present, err := p.projectGrammarProfileSet(id)
+	if err != nil {
+		return err
+	}
+	var profileSet *GrammarProfileSet
+	if present {
+		profileSet = &profiles
+	}
+	presentation := record.presentation
+	children := slices.Clone(p.childrenByCommand[id])
+	origin := p.declarationOrigin(id)
+	examples := presentation.Examples()
+	runnable := record.execution.Runnable()
+	access := record.access.project()
+	help := p.projectHelp(id)
+	argumentForms := slices.Clone(p.formsByCommand[id])
+	signalPolicies := slices.Clone(p.signalPoliciesByCommand[id])
+	actionEntries := slices.Clone(p.actionEntriesByParent[id])
+	commandDefaults := slices.Clone(p.defaultsByParent[id])
+	commandProviders := slices.Clone(p.providersByParent[id])
+	result.Commands[id] = CommandSchema{
+		ID:                 id,
+		CanonicalEntry:     canonicalEntry,
+		Parent:             record.parent,
+		Children:           children,
+		Origin:             origin,
+		Name:               name,
+		Path:               path,
+		Description:        presentation.description,
+		Examples:           examples,
+		Hidden:             presentation.hidden,
+		Runnable:           runnable,
+		RequiresSubcommand: record.requireSubcommand,
+		LifecycleState:     state,
+		Access:             access,
+		Dialect:            &publicDialect,
+		Profiles:           profileSet,
+		Help:               help,
+		Flags:              flags,
+		ArgumentForms:      argumentForms,
+		SignalPolicies:     signalPolicies,
+		CommandEntries:     entries,
+		ActionEntries:      actionEntries,
+		CommandDefaults:    commandDefaults,
+		CommandProviders:   commandProviders,
+	}
+	return nil
+}
+
+func (p *projectionSource) projectCommandEntries(result *Schema) error {
+	for _, record := range p.records.commandEntries {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		grammar := p.entryGrammar[record.meta.id]
+		origin := p.declarationOrigin(record.target)
+		examples := record.presentation.Examples()
+		public := CommandEntrySchema{
+			ID:               record.meta.id,
+			Parent:           record.parent,
+			Kind:             grammar.kind,
+			Origin:           origin,
+			DeclarationIndex: int(record.meta.position),
+			Profile:          record.meta.profile,
+			Name:             grammar.name,
+			Description:      record.presentation.description,
+			Examples:         examples,
+			Hidden:           record.presentation.hidden,
+			Release:          record.lifecycle,
+			LifecycleState:   state,
+		}
+		if record.shortcut != nil {
+			public.Args = slices.Clone(record.shortcut.args)
+			public.AppendArgs = slices.Clone(record.shortcut.appendArgs)
+			public.Defaults, err = projectShortcutDefaults(record.shortcut, p.destination)
+			if err != nil {
+				return err
+			}
+		}
+		public.TargetPath = p.pathCommandIDs(record.target)
+		result.CommandEntries[record.meta.id] = public
+	}
+	return nil
+}
+
+func (p *projectionSource) pathCommandIDs(target CommandID) []CommandID {
+	var reverse []CommandID
+	for target.present() {
+		reverse = append(reverse, target)
+		if target == p.root {
+			break
+		}
+		record, ok := p.command(target)
+		if !ok {
+			return nil
+		}
+		parent, ok := record.Parent()
+		if !ok {
+			return nil
+		}
+		target = parent
+	}
+	result := make([]CommandID, len(reverse))
+	for index := range reverse {
+		result[len(reverse)-1-index] = reverse[index]
+	}
+	return result
+}
+
+func projectShortcutDefaults(shortcut *shortcutDefinition, destination func(ValueID) (destinationRecord, bool)) ([]CommandShortcutDefaultSchema, error) {
+	var result []CommandShortcutDefaultSchema
+	for _, value := range shortcut.defaults {
+		if !value.Valid() {
+			return nil, errInvalidModelTopology
+		}
+		var projected CommandShortcutDefaultSchema
+		switch payload := value.payload.(type) {
+		case shortcutDestinationDefault:
+			record, ok := destination(payload.destination)
+			if !ok {
+				return nil, errInvalidModelTopology
+			}
+			sensitive := record.sensitive || value.sensitive
+			projectedValue, err := projectValueDefaultRecord(record, payload.value, sensitive)
+			if err != nil {
+				return nil, err
+			}
+			projected.Destination = payload.destination
+			projected.Value = projectedValue
+		case shortcutFlagDefault:
+			projected.Spelling = payload.spelling
+			sensitive := value.sensitive
+			for _, text := range payload.values {
+				literal := ValueLiteral{
+					Type: ValueType{
+						Kind: ValueKindString,
+					},
+					Text:      text,
+					Sensitive: sensitive,
+				}
+				if sensitive {
+					literal.Text = ""
+					literal.Redacted = true
+				}
+				projected.Values = append(projected.Values, literal)
+			}
+		default:
+			return nil, errInvalidModelTopology
+		}
+		result = append(result, projected)
+	}
+	return result, nil
+}
+
+func (p *projectionSource) projectGrammarProfileSet(command CommandID) (GrammarProfileSet, bool, error) {
+	ids := p.profilesByCommand[command]
+	if len(ids) == 0 {
+		return GrammarProfileSet{}, false, nil
+	}
+	set := GrammarProfileSet{
+		Profiles: make(map[GrammarProfileID]GrammarProfile, len(ids)),
+	}
+	var selectorLanguage valueLanguage
+	var selectorLanguageLoaded bool
+	var defaultReachability Reachability
+	for _, id := range ids {
+		record, ok := p.grammarProfile(id)
+		if !ok {
+			return GrammarProfileSet{}, false, errInvalidModelTopology
+		}
+		selector, _ := record.Selector()
+		if set.Selector == 0 {
+			set.Selector = selector
+		} else if set.Selector != selector {
+			return GrammarProfileSet{}, false, errInvalidModelTopology
+		}
+		dialect, _ := record.Dialect()
+		publicDialect, err := dialect.project()
+		if err != nil {
+			return GrammarProfileSet{}, false, err
+		}
+		var value string
+		if !record.defaultCase {
+			if !selectorLanguageLoaded {
+				destination, _ := p.destination(selector)
+				definition, _ := destination.Definition()
+				selectorLanguage, _ = definition.Language()
+				selectorLanguageLoaded = true
+			}
+			raw, _ := record.Value()
+			value, err = selectorLanguage.Format(raw)
+			if err != nil {
+				return GrammarProfileSet{}, false, errInvalidModelTopology
+			}
+		}
+		reachability := p.analysis.GrammarProfile(record.meta.id)
+		item := GrammarProfile{
+			ID:           record.meta.id,
+			Value:        value,
+			Origin:       DeclarationOriginApplication,
+			Reachability: reachability,
+			Dialect:      publicDialect,
+		}
+		set.Profiles[item.ID] = item
+		if record.defaultCase {
+			if set.Default != 0 {
+				return GrammarProfileSet{}, false, errInvalidModelTopology
+			}
+			set.Default = item.ID
+			defaultReachability = reachability
+		} else {
+			set.Cases = append(set.Cases, item.ID)
+		}
+	}
+	if set.Selector == 0 {
+		return GrammarProfileSet{}, false, errInvalidModelTopology
+	}
+	if set.Default != 0 {
+		set.DefaultRedundant = defaultReachability == ReachabilityUnreachable
+	}
+	return set, true, nil
+}
+
+func (p *projectionSource) projectHelp(command CommandID) HelpSchema {
+	var result HelpSchema
+	for _, position := range p.helpGroupsByCommand[command] {
+		group := p.records.helpGroups[position]
+		switch group.Family() {
+		case helpGroupFamilyUnknown:
+			panic("cli: accepted help group has unknown family")
+		case helpGroupFamilyCommand:
+			projected := HelpCommandGroupSchema{
+				Kind:    HelpGroupDeclared,
+				Title:   group.title,
+				Order:   group.order,
+				Profile: group.profile,
+			}
+			for _, entry := range group.commandEntries() {
+				item := HelpCommandGroupEntrySchema{
+					Profile: group.profile,
+				}
+				switch entry.kind {
+				case HelpCommandGroupEntryCommandEntry:
+					item.Kind = HelpCommandGroupEntryCommandEntry
+					item.CommandEntry = entry.CommandEntry()
+				case HelpCommandGroupEntryCommandProvider:
+					item.Kind = HelpCommandGroupEntryCommandProvider
+					item.Provider = entry.Provider()
+				default:
+					continue
+				}
+				projected.Entries = append(projected.Entries, item)
+			}
+			result.CommandGroups = append(result.CommandGroups, projected)
+		case helpGroupFamilyFlag:
+			members := group.flags()
+			flags := append([]FlagID(nil), members...)
+			projected := HelpFlagGroupSchema{
+				Kind:    HelpGroupDeclared,
+				Title:   group.title,
+				Order:   group.order,
+				Profile: group.profile,
+				Flags:   flags,
+			}
+			result.FlagGroups = append(result.FlagGroups, projected)
+		}
+	}
+	return result
+}
+
+func (p *projectionSource) projectActionsAndGrammar(result *Schema) error {
+	for _, record := range p.records.actionEntries {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		public := ActionEntrySchema{
+			ID:               record.meta.id,
+			Parent:           record.parent,
+			Origin:           record.origin,
+			DeclarationIndex: int(record.meta.position),
+			Description:      record.presentation.description,
+			Hidden:           record.presentation.hidden,
+			Release:          record.lifecycle,
+			LifecycleState:   state,
+		}
+		if grammar, ok := p.actionCommandGrammar[record.meta.id]; ok {
+			public.Kind = ActionEntryCommand
+			public.Action = invocationAction(grammar.action)
+			public.Name = grammar.name
+			public.Placement = FlagPlacementUnknown
+		} else if grammar, ok := p.actionFlagGrammar[record.meta.id]; ok {
+			public.Kind = ActionEntryFlag
+			public.Action = invocationAction(grammar.action)
+			public.Placement = grammar.placement
+			switch grammar.kind {
+			case FlagSpellingLong:
+				public.Long = grammar.text
+			case FlagSpellingShort:
+				runes := []rune(grammar.text)
+				if len(runes) != 2 || runes[0] != '-' {
+					return errInvalidModelTopology
+				}
+				public.Short = runes[1]
+			case FlagSpellingLiteral:
+				public.Literal = grammar.text
+			default:
+				return errInvalidModelTopology
+			}
+		} else {
+			return errInvalidModelTopology
+		}
+		result.ActionEntries[record.meta.id] = public
+	}
+
+	for _, record := range p.records.flags {
+		destination, _ := p.destination(record.destination)
+		definition, _ := destination.Definition()
+		valueType, hasValueType := definition.ValueType()
+		if !hasValueType {
+			return errInvalidModelTopology
+		}
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		completion, present := record.Completion()
+		publicCompletion, err := projectCompletion(completion, present)
+		if err != nil {
+			return err
+		}
+		grammar := p.flagGrammar[record.meta.id]
+		origin := p.declarationOrigin(record.command)
+		spellings := slices.Clone(p.spellingsByFlag[record.meta.id])
+		occurrences := countRange(grammar.occurrences)
+		valuesPerOccurrence := countRange(grammar.valuesPerOccurrence)
+		result.Flags[record.meta.id] = FlagSchema{
+			ID:                  record.meta.id,
+			Command:             record.command,
+			Origin:              origin,
+			Profile:             record.meta.profile,
+			Destination:         record.destination,
+			Spellings:           spellings,
+			ValueName:           record.valueName,
+			Description:         record.presentation.description.Short,
+			Type:                valueType,
+			Occurrences:         occurrences,
+			ValuesPerOccurrence: valuesPerOccurrence,
+			Placement:           grammar.placement,
+			Required:            record.required,
+			Hidden:              record.presentation.hidden,
+			Sensitive:           destination.sensitive,
+			LocaleSelector:      record.localeSelector,
+			Completion:          publicCompletion,
+			Release:             record.lifecycle,
+			LifecycleState:      state,
+		}
+	}
+	for _, record := range p.records.flagSpellings {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		grammar := p.spellingGrammar[record.meta.id]
+		flag, ok := p.flag(record.flag)
+		if !ok {
+			return errInvalidModelTopology
+		}
+		destination, ok := p.destination(flag.destination)
+		if !ok {
+			return errInvalidModelTopology
+		}
+		publicSpelling, err := projectFlagSpelling(grammar, destination)
+		if err != nil {
+			return err
+		}
+		origin := p.declarationOrigin(flag.command)
+		result.FlagSpellings[record.meta.id] = FlagSpellingSchema{
+			ShadowInherited: grammar.shadowInherited,
+
+			ID:             record.meta.id,
+			Flag:           record.flag,
+			Origin:         origin,
+			Spelling:       publicSpelling,
+			Hidden:         record.hidden,
+			Release:        record.lifecycle,
+			LifecycleState: state,
+		}
+	}
+
+	for _, record := range p.records.argumentForms {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		origin := p.declarationOrigin(record.command)
+		terms := slices.Clone(p.termsByForm[record.meta.id])
+		reachability := p.analysis.ArgumentForm(record.meta.id)
+		result.ArgumentForms[record.meta.id] = ArgumentFormSchema{
+			ID:             record.meta.id,
+			Command:        record.command,
+			Origin:         origin,
+			Profile:        record.meta.profile,
+			Terms:          terms,
+			Release:        record.lifecycle,
+			LifecycleState: state,
+			Reachability:   reachability,
+		}
+	}
+	for _, record := range p.records.argumentTerms {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		grammar := p.termGrammar[record.meta.id]
+		form, ok := p.argumentForm(record.form)
+		if !ok {
+			return errInvalidModelTopology
+		}
+		origin := p.declarationOrigin(form.command)
+		kind := grammar.Kind()
+		literal := grammar.Literal()
+		count := countRange(grammar.count)
+		endOfOptions := grammar.EndOfOptions()
+		hyphenValues := grammar.HyphenValues()
+		wrapper, spellings, _ := grammar.WrapperHelp()
+		public := ArgumentTermSchema{
+			Delegated:         grammar.Delegated(),
+			PreferSubcommands: grammar.PreferSubcommands(),
+			WrapperHelp:       wrapper,
+			WrapperSpellings:  spellings,
+
+			ID:              record.meta.id,
+			Form:            record.form,
+			Origin:          origin,
+			Kind:            kind,
+			Name:            record.name,
+			Literal:         literal,
+			Description:     record.presentation.description.Short,
+			Count:           count,
+			EndOfOptions:    endOfOptions,
+			Hidden:          record.presentation.hidden,
+			SourceSensitive: record.sourceSensitive,
+			HyphenValues:    hyphenValues,
+			Release:         record.lifecycle,
+			LifecycleState:  state,
+		}
+		public.Optional = grammar.count.minimum == 0
+		public.Greedy = grammar.allocation == argumentAllocationGreedy
+		public.Minimal = grammar.allocation == argumentAllocationMinimal
+		if destinationID, present := record.Destination(); present {
+			destination, _ := p.destination(destinationID)
+			definition, _ := destination.Definition()
+			valueType, ok := definition.ValueType()
+			if !ok {
+				return errInvalidModelTopology
+			}
+			public.Destination = destinationID
+			public.Type = valueType
+			public.Sensitive = destination.sensitive
+			if public.Kind == ArgumentTermValue && valueType.Kind == ValueKindSequence {
+				public.Kind = ArgumentTermSequence
+			}
+		}
+		if grammar.TokenName() != "" {
+			syntax := grammar.TokenSyntax()
+			public.TokenLanguage = &TokenLanguageSyntax{
+				Fragments: syntax,
+			}
+		}
+		completion, present := record.Completion()
+		public.Completion, err = projectCompletion(completion, present)
+		if err != nil {
+			return err
+		}
+		result.ArgumentTerms[record.meta.id] = public
+	}
+	return nil
+}
+
+func projectDestinationSchemaRecord(record destinationRecord, environmentInputs []EnvironmentInputID, origin DeclarationOrigin) (ValueSchema, FactSchema, bool, error) {
+	definition, ok := record.Definition()
+	if !ok {
+		return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+	}
+	kind := definition.Kind()
+	valueType, hasValueType := definition.ValueType()
+	isFact := kind == destinationKindFactRequired || kind == destinationKindFactResolved
+	fact := FactSchema{}
+	if isFact {
+		fact.ID = record.meta.id
+		for _, producer := range record.producers {
+			if producer.kind == declaredProducerKindFact {
+				fact.HasResolver = true
+				fact.ResolverSensitive = producer.source.sensitive
+				producerDependencies := producer.requirements()
+				fact.Dependencies = dependencyIDs(producerDependencies)
+			}
+		}
+	}
+	publicKind, ok := projectValueDestinationKind(kind)
+	if !ok {
+		return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+	}
+	value := ValueSchema{
+		ID:                record.meta.id,
+		Command:           record.command,
+		Origin:            origin,
+		Profile:           record.meta.profile,
+		Kind:              publicKind,
+		HasType:           hasValueType,
+		Sensitive:         record.sensitive,
+		EnvironmentInputs: append([]EnvironmentInputID(nil), environmentInputs...),
+	}
+	if hasValueType {
+		value.Type = valueType
+	}
+	switch kind {
+	case destinationKindDerived, destinationKindOptionalDerived:
+		value.Derived = true
+	case destinationKindScalar, destinationKindSequence, destinationKindKeyed, destinationKindOpaque, destinationKindFactRequired, destinationKindFactResolved:
+	default:
+		return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+	}
+	for _, producer := range record.producers {
+		switch producer.kind {
+		case declaredProducerKindFact:
+			if !isFact {
+				return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+			}
+			factDependencies := producer.requirements()
+			dependencies := dependencyIDs(factDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
+		case declaredProducerKindDefault:
+			staticValue, present := producer.Static()
+			if !present {
+				return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+			}
+			sensitive := record.sensitive
+			if !sensitive {
+				sensitive = producer.source.sensitive
+			}
+			projected, err := projectValueDefaultRecord(record, staticValue, sensitive)
+			if err != nil {
+				return ValueSchema{}, FactSchema{}, false, err
+			}
+			value.HasStaticDefault = true
+			value.StaticDefault = projected
+		case declaredProducerKindComputedDefault, declaredProducerKindOptionalComputedDefault:
+			value.HasComputedDefault = true
+			value.ComputedDefaultSensitive = value.ComputedDefaultSensitive || producer.source.sensitive
+			computedDependencies := producer.requirements()
+			dependencies := dependencyIDs(computedDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
+		case declaredProducerKindDerived, declaredProducerKindOptionalDerived:
+			value.Derived = true
+			value.DerivationSensitive = value.DerivationSensitive || producer.source.sensitive
+			derivedDependencies := producer.requirements()
+			dependencies := dependencyIDs(derivedDependencies)
+			value.Dependencies = appendUniqueValueIDs(value.Dependencies, dependencies...)
+		default:
+			return ValueSchema{}, FactSchema{}, false, errInvalidModelTopology
+		}
+	}
+	return value, fact, isFact, nil
+}
+
+func (p *projectionSource) projectValuesAndDomains(result *Schema) error {
+	for _, record := range p.records.destinations {
+		environmentInputs := p.environmentByDestination[record.meta.id]
+		origin := p.declarationOrigin(record.command)
+		value, fact, isFact, err := projectDestinationSchemaRecord(record, environmentInputs, origin)
+		if err != nil {
+			return err
+		}
+		result.Values[record.meta.id] = value
+		command := result.Commands[record.command]
+		if isFact {
+			result.Facts[record.meta.id] = fact
+			command.Facts = append(command.Facts, record.meta.id)
+		} else {
+			command.Values = append(command.Values, record.meta.id)
+		}
+		result.Commands[record.command] = command
+	}
+
+	for _, record := range p.records.environmentInputs {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		contribution, ok := valueCandidateContribution(record.contribution)
+		if !ok {
+			return errInvalidModelTopology
+		}
+		result.EnvironmentInputs[record.meta.id] = EnvironmentInputSchema{
+			ID:             record.meta.id,
+			Command:        record.command,
+			Destination:    record.destination,
+			Origin:         DeclarationOriginApplication,
+			Profile:        record.meta.profile,
+			Name:           record.selector,
+			Prefix:         record.prefix,
+			Contribution:   contribution,
+			Delimiter:      record.delimiter,
+			Sensitive:      record.sensitive,
+			Release:        record.lifecycle,
+			LifecycleState: state,
+		}
+	}
+	domainEntryCommands := make(map[ValueDomainEntryID]CommandID)
+	for _, record := range p.records.valueDomains {
+		entries := record.Entries()
+		public := ValueDomainSchema{
+			Entries: entries,
+		}
+		uses := record.uses
+		for _, use := range uses {
+			public.Uses = append(public.Uses, ValueDomainUse{
+				Destination: use.destination,
+				Kind:        use.kind,
+			})
+		}
+		var owner CommandID
+		for _, use := range uses {
+			destination, ok := p.destination(use.destination)
+			if !ok {
+				continue
+			}
+			if owner == 0 {
+				owner = destination.command
+			} else if owner != destination.command {
+				owner = 0
+				break
+			}
+		}
+		if owner != 0 {
+			for _, entryID := range entries {
+				domainEntryCommands[entryID] = owner
+			}
+		}
+		result.ValueDomains = append(result.ValueDomains, public)
+	}
+	for _, record := range p.records.domainEntries {
+		state, err := p.lifecycleState(record.lifecycle)
+		if err != nil {
+			return err
+		}
+		origin := DeclarationOriginApplication
+		if owner, ok := domainEntryCommands[record.meta.id]; ok {
+			origin = p.declarationOrigin(owner)
+		}
+		entryKind := record.Kind()
+		kind := valueDomainEntryKind(entryKind)
+		canonical := record.Canonical()
+		description := record.Description()
+		result.ValueDomainEntries[record.meta.id] = ValueDomainEntrySchema{
+			ID:        record.meta.id,
+			Kind:      kind,
+			Origin:    origin,
+			Name:      record.name,
+			Canonical: canonical,
+			Description: Description{
+				Short: description,
+			},
+			Hidden:         record.hidden,
+			Release:        record.lifecycle,
+			LifecycleState: state,
+		}
+	}
+	return nil
+}
+
+func (p *projectionSource) projectStaticRelations(result *Schema) error {
+	for _, record := range p.records.defaults {
+		reachability := p.analysis.Default(record.meta.id)
+		public := CommandDefaultSchema{
+			ID:               record.meta.id,
+			Parent:           record.parent,
+			Target:           record.target,
+			Origin:           DeclarationOriginApplication,
+			DeclarationIndex: int(record.meta.position),
+			Profile:          record.meta.profile,
+			Reachability:     reachability,
+		}
+		if condition, present := record.Condition(); present {
+			projected, err := p.projectConditionExpression(condition)
+			if err != nil {
+				return err
+			}
+			public.Condition = &projected
+		}
+		result.CommandDefaults[record.meta.id] = public
+	}
+	for _, record := range p.records.providers {
+		dependencies := dependencyIDs(record.definition.dependencies)
+		result.CommandProviders[record.meta.id] = CommandProviderSchema{
+			Discovery: record.definition.discovery,
+
+			ID:               record.meta.id,
+			Parent:           record.parent,
+			DeclarationIndex: int(record.meta.position),
+			Profile:          record.meta.profile,
+			Dependencies:     dependencies,
+		}
+	}
+	if err := p.projectPolicies(result); err != nil {
+		return err
+	}
+	if err := p.projectSignals(result); err != nil {
+		return err
+	}
+	return p.projectReplacements(result)
+}
+
+func (p *projectionSource) destinationSensitive(id ValueID) (bool, error) {
+	record, ok := p.destination(id)
+	if !ok {
+		return false, errInvalidModelTopology
+	}
+	return record.sensitive, nil
+}
+
+func (p *projectionSource) projectConditionTarget(target conditionTarget) (DeclarationIdentity, CommandID, error) {
+	switch target.Kind() {
+	case conditionTargetFlag:
+		id := target.Flag()
+		record, ok := p.flag(id)
+		if !ok {
+			return DeclarationIdentity{}, 0, errInvalidModelTopology
+		}
+		identity := DeclarationIdentity{
+			Kind: DeclarationKindFlag,
+			Flag: id,
+		}
+		return identity, record.command, nil
+	case conditionTargetArgumentForm:
+		id := target.ArgumentForm()
+		record, ok := p.argumentForm(id)
+		if !ok {
+			return DeclarationIdentity{}, 0, errInvalidModelTopology
+		}
+		identity := DeclarationIdentity{
+			Kind:         DeclarationKindArgumentForm,
+			ArgumentForm: id,
+		}
+		return identity, record.command, nil
+	case conditionTargetArgumentTerm:
+		id := target.ArgumentTerm()
+		record, ok := p.argumentTerm(id)
+		if !ok {
+			return DeclarationIdentity{}, 0, errInvalidModelTopology
+		}
+		form, ok := p.argumentForm(record.form)
+		if !ok {
+			return DeclarationIdentity{}, 0, errInvalidModelTopology
+		}
+		identity := DeclarationIdentity{
+			Kind:         DeclarationKindArgumentTerm,
+			ArgumentTerm: id,
+		}
+		return identity, form.command, nil
+	case conditionTargetCommand:
+		commandID := target.Command()
+		if _, ok := p.command(commandID); !ok {
+			return DeclarationIdentity{}, 0, errInvalidModelTopology
+		}
+		identity := DeclarationIdentity{
+			Kind:    DeclarationKindCommand,
+			Command: commandID,
+		}
+		return identity, commandID, nil
+	default:
+		return DeclarationIdentity{}, 0, errInvalidModelTopology
+	}
+}
+
+func (p *projectionSource) projectPolicies(result *Schema) error {
+	for _, commandID := range p.commandOrder {
+		command := result.Commands[commandID]
+		for _, position := range p.conditionPoliciesByCommand[commandID] {
+			record := p.records.conditionPolicies[position]
+			identity, owner, err := p.projectConditionTarget(record.target)
+			if err != nil {
+				return errInvalidModelTopology
+			}
+			if owner != commandID {
+				return errInvalidModelTopology
+			}
+			expression, err := p.projectConditionExpression(record.condition)
+			if err != nil {
+				return err
+			}
+			effect, ok := projectConditionEffect(record.effect)
+			if !ok {
+				return errInvalidModelTopology
+			}
+			reachability := p.analysis.Condition(record.target, record.effect, record.position)
+			condition := ConditionSchema{
+				Target:       identity,
+				Effect:       effect,
+				Expression:   expression,
+				Reachability: reachability,
+				Profile:      record.profile,
+			}
+			command.Conditions = append(command.Conditions, condition)
+		}
+		for _, id := range p.rulesByCommand[commandID] {
+			position, ok := p.rules[id]
+			if !ok {
+				return errInvalidModelTopology
+			}
+			projected, err := p.projectRule(p.records.rules[position])
+			if err != nil {
+				return err
+			}
+			command.Rules = append(command.Rules, projected)
+		}
+		for _, id := range p.advisoriesByCommand[commandID] {
+			position, ok := p.advisories[id]
+			if !ok {
+				return errInvalidModelTopology
+			}
+			projected, err := p.projectAdvisory(p.records.advisories[position])
+			if err != nil {
+				return err
+			}
+			command.Advisories = append(command.Advisories, projected)
+		}
+		for _, position := range p.noticeSuppressionsByCommand[commandID] {
+			record := p.records.noticeSuppressions[position]
+			expression, err := p.projectConditionExpression(record.condition)
+			if err != nil {
+				return err
+			}
+			match, ok := projectNoticeMatch(record.match)
+			if !ok {
+				return errInvalidModelTopology
+			}
+			reachability := p.analysis.NoticeSuppression(record.command, record.position)
+			suppression := NoticeSuppressionSchema{
+				Command:          record.command,
+				Origin:           DeclarationOriginApplication,
+				DeclarationIndex: int(record.position),
+				Profile:          record.profile,
+				Match:            match,
+				Condition:        expression,
+				Reachability:     reachability,
+			}
+			command.NoticeSuppressions = append(command.NoticeSuppressions, suppression)
+		}
+		result.Commands[commandID] = command
+	}
+	return nil
+}
+
+func (p *projectionSource) projectRule(record ruleRecord) (RuleSchema, error) {
+	definition := record.definition
+	kind := definition.Kind()
+	if !kind.valid() {
+		return RuleSchema{}, errInvalidModelTopology
+	}
+	code := definition.Code()
+	subjects := append([]ValueID(nil), definition.subjects...)
+	dependencies := dependencyIDs(definition.dependencies)
+	reachability := p.analysis.Rule(record.meta.id)
+	result := RuleSchema{
+		ID:               record.meta.id,
+		DeclarationIndex: int(record.meta.position),
+		Profile:          record.meta.profile,
+		Kind:             kind,
+		Code:             RuleCode(code),
+		Subjects:         subjects,
+		Dependencies:     dependencies,
+		Reachability:     reachability,
+	}
+	if kind == RuleMatch {
+		result.Pattern = definition.Pattern()
+	}
+	if kind == RuleItemCount || kind == RuleEntryCount {
+		count := definition.Count()
+		result.Count = countRange(count)
+	}
+	operands := definition.operands()
+	if len(operands) != 0 {
+		if len(subjects) == 0 {
+			return RuleSchema{}, errInvalidModelTopology
+		}
+		destination, ok := p.destination(subjects[0])
+		if !ok {
+			return RuleSchema{}, errInvalidModelTopology
+		}
+		result.Sensitive = destination.sensitive
+		for _, operand := range operands {
+			projected, err := projectValueOperandRecord(destination, operand)
+			if err != nil {
+				return RuleSchema{}, err
+			}
+			result.Operands = append(result.Operands, projected)
+		}
+	}
+	for _, subject := range subjects {
+		sensitive, err := p.destinationSensitive(subject)
+		if err != nil {
+			return RuleSchema{}, err
+		}
+		result.Sensitive = result.Sensitive || sensitive
+	}
+	if activation, present := definition.Activation(); present {
+		projected, err := p.projectPolicyConditionExpression(activation)
+		if err != nil {
+			return RuleSchema{}, err
+		}
+		result.Activation = &projected
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	return result, nil
+}
+
+func (p *projectionSource) projectAdvisory(record advisoryRecord) (AdvisorySchema, error) {
+	definition := record.definition
+	kind := definition.Kind()
+	if !kind.valid() {
+		return AdvisorySchema{}, errInvalidModelTopology
+	}
+	severity, ok := projectNoticeSeverity(definition.severity)
+	if !ok {
+		return AdvisorySchema{}, errInvalidModelTopology
+	}
+	code := AdvisoryCode(definition.code)
+	reachability := p.analysis.Advisory(record.meta.id)
+	subjects := append([]ValueID(nil), definition.subjects...)
+	dependencyRequirements := definition.dependencies()
+	dependencies := dependencyIDs(dependencyRequirements)
+	result := AdvisorySchema{
+		Code:             code,
+		Severity:         severity,
+		Message:          definition.message,
+		Reason:           definition.reason,
+		Hint:             definition.hint,
+		Command:          record.command,
+		Origin:           DeclarationOriginApplication,
+		DeclarationIndex: int(record.meta.position),
+		Profile:          record.meta.profile,
+		Kind:             kind,
+		Reachability:     reachability,
+		Subjects:         subjects,
+		Dependencies:     dependencies,
+	}
+	if activation, present := definition.Activation(); present {
+		projected, err := p.projectConditionExpression(activation)
+		if err != nil {
+			return AdvisorySchema{}, err
+		}
+		result.Activation = &projected
+	}
+	return result, nil
+}
+
+func (p *projectionSource) projectSignals(result *Schema) error {
+	for _, record := range p.records.signalEndpoints {
+		command, ok := result.Commands[record.command]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		policies := slices.Clone(p.endpointPolicies[record.meta.id])
+		result.SignalEndpoints[record.meta.id] = SignalEndpoint{
+			ID:       record.meta.id,
+			Command:  record.command,
+			Origin:   command.Origin,
+			Capacity: SignalBacklogCapacity,
+			Policies: policies,
+		}
+	}
+	for _, record := range p.records.signalPolicies {
+		command := result.Commands[record.command]
+		projected, err := p.projectSignalPolicy(record, command.Origin)
+		if err != nil {
+			return err
+		}
+		result.SignalPolicies[record.meta.id] = projected
+	}
+	return nil
+}
+
+func (p *projectionSource) projectReplacements(result *Schema) error {
+	for _, relation := range p.records.replacements {
+		replacement, err := p.projectRelation(relation)
+		if err != nil {
+			return err
+		}
+		if err := result.setReplacement(relation.source, replacement); err != nil {
+			return err
+		}
+	}
+	for _, record := range p.records.commandEntries {
+		target, present := record.Replacement()
+		if !present {
+			continue
+		}
+		replacement, err := p.explicitCommandReplacement(record, target)
+		if err != nil {
+			return err
+		}
+		value := result.CommandEntries[record.meta.id]
+		value.Replacement = replacement
+		result.CommandEntries[record.meta.id] = value
+	}
+	for _, record := range p.records.actionEntries {
+		replacement, present, err := p.actionEntryReplacement(record)
+		if err != nil {
+			return err
+		}
+		if present {
+			value := result.ActionEntries[record.meta.id]
+			value.Replacement = replacement
+			result.ActionEntries[record.meta.id] = value
+		}
+	}
+	for _, record := range p.records.domainEntries {
+		replacement, present, err := p.domainEntryReplacement(record)
+		if err != nil {
+			return err
+		}
+		if present {
+			value := result.ValueDomainEntries[record.meta.id]
+			value.Replacement = replacement
+			result.ValueDomainEntries[record.meta.id] = value
+		}
+	}
+	return nil
+}
+
+func (p *projectionSource) actionEntry(id ActionEntryID) (actionEntryRecord, bool) {
+	index, ok := p.actionEntries[id]
+	if !ok {
+		return actionEntryRecord{}, false
+	}
+	return p.records.actionEntries[index], true
+}
+
+func (p *projectionSource) domainEntry(id ValueDomainEntryID) (domainEntryRecord, bool) {
+	index, ok := p.domainEntries[id]
+	if !ok {
+		return domainEntryRecord{}, false
+	}
+	return p.records.domainEntries[index], true
+}
+
+func (s *Schema) setReplacement(source declarationReplacementIdentity, replacement *DeclarationReplacement) error {
+	switch source.Kind() {
+	case declarationReplacementKindCommandEntry:
+		id := source.CommandEntry()
+		value, ok := s.CommandEntries[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.CommandEntries[id] = value
+	case declarationReplacementKindFlag:
+		id := source.Flag()
+		value, ok := s.Flags[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.Flags[id] = value
+	case declarationReplacementKindFlagSpelling:
+		id := source.FlagSpelling()
+		value, ok := s.FlagSpellings[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.FlagSpellings[id] = value
+	case declarationReplacementKindArgumentForm:
+		id := source.ArgumentForm()
+		value, ok := s.ArgumentForms[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.ArgumentForms[id] = value
+	case declarationReplacementKindArgumentTerm:
+		id := source.ArgumentTerm()
+		value, ok := s.ArgumentTerms[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.ArgumentTerms[id] = value
+	case declarationReplacementKindEnvironmentInput:
+		id := source.EnvironmentInput()
+		value, ok := s.EnvironmentInputs[id]
+		if !ok {
+			return errInvalidModelTopology
+		}
+		value.Replacement = replacement
+		s.EnvironmentInputs[id] = value
+	default:
+		return errInvalidModelTopology
+	}
+	return nil
+}
+
+func (m *model) destinationSensitive(destination ValueID) (bool, error) {
+	record, ok := m.Destination(destination)
+	if !ok {
+		return false, errInvalidModelTopology
+	}
+	return record.sensitive, nil
+}
+
+func (m *model) projectRuleFailure(id RuleID, definition ruleDefinition) (RuleFailure, error) {
+	kind := definition.Kind()
+	if !kind.valid() {
+		return RuleFailure{}, errInvalidModelTopology
+	}
+	if !id.present() {
+		return RuleFailure{}, errInvalidModelTopology
+	}
+	code := definition.Code()
+	subjects := append([]ValueID(nil), definition.subjects...)
+	result := RuleFailure{
+		RuleID:   id,
+		RuleKind: kind,
+		RuleCode: RuleCode(code),
+		Subjects: subjects,
+	}
+	if kind == RuleMatch {
+		result.Pattern = definition.Pattern()
+	}
+	if kind == RuleItemCount || kind == RuleEntryCount {
+		count := definition.Count()
+		result.Count = countRange(count)
+	}
+	operands := definition.operands()
+	if len(operands) != 0 {
+		if len(subjects) == 0 {
+			return RuleFailure{}, errInvalidModelTopology
+		}
+		record, ok := m.Destination(subjects[0])
+		if !ok {
+			return RuleFailure{}, errInvalidModelTopology
+		}
+		for _, operand := range operands {
+			projected, err := projectValueOperandRecord(record, operand)
+			if err != nil {
+				return RuleFailure{}, err
+			}
+			result.Operands = append(result.Operands, projected)
+		}
+	}
+	return result, nil
+}
+
+const (
+	noticeSeverityInformationCode uint8 = iota + 1
+	noticeSeverityWarningCode
+)
+
+func projectConditionEffect(effect ConditionEffect) (ConditionEffect, bool) {
+	switch effect {
+	case ConditionEffectAvailability:
+		return ConditionEffectAvailability, true
+	case ConditionEffectVisibility:
+		return ConditionEffectVisibility, true
+	default:
+		return ConditionEffectUnknown, false
+	}
+}
+
+func (p *projectionSource) projectConditionExpression(value condition) (ConditionExpression, error) {
+	if !value.Valid() {
+		return ConditionExpression{}, errInvalidModelTopology
+	}
+	destination := value.Destination()
+	result := ConditionExpression{
+		Destination: destination,
+	}
+	switch value.Kind() {
+	case conditionKindResolved:
+		result.Kind = ConditionExpressionResolved
+	case conditionKindEqual:
+		result.Kind = ConditionExpressionEqual
+	case conditionKindNotEqual:
+		result.Kind = ConditionExpressionNotEqual
+	case conditionKindIn:
+		result.Kind = ConditionExpressionIn
+	case conditionKindNotIn:
+		result.Kind = ConditionExpressionNotIn
+	case conditionKindGreaterThan:
+		result.Kind = ConditionExpressionGreaterThan
+	case conditionKindAtLeast:
+		result.Kind = ConditionExpressionAtLeast
+	case conditionKindLessThan:
+		result.Kind = ConditionExpressionLessThan
+	case conditionKindAtMost:
+		result.Kind = ConditionExpressionAtMost
+	case conditionKindMatches:
+		result.Kind = ConditionExpressionMatch
+		result.Pattern = value.Pattern()
+	case conditionKindAll:
+		result.Kind = ConditionExpressionAll
+		result.Destination = 0
+	case conditionKindAny:
+		result.Kind = ConditionExpressionAny
+		result.Destination = 0
+	case conditionKindNot:
+		result.Kind = ConditionExpressionNot
+		result.Destination = 0
+	default:
+		return ConditionExpression{}, errInvalidModelTopology
+	}
+	if destination.present() {
+		record, ok := p.destination(destination)
+		if !ok {
+			return ConditionExpression{}, errInvalidModelTopology
+		}
+		result.Sensitive = record.sensitive
+		for _, operand := range value.Operands() {
+			projected, err := projectValueOperandRecord(record, operand)
+			if err != nil {
+				return ConditionExpression{}, err
+			}
+			result.Operands = append(result.Operands, projected)
+		}
+	}
+	for _, child := range value.Children() {
+		projected, err := p.projectConditionExpression(child)
+		if err != nil {
+			return ConditionExpression{}, err
+		}
+		result.Children = append(result.Children, projected)
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	return result, nil
+}
+
+func (p *projectionSource) projectPolicyConditionExpression(value policyCondition) (ConditionExpression, error) {
+	if !value.Valid() {
+		return ConditionExpression{}, errInvalidModelTopology
+	}
+	var result ConditionExpression
+	var children []policyCondition
+	switch variant := value.value.(type) {
+	case policyStructuralCondition:
+		return p.projectConditionExpression(variant.structural)
+	case policySelectedCondition:
+		result.Kind = ConditionExpressionCommandSelected
+	case policyProvenanceCondition:
+		result.Kind = ConditionExpressionContributedBy
+		result.Destination = variant.destination
+		record, ok := p.destination(variant.destination)
+		if !ok {
+			return ConditionExpression{}, errInvalidModelTopology
+		}
+		result.Sensitive = record.sensitive
+		result.ProducerKinds = slices.Clone(variant.producerKinds)
+	case policyGroupCondition:
+		if variant.kind == policyConditionAll {
+			result.Kind = ConditionExpressionAll
+		} else {
+			result.Kind = ConditionExpressionAny
+		}
+		children = variant.children
+	case policyNegatedCondition:
+		result.Kind = ConditionExpressionNot
+		children = []policyCondition{variant.child}
+	default:
+		return ConditionExpression{}, errInvalidModelTopology
+	}
+	for _, child := range children {
+		projected, err := p.projectPolicyConditionExpression(child)
+		if err != nil {
+			return ConditionExpression{}, err
+		}
+		result.Children = append(result.Children, projected)
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	return result, nil
+}
+
+func projectValueOperandRecord(record destinationRecord, operand any) (ValueOperand, error) {
+	definition, ok := record.Definition()
+	if !ok {
+		return ValueOperand{}, errInvalidModelTopology
+	}
+	sensitive := record.sensitive
+	result := ValueOperand{
+		Sensitive: sensitive,
+	}
+
+	if valueType, ok := definition.ValueType(); ok && valueType.Kind == ValueKindCount {
+		value, ok := operand.(int)
+		if !ok {
+			return ValueOperand{}, errInvalidModelTopology
+		}
+		literal := ValueLiteral{
+			Type: valueType,
+		}
+		if sensitive {
+			literal.Sensitive = true
+			literal.Redacted = true
+		} else {
+			literal.Text = strconv.Itoa(value)
+		}
+		result.Literal = &literal
+		return result, nil
+	}
+
+	language, valueType, representable, err := valueOperandLanguage(definition)
+	if err != nil {
+		return ValueOperand{}, err
+	}
+	if !representable {
+		return result, nil
+	}
+	literal := ValueLiteral{
+		Type: valueType,
+	}
+	if sensitive {
+		// A protected operand is never formatted to discover representation.
+		// A finite canonical domain still decides exact membership through its
+		// captured typed equality, so a nonmember remains a valid absent literal.
+		if language.kind == valueLanguageKindDomain && !language.DynamicDomain() {
+			if _, member := language.canonicalRepresentation(operand); !member {
+				return result, nil
+			}
+		}
+		literal.Sensitive = true
+		literal.Redacted = true
+		result.Literal = &literal
+		return result, nil
+	}
+	formatted, represented := language.canonicalRepresentation(operand)
+	if !represented {
+		if language.kind == valueLanguageKindDomain && !language.DynamicDomain() {
+			// A nonmember has no canonical literal but remains a legal semantic
+			// operand; it is not a topology failure.
+			return result, nil
+		}
+		return ValueOperand{}, errValueLanguageTypeMismatch
+	}
+	literal.Text = formatted.text
+	result.Literal = &literal
+	return result, nil
+}
+
+func valueOperandLanguage(definition destinationDefinition) (valueLanguage, ValueType, bool, error) {
+	switch definition.Kind() {
+	case destinationKindScalar:
+		language, _ := definition.Language()
+		valueType, typeOK := definition.ValueType()
+		if !typeOK {
+			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
+		}
+		if language.DynamicDomain() {
+			return valueLanguage{}, ValueType{}, false, nil
+		}
+		return language, valueType, true, nil
+	case destinationKindSequence:
+		language, _ := definition.Language()
+		valueType, typeOK := definition.ElementType()
+		if !typeOK {
+			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
+		}
+		if language.DynamicDomain() {
+			return valueLanguage{}, ValueType{}, false, nil
+		}
+		return language, valueType, true, nil
+	case destinationKindKeyed:
+		language, _ := definition.KeyedLanguage()
+		valueType, typeOK := definition.KeyType()
+		if !typeOK {
+			return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
+		}
+		return language.key, valueType, true, nil
+	case destinationKindOpaque,
+		destinationKindDerived,
+		destinationKindOptionalDerived,
+		destinationKindFactRequired,
+		destinationKindFactResolved:
+		return valueLanguage{}, ValueType{}, false, nil
+	default:
+		return valueLanguage{}, ValueType{}, false, errInvalidModelTopology
+	}
+}
+
+func projectNoticeSeverity(severity uint8) (NoticeSeverity, bool) {
+	switch severity {
+	case noticeSeverityInformationCode:
+		return NoticeSeverityInformation, true
+	case noticeSeverityWarningCode:
+		return NoticeSeverityWarning, true
+	default:
+		return NoticeSeverityUnknown, false
+	}
+}
+
+func projectNoticeMatch(match noticeMatch) (NoticeMatch, bool) {
+	if !match.Valid() {
+		return NoticeMatch{}, false
+	}
+	severity := NoticeSeverityUnknown
+	if match.Severity != 0 {
+		var ok bool
+		severity, ok = projectNoticeSeverity(match.Severity)
+		if !ok {
+			return NoticeMatch{}, false
+		}
+	}
+	result := NoticeMatch{
+		All:          match.All,
+		Severity:     severity,
+		Code:         NoticeCode(match.Code),
+		AdvisoryCode: AdvisoryCode(match.AdvisoryCode),
+	}
+	return result, true
+}
+
+func projectSignalAction(action signalActionDefinition, destinationSensitive func(ValueID) (bool, error)) (SignalAction, error) {
+	actionKind := action.Kind()
+	kind, ok := projectSignalActionKind(actionKind)
+	if !ok {
+		return SignalAction{}, errInvalidModelTopology
+	}
+	name := action.Name()
+	signal := action.Signal()
+	delayed := action.Delayed()
+	delay := action.Delay()
+	exitCode := action.ExitCode()
+	result := SignalAction{
+		Kind:      kind,
+		Name:      name,
+		Signal:    signal,
+		Delayed:   delayed,
+		Delay:     delay,
+		ExitCode:  exitCode,
+		Sensitive: action.sensitive,
+	}
+	if endpoint, present := action.Endpoint(); present {
+		result.EndpointID = endpoint
+	}
+	if destination, present := action.SignalValue(); present {
+		result.SignalValueID = destination
+		sensitive, err := destinationSensitive(destination)
+		if err != nil {
+			return SignalAction{}, err
+		}
+		result.SignalRedacted = sensitive
+		result.Sensitive = result.Sensitive || sensitive
+	}
+	if destination, present := action.DelayValue(); present {
+		result.DelayValueID = destination
+		sensitive, err := destinationSensitive(destination)
+		if err != nil {
+			return SignalAction{}, err
+		}
+		result.DelayRedacted = sensitive
+		result.Sensitive = result.Sensitive || sensitive
+	}
+	return result, nil
+}
+
+func projectSignalSelector(selector signalSelectorDefinition) (SignalSelector, error) {
+	selectorKind := selector.Kind()
+	kind, ok := projectSignalSelectorKind(selectorKind)
+	if !ok {
+		return SignalSelector{}, errInvalidModelTopology
+	}
+	var signals []Signal
+	if listed, ok := selector.payload.(listedSignalSelector); ok {
+		signals = append([]Signal(nil), listed.signals...)
+	}
+	excludedSignals := append([]Signal(nil), selector.excludedSignals...)
+	origins := append([]SignalOrigin(nil), selector.origins...)
+	excludedOrigins := append([]SignalOrigin(nil), selector.excludedOrigins...)
+	phases := append([]SignalPhase(nil), selector.phases...)
+	result := SignalSelector{
+		Kind:            kind,
+		Signals:         signals,
+		ExcludedSignals: excludedSignals,
+		Origins:         origins,
+		ExcludedOrigins: excludedOrigins,
+		ExcludedSender:  selector.excludedSender,
+		Phases:          phases,
+	}
+	return result, nil
+}
+
+func projectSignalSelectorKind(kind signalSelectorKind) (SignalSelectorKind, bool) {
+	switch kind {
+	case signalSelectorKindInterrupt:
+		return SignalSelectorInterrupt, true
+	case signalSelectorKindTerminate:
+		return SignalSelectorTerminate, true
+	case signalSelectorKindListed:
+		return SignalSelectorListed, true
+	case signalSelectorKindAsynchronous:
+		return SignalSelectorAsynchronous, true
+	case signalSelectorKindShutdown:
+		return SignalSelectorShutdown, true
+	default:
+		return SignalSelectorUnknown, false
+	}
+}
+
+func projectSignalActionKind(kind signalActionKind) (SignalActionKind, bool) {
+	switch kind {
+	case signalActionKindIgnore:
+		return SignalActionIgnore, true
+	case signalActionKindCancel:
+		return SignalActionCancel, true
+	case signalActionKindHandle:
+		return SignalActionHandle, true
+	case signalActionKindForward:
+		return SignalActionForward, true
+	case signalActionKindSend:
+		return SignalActionSend, true
+	case signalActionKindAbort:
+		return SignalActionAbort, true
+	case signalActionKindReraise:
+		return SignalActionReraise, true
+	case signalActionKindEmit:
+		return SignalActionEmit, true
+	default:
+		return SignalActionUnknown, false
+	}
+}
+
+func (p *projectionSource) projectSignalPolicy(record signalPolicyRecord, origin DeclarationOrigin) (SignalPolicySchema, error) {
+	definition, present := record.Definition()
+	if !present {
+		return SignalPolicySchema{}, errInvalidModelTopology
+	}
+	selector, err := projectSignalSelector(definition.selector)
+	if err != nil {
+		return SignalPolicySchema{}, err
+	}
+	occurrence := SignalOccurrenceRange{
+		Minimum: definition.occurrence.minimum,
+		Maximum: definition.occurrence.maximum,
+	}
+	reachability := p.analysis.SignalPolicy(record.meta.id)
+	result := SignalPolicySchema{
+		ID:                         record.meta.id,
+		Command:                    record.command,
+		Origin:                     origin,
+		Profile:                    record.meta.profile,
+		Selector:                   selector,
+		Occurrence:                 occurrence,
+		Aggregation:                definition.aggregation,
+		Deferred:                   definition.deferred,
+		ContinueMatching:           definition.continueMatching,
+		Hint:                       definition.hint,
+		RequiredSourceCapabilities: definition.requiredSource,
+		RequiredHostCapabilities:   definition.requiredHost,
+		Reachability:               reachability,
+	}
+	if counter, present := record.Counter(); present {
+		result.CounterID = counter
+	}
+	for _, action := range definition.actions {
+		projected, err := projectSignalAction(action, p.destinationSensitive)
+		if err != nil {
+			return SignalPolicySchema{}, err
+		}
+		result.Actions = append(result.Actions, projected)
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	if activation, present := definition.Activation(); present {
+		projected, err := p.projectConditionExpression(activation)
+		if err != nil {
+			return SignalPolicySchema{}, err
+		}
+		result.Activation = &projected
+		result.Sensitive = result.Sensitive || projected.Sensitive
+	}
+	return result, nil
+}
+
+// projectFlagSpelling projects authored presence separately from the canonical
+// representation available in the supplied destination definition.
+func projectFlagSpelling(grammar flagSpellingGrammar, destination destinationRecord) (FlagSpelling, error) {
+	forms := flagValueForms(grammar.forms)
+	spelling := FlagSpelling{
+		Kind:       grammar.kind,
+		Text:       grammar.text,
+		ValueMode:  grammar.mode,
+		ValueForms: forms,
+		Sensitive:  grammar.sensitive,
+	}
+	if value, present, sensitive := grammar.FixedValue(); present {
+		literal, err := projectValueDefaultRecord(destination, value, destination.sensitive || grammar.sensitive || sensitive)
+		if err != nil {
+			return FlagSpelling{}, err
+		}
+		spelling.FixedValue = &literal
+	}
+	if value, present, sensitive := grammar.ImplicitValue(); present {
+		literal, err := projectValueDefaultRecord(destination, value, destination.sensitive || grammar.sensitive || sensitive)
+		if err != nil {
+			return FlagSpelling{}, err
+		}
+		spelling.ImplicitValue = &literal
+	}
+	return spelling, nil
+}
+
+func (p program) schema() (*Schema, error) {
+	source, err := p.projectionSource()
+	if err != nil {
+		return nil, err
+	}
+	return source.projectSchema()
+}
+
+func countRange(v semanticCountRange) CountRange {
+	maximum, bounded := v.Maximum()
+	countRange := CountRange{
+		minimum:   v.minimum,
+		maximum:   maximum,
+		unbounded: !bounded,
+		valid:     true,
+	}
+
+	return countRange
+}
+
+func projectCompletion(v completionDeclaration, present bool) (CompletionDeclarationCapabilities, error) {
+	if !present {
+		return CompletionDeclarationCapabilities{}, nil
+	}
+	dependencies := dependencyIDs(v.dependencies)
+	r := CompletionDeclarationCapabilities{
+		SourceSensitive: v.source.sensitive,
+		Dependencies:    dependencies,
+	}
+	switch v.kind {
+	case completionDeclarationKindValue, completionDeclarationKindTokenLanguage:
+		r.Dynamic = true
+	case completionDeclarationKindDelegation:
+		r.Dynamic = true
+		r.Delegated = true
+	case completionDeclarationKindNative:
+	default:
+		return r, errInvalidModelTopology
+	}
+	if k, m, ok := v.Native(); ok {
+		r.Native = &CompletionNativeIntent{
+			Kind: k,
+			Mode: m,
+		}
+	}
+	return r, nil
+}
+
+func projectValueDefaultRecord(record destinationRecord, value any, sensitive bool) (ValueDefault, error) {
+	definition, ok := record.Definition()
+	if !ok {
+		return ValueDefault{}, errInvalidModelTopology
+	}
+	result := ValueDefault{
+		Sensitive: sensitive,
+	}
+	// A dynamically materialized domain can exclude an authored typed
+	// contribution. There is then no canonical representation for that value.
+	// Preserve its declaration; settlement owns any invocation rejection.
+	// A malformed typed value or a non-domain formatter failure is different.
+	err := typedContributionValidity(definition, value)
+	if exactErrorIdentity(err, errDomainContributionMembership) {
+		return result, nil
+	}
+	if err != nil {
+		return ValueDefault{}, errInvalidModelTopology
+	}
+	switch definition.Kind() {
+	case destinationKindScalar:
+		semanticType, hasType := definition.ValueType()
+		language, _ := definition.Language()
+		if !hasType {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		if language.DynamicDomain() {
+			return result, nil
+		}
+		result.HasRepresentation = true
+		result.Redacted = sensitive
+		literal := ValueLiteral{
+			Type:      semanticType,
+			Sensitive: sensitive,
+			Redacted:  sensitive,
+		}
+		if !sensitive {
+			text, err := language.Format(value)
+			if err != nil {
+				return ValueDefault{}, errInvalidModelTopology
+			}
+			literal.Text = text
+		}
+		result.Scalar = &literal
+		return result, nil
+	case destinationKindSequence:
+		elementType, ok := definition.ElementType()
+		if !ok {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		language, _ := definition.Language()
+		if language.DynamicDomain() {
+			return result, nil
+		}
+		result.HasRepresentation = true
+		result.Redacted = sensitive
+		sequence := &ValueSequenceLiteral{
+			ElementType: elementType,
+		}
+		result.Sequence = sequence
+		if sensitive {
+			return result, nil
+		}
+		elements, ok := definition.UnpackSequence(value)
+		if !ok {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		for _, element := range elements {
+			text, err := language.Format(element)
+			if err != nil {
+				return ValueDefault{}, errInvalidModelTopology
+			}
+			sequence.Elements = append(sequence.Elements, ValueLiteral{
+				Type: elementType,
+				Text: text,
+			})
+		}
+		return result, nil
+	case destinationKindKeyed:
+		keyType, ok := definition.KeyType()
+		if !ok {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		entryValueType, ok := definition.KeyedValueType()
+		if !ok {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		language, _ := definition.KeyedLanguage()
+		// Invocation-scoped domains have no canonical detached text until
+		// materialization. Static presence remains independent of renderability.
+		if language.key.DynamicDomain() {
+			return result, nil
+		}
+		valueLanguage := language.value
+		if valueLanguage.DynamicDomain() {
+			return result, nil
+		}
+		result.HasRepresentation = true
+		result.Redacted = sensitive
+		keyed := &ValueKeyedLiteral{
+			KeyType:   keyType,
+			ValueType: entryValueType,
+		}
+		result.Keyed = keyed
+		if sensitive {
+			return result, nil
+		}
+		entries, err := definition.canonicalKeyedEntries(value)
+		if err != nil {
+			return ValueDefault{}, errInvalidModelTopology
+		}
+		for _, entry := range entries {
+			valueText, err := valueLanguage.Format(entry.entry.Value)
+			if err != nil {
+				return ValueDefault{}, errInvalidModelTopology
+			}
+			keyed.Entries = append(keyed.Entries, ValueKeyedEntry{
+				Key: ValueLiteral{
+					Type: keyType,
+					Text: entry.text,
+				},
+				Value: ValueLiteral{
+					Type: entryValueType,
+					Text: valueText,
+				},
+			})
+		}
+		return result, nil
+	case destinationKindOpaque:
+		// An ordinary opaque destination can own a valid typed runtime default
+		// without owning a detached CLI language or canonical formatter.
+		return result, nil
+	case destinationKindDerived,
+		destinationKindOptionalDerived,
+		destinationKindFactRequired,
+		destinationKindFactResolved:
+		return ValueDefault{}, errInvalidModelTopology
+	default:
+		return ValueDefault{}, errInvalidModelTopology
+	}
+}
+
+func cloneValueDefault(value ValueDefault) ValueDefault {
+	result := value
+	if value.Scalar != nil {
+		result.Scalar = new(*value.Scalar)
+	}
+	if value.Sequence != nil {
+		sequence := *value.Sequence
+		sequence.Elements = append([]ValueLiteral(nil), value.Sequence.Elements...)
+		result.Sequence = &sequence
+	}
+	if value.Keyed != nil {
+		keyed := *value.Keyed
+		keyed.Entries = append([]ValueKeyedEntry(nil), value.Keyed.Entries...)
+		result.Keyed = &keyed
+	}
+	return result
+}
+
+func projectValueDestinationKind(kind destinationKind) (ValueDestinationKind, bool) {
+	switch kind {
+	case destinationKindScalar:
+		return ValueDestinationScalar, true
+	case destinationKindSequence:
+		return ValueDestinationSequence, true
+	case destinationKindKeyed:
+		return ValueDestinationKeyed, true
+	case destinationKindOpaque:
+		return ValueDestinationOpaque, true
+	case destinationKindDerived:
+		return ValueDestinationDerived, true
+	case destinationKindOptionalDerived:
+		return ValueDestinationOptionalDerived, true
+	case destinationKindFactRequired:
+		return ValueDestinationFactRequired, true
+	case destinationKindFactResolved:
+		return ValueDestinationFactResolved, true
+	default:
+		return ValueDestinationUnknown, false
+	}
+}
+
+func dependencyIDs(v []dependencyRequirement) []ValueID {
+	out := make([]ValueID, len(v))
+	for i, d := range v {
+		out[i] = d.destination
+	}
+	return out
+}
+
+func appendUniqueValueIDs(base []ValueID, more ...ValueID) []ValueID {
+	seen := make(map[ValueID]struct{})
+	for _, v := range base {
+		seen[v] = struct{}{}
+	}
+	for _, v := range more {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			base = append(base, v)
+		}
+	}
+	return base
+}
+
+func invocationAction(v intrinsicAction) InvocationAction {
+	switch v {
+	case intrinsicActionHelp:
+		return InvocationActionHelp
+	case intrinsicActionVersion:
+		return InvocationActionVersion
+	default:
+		return InvocationActionUnknown
+	}
+}
+
+func flagValueForms(v []flagValueForm) []FlagValueForm {
+	out := make([]FlagValueForm, len(v))
+	for i, x := range v {
+		out[i] = FlagValueForm(x)
+	}
+	return out
+}
+
+func valueDomainEntryKind(v domainEntryKind) ValueDomainEntryKind {
+	switch v {
+	case domainEntryKindCanonical:
+		return ValueDomainEntryCanonical
+	case domainEntryKindAlias:
+		return ValueDomainEntryAlias
+	default:
+		return ValueDomainEntryUnknown
+	}
+}
+
+func valueCandidateContribution(v environmentContribution) (ValueCandidateContribution, bool) {
+	switch v {
+	case environmentContributionScalar:
+		return ValueCandidateContributionWhole, true
+	case environmentContributionSequenceElements:
+		return ValueCandidateContributionSequenceSegment, true
+	case environmentContributionWholeSequence:
+		return ValueCandidateContributionWhole, true
+	case environmentContributionKeyedEntries:
+		return ValueCandidateContributionKeyedEntry, true
+	case environmentContributionWholeKeyed:
+		return ValueCandidateContributionKeyedReplacement, true
+	default:
+		return ValueCandidateContributionUnknown, false
+	}
+}
+
+func cloneExecutionAccess(access ExecutionAccess) ExecutionAccess {
+	access.Values = append([]ValueID(nil), access.Values...)
+	access.OptionalValues = append([]ValueID(nil), access.OptionalValues...)
+	access.ValueStates = append([]ValueID(nil), access.ValueStates...)
+	return access
 }

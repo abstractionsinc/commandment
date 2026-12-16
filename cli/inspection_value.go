@@ -571,3 +571,19 @@ func attachValueCandidateParticipant(result *Inspection, projection inspectionCa
 	}
 	result.ValueCandidates[id] = candidate
 }
+
+func inspectValueRecord(id ValueID, declared ValueReference, supporting bool) ValueInspection {
+	state := ResolutionStateUnknown
+	if supporting {
+		state = ResolutionStateInactive
+	}
+	value := ValueInspection{
+		ID:        id,
+		Kind:      declared.Kind,
+		HasType:   declared.HasType,
+		Type:      declared.Type,
+		Sensitive: declared.Sensitive,
+		State:     state,
+	}
+	return value
+}

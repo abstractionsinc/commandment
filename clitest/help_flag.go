@@ -1281,3 +1281,1031 @@ func (e helpFlagExistence) invalid() (evaluationResult, bool) {
 	expected := evaluationText(want)
 	return coordinateFailure(e.locator, expected)
 }
+
+// HelpFlagGroupLocator identifies one static flag help group in the owning
+// command's public Schema or Reference metadata. Its zero value is invalid;
+// obtain a value from CommandLocator.HelpFlagGroup or
+// CommandLocator.HelpFlagGroupAt.
+type HelpFlagGroupLocator struct {
+	_     [0]func()
+	group helpGroupLocator
+}
+
+// HelpFlagGroup returns a locator for the unique flag help group with title under the located
+// command; duplicate titles remain ambiguous.
+func (l CommandLocator) HelpFlagGroup(title string) HelpFlagGroupLocator {
+	state := helpGroupLocator{
+		command: l,
+		coordinate: helpGroupByTitle{
+			title: title,
+		},
+	}
+	locator := HelpFlagGroupLocator{
+		group: state,
+	}
+	return locator
+}
+
+// HelpFlagGroupAt returns a locator for the flag help group at index in the located command's
+// authoritative public help-group order.
+func (l CommandLocator) HelpFlagGroupAt(index int) HelpFlagGroupLocator {
+	state := helpGroupLocator{
+		command: l,
+		coordinate: helpGroupByIndex{
+			index: index,
+		},
+	}
+	locator := HelpFlagGroupLocator{
+		group: state,
+	}
+	return locator
+}
+
+// Exists returns an expectation that checks the located flag help group exists in the static
+// public help metadata.
+func (l HelpFlagGroupLocator) Exists() StaticDeclarationExpectation {
+	expectation := staticFlagGroupExists{
+		group:  l,
+		exists: true,
+	}
+	return expectation
+}
+
+// DoesNotExist returns an expectation that checks no flag help group matches this locator in the
+// complete static public help metadata.
+func (l HelpFlagGroupLocator) DoesNotExist() StaticDeclarationExpectation {
+	expectation := staticFlagGroupExists{
+		group:  l,
+		exists: false,
+	}
+	return expectation
+}
+
+// Kind returns an expectation that checks the located flag help group has the expected
+// HelpGroupKind.
+func (l HelpFlagGroupLocator) Kind(expected cli.HelpGroupKind) StaticDeclarationExpectation {
+	expectation := staticFlagGroupKind{
+		group: l,
+		kind:  expected,
+	}
+	return expectation
+}
+
+// Title returns an expectation that checks the located flag help group has exactly the expected
+// public title.
+func (l HelpFlagGroupLocator) Title(expected string) StaticDeclarationExpectation {
+	expectation := staticFlagGroupTitle{
+		group: l,
+		title: expected,
+	}
+	return expectation
+}
+
+// Order returns an expectation that checks the located flag help group has the expected public
+// HelpGroupOrder metadata.
+func (l HelpFlagGroupLocator) Order(expected cli.HelpGroupOrder) StaticDeclarationExpectation {
+	expectation := staticFlagGroupOrder{
+		group: l,
+		order: expected,
+	}
+	return expectation
+}
+
+// Profile returns an expectation that checks the located flag help group is related to the exact
+// grammar profile identified by expected.
+func (l HelpFlagGroupLocator) Profile(expected GrammarProfileLocator) StaticDeclarationExpectation {
+	expectation := staticFlagGroupProfile{
+		group:   l,
+		profile: expected,
+	}
+	return expectation
+}
+
+// NoProfile returns an expectation that checks the located flag help group has no grammar-profile
+// relationship.
+func (l HelpFlagGroupLocator) NoProfile() StaticDeclarationExpectation {
+	expectation := staticFlagGroupNoProfile{
+		group: l,
+	}
+	return expectation
+}
+
+// FlagsExactly returns an expectation that checks the flag help group members are exactly expected
+// in authoritative public order.
+func (l HelpFlagGroupLocator) FlagsExactly(expected ...FlagLocator) StaticDeclarationExpectation {
+	states := slices.Clone(expected)
+	expectation := staticFlagGroupFlags{
+		group: l,
+		flags: states,
+	}
+	return expectation
+}
+
+func (l HelpFlagGroupLocator) schema(schema *cli.Schema) resolution[cli.HelpFlagGroupSchema] {
+	if schema == nil {
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		r := resolution[cli.HelpFlagGroupSchema]{
+			status:  resolutionInvalid,
+			subject: subjectHelpFlagGroup,
+			detail:  detail,
+		}
+		return r
+	}
+	command := l.group.command.schemaRecord(schema)
+	if command.status != resolutionFound {
+		subject := qualifySubject(command.subject, subjectHelpFlagGroup)
+		return command.project(cli.HelpFlagGroupSchema{}, subject)
+	}
+	title := func(group cli.HelpFlagGroupSchema) string { return group.Title }
+	return selectHelpGroup(l.group.coordinate, command.value.Help.FlagGroups, command.subject, subjectHelpFlagGroup, title)
+}
+
+func (l HelpFlagGroupLocator) reference(reference cli.Reference) resolution[cli.HelpFlagGroupSchema] {
+	command := l.group.command.referenceRecord(reference)
+	if command.status != resolutionFound {
+		subject := qualifySubject(command.subject, subjectHelpFlagGroup)
+		return command.project(cli.HelpFlagGroupSchema{}, subject)
+	}
+	title := func(group cli.HelpFlagGroupSchema) string { return group.Title }
+	return selectHelpGroup(l.group.coordinate, command.value.Help.FlagGroups, command.subject, subjectHelpFlagGroup, title)
+}
+
+type staticFlagGroupExists struct {
+	group  HelpFlagGroupLocator
+	exists bool
+}
+
+func (staticFlagGroupExists) schemaExpectation() {}
+func (e staticFlagGroupExists) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	return staticGroupExistence(r, e.exists)
+}
+
+func (staticFlagGroupExists) referenceExpectation() {}
+func (e staticFlagGroupExists) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	return staticGroupExistence(r, e.exists)
+}
+
+func (e staticFlagGroupExists) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := existenceRequirement(e.exists)
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+type staticFlagGroupKind struct {
+	group HelpFlagGroupLocator
+	kind  cli.HelpGroupKind
+}
+
+func (staticFlagGroupKind) schemaExpectation() {}
+func (e staticFlagGroupKind) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	name := evaluationText("kind")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Kind == e.kind {
+		return provedResult
+	}
+	text := fmt.Sprint(e.kind)
+	want := evaluationText(text)
+	text = fmt.Sprint(r.value.Kind)
+	seen := evaluationText(text)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (staticFlagGroupKind) referenceExpectation() {}
+func (e staticFlagGroupKind) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	name := evaluationText("kind")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Kind == e.kind {
+		return provedResult
+	}
+	text := fmt.Sprint(e.kind)
+	want := evaluationText(text)
+	text = fmt.Sprint(r.value.Kind)
+	seen := evaluationText(text)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e staticFlagGroupKind) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+type staticFlagGroupTitle struct {
+	group HelpFlagGroupLocator
+	title string
+}
+
+func (staticFlagGroupTitle) schemaExpectation() {}
+func (e staticFlagGroupTitle) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	name := evaluationText("title")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Title == e.title {
+		return provedResult
+	}
+	want := evaluationText(e.title)
+	seen := evaluationText(r.value.Title)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (staticFlagGroupTitle) referenceExpectation() {}
+func (e staticFlagGroupTitle) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	name := evaluationText("title")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Title == e.title {
+		return provedResult
+	}
+	want := evaluationText(e.title)
+	seen := evaluationText(r.value.Title)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e staticFlagGroupTitle) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+type staticFlagGroupOrder struct {
+	group HelpFlagGroupLocator
+	order cli.HelpGroupOrder
+}
+
+func (staticFlagGroupOrder) schemaExpectation() {}
+func (e staticFlagGroupOrder) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	name := evaluationText("order")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Order == e.order {
+		return provedResult
+	}
+	text := fmt.Sprint(e.order)
+	want := evaluationText(text)
+	text = fmt.Sprint(r.value.Order)
+	seen := evaluationText(text)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (staticFlagGroupOrder) referenceExpectation() {}
+func (e staticFlagGroupOrder) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	name := evaluationText("order")
+	subject := qualifySubject(r.subject, name)
+	if r.status == resolutionFound && r.value.Order == e.order {
+		return provedResult
+	}
+	text := fmt.Sprint(e.order)
+	want := evaluationText(text)
+	text = fmt.Sprint(r.value.Order)
+	seen := evaluationText(text)
+	expected := property(name, want)
+	if r.status != resolutionFound {
+		r.subject = subject
+		return r.failure(expected)
+	}
+	actual := property(name, seen)
+	return disprovedResult(subject, expected, actual)
+}
+
+func (e staticFlagGroupOrder) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+type staticFlagGroupProfile struct {
+	group   HelpFlagGroupLocator
+	profile GrammarProfileLocator
+}
+
+func (staticFlagGroupProfile) schemaExpectation() {}
+func (e staticFlagGroupProfile) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	name := evaluationText("profile")
+	r.subject = qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	profile := e.profile.schemaID(schema)
+	expected := e.profile.safeLabel()
+	if profile.status != resolutionFound {
+		profile.subject = r.subject
+		return profile.failure(expected)
+	}
+	if profile.value == r.value.Profile {
+		return provedResult
+	}
+	actual := evaluationText("different profile identity")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (staticFlagGroupProfile) referenceExpectation() {}
+func (e staticFlagGroupProfile) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	name := evaluationText("profile")
+	r.subject = qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	profile := e.profile.referenceID(reference)
+	expected := e.profile.safeLabel()
+	if profile.status != resolutionFound {
+		profile.subject = r.subject
+		return profile.failure(expected)
+	}
+	if profile.value == r.value.Profile {
+		return provedResult
+	}
+	actual := evaluationText("different profile identity")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (e staticFlagGroupProfile) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	subject := evaluationText("help flag-group profile")
+	expected := evaluationText("valid grammar profile")
+	missing := observed(subjectGrammarProfile, observationInvalidLocator)
+	return operandFailure(subject, expected, missing, e.profile)
+}
+
+type staticFlagGroupNoProfile struct {
+	group HelpFlagGroupLocator
+}
+
+func (staticFlagGroupNoProfile) schemaExpectation() {}
+func (e staticFlagGroupNoProfile) evaluateSchema(schema *cli.Schema) evaluationResult {
+	r := e.group.schema(schema)
+	name := evaluationText("profile")
+	r.subject = qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	if r.value.Profile == 0 {
+		return provedResult
+	}
+	expected := evaluationText("none")
+	actual := evaluationText("profile is present")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (staticFlagGroupNoProfile) referenceExpectation() {}
+func (e staticFlagGroupNoProfile) evaluateReference(reference cli.Reference) evaluationResult {
+	r := e.group.reference(reference)
+	name := evaluationText("profile")
+	r.subject = qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		return r.failure(name)
+	}
+	if r.value.Profile == 0 {
+		return provedResult
+	}
+	expected := evaluationText("none")
+	actual := evaluationText("profile is present")
+	return disprovedResult(r.subject, expected, actual)
+}
+
+func (e staticFlagGroupNoProfile) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	return evaluationResult{}, false
+}
+
+type staticFlagGroupFlags struct {
+	group HelpFlagGroupLocator
+	flags []FlagLocator
+}
+
+func (staticFlagGroupFlags) schemaExpectation() {}
+func (e staticFlagGroupFlags) evaluateSchema(a *cli.Schema) evaluationResult {
+	r := e.group.schema(a)
+	name := evaluationText("flags")
+	subject := qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		r.subject = subject
+		expected := evaluationText("exact flags")
+		return r.failure(expected)
+	}
+	resolve := func(l FlagLocator) resolution[cli.FlagID] {
+		return l.schemaID(a)
+	}
+	c := compareOrder(r.value.Flags, e.flags, resolve)
+	if c.unresolved != nil {
+		return flagGroupFailure(subject, *c.unresolved)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	return c.difference(subject, "flag IDs")
+}
+
+func (staticFlagGroupFlags) referenceExpectation() {}
+func (e staticFlagGroupFlags) evaluateReference(a cli.Reference) evaluationResult {
+	r := e.group.reference(a)
+	name := evaluationText("flags")
+	subject := qualifySubject(r.subject, name)
+	if r.status != resolutionFound {
+		r.subject = subject
+		expected := evaluationText("exact flags")
+		return r.failure(expected)
+	}
+	resolve := func(l FlagLocator) resolution[cli.FlagID] {
+		return l.referenceID(a)
+	}
+	c := compareOrder(r.value.Flags, e.flags, resolve)
+	if c.unresolved != nil {
+		return flagGroupFailure(subject, *c.unresolved)
+	}
+	if c.matches() {
+		return provedResult
+	}
+	return c.difference(subject, "flag IDs")
+}
+
+func (e staticFlagGroupFlags) invalid() (evaluationResult, bool) {
+	if !e.group.group.valid() {
+		expected := evaluationText("static help group proof")
+		detail := observed(subjectHelpFlagGroup, observationInvalidLocator)
+		outcome := disprovedResult(subjectHelpFlagGroup, expected, detail)
+		return outcome, true
+	}
+	subject := evaluationText("help flag-group flag")
+	expected := evaluationText("exact help flag-group flags")
+	missing := observed(subjectFlag, observationInvalidLocator)
+	return listFailure(subject, expected, missing, e.flags)
+}
+
+func flagGroupFailure(subject evaluationField, f orderFailure[cli.FlagID]) evaluationResult {
+	expected := evaluationText("valid expected flags")
+	return f.operand.status.failure(subject, expected, f.operand.detail)
+}
+
+// The same typed traversal owns equality and the first reportable difference.
+// No caller-provided full structural field becomes a renderable failure field.
+func proveHelpSpelling(subject evaluationField, name string, expected, actual cli.FlagSpelling) evaluationResult {
+	if r := spellingFact(subject, name+" kind", expected.Kind, actual.Kind); r.status != evaluationProved {
+		return r
+	}
+	if expected.Text != actual.Text {
+		return publicTextMismatch(subject, name+" text", expected.Text, actual.Text)
+	}
+	if r := spellingFact(subject, name+" value-mode", expected.ValueMode, actual.ValueMode); r.status != evaluationProved {
+		return r
+	}
+	if r := spellingFact(subject, name+" sensitive", expected.Sensitive, actual.Sensitive); r.status != evaluationProved {
+		return r
+	}
+	for i := range max(len(expected.ValueForms), len(actual.ValueForms)) {
+		path := fmt.Sprintf("%s value-form %d", name, i)
+		if i == len(expected.ValueForms) {
+			field := evaluationText(path)
+			want := evaluationText("absent")
+			seenText := fmt.Sprint(actual.ValueForms[i])
+			seen := evaluationText(seenText)
+			return propertyMismatch(subject, field, want, seen)
+		}
+		if i == len(actual.ValueForms) {
+			field := evaluationText(path)
+			wantText := fmt.Sprint(expected.ValueForms[i])
+			want := evaluationText(wantText)
+			seen := evaluationText("absent")
+			return propertyMismatch(subject, field, want, seen)
+		}
+		if r := spellingFact(subject, path, expected.ValueForms[i], actual.ValueForms[i]); r.status != evaluationProved {
+			return r
+		}
+	}
+	protected := expected.Sensitive || actual.Sensitive
+	if r := proveSpellingContribution(subject, name+" fixed-value", expected.FixedValue, actual.FixedValue, protected); r.status != evaluationProved {
+		return r
+	}
+	return proveSpellingContribution(subject, name+" implicit-value", expected.ImplicitValue, actual.ImplicitValue, protected)
+}
+
+func spellingFact[T comparable](subject evaluationField, name string, expected, actual T) evaluationResult {
+	if expected == actual {
+		return provedResult
+	}
+	field := evaluationText(name)
+	wantText := fmt.Sprint(expected)
+	want := evaluationText(wantText)
+	seenText := fmt.Sprint(actual)
+	seen := evaluationText(seenText)
+	return propertyMismatch(subject, field, want, seen)
+}
+
+func spellingPresence(subject evaluationField, name string, expected, actual bool) evaluationResult {
+	if expected == actual {
+		return provedResult
+	}
+	field := evaluationText(name + " present")
+	want := evaluationBool(expected)
+	seen := evaluationBool(actual)
+	return propertyMismatch(subject, field, want, seen)
+}
+
+func spellingType(subject evaluationField, name string, expected, actual cli.ValueType) evaluationResult {
+	if r := spellingFact(subject, name+" kind", expected.Kind, actual.Kind); r.status != evaluationProved {
+		return r
+	}
+	if expected.Name != actual.Name {
+		return publicTextMismatch(subject, name+" name", expected.Name, actual.Name)
+	}
+	return provedResult
+}
+
+func protectedSpellingDifference(subject evaluationField, name string) evaluationResult {
+	field := evaluationText(name)
+	want := evaluationText("requested protected or unavailable contribution")
+	seen := evaluationText("different protected or unavailable contribution")
+	return propertyMismatch(subject, field, want, seen)
+}
+
+func proveSpellingLiteral(subject evaluationField, name string, expected, actual cli.ValueLiteral, protected bool) evaluationResult {
+	if expected == actual {
+		return provedResult
+	}
+	if protected {
+		return protectedSpellingDifference(subject, name)
+	}
+	if r := spellingType(subject, name+" type", expected.Type, actual.Type); r.status != evaluationProved {
+		return r
+	}
+	if r := spellingFact(subject, name+" sensitive", expected.Sensitive, actual.Sensitive); r.status != evaluationProved {
+		return r
+	}
+	if r := spellingFact(subject, name+" redacted", expected.Redacted, actual.Redacted); r.status != evaluationProved {
+		return r
+	}
+	if expected.Sensitive || actual.Sensitive || expected.Redacted || actual.Redacted {
+		return protectedSpellingDifference(subject, name)
+	}
+	return publicTextMismatch(subject, name+" text", expected.Text, actual.Text)
+}
+
+func literalProtected(v cli.ValueLiteral) bool { return v.Sensitive || v.Redacted }
+
+func literalsProtected(v []cli.ValueLiteral) bool {
+	return slices.ContainsFunc(v, literalProtected)
+}
+
+func entriesProtected(v []cli.ValueKeyedEntry) bool {
+	protected := func(entry cli.ValueKeyedEntry) bool {
+		if literalProtected(entry.Key) {
+			return true
+		}
+		hidden := literalProtected(entry.Value)
+		return hidden
+	}
+	return slices.ContainsFunc(v, protected)
+}
+
+func proveSpellingContribution(subject evaluationField, name string, expected, actual *cli.ValueDefault, protected bool) evaluationResult {
+	if r := spellingPresence(subject, name, expected != nil, actual != nil); r.status != evaluationProved {
+		return r
+	}
+	if expected == nil {
+		return provedResult
+	}
+	if r := spellingFact(subject, name+" sensitive", expected.Sensitive, actual.Sensitive); r.status != evaluationProved {
+		return r
+	}
+	if r := spellingFact(subject, name+" redacted", expected.Redacted, actual.Redacted); r.status != evaluationProved {
+		return r
+	}
+	if r := spellingFact(subject, name+" has-representation", expected.HasRepresentation, actual.HasRepresentation); r.status != evaluationProved {
+		return r
+	}
+	// For an unavailable or protected carrier, type and shape are public only
+	// where the actual contract authorizes them. Compare all actual branches
+	// even in unusual caller-held DTOs; never normalize equality.
+	protected = protected || expected.Sensitive || actual.Sensitive || expected.Redacted || actual.Redacted || !expected.HasRepresentation || !actual.HasRepresentation
+	if r := spellingPresence(subject, name+" scalar", expected.Scalar != nil, actual.Scalar != nil); r.status != evaluationProved {
+		return r
+	}
+	if expected.Scalar != nil {
+		if r := proveSpellingLiteral(subject, name+" scalar", *expected.Scalar, *actual.Scalar, protected); r.status != evaluationProved {
+			return r
+		}
+	}
+	if r := proveSpellingSequence(subject, name+" sequence", expected.Sequence, actual.Sequence, protected); r.status != evaluationProved {
+		return r
+	}
+	return proveSpellingKeyed(subject, name+" keyed", expected.Keyed, actual.Keyed, protected)
+}
+
+func proveSpellingSequence(subject evaluationField, name string, expected, actual *cli.ValueSequenceLiteral, protected bool) evaluationResult {
+	if r := spellingPresence(subject, name, expected != nil, actual != nil); r.status != evaluationProved {
+		return r
+	}
+	if expected == nil {
+		return provedResult
+	}
+	if protected && expected.ElementType != actual.ElementType {
+		return protectedSpellingDifference(subject, name)
+	}
+	if d := spellingType(subject, name+" element type", expected.ElementType, actual.ElementType); d.status != evaluationProved {
+		return d
+	}
+	if len(expected.Elements) != len(actual.Elements) {
+		hidden := protected
+		if !hidden {
+			hidden = literalsProtected(expected.Elements)
+		}
+		if !hidden {
+			hidden = literalsProtected(actual.Elements)
+		}
+		if hidden {
+			return protectedSpellingDifference(subject, name)
+		}
+		return spellingFact(subject, name+" count", len(expected.Elements), len(actual.Elements))
+	}
+	for i, element := range expected.Elements {
+		if element == actual.Elements[i] {
+			continue
+		}
+		hidden := protected
+		if !hidden {
+			hidden = literalsProtected(expected.Elements)
+		}
+		if !hidden {
+			hidden = literalsProtected(actual.Elements)
+		}
+		path := name
+		if !hidden {
+			path = fmt.Sprintf("%s element %d", name, i)
+		}
+		if d := proveSpellingLiteral(subject, path, element, actual.Elements[i], hidden); d.status != evaluationProved {
+			return d
+		}
+	}
+	return provedResult
+}
+
+func proveSpellingKeyed(subject evaluationField, name string, expected, actual *cli.ValueKeyedLiteral, protected bool) evaluationResult {
+	if r := spellingPresence(subject, name, expected != nil, actual != nil); r.status != evaluationProved {
+		return r
+	}
+	if expected == nil {
+		return provedResult
+	}
+	if protected && (expected.KeyType != actual.KeyType || expected.ValueType != actual.ValueType) {
+		return protectedSpellingDifference(subject, name)
+	}
+	if d := spellingType(subject, name+" key type", expected.KeyType, actual.KeyType); d.status != evaluationProved {
+		return d
+	}
+	if d := spellingType(subject, name+" value type", expected.ValueType, actual.ValueType); d.status != evaluationProved {
+		return d
+	}
+	if len(expected.Entries) != len(actual.Entries) {
+		hidden := protected
+		if !hidden {
+			hidden = entriesProtected(expected.Entries)
+		}
+		if !hidden {
+			hidden = entriesProtected(actual.Entries)
+		}
+		if hidden {
+			return protectedSpellingDifference(subject, name)
+		}
+		return spellingFact(subject, name+" count", len(expected.Entries), len(actual.Entries))
+	}
+	for i, entry := range expected.Entries {
+		if entry == actual.Entries[i] {
+			continue
+		}
+		hidden := protected
+		if !hidden {
+			hidden = entriesProtected(expected.Entries)
+		}
+		if !hidden {
+			hidden = entriesProtected(actual.Entries)
+		}
+		path := name
+		if !hidden {
+			path = fmt.Sprintf("%s entry %d", name, i)
+		}
+		if d := proveSpellingLiteral(subject, path+" key", entry.Key, actual.Entries[i].Key, hidden); d.status != evaluationProved {
+			return d
+		}
+		if d := proveSpellingLiteral(subject, path+" value", entry.Value, actual.Entries[i].Value, hidden); d.status != evaluationProved {
+			return d
+		}
+	}
+	return provedResult
+}
+
+// HelpPageFlagSpellingLocator identifies a Help flag-spelling node through exact spelling, ordered flag membership, or
+// the public replacement relation.
+// HelpPage.FlagSpellings is an identity map rather than an ordering source; ordered spelling traversal comes from a
+// HelpFlag.FlagSpellings relationship.
+// Its zero value is invalid.
+type HelpPageFlagSpellingLocator struct {
+	_          [0]func()
+	coordinate helpFlagSpellingCoordinate
+}
+
+// HelpFlagSpelling returns a flag-spelling locator that requires one exact spelling-text match in the HelpPage spelling
+// map.
+func HelpFlagSpelling(spelling string) HelpPageFlagSpellingLocator {
+	coordinate := helpFlagSpellingByText{
+		text: spelling,
+	}
+	locator := HelpPageFlagSpellingLocator{
+		coordinate: coordinate,
+	}
+	return locator
+}
+
+// Exists returns a Help presentation expectation that the located help flag spelling resolves to exactly one row;
+// ambiguous selectors do not count as existence.
+func (l HelpPageFlagSpellingLocator) Exists() HelpPresentationExpectation {
+	expectation := helpFlagSpellingExistence{
+		spelling: l,
+		exists:   true,
+	}
+	return expectation
+}
+
+// DoesNotExist returns a Help presentation expectation that the located help flag spelling is absent; ambiguous or
+// invalid selectors fail rather than checking absence.
+func (l HelpPageFlagSpellingLocator) DoesNotExist() HelpPresentationExpectation {
+	expectation := helpFlagSpellingExistence{
+		spelling: l,
+		exists:   false,
+	}
+	return expectation
+}
+
+// Spelling returns a Help presentation expectation that the located help flag spelling has exact public FlagSpelling
+// value equal to expected.
+func (l HelpPageFlagSpellingLocator) Spelling(expected cli.FlagSpelling) HelpPresentationExpectation {
+	expected = snapshotFlagSpelling(expected)
+	expectation := helpFlagSpellingValue{
+		spelling: l,
+		expected: expected,
+	}
+	return expectation
+}
+
+// Lifecycle returns a Help presentation expectation that the located help flag spelling has LifecycleState exactly
+// equal to expected.
+func (l HelpPageFlagSpellingLocator) Lifecycle(expected cli.LifecycleState) HelpPresentationExpectation {
+	expectation := helpFlagSpellingLifecycle{
+		spelling:  l,
+		lifecycle: expected,
+	}
+	return expectation
+}
+
+// Replacement returns a locator that follows the located help flag spelling's direct public Replacement relation. It
+// does not chase beyond the direct replacement relation.
+func (l HelpPageFlagSpellingLocator) Replacement() HelpPageFlagSpellingLocator {
+	coordinate := helpFlagSpellingReplacement{
+		parent: l,
+	}
+	locator := HelpPageFlagSpellingLocator{
+		coordinate: coordinate,
+	}
+	return locator
+}
+
+// NotReplaced returns a Help presentation expectation that the located help flag spelling has no direct Replacement
+// relation.
+func (l HelpPageFlagSpellingLocator) NotReplaced() HelpPresentationExpectation {
+	expectation := helpFlagSpellingNotReplaced{
+		spelling: l,
+	}
+	return expectation
+}
+
+func (l HelpPageFlagSpellingLocator) invalid() (evaluationField, evaluationField) {
+	if l.valid() {
+		return nil, nil
+	}
+	label := l.label()
+	detail := observed(subjectFlagSpelling, observationInvalidLocator)
+	return label, detail
+}
+
+func (l HelpPageFlagSpellingLocator) valid() bool {
+	switch c := l.coordinate.(type) {
+	case helpFlagSpellingByText:
+		return true
+	case helpFlagSpellingInFlag:
+		if c.index < 0 {
+			return false
+		}
+		return c.flag.valid()
+	case helpFlagSpellingReplacement:
+		return c.parent.valid()
+	default:
+		return false
+	}
+}
+
+type helpFlagSpellingCoordinate interface{ helpFlagSpellingCoordinate() }
+
+type (
+	helpFlagSpellingByText struct{ text string }
+	helpFlagSpellingInFlag struct {
+		flag  HelpPageFlagLocator
+		index int
+	}
+	helpFlagSpellingReplacement struct{ parent HelpPageFlagSpellingLocator }
+)
+
+func (helpFlagSpellingByText) helpFlagSpellingCoordinate()      {}
+func (helpFlagSpellingInFlag) helpFlagSpellingCoordinate()      {}
+func (helpFlagSpellingReplacement) helpFlagSpellingCoordinate() {}
+
+func helpSpellingDetailsComplete(page cli.HelpPage) bool {
+	for _, group := range page.FlagGroups {
+		for _, flag := range group.Flags {
+			for _, id := range ordinaryHelpSpellings(flag) {
+				if _, ok := page.FlagSpellings[id]; !ok {
+					return false
+				}
+			}
+		}
+	}
+	// Every retained node is visited. Checking its direct replacement target
+	// suffices to establish detail closure, without walking replacement chains.
+	for _, spelling := range page.FlagSpellings {
+		if spelling.Replacement != 0 {
+			if _, ok := page.FlagSpellings[spelling.Replacement]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (l HelpPageFlagSpellingLocator) resolve(page cli.HelpPage) resolution[cli.HelpFlagSpelling] {
+	subject := l.label()
+	r := resolution[cli.HelpFlagSpelling]{
+		subject: subject,
+	}
+	switch coordinate := l.coordinate.(type) {
+	case helpFlagSpellingReplacement:
+		valueResult := coordinate.parent.resolve(page)
+		if valueResult.status != resolutionFound {
+			return valueResult.project(cli.HelpFlagSpelling{}, subject)
+		}
+		value := valueResult.value
+		if value.Replacement == 0 {
+			r.status = resolutionAbsent
+			r.detail = evaluationText("replacement flag spelling is absent")
+			return r
+		}
+		replacement, ok := page.FlagSpellings[value.Replacement]
+		if !ok {
+			r.status = resolutionNotProvable
+			r.detail = evaluationText("replacement flag spelling detail is missing")
+			return r
+		}
+		r.value = replacement
+		r.status = resolutionFound
+		return r
+	case helpFlagSpellingInFlag:
+		flagResult := coordinate.flag.resolve(page)
+		if flagResult.status != resolutionFound {
+			return flagResult.project(cli.HelpFlagSpelling{}, subject)
+		}
+		flag := flagResult.value
+		spellings := ordinaryHelpSpellings(flag)
+		if coordinate.index >= len(spellings) {
+			r.status = resolutionAbsent
+			r.detail = observed(subjectFlagSpelling, observationAbsent)
+			return r
+		}
+		value, ok := page.FlagSpellings[spellings[coordinate.index]]
+		if !ok {
+			r.status = resolutionNotProvable
+			r.detail = evaluationText("ordered flag spelling detail is missing")
+			return r
+		}
+		r.value = value
+		r.status = resolutionFound
+		return r
+	case helpFlagSpellingByText:
+		var first cli.HelpFlagSpelling
+		var count int
+		for _, value := range page.FlagSpellings {
+			if value.Spelling.Text == coordinate.text {
+				if count == 0 {
+					first = value
+				}
+				count++
+			}
+		}
+		if count > 1 {
+			r.status = resolutionAmbiguous
+			text := fmt.Sprintf("flag spelling matches %d subjects", count)
+			r.detail = evaluationText(text)
+			return r
+		}
+		if !helpSpellingDetailsComplete(page) {
+			detail := evaluationText("flag spelling lookup has missing spelling detail")
+			if count == 1 {
+				r.value = first
+				r.status = resolutionNotProvable
+				r.detail = detail
+				return r
+			}
+			r.status = resolutionNotProvable
+			r.detail = detail
+			return r
+		}
+		if count == 1 {
+			r.value = first
+			r.status = resolutionFound
+			return r
+		}
+		r.status = resolutionAbsent
+		r.detail = observed(subjectFlagSpelling, observationAbsent)
+		return r
+	default:
+		r.status = resolutionInvalid
+		r.detail = evaluationText("flag spelling locator is invalid")
+		return r
+	}
+}
+
+func (l HelpPageFlagSpellingLocator) label() evaluationField {
+	label := evaluationText("help flag spelling")
+	switch coordinate := l.coordinate.(type) {
+	case helpFlagSpellingByText:
+		return subjectNamed(label, coordinate.text)
+	case helpFlagSpellingInFlag:
+		flag := coordinate.flag.label()
+		name := subjectAt(label, coordinate.index)
+		return qualifySubject(flag, name)
+	case helpFlagSpellingReplacement:
+		parent := coordinate.parent.label()
+		replacement := evaluationText("replacement")
+		return qualifySubject(parent, replacement)
+	default:
+		return label
+	}
+}

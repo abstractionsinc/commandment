@@ -18,7 +18,9 @@
 // helper:
 //
 //	func BenchmarkInspect(b *testing.B) {
-//		request := cli.InspectionRequest{Args: []string{"scan"}}
+//		request := cli.InspectionRequest{
+//			Args: []string{"scan"},
+//		}
 //		clibench.Inspect(b, app, request)
 //	}
 //

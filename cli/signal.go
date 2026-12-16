@@ -511,3 +511,9 @@ func TerminatedBy(signal Signal) error {
 	}
 	return termination
 }
+
+type signalEndpointAcceptanceInput struct {
+	key     any
+	binding configurationBinding
+	adapt   signalEndpointAdapter
+}

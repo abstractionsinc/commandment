@@ -2,6 +2,7 @@ package clitest_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"testing"
@@ -212,35 +213,6 @@ func selectionGrammarProfileApplication(t *testing.T) cli.Application {
 					active.Flags.Bool(&active.Config.Verbose).Long("verbose")
 				})
 			})
-		},
-	}
-	return clitest.Compile(t, definition)
-}
-
-func shortcutApplication(t *testing.T) cli.Application {
-	t.Helper()
-	type rootConfig struct{}
-	type childConfig struct{ Mode, Name string }
-	definition := cli.Definition[rootConfig]{
-		Name: "extshortcut",
-		Help: cli.HelpConfig{
-			Disabled: true,
-		},
-		Declare: func(root *cli.CommandBuilder[rootConfig]) {
-			command := cli.Command[childConfig]{
-				Name: "serve",
-				Declare: func(serve *cli.CommandBuilder[childConfig]) {
-					mode := serve.Values.String(&serve.Config.Mode)
-					name := serve.Values.String(&serve.Config.Name)
-					serve.Flags.ValueFor(mode).Long("mode")
-					shortcut := serve.Shortcut(cli.CommandShortcut{
-						Name: "quick",
-						Args: []string{"--mode", "fast"},
-					})
-					shortcut.Default(name, "safe")
-				},
-			}
-			root.Subcommands.Command(command)
 		},
 	}
 	return clitest.Compile(t, definition)
@@ -601,107 +573,790 @@ func TestSelectionArgumentFormOutcomes(t *testing.T) {
 	proof6.Require(t, inspectionExpectations5...)
 }
 
-func TestGrammarProfileIdentityAndSelection(t *testing.T) {
+// These proofs use only consumer-facing APIs. The source law additionally
+// requires that each selector carry only one private coordinate, which is
+// established by the source-shape check in the assignment return.
+func TestCoordinateFamiliesRetainExactAndScopedIdentity(t *testing.T) {
 	t.Parallel()
-
-	app := selectionGrammarProfileApplication(t)
+	definition := cli.Definition[struct{}]{
+		Name: "alienctl",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[struct{}]) {
+				form.Literal("serve")
+			})
+			root.Subcommands.Command(cli.Command[struct{}]{
+				Name: "leaf",
+			}).Default()
+			provideCommands := func(context.Context, *cli.CommandBatch[struct{}]) error {
+				return nil
+			}
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	app := clitest.Compile(t, definition)
 	proofSchema := clitest.Schema(app)
 	schema := proofSchema.Schema()
-	rootCommand := schema.Commands[schema.Root]
-	if rootCommand.Profiles == nil {
-		t.Fatal("fixture root has no grammar profiles")
+	if len(schema.CommandOrder) == 0 {
+		t.Fatal("missing root command")
 	}
-	var oneID, twoID, defaultID cli.GrammarProfileID
-	for id, profile := range rootCommand.Profiles.Profiles {
-		switch profile.Value {
-		case "one":
-			oneID = id
-		case "two":
-			twoID = id
-		case "":
-			defaultID = id
-		}
+	root := schema.Commands[schema.CommandOrder[0]]
+	if len(root.ArgumentForms) != 1 {
+		t.Fatalf("unexpected declaration coordinate collections (check 1): len(root.ArgumentForms) = %d, want %d", len(root.ArgumentForms), 1)
 	}
-	if oneID == 0 || twoID == 0 || defaultID == 0 || oneID == twoID || oneID == defaultID || twoID == defaultID {
-		t.Fatalf("profile identities = one:%v two:%v default:%v", oneID, twoID, defaultID)
+	if len(root.CommandDefaults) != 1 {
+		t.Fatalf("unexpected declaration coordinate collections (check 2): len(root.CommandDefaults) = %d, want %d", len(root.CommandDefaults), 1)
 	}
-	root := clitest.RootCommand()
-	expectations := []clitest.StaticDeclarationExpectation{
-		root.GrammarProfile("one").Exists(),
-		root.GrammarProfileAt(0).Exists(),
-		root.GrammarProfile("one").Reachability(cli.ReachabilityReachable),
-		root.GrammarProfilesExactly(root.GrammarProfile("one"), root.GrammarProfile("two")),
-		root.DefaultGrammarProfile(root.GrammarProfile("")),
-		clitest.GrammarProfileByID(oneID).Exists(),
-		clitest.GrammarProfileByID(oneID).Reachability(cli.ReachabilityReachable),
-		clitest.GrammarProfileByID(oneID).Origin(cli.DeclarationOriginApplication),
-		clitest.GrammarProfileByID(defaultID).Exists(),
-		clitest.GrammarProfileByID(999).DoesNotExist(),
+	if len(root.CommandProviders) != 1 {
+		t.Fatalf("unexpected declaration coordinate collections (check 3): len(root.CommandProviders) = %d, want %d", len(root.CommandProviders), 1)
 	}
-	for _, expectation := range expectations {
-		proofSchema := clitest.Schema(app)
-		proofSchema.Require(t, expectation)
-		reference := clitest.Reference(app, cli.ReferenceOptions{})
-		reference.Require(t, expectation)
-	}
-	ctx := t.Context()
-	request := cli.InspectionRequest{
-		Args: []string{"--profile", "one"},
-	}
-	proof2 := clitest.Inspect(ctx, app, request)
-	actual, err := proof2.Inspection()
-	if err != nil || actual.Truncated || actual.Commands[actual.Selection.Command.Selected].Profile != oneID {
-		t.Fatalf("invalid profile selection premise: %v, %+v", err, actual.Selection.Command)
-	}
-	inspectionExpectations := []clitest.InspectionExpectation{
-		clitest.InspectionReady(),
-		clitest.GrammarProfileByID(oneID).Selected(),
-		clitest.GrammarProfileByID(twoID).NotSelected(),
-		clitest.GrammarProfileByID(defaultID).NotSelected(),
-	}
-	proof2.Require(t, inspectionExpectations...)
-}
 
-func TestSelectionCommandShortcutLocatorsAndValues(t *testing.T) {
-	t.Parallel()
-
-	app := shortcutApplication(t)
-	root := clitest.RootCommand()
-	serve := clitest.Command("serve")
-	quick := root.Shortcut("quick")
 	schema2 := clitest.Schema(app)
 	schemaExpectations := []clitest.SchemaExpectation{
-		quick.ShortcutDefaultCount(1),
-		quick.ShortcutDefaultAt(0).Destination(serve.ValueAt(1)),
-		quick.ShortcutDefaultAt(0).Value().Scalar().Text("safe"),
+		clitest.ArgumentFormByID(root.ArgumentForms[0]).Exists(),
+		clitest.RootCommand().ArgumentFormAt(0).Exists(),
+		clitest.CommandDefaultByID(root.CommandDefaults[0]).Exists(),
+		clitest.RootCommand().DefaultAt(0).Exists(),
+		clitest.CommandProviderByID(root.CommandProviders[0]).Exists(),
+		clitest.RootCommand().ProviderAt(0).Exists(),
 	}
 	schema2.Require(t, schemaExpectations...)
+}
+
+func TestSelectionAndDiagnosticOriginIdentityPremises(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			run := func(context.Context, *struct{}) error { return nil }
+			command := cli.Command[struct{}]{
+				Name: "serve",
+				Run:  run,
+			}
+			root.Subcommands.Command(command).Default()
+		},
+	}
+	app := clitest.Compile(t, definition)
 	ctx := t.Context()
-	request := cli.InspectionRequest{
-		Args: []string{"quick"},
+	defaultProof := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
 	}
-	proof := clitest.Inspect(ctx, app, request)
-	inspectionExpectations := []clitest.InspectionExpectation{
-		clitest.InspectionReady(),
-		clitest.SelectionPathExactly(root, serve),
-		clitest.SelectionStepsExactly(quick.SelectionStep().Selects(root, serve)),
-		quick.Selected(),
+	completion := clitest.Complete(ctx, app, request)
+	c, completionErr := completion.Completion()
+	if completionErr != nil {
+		t.Fatal("invalid completion default premise (check 1): completionErr is non-nil, want nil")
 	}
-	proof.Require(t, inspectionExpectations...)
+	if c.Truncated {
+		t.Fatal("invalid completion default premise (check 2): c.Truncated = true, want false")
+	}
+	if c.Partial {
+		t.Fatal("invalid completion default premise (check 3): c.Partial = true, want false")
+	}
+	if len(c.Selection.Steps) != 1 {
+		t.Fatalf("invalid completion default premise (check 4): len(c.Selection.Steps) = %d, want %d", len(c.Selection.Steps), 1)
+	}
+	if c.Selection.Steps[0].Kind != cli.CommandSelectionStepDefault {
+		t.Fatalf("invalid completion default premise (check 5): c.Selection.Steps[0].Kind = %v, want %v", c.Selection.Steps[0].Kind, cli.CommandSelectionStepDefault)
+	}
+	if c.Selection.Steps[0].Default == 0 {
+		t.Fatal("invalid completion default premise (check 6): c.Selection.Steps[0].Default == 0 = true, want false")
+	}
+
+	explicitRequest := cli.InspectionRequest{
+		Args: []string{"serve"},
+	}
+	explicit := clitest.Inspect(ctx, app, explicitRequest)
+	d, err := defaultProof.Inspection()
+	e, explicitErr := explicit.Inspection()
+	if err != nil {
+		t.Fatal("invalid selection premise (check 1): err is non-nil, want nil")
+	}
+	if explicitErr != nil {
+		t.Fatal("invalid selection premise (check 2): explicitErr is non-nil, want nil")
+	}
+	if len(d.Selection.Command.Steps) != 1 {
+		t.Fatalf("invalid selection premise (check 3): len(d.Selection.Command.Steps) = %d, want %d", len(d.Selection.Command.Steps), 1)
+	}
+	if len(e.Selection.Command.Steps) != 1 {
+		t.Fatalf("invalid selection premise (check 4): len(e.Selection.Command.Steps) = %d, want %d", len(e.Selection.Command.Steps), 1)
+	}
+	if d.Selection.Command.Steps[0].Default == 0 {
+		t.Fatal("invalid selection premise (check 5): d.Selection.Command.Steps[0].Default == 0 = true, want false")
+	}
+	if e.Selection.Command.Steps[0].Entry == 0 {
+		t.Fatal("invalid selection premise (check 6): e.Selection.Command.Steps[0].Entry == 0 = true, want false")
+	}
+	if e.Selection.Command.Steps[0].Input == (cli.InputOriginID{}) {
+		t.Fatal("invalid selection premise (check 7): e.Selection.Command.Steps[0].Input == (cli.InputOriginID{}) = true, want false")
+	}
+
+	explicitStep := clitest.CommandEntryByID(e.Selection.Command.Steps[0].Entry).SelectionStep()
+	explicit.Require(t, clitest.SelectionStepsExactly(explicitStep.From(clitest.TokenAt(0).Origin())))
+	badRequest := cli.InspectionRequest{
+		Args: []string{"--unknown"},
+	}
+	bad := clitest.Inspect(ctx, app, badRequest)
+	_, badErr := bad.Inspection()
+	if badErr == nil {
+		t.Fatal("invalid diagnostic premise")
+	}
+	diagnostics := clitest.Diagnostics(badErr)
+	diagnostics.Require(t, clitest.DiagnosticAt(0).Present())
+}
+
+func TestFailedProviderLeavesDefaultSelectionUnknown(t *testing.T) {
+	t.Parallel()
+	app := proofBoundaryProviderApplication(t)
+	request := cli.InspectionRequest{}
+	result := clitest.Inspect(t.Context(), app, request)
+	inspection, err := result.Inspection()
+	if err == nil || inspection.Truncated || len(inspection.CommandOrder) == 0 {
+		t.Fatalf("want failed untruncated inspection with a root, got error %v, truncated %t, commands %d",
+			err, inspection.Truncated, len(inspection.CommandOrder))
+	}
+	root := inspection.Commands[inspection.CommandOrder[0]]
+	if root.NamespaceCompleteness != cli.CommandNamespaceIncomplete ||
+		len(root.CommandDefaults) != 1 ||
+		root.DefaultSelection.Outcome != cli.DefaultCommandSelectionUnknown {
+		t.Fatalf("namespace %v, defaults %d, selection %v, want incomplete, one, unknown",
+			root.NamespaceCompleteness, len(root.CommandDefaults), root.DefaultSelection.Outcome)
+	}
+	if _, exists := inspection.Values[cli.ValueID(77)]; exists {
+		t.Fatal("unexpected observed value 77")
+	}
+	diagnostic := clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present()
+	result.Require(t, clitest.FailsWith(diagnostic))
+}
+
+func proofBoundaryProviderApplication(t *testing.T) cli.Application {
+	t.Helper()
+	type configuration struct{}
+	definition := cli.Definition[configuration]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[configuration]) {
+			leaf := cli.Command[configuration]{
+				Name: "leaf",
+			}
+			root.Subcommands.Command(leaf).Default()
+			provideCommands := func(context.Context, *cli.CommandBatch[configuration]) error {
+				return errors.New("provider failed to resolve command namespace")
+			}
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	return clitest.Compile(t, definition)
+}
+
+func TestDefaultSelectionLocatorParity(t *testing.T) {
+	t.Parallel()
+	type configuration struct{}
+	definition := cli.Definition[configuration]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[configuration]) {
+			leaf := cli.Command[configuration]{
+				Name: "leaf",
+			}
+			root.Subcommands.Command(leaf).Default()
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	proof := clitest.Inspect(ctx, app, cli.InspectionRequest{})
 	inspection, err := proof.Inspection()
 	if err != nil {
-		t.Fatalf("Inspection() error = %v", err)
+		t.Fatal("expected completed default-command selection (check 1): err is non-nil, want nil")
 	}
-	{
-		steps := inspection.Selection.Command.Steps
-		if len(steps) != 1 {
-			t.Fatalf("shortcut selection step (check 1): len(steps) = %d, want %d", len(steps), 1)
+	if inspection.Status != cli.InspectionStatusReady {
+		t.Fatalf("expected completed default-command selection (check 2): inspection.Status = %v, want %v", inspection.Status, cli.InspectionStatusReady)
+	}
+
+	root := inspection.Commands[inspection.Selection.Command.Root]
+	if len(root.CommandDefaults) != 1 {
+		t.Fatalf("expected one default: %+v", root)
+	}
+	byID := clitest.CommandDefaultByID(root.CommandDefaults[0]).Selected()
+	byIndex := clitest.RootCommand().DefaultAt(0).Selected()
+	proof.Require(t, byID, byIndex)
+}
+
+// A failed provider can leave the command namespace incomplete without
+// truncating the artifact. Do not treat either condition as the other.
+func TestIncompleteNamespacePreservesNestedProofStatus(t *testing.T) {
+	t.Parallel()
+	app := func(failing bool) cli.Application {
+		definition := cli.Definition[struct{}]{
+			Name: "tool",
+			Help: cli.HelpConfig{
+				Disabled: true,
+			},
+			Declare: func(root *cli.CommandBuilder[struct{}]) {
+				if failing {
+					provideCommands := func(context.Context, *cli.CommandBatch[struct{}]) error {
+						return errors.New("namespace provider failure")
+					}
+					root.Subcommands.CommandsFrom(provideCommands)
+				}
+			},
 		}
-		if steps[0].Entry == 0 {
-			t.Fatal("shortcut selection step (check 2): steps[0].Entry == 0 = true, want false")
+		return clitest.Compile(t, definition)
+	}
+	partialApp := app(true)
+	ctx := t.Context()
+	partial := clitest.Inspect(ctx, partialApp, cli.InspectionRequest{})
+	observation, err := partial.Inspection()
+	rootID := partialApp.Schema().Root
+	if err == nil {
+		t.Fatal("invalid incomplete namespace premise (check 1): err is nil, want non-nil")
+	}
+	if observation.Truncated {
+		t.Fatal("invalid incomplete namespace premise (check 2): observation.Truncated = true, want false")
+	}
+	if observation.Commands[rootID].NamespaceCompleteness == cli.CommandNamespaceComplete {
+		t.Fatal("invalid incomplete namespace premise (check 3): observation.Commands[rootID].NamespaceCompleteness == cli.CommandNamespaceComplete = true, want false")
+	}
+
+	completeApp := app(false)
+	complete := clitest.Inspect(ctx, completeApp, cli.InspectionRequest{})
+	observedComplete, err := complete.Inspection()
+	if err != nil {
+		t.Fatal("invalid complete namespace premise (check 1): err is non-nil, want nil")
+	}
+	if observedComplete.Commands[completeApp.Schema().Root].NamespaceCompleteness != cli.CommandNamespaceComplete {
+		t.Fatal("invalid complete namespace premise (check 2): observedComplete.Commands[completeApp.Schema().Root].NamespaceCompleteness != cli.CommandNamespaceComplete = true, want false")
+	}
+
+	root := clitest.RootCommand()
+	condition := root.ConditionAt(0).Expression()
+	shortcut := root.Shortcut("alias")
+	complete.Require(t, condition.DoesNotExist(), shortcut.DoesNotExist())
+	failure := clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present())
+	partial.Require(t, failure)
+}
+
+func selectionAuthorityApplication(t *testing.T) cli.Application {
+	t.Helper()
+	run := func(context.Context, *struct{}) error { return nil }
+	definition := cli.Definition[struct{}]{
+		Name:    "selection-authority",
+		Release: cli.Release.SemVer("1.0.0"),
+		Run:     run,
+	}
+	return clitest.Compile(t, definition)
+}
+
+func TestSelectionRetainsKnownActionAndTrigger(t *testing.T) {
+	t.Parallel()
+	app := selectionAuthorityApplication(t)
+	ctx := t.Context()
+	run := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	i, err := run.Inspection()
+	if err != nil {
+		t.Fatal("run selection premise (check 1): err is non-nil, want nil")
+	}
+	if i.Selection.Action.Selected != cli.InvocationActionRun {
+		t.Fatal("run selection premise (check 2): i.Selection.Action.Selected != cli.InvocationActionRun = true, want false")
+	}
+	if i.Selection.Action.Entry != 0 {
+		t.Fatal("run selection premise (check 3): i.Selection.Action.Entry != 0 = true, want false")
+	}
+
+	run.Require(t, clitest.InvocationAction(cli.InvocationActionRun).Selected())
+	request := cli.InspectionRequest{
+		Args: []string{"--help", "--version"},
+	}
+	conflict := clitest.Inspect(ctx, app, request)
+	c, err := conflict.Inspection()
+	if err == nil {
+		t.Fatal("conflict premise (check 1): err is nil, want non-nil")
+	}
+	if c.Selection.Action.Selected != cli.InvocationActionUnknown {
+		t.Fatal("conflict premise (check 2): c.Selection.Action.Selected != cli.InvocationActionUnknown = true, want false")
+	}
+
+	conflict.Require(t, clitest.FailsWith(clitest.DiagnosticAt(0).Code(cli.DiagnosticActionConflict)))
+	laterRequest := cli.InspectionRequest{
+		Args: []string{"--version", "unexpected"},
+	}
+	later := clitest.Inspect(ctx, app, laterRequest)
+	l, err := later.Inspection()
+	if err == nil {
+		t.Fatal("later rejection premise (check 1): err is nil, want non-nil")
+	}
+	if l.Selection.Action.Selected != cli.InvocationActionVersion {
+		t.Fatal("later rejection premise (check 2): l.Selection.Action.Selected != cli.InvocationActionVersion = true, want false")
+	}
+	if l.Selection.Action.Entry == 0 {
+		t.Fatal("later rejection premise (check 3): l.Selection.Action.Entry == 0 = true, want false")
+	}
+
+	expectations := []clitest.InspectionExpectation{
+		clitest.FailsWith(clitest.DiagnosticAt(0).Present()),
+		clitest.InvocationAction(cli.InvocationActionVersion).Selected(),
+		clitest.InvocationAction(cli.InvocationActionVersion).Trigger(cli.InvocationActionTriggerEntry),
+		clitest.ActionEntryByID(l.Selection.Action.Entry).Selected(),
+		clitest.InvocationAction(cli.InvocationActionVersion).TriggeredBy(clitest.TokenAt(0).Origin()),
+	}
+	later.Require(t, expectations...)
+}
+
+func TestCompletionSelectionRetainsEntryAndCommandIdentity(t *testing.T) {
+	t.Parallel()
+	definition := cli.Definition[struct{}]{
+		Name: "tool",
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[struct{}]{
+				Name: "serve",
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	request := cli.CompletionRequest{
+		Args: []string{"serve", ""},
+		Cursor: cli.CompletionCursor{
+			Argument: 1,
+		},
+	}
+	result := clitest.Complete(ctx, app, request)
+	c, err := result.Completion()
+	if err != nil {
+		t.Fatal("invalid completion selection premise (check 1): err is non-nil, want nil")
+	}
+	if c.Partial {
+		t.Fatal("invalid completion selection premise (check 2): c.Partial = true, want false")
+	}
+	if c.Truncated {
+		t.Fatal("invalid completion selection premise (check 3): c.Truncated = true, want false")
+	}
+	if len(c.Selection.Steps) != 1 {
+		t.Fatalf("invalid completion selection premise (check 4): len(c.Selection.Steps) = %d, want %d", len(c.Selection.Steps), 1)
+	}
+	if c.Selection.Steps[0].Entry == 0 {
+		t.Fatal("invalid completion selection premise (check 5): c.Selection.Steps[0].Entry == 0 = true, want false")
+	}
+
+	entry := clitest.CommandEntryByID(c.Selection.Steps[0].Entry)
+	result.Require(t, entry.Selected(), clitest.CommandByID(c.Selection.Selected).Selected())
+}
+
+func TestIncompleteSelectionRetainsRootPathAndProviderFailure(t *testing.T) {
+	t.Parallel()
+	app := proofBoundaryProviderApplication(t)
+	ctx := t.Context()
+	inspection := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	i, inspectErr := inspection.Inspection()
+	request := cli.CompletionRequest{
+		Args: []string{""},
+		Cursor: cli.CompletionCursor{
+			Argument: 0,
+		},
+	}
+	completion := clitest.Complete(ctx, app, request)
+	c, completeErr := completion.Completion()
+	if inspectErr == nil {
+		t.Fatal("invalid incomplete selection premise: inspection (check 1): inspectErr is nil, want non-nil")
+	}
+	if i.Truncated {
+		t.Fatal("invalid incomplete selection premise: inspection (check 2): i.Truncated = true, want false")
+	}
+	if len(i.Selection.Command.Steps) != 0 {
+		t.Fatalf("invalid incomplete selection premise: inspection (check 3): len(i.Selection.Command.Steps) = %d, want %d", len(i.Selection.Command.Steps), 0)
+	}
+	if completeErr == nil {
+		t.Fatal("invalid incomplete selection premise: inspection (check 4): completeErr is nil, want non-nil")
+	}
+	if !c.Partial {
+		t.Fatal("invalid incomplete selection premise: inspection (check 5): c.Partial = false, want true")
+	}
+	if c.Truncated {
+		t.Fatal("invalid incomplete selection premise: inspection (check 6): c.Truncated = true, want false")
+	}
+	if len(c.Selection.Steps) != 0 {
+		t.Fatalf("invalid incomplete selection premise: inspection (check 7): len(c.Selection.Steps) = %d, want %d", len(c.Selection.Steps), 0)
+	}
+
+	schema := app.Schema()
+	declared := schema.Commands[schema.Root]
+	if len(declared.CommandDefaults) != 1 {
+		t.Fatalf("invalid root path or declared-default premise (check 1): len(declared.CommandDefaults) = %d, want %d", len(declared.CommandDefaults), 1)
+	}
+	if schema.Root == 0 {
+		t.Fatal("invalid root path or declared-default premise (check 2): schema.Root == 0 = true, want false")
+	}
+	if i.Selection.Command.Root != schema.Root {
+		t.Fatal("invalid root path or declared-default premise (check 3): i.Selection.Command.Root != schema.Root = true, want false")
+	}
+	if c.Selection.Root != schema.Root {
+		t.Fatal("invalid root path or declared-default premise (check 4): c.Selection.Root != schema.Root = true, want false")
+	}
+	if len(i.Selection.Command.Path) != 1 {
+		t.Fatalf("invalid root path or declared-default premise (check 5): len(i.Selection.Command.Path) = %d, want %d", len(i.Selection.Command.Path), 1)
+	}
+	if i.Selection.Command.Path[0] != schema.Root {
+		t.Fatal("invalid root path or declared-default premise (check 6): i.Selection.Command.Path[0] != schema.Root = true, want false")
+	}
+	if len(c.Selection.Path) != 1 {
+		t.Fatalf("invalid root path or declared-default premise (check 7): len(c.Selection.Path) = %d, want %d", len(c.Selection.Path), 1)
+	}
+	if c.Selection.Path[0] != schema.Root {
+		t.Fatal("invalid root path or declared-default premise (check 8): c.Selection.Path[0] != schema.Root = true, want false")
+	}
+
+	failure := clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present())
+	inspection.Require(t, failure)
+	completion.Require(t, failure)
+}
+
+func TestIncompleteNamespaceLeavesActionSelectionUnknown(t *testing.T) {
+	t.Parallel()
+	app := proofBoundaryProviderApplication(t)
+	ctx := t.Context()
+	proof := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	raw, err := proof.Inspection()
+	rootRecord := raw.Commands[raw.Selection.Command.Root]
+	if err == nil {
+		t.Fatal("incomplete namespace premise: root (check 1): err is nil, want non-nil")
+	}
+	if rootRecord.NamespaceCompleteness != cli.CommandNamespaceIncomplete {
+		t.Fatal("incomplete namespace premise: root (check 2): rootRecord.NamespaceCompleteness != cli.CommandNamespaceIncomplete = true, want false")
+	}
+
+	if raw.Selection.Command.Selected == 0 {
+		t.Fatal("incomplete namespace action premise: command (check 1): raw.Selection.Command.Selected == 0 = true, want false")
+	}
+	if raw.Selection.Action.Selected != cli.InvocationActionUnknown {
+		t.Fatal("incomplete namespace action premise: command (check 2): raw.Selection.Action.Selected != cli.InvocationActionUnknown = true, want false")
+	}
+
+	failure := clitest.FailsWith(clitest.Diagnostic(cli.DiagnosticCommandProviderFailure).Present())
+	proof.Require(t, failure)
+}
+
+func TestCompleteInspectionProvesUnselectedEntryAndActionEntry(t *testing.T) {
+	t.Parallel()
+	type config struct{}
+	definition := cli.Definition[config]{
+		Name:    "selection-negations",
+		Release: cli.Release.SemVer("1.0.0"),
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "serve",
+			})
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "status",
+			})
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	request := cli.InspectionRequest{
+		Args: []string{"serve"},
+	}
+	inspection := clitest.Inspect(ctx, app, request)
+	root := clitest.RootCommand()
+	unselectedEntry := root.Command("status").CanonicalEntry()
+	unselectedActionEntry := root.ActionEntries(cli.InvocationActionHelp).Long("--help")
+	inspectionExpectations := []clitest.InspectionExpectation{
+		clitest.InspectionReady(),
+		clitest.Command("status").NotSelected(),
+		unselectedEntry.NotSelected(),
+		unselectedActionEntry.NotSelected(),
+	}
+	inspection.Require(t, inspectionExpectations...)
+}
+
+func TestDiagnosticLimitPreservesPublishedSelection(t *testing.T) {
+	t.Parallel()
+	type config struct{ A, B bool }
+	definition := cli.Definition[config]{
+		Name: "truncated-selection",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.Bool(&root.Config.A).Occurrences(cli.Count.OneOrMore()).Long("a")
+			root.Flags.Bool(&root.Config.B).Occurrences(cli.Count.OneOrMore()).Long("b")
+			root.Arguments.Form(func(form *cli.ArgumentFormBuilder[config]) {
+				form.Literal("fixed")
+			})
+			root.Subcommands.Command(cli.Command[config]{
+				Name: "leaf",
+			}).Default()
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	request := cli.InspectionRequest{
+		Limits: cli.AnalysisLimits{
+			Diagnostics: 1,
+		},
+	}
+	proof := clitest.Inspect(ctx, app, request)
+	observed, err := proof.Inspection()
+	if err == nil {
+		t.Fatal("invalid truncated premise: truncated (check 1): err is nil, want non-nil")
+	}
+	if !observed.Truncated {
+		t.Fatal("invalid truncated premise: truncated (check 2): observed.Truncated = false, want true")
+	}
+	if len(observed.Diagnostics) != 1 {
+		t.Fatalf("invalid truncated premise: truncated (check 3): len(observed.Diagnostics) = %d, want %d", len(observed.Diagnostics), 1)
+	}
+
+	failure := clitest.FailsWith(clitest.DiagnosticAt(0).Present())
+	for _, step := range observed.Selection.Command.Steps {
+		if step.Entry == 999999 || step.Default == 999999 {
+			t.Fatal("unexpected selection identity")
 		}
-		if steps[0].Kind != cli.CommandSelectionStepEntry {
-			t.Fatalf("shortcut selection step (check 3): steps[0].Kind = %v, want %v", steps[0].Kind, cli.CommandSelectionStepEntry)
-		}
+	}
+	proof.Require(t, failure, clitest.CommandEntryByID(999999).NotSelected(), clitest.CommandDefaultByID(999999).NotSelected())
+}
+
+func TestSelectionRelationshipsAcrossOperations(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Selector string }
+	run := func(context.Context, *config) error { return nil }
+	definition := cli.Definition[config]{
+		Name:    "tool",
+		Release: cli.Release.SemVer("1.0.0"),
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Run: run,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			selector := root.Values.String(&root.Config.Selector)
+			root.Values.Default(selector, "a")
+			run := func(context.Context, *config) error { return nil }
+			command := cli.Command[config]{
+				Name: "first",
+				Run:  run,
+			}
+			root.Subcommands.Command(command).DefaultWhen(root.When.Matches(selector, "a"))
+			secondRun := func(context.Context, *config) error { return nil }
+			secondCommand := cli.Command[config]{
+				Name: "second",
+				Run:  secondRun,
+			}
+			root.Subcommands.Command(secondCommand).DefaultWhen(root.When.Matches(selector, "b"))
+		},
+	}
+	app := clitest.Compile(t, definition)
+	schema := clitest.Schema(app)
+	reference := clitest.Reference(app, cli.ReferenceOptions{})
+	ctx := t.Context()
+	defaultSelection := clitest.Inspect(ctx, app, cli.InspectionRequest{})
+	request := cli.InspectionRequest{
+		Args: []string{"first"},
+	}
+	explicitSelection := clitest.Inspect(ctx, app, request)
+	actionSelectionRequest := cli.InspectionRequest{
+		Args: []string{"--version"},
+	}
+	actionSelection := clitest.Inspect(ctx, app, actionSelectionRequest)
+	// A distinct application with the known provider-failure premise. Never
+	// infer that a missing detail from this application belongs to another.
+	partialDefinition := cli.Definition[struct{}]{
+		Name: "partial",
+		Help: cli.HelpConfig{
+			Disabled: true,
+		},
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Declare: func(root *cli.CommandBuilder[struct{}]) {
+			root.Subcommands.Command(cli.Command[struct{}]{
+				Name: "leaf",
+			}).Default()
+			provideCommands := func(context.Context, *cli.CommandBatch[struct{}]) error { return errors.New("provider failure") }
+			root.Subcommands.CommandsFrom(provideCommands)
+		},
+	}
+	partialApp := clitest.Compile(t, partialDefinition)
+	partial := clitest.Inspect(ctx, partialApp, cli.InspectionRequest{})
+	rawPartial, partialErr := partial.Inspection()
+	if partialErr == nil {
+		t.Fatal("partial namespace (check 1): partialErr is nil, want non-nil")
+	}
+	if len(rawPartial.Diagnostics) == 0 {
+		t.Fatal("partial namespace (check 2): len(rawPartial.Diagnostics) == 0 = true, want false")
+	}
+	if rawPartial.Commands[rawPartial.Selection.Command.Root].NamespaceCompleteness == cli.CommandNamespaceComplete {
+		t.Fatal("partial namespace (check 3): rawPartial.Commands[rawPartial.Selection.Command.Root].NamespaceCompleteness == cli.CommandNamespaceComplete = true, want false")
+	}
+
+	conflictRequest := cli.InspectionRequest{
+		Args: []string{"--help", "--version"},
+	}
+	conflict := clitest.Inspect(ctx, app, conflictRequest)
+	rawConflict, conflictErr := conflict.Inspection()
+	if conflictErr == nil {
+		t.Fatal("action conflict (check 1): conflictErr is nil, want non-nil")
+	}
+	if rawConflict.Selection.Action.Selected != cli.InvocationActionUnknown {
+		t.Fatal("action conflict (check 2): rawConflict.Selection.Action.Selected != cli.InvocationActionUnknown = true, want false")
+	}
+
+	rawSchema := schema.Schema()
+	rawReference, referenceErr := reference.Reference()
+	rawDefault, defaultErr := defaultSelection.Inspection()
+	rawExplicit, explicitErr := explicitSelection.Inspection()
+	rawAction, actionErr := actionSelection.Inspection()
+	root := clitest.RootCommand()
+	first := root.Command("first")
+	firstDefault, secondDefault := root.DefaultAt(0), root.DefaultAt(1)
+	if referenceErr != nil {
+		t.Fatal("operations (check 1): referenceErr is non-nil, want nil")
+	}
+	if defaultErr != nil {
+		t.Fatal("operations (check 2): defaultErr is non-nil, want nil")
+	}
+	if explicitErr != nil {
+		t.Fatal("operations (check 3): explicitErr is non-nil, want nil")
+	}
+	if actionErr != nil {
+		t.Fatal("operations (check 4): actionErr is non-nil, want nil")
+	}
+	if rawDefault.Truncated {
+		t.Fatal("operations (check 5): rawDefault.Truncated = true, want false")
+	}
+	if rawExplicit.Truncated {
+		t.Fatal("operations (check 6): rawExplicit.Truncated = true, want false")
+	}
+	if rawAction.Truncated {
+		t.Fatal("operations (check 7): rawAction.Truncated = true, want false")
+	}
+
+	rootSchema := rawSchema.Commands[rawSchema.Root]
+	if len(rootSchema.CommandDefaults) != 2 {
+		t.Fatalf("selection premises (check 1): len(rootSchema.CommandDefaults) = %d, want %d", len(rootSchema.CommandDefaults), 2)
+	}
+	if len(rawReference.Commands[rawSchema.Root].CommandDefaults) != 2 {
+		t.Fatalf("selection premises (check 2): len(rawReference.Commands[rawSchema.Root].CommandDefaults) = %d, want %d", len(rawReference.Commands[rawSchema.Root].CommandDefaults), 2)
+	}
+	if len(rawDefault.Commands[rawSchema.Root].CommandDefaults) != 2 {
+		t.Fatalf("selection premises (check 3): len(rawDefault.Commands[rawSchema.Root].CommandDefaults) = %d, want %d", len(rawDefault.Commands[rawSchema.Root].CommandDefaults), 2)
+	}
+	if len(rawExplicit.Selection.Command.Steps) != 1 {
+		t.Fatalf("selection premises (check 4): len(rawExplicit.Selection.Command.Steps) = %d, want %d", len(rawExplicit.Selection.Command.Steps), 1)
+	}
+	if len(rawDefault.Selection.Command.Steps) != 1 {
+		t.Fatalf("selection premises (check 5): len(rawDefault.Selection.Command.Steps) = %d, want %d", len(rawDefault.Selection.Command.Steps), 1)
+	}
+	if rawAction.Selection.Action.Selected != cli.InvocationActionVersion {
+		t.Fatal("selection premises (check 6): rawAction.Selection.Action.Selected != cli.InvocationActionVersion = true, want false")
+	}
+	if rawAction.Selection.Action.Entry == 0 {
+		t.Fatal("selection premises (check 7): rawAction.Selection.Action.Entry == 0 = true, want false")
+	}
+
+	version := clitest.InvocationAction(cli.InvocationActionVersion)
+	entry := clitest.ActionEntryByID(rawAction.Selection.Action.Entry)
+	t.Run("selected-exact-action-entry", func(t *testing.T) {
+		t.Parallel()
+		actionSelection.Require(t, version.SelectedEntry(entry))
+	})
+	t.Run("reference-defaults", func(t *testing.T) {
+		t.Parallel()
+		reference.Require(t, root.DefaultsExactly(firstDefault, secondDefault))
+	})
+	t.Run("inspection-defaults", func(t *testing.T) {
+		t.Parallel()
+		defaultSelection.Require(t, root.DefaultsExactly(firstDefault, secondDefault))
+	})
+	t.Run("selected-exact-command-entry", func(t *testing.T) {
+		t.Parallel()
+		explicitSelection.Require(t, clitest.CommandEntryByID(rawExplicit.Selection.Command.Steps[0].Entry).Selected())
+	})
+	t.Run("selected-entry", func(t *testing.T) {
+		t.Parallel()
+		explicitSelection.Require(t, first.CanonicalEntry().Selected())
+	})
+}
+
+func TestKnownSelectionWithUnavailableRelatedCoordinates(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ A, B int }
+	definitionRun := func(context.Context, *config) error { return nil }
+	definition := cli.Definition[config]{
+		Name:    "tool",
+		Release: cli.Release.SemVer("1.0.0"),
+		ShellCompletion: cli.ShellCompletion{
+			Disabled: true,
+		},
+		Run: definitionRun,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			firstRun := func(context.Context, *config) error { return nil }
+			command := cli.Command[config]{
+				Name: "first",
+				Run:  firstRun,
+				Declare: func(b *cli.CommandBuilder[config]) {
+					b.Flags.Int(&b.Config.A).Long("a")
+					b.Flags.Int(&b.Config.B).Long("b")
+				},
+			}
+			root.Subcommands.Command(command).Default()
+			remoteCommand := cli.Command[config]{
+				Name: "remote",
+				Declare: func(b *cli.CommandBuilder[config]) {
+					provideCommands := func(context.Context, *cli.CommandBatch[config]) error { return errors.New("undemanded provider") }
+					b.Subcommands.CommandsFrom(provideCommands)
+				},
+			}
+			root.Subcommands.Command(remoteCommand)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	ctx := t.Context()
+	request := cli.InspectionRequest{
+		Args: []string{"--version"},
+	}
+	versionSelection := clitest.Inspect(ctx, app, request)
+	rawVersion, versionErr := versionSelection.Inspection()
+	if versionErr != nil {
+		t.Fatal("version premise (check 1): versionErr is non-nil, want nil")
+	}
+	if rawVersion.Selection.Action.Selected != cli.InvocationActionVersion {
+		t.Fatal("version premise (check 2): rawVersion.Selection.Action.Selected != cli.InvocationActionVersion = true, want false")
+	}
+	if rawVersion.Selection.Action.Entry == 0 {
+		t.Fatal("version premise (check 3): rawVersion.Selection.Action.Entry == 0 = true, want false")
+	}
+
+	truncatedRequest := cli.InspectionRequest{
+		Args: []string{"--a", "x", "--b", "y"},
+		Limits: cli.AnalysisLimits{
+			Diagnostics: 1,
+		},
+	}
+	truncated := clitest.Inspect(ctx, app, truncatedRequest)
+	rawTruncated, truncatedErr := truncated.Inspection()
+	if truncatedErr == nil {
+		t.Fatal("truncated default premise (check 1): truncatedErr is nil, want non-nil")
+	}
+	if !rawTruncated.Truncated {
+		t.Fatal("truncated default premise (check 2): rawTruncated.Truncated = false, want true")
+	}
+	if rawTruncated.Selection.Action.Selected != cli.InvocationActionRun {
+		t.Fatal("truncated default premise (check 3): rawTruncated.Selection.Action.Selected != cli.InvocationActionRun = true, want false")
+	}
+	if len(rawTruncated.Selection.Command.Steps) != 1 {
+		t.Fatalf("truncated default premise (check 4): len(rawTruncated.Selection.Command.Steps) = %d, want %d", len(rawTruncated.Selection.Command.Steps), 1)
+	}
+	if rawTruncated.Selection.Command.Steps[0].Kind != cli.CommandSelectionStepDefault {
+		t.Fatalf("truncated default premise (check 5): rawTruncated.Selection.Command.Steps[0].Kind = %v, want %v", rawTruncated.Selection.Command.Steps[0].Kind, cli.CommandSelectionStepDefault)
+	}
+	if len(rawTruncated.Selection.Command.Steps[0].Commands) != 2 {
+		t.Fatalf("truncated default premise (check 6): len(rawTruncated.Selection.Command.Steps[0].Commands) = %d, want %d", len(rawTruncated.Selection.Command.Steps[0].Commands), 2)
 	}
 }

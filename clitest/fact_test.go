@@ -82,3 +82,79 @@ func valueFactApplication(t *testing.T) cli.Application {
 	}
 	return clitest.Compile(t, definition)
 }
+
+// A fact's value identity is only legitimate after the fact relation itself
+// is established. An ordinary scalar does not acquire fact ownership.
+func TestFactValueRelationRequiresFact(t *testing.T) {
+	t.Parallel()
+	type config struct{ Path, Fact string }
+	run := func(context.Context, *config) error { return nil }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Run:  run,
+		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.String(&root.Config.Path).Long("path")
+			resolve := func(context.Context, *config, cli.Dependencies) (string, error) { return "actual-fact", nil }
+			root.Facts.Resolve(&root.Config.Fact, resolve)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	schema := clitest.Schema(app)
+	reference := clitest.Reference(app, cli.ReferenceOptions{})
+	ctx := t.Context()
+	request := cli.InspectionRequest{
+		Args: []string{"--path", "alpha"},
+	}
+	proof := clitest.Inspect(ctx, app, request)
+	s := schema.Schema()
+	rootRecord := s.Commands[s.Root]
+	i, err := proof.Inspection()
+	if err != nil {
+		t.Fatal("invalid fact relation premise (check 1): err is non-nil, want nil")
+	}
+	if i.Truncated {
+		t.Fatal("invalid fact relation premise (check 2): i.Truncated = true, want false")
+	}
+	if len(rootRecord.Facts) != 1 {
+		t.Fatalf("invalid fact relation premise (check 3): len(rootRecord.Facts) = %d, want %d", len(rootRecord.Facts), 1)
+	}
+	if len(rootRecord.Flags) != 1 {
+		t.Fatalf("invalid fact relation premise (check 4): len(rootRecord.Flags) = %d, want %d", len(rootRecord.Flags), 1)
+	}
+	if len(i.Tokens) != 2 {
+		t.Fatal("invalid fact relation premise (check 5): len(i.Tokens) != 2 = true, want false")
+	}
+
+	factID, scalarID := rootRecord.Facts[0], s.Flags[rootRecord.Flags[0]].Destination
+	if scalarID == 0 {
+		t.Fatal("invalid distinct scalar/fact premise (check 1): scalarID == 0 = true, want false")
+	}
+	if factID == scalarID {
+		t.Fatal("invalid distinct scalar/fact premise (check 2): factID == scalarID = true, want false")
+	}
+	if i.Tokens[1].Destination != scalarID {
+		t.Fatal("invalid distinct scalar/fact premise (check 3): i.Tokens[1].Destination != scalarID = true, want false")
+	}
+
+	fact := clitest.FactByID(factID).Value()
+	scalar := clitest.ValueByID(scalarID)
+	falseFact := clitest.FactByID(scalarID).Value()
+	expectations := []clitest.SchemaExpectation{
+		fact.Exists(),
+		scalar.Exists(),
+		falseFact.DoesNotExist(),
+	}
+	schema.Require(t, expectations...)
+	referenceExpectations := []clitest.ReferenceExpectation{
+		fact.Exists(),
+		scalar.Exists(),
+		falseFact.DoesNotExist(),
+	}
+	reference.Require(t, referenceExpectations...)
+	proofExpectations := []clitest.InspectionExpectation{
+		scalar.Text("alpha"),
+		falseFact.NotObserved(),
+		clitest.TokenAt(1).OwnedBy(scalar),
+	}
+	proof.Require(t, proofExpectations...)
+}
