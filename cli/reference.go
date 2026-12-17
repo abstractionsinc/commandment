@@ -1522,6 +1522,7 @@ func referenceAdvisories(localization localizationSnapshot, locale string, sourc
 			Activation:       item.Activation,
 			Reachability:     item.Reachability,
 			Subjects:         append([]ValueID(nil), item.Subjects...),
+			MessageArguments: append([]AdvisoryMessageArgument(nil), item.MessageArguments...),
 			Dependencies:     append([]ValueID(nil), item.Dependencies...),
 		}
 	}

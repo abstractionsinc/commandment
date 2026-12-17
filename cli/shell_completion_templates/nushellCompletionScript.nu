@@ -32,7 +32,7 @@ def __completion_@@ID@@_request [shell_version: string, arguments: list<string>,
         $lines = ($lines | append $"word\t($item.index)\t(__completion_@@ID@@_record_escape $item.item)\t($fidelity)")
     }
     $lines = ($lines | append "matching\tvalue-prefix")
-    $lines = ($lines | append "capability\tdescriptions")
+    @@DESCRIPTION_CAPABILITY@@
     $lines = ($lines | append "end")
     ($lines | str join (char newline)) + (char newline)
 }

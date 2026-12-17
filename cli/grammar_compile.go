@@ -296,7 +296,7 @@ func applySpellingDirective(config spellingAcceptanceConfig, directive spellingD
 }
 
 func prepareFlagSpellingGrammar(kind flagSpellingKind, producer flagProducerKind, config spellingAcceptanceConfig) (FlagValueMode, []flagValueForm, bool, bool) {
-	if config.shadowInherited && kind != flagSpellingLong {
+	if config.shadowInherited && kind != flagSpellingLong && kind != flagSpellingShort {
 		return FlagValueModeUnknown, nil, false, false
 	}
 	if producer == flagProducerCount {

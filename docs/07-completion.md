@@ -197,6 +197,7 @@ Keep those proof boundaries separate.
 
 - `Application.Complete` proves semantic partial-input behavior.
 - `ShellCompletionScript` proves canonical generation for a provider.
+- `ShellCompletionScriptWithOptions` also accepts `OmitDescriptions` and an optional syntax target; zero options preserve ordinary generation.
 - `ShellCompletionScriptForVersion` proves target-specific generation when that provider supports it.
 - `shelltest` proves the real shell/editor boundary.
 
@@ -327,7 +328,7 @@ environment-variables
 
 Unknown optional capability tokens are treated as unsupported rather than corrupting the core request. Commandment emits capability-gated response material only when the adapter requested the corresponding known capability.
 
-Native enumeration stays shell-owned. When the semantic completion result requests a native category the adapter declared it can perform, the response identifies that active native kind and the shell carries out the enumeration. Commandment does not send its internal target or fallback graph across the adapter protocol.
+Native enumeration stays shell-owned. Callback native file intent may specify `Extensions`, and directory intent may specify `Directory` as an enumeration root. Clients advertise `file-extensions` and `directory-root`; unsupported filters do not become unrestricted requests. When the semantic completion result requests a native category the adapter declared it can perform, the response identifies that active native kind and the shell carries out the enumeration. Commandment does not send its internal target or fallback graph across the adapter protocol.
 
 ## The response contains only shell-actionable completion material
 
@@ -540,7 +541,7 @@ The required JSON response fields are `failed`, `replace`, `spacing`, and `items
 }
 ```
 
-`replacement` is an optional nonempty string array and is distinct from the top-level replacement span. `match_ranges` is an optional array of byte ranges with `start` and `end`. `commit_characters` is an optional array of one-rune strings. `groups` is an optional array of `id` and `label` objects. `messages` is an optional array whose `kind` is `information`, `warning`, or `error` and whose `text` carries the message. `native` is an optional array using the native capability tokens listed above. `delegation` is an optional object with `args` and a cursor containing `argument` and `byte`.
+`replacement` is an optional nonempty string array and is distinct from the top-level replacement span. `match_ranges` is an optional array of byte ranges with `start` and `end`. `commit_characters` is an optional array of one-rune strings. `groups` is an optional array of `id` and `label` objects. `messages` is an optional array whose `kind` is `information`, `warning`, or `error` and whose `text` carries the message. `native` is an optional array using the native capability tokens listed above. Negotiated filters appear in optional `native_filters` entries indexed into `native`, with `extensions` or `directory`. `delegation` is an optional object with `args` and a cursor containing `argument` and `byte`.
 
 `kind`, when present, is one of the public completion candidate tokens.
 
@@ -585,6 +586,8 @@ item-commit-character <item-index> <character-index> <value>
 group                 <index> <id> <label>
 message               <index> <information|warning|error> <text>
 native                <index> <kind>
+native-extension      <index> <literal-suffix>
+native-directory      <index> <literal-root>
 delegation            <cursor-argument> <cursor-byte>
 delegation-arg        <index> <value>
 end
@@ -596,6 +599,6 @@ end
 
 A discovery callback receives `CommandCandidate.Partial` for an unfinished name. With the cursor immediately after `pkg:` in `pkg:index:Thing`, use `pkg:` as the query. A pending flag value belongs to the flag. An exact known command needs no discovery.
 
-Register `DelegateCompletionBy` on the delegated term when the downstream tool provides completion. With `PreferSubcommands`, a viable canonical child prefix stays with Commandment. An operand that cannot name a child transfers to the downstream completer. Preserve its argument boundaries and cursor.
+Register `DelegateCompletionBy` on the delegated term to return a structured handoff. Alternatively, register `CompleteBy` with a `DelegatedCompleter` to return an authoritative `CompletionContribution` after transfer; it receives the complete delegated arguments, relative cursor and working directory. It may request `PreserveOrder` without bypassing matching or limits. Do not register both. With `PreferSubcommands`, a viable canonical child prefix stays with Commandment. An operand that cannot name a child transfers to the downstream completer. Preserve its argument boundaries and cursor.
 
 Continue with [Evolving a CLI](08-evolving-a-cli.md) for the release model that completion can project, or [Testing Shell Integrations with shelltest](13-testing-shell-integrations-with-shelltest.md) when the shell/editor boundary is the thing you need to prove.

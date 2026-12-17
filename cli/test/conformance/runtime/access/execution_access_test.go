@@ -1390,3 +1390,45 @@ func TestAccessValuePreservesNamedTypedDestination(t *testing.T) {
 		t.Fatalf("typed Access value = %q, want fast", observed)
 	}
 }
+
+func TestAccessCommandPathUsesCanonicalDynamicSelection(t *testing.T) {
+	t.Parallel()
+	type config struct{ Path []string }
+	var paths [][]string
+	var childPath []string
+	capture := func(ctx context.Context, cfg *config, next cli.MiddlewareNext) error {
+		paths = append(paths, cfg.Path)
+		return next(ctx)
+	}
+	list := cli.Command[config]{
+		Name: "list", Aliases: cli.Aliases("ls"),
+		Declare: func(cb *cli.CommandBuilder[config]) { cb.Access.CommandPath(&cb.Config.Path) },
+		Run: func(_ context.Context, cfg *config) error {
+			childPath = slices.Clone(cfg.Path)
+			cfg.Path[0] = "changed"
+			return nil
+		},
+	}
+	definition := cli.Definition[config]{
+		Name: "tool", Middleware: []cli.Middleware[config]{capture},
+		Declare: func(cb *cli.CommandBuilder[config]) {
+			cb.Access.CommandPath(&cb.Config.Path)
+			cb.Subcommands.CommandsFrom(func(_ context.Context, batch *cli.CommandBatch[config]) error {
+				batch.Command(list)
+				return nil
+			})
+		},
+		Run: func(context.Context, *config) error { return nil },
+	}
+	app := clitest.Compile(t, definition)
+	clitest.Schema(app).Require(t, clitest.RootCommand().ExecutionAccessExactly(clitest.ExecutionAccess{CommandPath: true}))
+	if err := app.Run(t.Context(), cli.RunRequest{Args: []string{"ls"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run(t.Context(), cli.RunRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || !slices.Equal(paths[0], []string{"tool", "list"}) || !slices.Equal(paths[1], []string{"tool"}) || !slices.Equal(childPath, []string{"tool", "list"}) {
+		t.Fatalf("root paths=%q, child path=%q; want [[tool list] [tool]], [tool list]", paths, childPath)
+	}
+}

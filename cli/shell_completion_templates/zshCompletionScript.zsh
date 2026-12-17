@@ -95,7 +95,7 @@ __completion_@@ID@@_request() {
         index=$((index + 1))
     done
     request_buffer=$request_buffer$'matching\tprefix\n'
-    request_buffer=$request_buffer$'capability\tdescriptions\n'
+    @@DESCRIPTION_CAPABILITY@@
     request_buffer=$request_buffer$'capability\tgroups\n'
     request_buffer=$request_buffer$'end\n'
     REPLY=$request_buffer

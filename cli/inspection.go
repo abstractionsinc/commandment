@@ -398,8 +398,9 @@ type AdvisoryReference struct {
 	Activation   *ConditionExpression
 	Reachability Reachability
 
-	Subjects     []ValueID
-	Dependencies []ValueID
+	Subjects         []ValueID
+	MessageArguments []AdvisoryMessageArgument
+	Dependencies     []ValueID
 }
 
 // NoticeSuppressionLocator identifies one notice-suppression declaration in the operation-effective
@@ -1056,8 +1057,9 @@ type AdvisoryInspection struct {
 	ActivationOutcome EvaluationOutcome
 	Reachability      Reachability
 
-	Subjects     []ValueID
-	Dependencies []ValueID
+	Subjects         []ValueID
+	MessageArguments []AdvisoryMessageArgument
+	Dependencies     []ValueID
 }
 
 // NoticeSuppressionInspection records one notice-suppression declaration and its evaluated

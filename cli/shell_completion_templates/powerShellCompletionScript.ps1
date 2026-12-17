@@ -138,7 +138,7 @@ function Completion_@@ID@@_Complete {
         $lines.Add("word@@BT@@t$i@@BT@@t$(Completion_@@ID@@_RecordEscape $argsList[$i])@@BT@@t$($fidelityList[$i])")
     }
     $lines.Add("matching@@BT@@tprefix")
-    $lines.Add("capability@@BT@@tdescriptions")
+    @@DESCRIPTION_CAPABILITY@@
     $lines.Add("capability@@BT@@tcandidate-kinds")
     $lines.Add('end')
     # Native-command pipeline input contributes the terminating newline.

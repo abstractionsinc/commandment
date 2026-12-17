@@ -1300,3 +1300,54 @@ func TestShellCompletionCatalogSubsetPreservesIdentityAndOrder(t *testing.T) {
 		t.Fatalf("subset shell catalog order = %q, want %q", got, want)
 	}
 }
+
+func TestShellCompletionDescriptionGenerationOption(t *testing.T) {
+	t.Parallel()
+	provider := cli.Shell.Custom("probe", func(generation cli.ShellCompletionGeneration) (string, error) {
+		if generation.OmitDescriptions {
+			return generation.TargetVersion + ":omitted", nil
+		}
+		return generation.TargetVersion + ":included", nil
+	})
+	app := clitest.Compile(t, cli.Definition[struct{}]{Name: "tool"})
+	ordinary, err := app.ShellCompletionScript(provider)
+	if err != nil || ordinary != ":included" {
+		t.Fatalf("default generation = %q, %v; want :included", ordinary, err)
+	}
+	suppressed, err := app.ShellCompletionScriptWithOptions(provider, cli.ShellCompletionOptions{TargetVersion: "2", OmitDescriptions: true})
+	if err != nil || suppressed != "2:omitted" {
+		t.Fatalf("option generation = %q, %v; want 2:omitted", suppressed, err)
+	}
+}
+
+func TestShellCompletionDescriptionCapabilityIsOptional(t *testing.T) {
+	t.Parallel()
+	app := clitest.Compile(t, cli.Definition[struct{}]{Name: "tool"})
+	for _, tc := range []struct {
+		name       string
+		provider   cli.ShellCompletionProvider
+		version    string
+		capability string
+	}{
+		{"fish", cli.Shell.Fish, "", `capability\tdescriptions`},
+		{"zsh", cli.Shell.Zsh, "", `capability\tdescriptions`},
+		{"powershell", cli.Shell.PowerShell, "", "capability`tdescriptions"},
+		{"elvish", cli.Shell.Elvish, "", `capability\tdescriptions`},
+		{"elvish 0.11", cli.Shell.Elvish, "0.11", `capability\tdescriptions`},
+		{"elvish 0.12", cli.Shell.Elvish, "0.12", `capability\tdescriptions`},
+		{"nushell", cli.Shell.Nushell, "", `capability\tdescriptions`},
+		{"nushell 0.72", cli.Shell.Nushell, "0.72", `capability\tdescriptions`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ordinary, err := app.ShellCompletionScriptWithOptions(tc.provider, cli.ShellCompletionOptions{TargetVersion: tc.version})
+			if err != nil || !strings.Contains(ordinary, tc.capability) {
+				t.Fatalf("default description capability absent: %v", err)
+			}
+			suppressed, err := app.ShellCompletionScriptWithOptions(tc.provider, cli.ShellCompletionOptions{TargetVersion: tc.version, OmitDescriptions: true})
+			if err != nil || strings.Contains(suppressed, tc.capability) || !strings.Contains(suppressed, "_COMPLETE") {
+				t.Fatalf("suppressed generation retains description capability or loses activation: %v", err)
+			}
+		})
+	}
+}

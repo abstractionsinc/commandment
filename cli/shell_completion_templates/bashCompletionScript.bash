@@ -43,6 +43,8 @@ __completion_@@ID@@_request() {
     printf 'native-capability\tpaths\n'
     printf 'native-capability\tfiles\n'
     printf 'native-capability\tdirectories\n'
+    printf 'native-capability\tfile-extensions\n'
+    printf 'native-capability\tdirectory-root\n'
     printf 'native-capability\texecutables\n'
     printf 'native-capability\tusers\n'
     printf 'native-capability\thosts\n'
@@ -233,7 +235,18 @@ __completion_@@ID@@_enumerate() {
 }
 
 __completion_@@ID@@_native() {
-    local kind=$1 seed=$2 prefix=$3 suffix=$4 candidate literal_anchor=false
+    local kind=$1 seed=$2 prefix=$3 suffix=$4 root=$5 candidate literal_anchor=false
+    shift 5
+    local extension eligible root_prefix=''
+    local -a extensions=("$@")
+    if [[ -n $root ]]; then
+        # A restricted directory root accepts literal relative seeds only.
+        case $seed in /*|~*|'$'*) return 0 ;; esac
+        case /$seed/ in */../*) return 0 ;; esac
+        root_prefix=${root%/}/
+        [[ $root_prefix == /* ]] || root_prefix=./$root_prefix
+        seed=$root_prefix$seed
+    fi
     local -a generated=() native_directories=()
     # Quoting can make an otherwise expandable leading spelling literal.
     # Ask the native filesystem enumerator for the literal relative path.
@@ -259,6 +272,22 @@ __completion_@@ID@@_native() {
         *) return 0 ;;
     esac
     for candidate in "${generated[@]}"; do
+        if [[ -n $root_prefix ]]; then
+            [[ $candidate == "$root_prefix"* ]] || continue
+            candidate=${candidate#"$root_prefix"}
+        fi
+        if ((${#extensions[@]} > 0)); then
+            eligible=false
+            # Preserve native directory navigation and literal file suffixes.
+            if [[ -d $candidate ]]; then eligible=true; fi
+            for extension in "${extensions[@]}"; do
+                [[ $candidate != *"$extension" ]] || eligible=true
+            done
+            for directory in "${native_directories[@]}"; do
+                [[ $directory != "$candidate" ]] || eligible=true
+            done
+            [[ $eligible == true ]] || continue
+        fi
         if [[ $literal_anchor == true ]]; then
             [[ $candidate == ./* ]] || continue
             candidate=${candidate:2}
@@ -308,7 +337,7 @@ __completion_@@ID@@_complete() {
     ((status == 0)) || return 0
 
     local replace_argument=-1 replace_start=0 replace_end=0 result_spacing=default
-    local -a item_value item_replacement_present item_replacement item_replacement_count item_spacing native_kind
+    local -a item_value item_replacement_present item_replacement item_replacement_count item_spacing native_kind native_directory native_extension_owner native_extension
     local line tag decoded
     local -a fields
     local item_index replacement_index native_index
@@ -352,6 +381,19 @@ __completion_@@ID@@_complete() {
                 native_index=${fields[1]-}
                 [[ $native_index =~ ^[0-9]+$ ]] || continue
                 native_kind[native_index]=${fields[2]-}
+                ;;
+            native-extension)
+                native_index=${fields[1]-}
+                [[ $native_index =~ ^[0-9]+$ ]] || continue
+                printf -v decoded '%b' "${fields[2]-}"
+                native_extension_owner+=("$native_index")
+                native_extension+=("$decoded")
+                ;;
+            native-directory)
+                native_index=${fields[1]-}
+                [[ $native_index =~ ^[0-9]+$ ]] || continue
+                printf -v decoded '%b' "${fields[2]-}"
+                native_directory[native_index]=$decoded
                 ;;
             end)
                 saw_end=true
@@ -474,9 +516,16 @@ __completion_@@ID@@_complete() {
     # For an explicit native policy, establish individual host feasibility
     # before enumeration. Default is a host choice over the actual population.
     if [[ $native_seed_ok == true ]] && __completion_@@ID@@_spacing_effect "$native_spacing" "$has_suffix" "$next_character" "$supports_nospace" "$inside_word"; then
-        for kind in "${native_kind[@]}"; do
-            local prior_native=${#COMPREPLY[@]}
-            __completion_@@ID@@_native "$kind" "$native_seed" "$prefix" "$suffix"
+        for native_index in "${!native_kind[@]}"; do
+            kind=${native_kind[native_index]}
+            local prior_native=${#COMPREPLY[@]} extension_index
+            local -a extensions=()
+            for extension_index in "${!native_extension_owner[@]}"; do
+                if [[ ${native_extension_owner[extension_index]} == "$native_index" ]]; then
+                    extensions+=("${native_extension[extension_index]}")
+                fi
+            done
+            __completion_@@ID@@_native "$kind" "$native_seed" "$prefix" "$suffix" "${native_directory[native_index]-}" "${extensions[@]}"
             if ((${#COMPREPLY[@]} > prior_native)); then
                 case $kind in paths|files|directories) ;; *) native_paths_only=false ;; esac
             fi

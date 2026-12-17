@@ -407,6 +407,13 @@ type ShellCompletionProvider func() shellCompletionDescriptor
 // generation value and safe for concurrent calls.
 type ShellCompletionGenerator func(ShellCompletionGeneration) (string, error)
 
+// ShellCompletionOptions configures artifact syntax and description requests.
+// Its zero value selects the canonical artifact with descriptions enabled.
+type ShellCompletionOptions struct {
+	TargetVersion    string
+	OmitDescriptions bool
+}
+
 // ShellCompletionGeneration is the complete public generation context available
 // to built-in and custom shell providers. TargetVersion selects artifact syntax
 // only and is never the discovered runtime shell version. ActivationEnvironment
@@ -417,6 +424,7 @@ type ShellCompletionGeneration struct {
 	TargetVersion         string
 	ActivationEnvironment string
 	ActivationValue       string
+	OmitDescriptions      bool
 }
 
 type shellCompletionDescriptor struct {

@@ -1141,6 +1141,7 @@ func (s *batchStaging) stagePolicies() {
 	ruleDependencies := make([][]dependencyRequirement, len(declarations.order))
 
 	advisorySubjects := make([][]ValueID, len(declarations.order))
+	advisoryMessageArguments := make([][]AdvisoryMessageArgument, len(declarations.order))
 	advisoryDependencies := make([][]dependencyRequirement, len(declarations.order))
 
 	for index := range len(declarations.order) {
@@ -1198,6 +1199,8 @@ func (s *batchStaging) stagePolicies() {
 			switch recordValue.kind {
 			case advisoryDirectiveSubject:
 				advisorySubjects[advisoryIndex] = appendUniqueDestination(advisorySubjects[advisoryIndex], id)
+			case advisoryDirectiveMessageArgument:
+				advisoryMessageArguments[advisoryIndex] = append(advisoryMessageArguments[advisoryIndex], AdvisoryMessageArgument{Name: recordValue.name, Destination: id})
 			case advisoryDirectiveDependency:
 				requirement := acceptDependencyRequirement(id, recordValue.optional)
 				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], requirement)
@@ -1308,7 +1311,7 @@ func (s *batchStaging) stagePolicies() {
 			default:
 				panic("semantic: invalid Advisory definition")
 			}
-			definition := acceptAdvisory(recordValue.advisory, advisorySubjects[index], payload)
+			definition := acceptAdvisory(recordValue.advisory, advisorySubjects[index], advisoryMessageArguments[index], payload)
 			s.candidate.AdvisoryDefinition(ref, definition, position)
 		case declarationRecordNoticeSuppression:
 			owner := s.mustCommand(record.commandIndex)

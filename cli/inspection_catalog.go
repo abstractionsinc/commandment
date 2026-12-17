@@ -862,6 +862,7 @@ func inspectCommandRecord(value CommandReference, profile GrammarProfileID, avai
 			ActivationOutcome: EvaluationOutcomeUnknown,
 			Reachability:      advisory.Reachability,
 			Subjects:          append([]ValueID(nil), advisory.Subjects...),
+			MessageArguments:  append([]AdvisoryMessageArgument(nil), advisory.MessageArguments...),
 			Dependencies:      append([]ValueID(nil), advisory.Dependencies...),
 		}
 	}

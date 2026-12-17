@@ -225,6 +225,7 @@ func (s *staticAcceptance) stagePolicies() error {
 	ruleDependencies := make([][]dependencyRequirement, len(s.plan.records))
 
 	advisorySubjects := make([][]ValueID, len(s.plan.records))
+	advisoryMessageArguments := make([][]AdvisoryMessageArgument, len(s.plan.records))
 	advisoryDependencies := make([][]dependencyRequirement, len(s.plan.records))
 
 	for index := range len(s.plan.records) {
@@ -280,6 +281,8 @@ func (s *staticAcceptance) stagePolicies() error {
 			switch directive.kind {
 			case advisoryDirectiveSubject:
 				advisorySubjects[advisoryIndex] = appendUniqueDestination(advisorySubjects[advisoryIndex], id)
+			case advisoryDirectiveMessageArgument:
+				advisoryMessageArguments[advisoryIndex] = append(advisoryMessageArguments[advisoryIndex], AdvisoryMessageArgument{Name: directive.name, Destination: id})
 			case advisoryDirectiveDependency:
 				requirement := acceptDependencyRequirement(id, directive.optional)
 				advisoryDependencies[advisoryIndex] = appendUniqueDependency(advisoryDependencies[advisoryIndex], requirement)
@@ -393,7 +396,7 @@ func (s *staticAcceptance) stagePolicies() error {
 			default:
 				panic("semantic: invalid Advisory definition")
 			}
-			definition := acceptAdvisory(advisoryValue.advisory, advisorySubjects[index], payload)
+			definition := acceptAdvisory(advisoryValue.advisory, advisorySubjects[index], advisoryMessageArguments[index], payload)
 			s.candidate.AdvisoryDefinition(ref, definition, position)
 		case declarationRecordNoticeSuppression:
 			owner := s.mustCommand(record.commandIndex)
@@ -578,6 +581,18 @@ func (c *declarationCandidate) validatePolicyReferences(index referenceValidatio
 				rejected := semanticRejection(record.meta.position)
 				rejections = append(rejections, rejected)
 			}
+		}
+		names := make(map[string]struct{}, len(definition.messageArguments))
+		for _, argument := range definition.messageArguments {
+			destination, found := index.destinations[argument.Destination]
+			_, duplicate := names[argument.Name]
+			if !validAdvisoryArgumentName(argument.Name) || duplicate ||
+				!strings.Contains(definition.message, "{"+argument.Name+"}") ||
+				!slices.Contains(definition.subjects, argument.Destination) ||
+				!found || destination.sensitive || destination.definition.Kind() != destinationKindScalar {
+				rejections = append(rejections, semanticRejection(record.meta.position))
+			}
+			names[argument.Name] = struct{}{}
 		}
 		for _, dependency := range definition.dependencies() {
 			if !index.destinationInScope(record.command, dependency.destination) {

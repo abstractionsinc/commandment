@@ -82,13 +82,19 @@ func (a Application) Complete(ctx context.Context, request CompletionRequest) (C
 // an empty ShellCompletionGeneration.TargetVersion. The provider need not belong to the
 // Definition-owned shell-completion catalog.
 func (a Application) ShellCompletionScript(shell ShellCompletionProvider) (string, error) {
+	return a.ShellCompletionScriptWithOptions(shell, ShellCompletionOptions{})
+}
+
+// ShellCompletionScriptWithOptions generates an integration with the selected
+// syntax target and description policy, independently of the Definition catalog.
+func (a Application) ShellCompletionScriptWithOptions(shell ShellCompletionProvider, options ShellCompletionOptions) (string, error) {
 	if shell == nil {
 		return "", errInvalidShellCompletionProvider
 	}
 	model := a.mustStaticProgram()
 	application := model.Application()
 	descriptor := shell()
-	return descriptor.generate(application.name, "")
+	return descriptor.generate(application.name, options)
 }
 
 // ShellCompletionScriptForVersion returns the generated source artifact targeting a
@@ -98,16 +104,10 @@ func (a Application) ShellCompletionScript(shell ShellCompletionProvider) (strin
 // documented support contract. Custom generators receive version verbatim as
 // ShellCompletionGeneration.TargetVersion and own its interpretation and validation.
 func (a Application) ShellCompletionScriptForVersion(shell ShellCompletionProvider, version string) (string, error) {
-	if shell == nil {
-		return "", errInvalidShellCompletionProvider
-	}
 	if version == "" {
 		return "", errInvalidShellCompletionProvider
 	}
-	model := a.mustStaticProgram()
-	application := model.Application()
-	descriptor := shell()
-	return descriptor.generate(application.name, version)
+	return a.ShellCompletionScriptWithOptions(shell, ShellCompletionOptions{TargetVersion: version})
 }
 
 // Inspect analyzes one explicit invocation request without executing application handlers.

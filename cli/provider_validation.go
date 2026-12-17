@@ -609,7 +609,7 @@ func (v *batchValidation) validAdvisoryDirective(record declarationRecord, value
 		return false
 	}
 	switch value.kind {
-	case advisoryDirectiveSubject:
+	case advisoryDirectiveSubject, advisoryDirectiveMessageArgument:
 		return !value.optional
 	case advisoryDirectiveDependency:
 		return true

@@ -215,10 +215,18 @@ func runProjection(ctx context.Context, args []string) error {
 		Users                string
 		Hosts                string
 		EnvironmentVariables string
+		FilteredFiles        string
+		RootedDirectories    string
 	}
 	definition := cli.Definition[config]{
 		Name: "tool",
 		Declare: func(root *cli.CommandBuilder[config]) {
+			root.Flags.String(&root.Config.FilteredFiles).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				return cli.CompletionContribution{Native: &cli.CompletionNativeIntent{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: []string{".yaml", ".yml"}}}, nil
+			}).Long("filtered-files")
+			root.Flags.String(&root.Config.RootedDirectories).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				return cli.CompletionContribution{Native: &cli.CompletionNativeIntent{Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways, Directory: "config root"}}, nil
+			}).Long("rooted-directories")
 			root.Flags.String(&root.Config.Native).CompleteWith(cli.CompletionNativeFiles).Long("native")
 			root.Flags.String(&root.Config.Paths).CompleteWith(cli.CompletionNativePaths).Long("paths")
 			root.Flags.String(&root.Config.Directories).CompleteWith(cli.CompletionNativeDirectories).Long("directories")

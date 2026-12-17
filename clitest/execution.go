@@ -856,6 +856,7 @@ type ExecutionAccess struct {
 
 	Locale           bool
 	CommandSelection bool
+	CommandPath      bool
 	WorkingDirectory bool
 
 	Stdin  bool
@@ -930,6 +931,9 @@ func (e commandExecutionAccess) facilities(subject evaluationField, actual cli.E
 	}
 	if e.access.CommandSelection != actual.CommandSelection {
 		return facilityMismatch(subject, "CommandSelection", e.access.CommandSelection, actual.CommandSelection)
+	}
+	if e.access.CommandPath != actual.CommandPath {
+		return facilityMismatch(subject, "CommandPath", e.access.CommandPath, actual.CommandPath)
 	}
 	if e.access.WorkingDirectory != actual.WorkingDirectory {
 		return facilityMismatch(subject, "WorkingDirectory", e.access.WorkingDirectory, actual.WorkingDirectory)

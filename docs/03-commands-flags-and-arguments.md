@@ -404,7 +404,7 @@ Use `Schema` or `clitest.Schema` for static accepted grammar. Use `Inspect` when
 
 ## Choose who owns the next token
 
-If a child reuses one inherited long spelling, mark that local spelling with `ShadowInherited()`. For example, `cb.Flags.String(&cb.Config.Format).Long("format").ShadowInherited()` gives this command its own `--format`. The parent and siblings keep their meanings. The mark requires an inherited match and does not resolve ambiguous abbreviations.
+If a child reuses one inherited long or short spelling, mark that local spelling with `ShadowInherited()`. For example, `cb.Flags.String(&cb.Config.Format).Long("format").ShadowInherited()` gives this command its own `--format`. The parent and siblings keep their meanings. A short shadow also governs short clusters; it does not change values accepted before the child was selected. The mark requires an inherited match and does not resolve ambiguous abbreviations.
 
 A wrapper can hand off immediately after selection. In its declaration, bind the tail to a string slice and the optional Help observation to a separate boolean.
 

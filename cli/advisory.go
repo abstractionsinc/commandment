@@ -15,8 +15,22 @@ type AdvisoryDeclaration[C any] struct {
 // presentation/provenance and declared-state observation for that destination.
 func (d AdvisoryDeclaration[C]) Subject[D, T any](destination destinationLike[D, T]) AdvisoryDeclaration[C] {
 	handle := destinationHandleOf(destination)
-	d.state.advisorySubject(d.advisory, handle)
+	d.state.advisorySubject(d.advisory, handle, advisoryDirectiveSubject, "")
 	return d
+}
+
+// MessageArgument binds a named placeholder in the Advisory message to a declared
+// scalar subject. The finalized, safely representable value is substituted after
+// localization. Sensitive values are never exposed.
+func (d AdvisoryDeclaration[C]) MessageArgument[D, T any](name string, destination destinationLike[D, T]) AdvisoryDeclaration[C] {
+	d.state.advisorySubject(d.advisory, destinationHandleOf(destination), advisoryDirectiveMessageArgument, name)
+	return d
+}
+
+// AdvisoryMessageArgument records a named message placeholder and its subject.
+type AdvisoryMessageArgument struct {
+	Name        string
+	Destination ValueID
 }
 
 // DependsOn declares a detector dependency; it is valid only for an Advisory created by Detect.
@@ -100,7 +114,7 @@ func eraseAdvisoryPredicate[C any](predicate AdvisoryPredicate[C]) authoringAdvi
 	}
 }
 
-func (s *declarationSession) advisorySubject(advisory advisoryDraftRef, destination *destinationHandle) {
+func (s *declarationSession) advisorySubject(advisory advisoryDraftRef, destination *destinationHandle, kind advisoryDirectiveKind, name string) {
 	draft, command, release := s.acquire()
 	defer release()
 
@@ -108,7 +122,8 @@ func (s *declarationSession) advisorySubject(advisory advisoryDraftRef, destinat
 	directive := advisoryDirectiveDraft{
 		command:  command,
 		advisory: advisory,
-		kind:     advisoryDirectiveSubject,
+		kind:     kind,
+		name:     name,
 	}
 	if found {
 		if destination != nil {
@@ -147,6 +162,7 @@ type advisoryDirectiveKind uint8
 const (
 	advisoryDirectiveInvalid advisoryDirectiveKind = iota
 	advisoryDirectiveSubject
+	advisoryDirectiveMessageArgument
 	advisoryDirectiveDependency
 )
 
@@ -170,17 +186,19 @@ func (advisoryConditional) advisoryPayload() {}
 func (advisoryDetector) advisoryPayload()    {}
 
 type advisoryDefinition struct {
-	code     string
-	severity uint8
-	message  string
-	reason   string
-	hint     string
-	subjects []ValueID
-	payload  advisoryPayload
+	code             string
+	severity         uint8
+	message          string
+	reason           string
+	hint             string
+	subjects         []ValueID
+	messageArguments []AdvisoryMessageArgument
+	payload          advisoryPayload
 }
 
 func (d advisoryDefinition) snapshot() advisoryDefinition {
 	d.subjects = append([]ValueID(nil), d.subjects...)
+	d.messageArguments = append([]AdvisoryMessageArgument(nil), d.messageArguments...)
 	switch payload := d.payload.(type) {
 	case advisoryConditional:
 		payload.activation = payload.activation.snapshot()
@@ -192,15 +210,16 @@ func (d advisoryDefinition) snapshot() advisoryDefinition {
 	return d
 }
 
-func acceptAdvisory(content Advisory, subjects []ValueID, payload advisoryPayload) advisoryDefinition {
+func acceptAdvisory(content Advisory, subjects []ValueID, messageArguments []AdvisoryMessageArgument, payload advisoryPayload) advisoryDefinition {
 	definition := advisoryDefinition{
-		code:     string(content.Code),
-		severity: uint8(content.Severity),
-		message:  content.Message,
-		reason:   content.Reason,
-		hint:     content.Hint,
-		subjects: subjects,
-		payload:  payload,
+		code:             string(content.Code),
+		severity:         uint8(content.Severity),
+		message:          content.Message,
+		reason:           content.Reason,
+		hint:             content.Hint,
+		subjects:         subjects,
+		messageArguments: messageArguments,
+		payload:          payload,
 	}
 	if !definition.Valid() {
 		panic("semantic: invalid Advisory definition")
@@ -317,3 +336,19 @@ type Advisory struct {
 // true, nil matches; false, nil does not; any non-nil error becomes
 // DiagnosticAdvisoryEvaluationFailure.
 type AdvisoryPredicate[C any] func(context.Context, *C, Dependencies) (bool, error)
+
+func validAdvisoryArgumentName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, character := range name {
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character == '_' {
+			continue
+		}
+		if i != 0 && character >= '0' && character <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}

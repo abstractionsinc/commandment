@@ -216,3 +216,49 @@ func TestShortAssignedCompletionRequiresAcceptedSeparateForm(t *testing.T) {
 		})
 	}
 }
+
+func TestSameLetterLongAndShortSpellings(t *testing.T) {
+	t.Parallel()
+
+	type config struct{ Verbosity int }
+	cases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "long assigned", args: []string{"--v=1"}, want: 1},
+		{name: "long separate", args: []string{"--v", "2"}, want: 2},
+		{name: "short joined", args: []string{"-v3"}, want: 3},
+		{name: "short separate", args: []string{"-v", "4"}, want: 4},
+		{name: "short assigned", args: []string{"-v=5"}, want: 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got config
+			calls := 0
+			definition := cli.Definition[config]{
+				Name: "tool",
+				Declare: func(cb *cli.CommandBuilder[config]) {
+					verbosity := cb.Flags.Int(&cb.Config.Verbosity)
+					verbosity.Long("v").ValueForms(cli.FlagValueFormSeparate, cli.FlagValueFormAssigned)
+					verbosity.Short('v').ValueForms(cli.FlagValueFormSeparate, cli.FlagValueFormJoined, cli.FlagValueFormAssigned)
+				},
+				Run: func(_ context.Context, cfg *config) error {
+					got = *cfg
+					calls++
+					return nil
+				},
+			}
+			app := clitest.Compile(t, definition)
+			request := cli.RunRequest{Args: tc.args}
+			if err := app.Run(t.Context(), request); err != nil {
+				t.Fatalf("Run(%q): %v", tc.args, err)
+			}
+			if got.Verbosity != tc.want || calls != 1 {
+				t.Fatalf("Run(%q): verbosity=%d calls=%d, want %d and one call", tc.args, got.Verbosity, calls, tc.want)
+			}
+		})
+	}
+}

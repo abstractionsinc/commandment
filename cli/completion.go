@@ -422,6 +422,27 @@ func delegationCompletionAuthoring[C any](delegate CompletionDelegator[C], depen
 	return completion
 }
 
+func delegatedResultCompletionAuthoring[C any](complete DelegatedCompleter[C], options []SourceOption) authoringCompletion {
+	if complete == nil {
+		return authoringCompletion{}
+	}
+	callback := completionCallbackDraft{
+		delegatedResult: func(ctx context.Context, rawConfiguration any, request CompletionDelegationRequest) (CompletionContribution, error) {
+			configuration, ok := rawConfiguration.(*C)
+			if !ok {
+				return CompletionContribution{}, errInvalidCompletionAdapterInvocation
+			}
+			return complete(ctx, configuration, request)
+		},
+	}
+	return authoringCompletion{
+		kind:     completionDeclarationKindDelegatedResult,
+		callback: callback,
+		options:  append([]SourceOption(nil), options...),
+		valid:    true,
+	}
+}
+
 func nativeCompletionAuthoring(native CompletionNativeKind) authoringCompletion {
 	valid := native.valid()
 	selection := nativeCompletion{
@@ -679,6 +700,8 @@ type CompletionClient struct {
 // consumer can perform. Native enumeration remains owned by the shell, editor, or completion
 // client.
 type CompletionNativeCapabilities struct {
+	FileExtensions       bool
+	DirectoryRoot        bool
 	Paths                bool
 	Files                bool
 	Directories          bool
@@ -1015,6 +1038,9 @@ type CompletionContribution struct {
 	Truncated bool
 
 	RefreshOnInput bool
+
+	// PreserveOrder is valid only for an authoritative delegated result.
+	PreserveOrder bool
 }
 
 // ValueCompleter performs semantic value completion for one target. It may be invoked
@@ -1167,6 +1193,11 @@ func (m CompletionNativeMode) valid() bool {
 type CompletionNativeIntent struct {
 	Kind CompletionNativeKind
 	Mode CompletionNativeMode
+
+	// Extensions restrict file candidates to literal suffixes, retaining directory navigation.
+	Extensions []string
+	// Directory restricts directory enumeration to a literal root, relative to the client working directory.
+	Directory string
 }
 
 // CompletionNativeRequest is native completion intent produced by Commandment for an exact
@@ -1176,11 +1207,20 @@ type CompletionNativeRequest struct {
 	Kind CompletionNativeKind
 	Mode CompletionNativeMode
 
+	// Extensions restrict file candidates to literal suffixes, retaining directory navigation.
+	Extensions []string
+	// Directory restricts directory enumeration to a literal root, relative to the client working directory.
+	Directory string
+
 	TargetIndex int
 
 	Required    bool
 	Conditional bool
 }
+
+// DelegatedCompleter produces semantic candidates for an authoritative delegated
+// argument tail. It is not invoked speculatively for ordinary positional targets.
+type DelegatedCompleter[C any] func(context.Context, *C, CompletionDelegationRequest) (CompletionContribution, error)
 
 // CompletionDelegator transfers completion ownership to an external completion system only after
 // the effective grammar establishes one authoritative remainder or pass-through owner.
@@ -1198,7 +1238,8 @@ type CompletionDelegationRequest struct {
 
 	Args []string
 
-	Cursor CompletionCursor
+	Cursor           CompletionCursor
+	WorkingDirectory string
 }
 
 // CompletionDelegation is the structured handoff to an external completion system. Delegated
@@ -1242,6 +1283,7 @@ type Completion struct {
 	DiagnosticsTruncated bool
 
 	RankingAlgorithm CompletionRankingAlgorithm
+	PreserveOrder    bool
 
 	Partial bool
 
@@ -1276,6 +1318,7 @@ const (
 	completionDeclarationKindValue
 	completionDeclarationKindTokenLanguage
 	completionDeclarationKindDelegation
+	completionDeclarationKindDelegatedResult
 	completionDeclarationKindNative
 )
 
@@ -1284,23 +1327,26 @@ func (k completionDeclarationKind) Valid() bool {
 }
 
 type completionCallbackDraft struct {
-	value         func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
-	tokenLanguage func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
-	delegation    func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
+	value           func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
+	tokenLanguage   func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
+	delegation      func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
+	delegatedResult func(context.Context, any, CompletionDelegationRequest) (CompletionContribution, error)
 }
 
 func (c completionCallbackDraft) present() bool {
-	return c.value != nil || c.tokenLanguage != nil || c.delegation != nil
+	return c.value != nil || c.tokenLanguage != nil || c.delegation != nil || c.delegatedResult != nil
 }
 
 func (c completionCallbackDraft) validFor(kind completionDeclarationKind) bool {
 	switch kind {
 	case completionDeclarationKindValue:
-		return c.value != nil && c.tokenLanguage == nil && c.delegation == nil
+		return c.value != nil && c.tokenLanguage == nil && c.delegation == nil && c.delegatedResult == nil
 	case completionDeclarationKindTokenLanguage:
-		return c.value == nil && c.tokenLanguage != nil && c.delegation == nil
+		return c.value == nil && c.tokenLanguage != nil && c.delegation == nil && c.delegatedResult == nil
 	case completionDeclarationKindDelegation:
-		return c.value == nil && c.tokenLanguage == nil && c.delegation != nil
+		return c.value == nil && c.tokenLanguage == nil && c.delegation != nil && c.delegatedResult == nil
+	case completionDeclarationKindDelegatedResult:
+		return c.value == nil && c.tokenLanguage == nil && c.delegation == nil && c.delegatedResult != nil
 	case completionDeclarationKindNative:
 		return !c.present()
 	case completionDeclarationKindUnknown:
@@ -1315,14 +1361,16 @@ func (c completionCallbackDraft) validFor(kind completionDeclarationKind) bool {
 type acceptedCompletionCallback interface{ acceptedCompletionCallback() }
 
 type (
-	valueCompletionCallback      func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
-	tokenCompletionCallback      func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
-	delegationCompletionCallback func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
+	valueCompletionCallback           func(context.Context, any, ValueCompletionRequest) (CompletionContribution, error)
+	tokenCompletionCallback           func(context.Context, any, TokenLanguageCompletionRequest) (CompletionContribution, error)
+	delegationCompletionCallback      func(context.Context, any, CompletionDelegationRequest) (CompletionDelegation, error)
+	delegatedResultCompletionCallback func(context.Context, any, CompletionDelegationRequest) (CompletionContribution, error)
 )
 
-func (valueCompletionCallback) acceptedCompletionCallback()      {}
-func (tokenCompletionCallback) acceptedCompletionCallback()      {}
-func (delegationCompletionCallback) acceptedCompletionCallback() {}
+func (valueCompletionCallback) acceptedCompletionCallback()           {}
+func (tokenCompletionCallback) acceptedCompletionCallback()           {}
+func (delegationCompletionCallback) acceptedCompletionCallback()      {}
+func (delegatedResultCompletionCallback) acceptedCompletionCallback() {}
 
 type completionCallback struct{ accepted acceptedCompletionCallback }
 
@@ -1340,6 +1388,9 @@ func (c completionCallback) validFor(kind completionDeclarationKind) bool {
 		return ok
 	case completionDeclarationKindDelegation:
 		_, ok := c.accepted.(delegationCompletionCallback)
+		return ok
+	case completionDeclarationKindDelegatedResult:
+		_, ok := c.accepted.(delegatedResultCompletionCallback)
 		return ok
 	case completionDeclarationKindNative:
 		return c.accepted == nil
@@ -1360,6 +1411,8 @@ func acceptCompletionCallback(raw completionCallbackDraft, kind completionDeclar
 		accepted = tokenCompletionCallback(raw.tokenLanguage)
 	case completionDeclarationKindDelegation:
 		accepted = delegationCompletionCallback(raw.delegation)
+	case completionDeclarationKindDelegatedResult:
+		accepted = delegatedResultCompletionCallback(raw.delegatedResult)
 	case completionDeclarationKindUnknown, completionDeclarationKindNative:
 		return completionCallback{}
 	}
@@ -1389,6 +1442,14 @@ func (c completionCallback) Delegation(ctx context.Context, config any, request 
 	accepted, ok := c.accepted.(delegationCompletionCallback)
 	if !ok {
 		panic("cli: invalid accepted delegation completion callback")
+	}
+	return accepted(ctx, config, request)
+}
+
+func (c completionCallback) DelegatedResult(ctx context.Context, config any, request CompletionDelegationRequest) (CompletionContribution, error) {
+	accepted, ok := c.accepted.(delegatedResultCompletionCallback)
+	if !ok {
+		panic("cli: invalid accepted delegated result completion callback")
 	}
 	return accepted(ctx, config, request)
 }

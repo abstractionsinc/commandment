@@ -442,7 +442,7 @@ func encodeRecords(response shellResponse) ([]byte, error) {
 		}
 	}
 	for index, native := range response.Native {
-		kind, ok := nativeKindToken(native)
+		kind, ok := nativeKindToken(native.Kind)
 		if !ok {
 			return nil, errInvalidShellCompletionAdapter
 		}
@@ -452,6 +452,16 @@ func encodeRecords(response shellResponse) ([]byte, error) {
 		coordinate := strconv.Itoa(index)
 		if err := writeRecord(&staged, "native", coordinate, kind); err != nil {
 			return nil, err
+		}
+		for _, extension := range native.Extensions {
+			if err := writeRecord(&staged, "native-extension", coordinate, extension); err != nil {
+				return nil, err
+			}
+		}
+		if native.Directory != "" {
+			if err := writeRecord(&staged, "native-directory", coordinate, native.Directory); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if response.Delegation != nil {

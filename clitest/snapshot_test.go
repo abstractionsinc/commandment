@@ -2,6 +2,7 @@ package clitest_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -88,6 +89,48 @@ func TestPublicRootSnapshotsDetachActualArtifacts(t *testing.T) {
 		}
 		if second.Targets[0].Kind == cli.CompletionTargetEndOfOptions {
 			t.Fatal("mutating Completion snapshot changed retained state (check 4): second.Targets[0].Kind == cli.CompletionTargetEndOfOptions = true, want false")
+		}
+	})
+
+	t.Run("Completion native filters", func(t *testing.T) {
+		t.Parallel()
+		type config struct{ File string }
+		extensions := []string{".yaml", ".yml"}
+		definition := cli.Definition[config]{
+			Name: "native-filters",
+			Declare: func(cb *cli.CommandBuilder[config]) {
+				cb.Flags.String(&cb.Config.File).CompleteBy(func(context.Context, *config, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+					return cli.CompletionContribution{Native: &cli.CompletionNativeIntent{
+						Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: extensions,
+					}}, nil
+				}).Long("file")
+			},
+		}
+		app := clitest.Compile(t, definition)
+		request := cli.CompletionRequest{
+			Args:   []string{"--file", ""},
+			Cursor: cli.CompletionCursor{Argument: 1},
+			Client: cli.CompletionClient{Capabilities: cli.CompletionClientCapabilities{
+				Native: cli.CompletionNativeCapabilities{Files: true, FileExtensions: true},
+			}},
+		}
+		proof := clitest.Complete(t.Context(), app, request)
+		first, err := proof.Completion()
+		if err != nil || len(first.NativeRequests) != 1 {
+			t.Fatalf("native filter premise: requests=%+v, err=%v", first.NativeRequests, err)
+		}
+		want := []string{".yaml", ".yml"}
+		if !slices.Equal(first.NativeRequests[0].Extensions, want) {
+			t.Fatalf("native filter = %q, want %q", first.NativeRequests[0].Extensions, want)
+		}
+		extensions[0] = ".json"
+		first.NativeRequests[0].Extensions[1] = ".txt"
+		second, err := proof.Completion()
+		if err != nil || len(second.NativeRequests) != 1 {
+			t.Fatalf("second native filter snapshot: requests=%+v, err=%v", second.NativeRequests, err)
+		}
+		if !slices.Equal(second.NativeRequests[0].Extensions, want) {
+			t.Errorf("native filter snapshot = %q, want %q", second.NativeRequests[0].Extensions, want)
 		}
 	})
 
@@ -422,6 +465,8 @@ var (
 		RefreshOnInput   bool
 	} = cli.CompletionClientCapabilities{}
 	_ struct {
+		FileExtensions       bool
+		DirectoryRoot        bool
 		Paths                bool
 		Files                bool
 		Directories          bool

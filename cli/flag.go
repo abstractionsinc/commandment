@@ -597,7 +597,7 @@ func (d FlagSpellingDeclaration[C, T]) Hidden() FlagSpellingDeclaration[C, T] {
 	return configureFlagSpellingHidden(d)
 }
 
-// ShadowInherited marks this exact long command-local spelling to shadow an inherited ancestor
+// ShadowInherited marks this exact long or short command-local spelling to shadow an inherited ancestor
 // flag spelling of the same normalized name within this command's scope.
 func (d FlagSpellingDeclaration[C, T]) ShadowInherited() FlagSpellingDeclaration[C, T] {
 	return configureFlagSpellingShadowInherited(d)
@@ -1118,7 +1118,7 @@ func (f flagGrammar) valid() bool {
 		if spelling.flag != f.id {
 			return false
 		}
-		if spelling.shadowInherited && (spelling.kind != FlagSpellingLong || f.placement != FlagPlacementCommand) {
+		if spelling.shadowInherited && ((spelling.kind != FlagSpellingLong && spelling.kind != FlagSpellingShort) || f.placement != FlagPlacementCommand) {
 			return false
 		}
 	}

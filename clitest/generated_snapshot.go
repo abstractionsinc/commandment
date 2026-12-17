@@ -45,6 +45,10 @@ func snapshotAdvisoryInspection(value cli.AdvisoryInspection) cli.AdvisoryInspec
 		result.Subjects = make([]cli.ValueID, len(value.Subjects))
 		copy(result.Subjects, value.Subjects)
 	}
+	if value.MessageArguments != nil {
+		result.MessageArguments = make([]cli.AdvisoryMessageArgument, len(value.MessageArguments))
+		copy(result.MessageArguments, value.MessageArguments)
+	}
 	if value.Dependencies != nil {
 		result.Dependencies = make([]cli.ValueID, len(value.Dependencies))
 		copy(result.Dependencies, value.Dependencies)
@@ -63,6 +67,10 @@ func snapshotAdvisoryReference(value cli.AdvisoryReference) cli.AdvisoryReferenc
 		result.Subjects = make([]cli.ValueID, len(value.Subjects))
 		copy(result.Subjects, value.Subjects)
 	}
+	if value.MessageArguments != nil {
+		result.MessageArguments = make([]cli.AdvisoryMessageArgument, len(value.MessageArguments))
+		copy(result.MessageArguments, value.MessageArguments)
+	}
 	if value.Dependencies != nil {
 		result.Dependencies = make([]cli.ValueID, len(value.Dependencies))
 		copy(result.Dependencies, value.Dependencies)
@@ -80,6 +88,10 @@ func snapshotAdvisorySchema(value cli.AdvisorySchema) cli.AdvisorySchema {
 	if value.Subjects != nil {
 		result.Subjects = make([]cli.ValueID, len(value.Subjects))
 		copy(result.Subjects, value.Subjects)
+	}
+	if value.MessageArguments != nil {
+		result.MessageArguments = make([]cli.AdvisoryMessageArgument, len(value.MessageArguments))
+		copy(result.MessageArguments, value.MessageArguments)
 	}
 	if value.Dependencies != nil {
 		result.Dependencies = make([]cli.ValueID, len(value.Dependencies))
@@ -756,7 +768,9 @@ func snapshotCompletion(value cli.Completion) cli.Completion {
 	}
 	if value.NativeRequests != nil {
 		result.NativeRequests = make([]cli.CompletionNativeRequest, len(value.NativeRequests))
-		copy(result.NativeRequests, value.NativeRequests)
+		for index1 := range value.NativeRequests {
+			result.NativeRequests[index1] = snapshotCompletionNativeRequest(value.NativeRequests[index1])
+		}
 	}
 	if value.Delegation != nil {
 		var inner_ cli.CompletionDelegation
@@ -832,7 +846,7 @@ func snapshotCompletionContribution(value cli.CompletionContribution) cli.Comple
 	}
 	if value.Native != nil {
 		var inner_ cli.CompletionNativeIntent
-		inner_ = *value.Native
+		inner_ = snapshotCompletionNativeIntent(*value.Native)
 		result.Native = &inner_
 	}
 	return result
@@ -846,7 +860,7 @@ func snapshotCompletionDeclarationCapabilities(value cli.CompletionDeclarationCa
 	}
 	if value.Native != nil {
 		var inner_ cli.CompletionNativeIntent
-		inner_ = *value.Native
+		inner_ = snapshotCompletionNativeIntent(*value.Native)
 		result.Native = &inner_
 	}
 	return result
@@ -877,6 +891,24 @@ func snapshotCompletionMatch(value cli.CompletionMatch) cli.CompletionMatch {
 	if value.Ranges != nil {
 		result.Ranges = make([]cli.CompletionRange, len(value.Ranges))
 		copy(result.Ranges, value.Ranges)
+	}
+	return result
+}
+
+func snapshotCompletionNativeIntent(value cli.CompletionNativeIntent) cli.CompletionNativeIntent {
+	result := value
+	if value.Extensions != nil {
+		result.Extensions = make([]string, len(value.Extensions))
+		copy(result.Extensions, value.Extensions)
+	}
+	return result
+}
+
+func snapshotCompletionNativeRequest(value cli.CompletionNativeRequest) cli.CompletionNativeRequest {
+	result := value
+	if value.Extensions != nil {
+		result.Extensions = make([]string, len(value.Extensions))
+		copy(result.Extensions, value.Extensions)
 	}
 	return result
 }

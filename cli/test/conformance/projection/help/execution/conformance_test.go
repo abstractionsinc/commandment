@@ -994,3 +994,56 @@ func TestTextFormatForWriterReprobesTerminalAndHonorsStyleControls(t *testing.T)
 		t.Fatalf("TERM=dumb format=%#v", got)
 	}
 }
+
+func TestShortShadowHelpRetainsUnshadowedSpellings(t *testing.T) {
+	t.Parallel()
+
+	type rootConfig struct{ Verbosity int }
+	type childConfig struct{ Verbose bool }
+	var page cli.HelpPage
+	capture := func(_ context.Context, observed cli.HelpPage, _ cli.TextFormat) (string, error) {
+		page = observed
+		return "help", nil
+	}
+	status := cli.Command[childConfig]{
+		Name: "status",
+		Declare: func(cb *cli.CommandBuilder[childConfig]) {
+			cb.Flags.Bool(&cb.Config.Verbose).Placement(cli.FlagPlacementCommand).
+				Description("Display user details").Short('v').FixedValue(true).ShadowInherited()
+		},
+	}
+	definition := cli.Definition[rootConfig]{
+		Name: "tool",
+		Help: cli.HelpConfig{Renderer: capture},
+		Declare: func(cb *cli.CommandBuilder[rootConfig]) {
+			flag := cb.Flags.Int(&cb.Config.Verbosity).Placement(cli.FlagPlacementSubtree).Description("Logging verbosity")
+			flag.Long("verbosity")
+			flag.Short('v')
+			cb.Subcommands.Command(status)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	var output strings.Builder
+	root := cli.RunRequest{Args: []string{"--help"}, Stdout: &output}
+	if err := app.Run(t.Context(), root); err != nil {
+		t.Fatalf("root Help: %v", err)
+	}
+	clitest.RequireHelpPresentation(t, page,
+		clitest.HelpFlagGroup("Flags").Flag("-v").Description("Logging verbosity"),
+		clitest.HelpFlagGroup("Flags").Flag("-v").SpellingCount(2),
+		clitest.HelpFlagSpelling("-v").Exists(),
+	)
+	page = cli.HelpPage{}
+	local := cli.RunRequest{Args: []string{"status", "--help"}, Stdout: &output}
+	if err := app.Run(t.Context(), local); err != nil {
+		t.Fatalf("status Help: %v", err)
+	}
+	clitest.RequireHelpPresentation(t, page,
+		clitest.HelpSelectedPathExactly("status"),
+		clitest.HelpFlagGroup("Flags").Flag("-v").Description("Display user details"),
+		clitest.HelpFlagGroup("Flags").Flag("-v").SpellingCount(1),
+		clitest.HelpFlagGroup("Global flags").Flag("--verbosity").Description("Logging verbosity"),
+		clitest.HelpFlagGroup("Global flags").Flag("--verbosity").SpellingCount(1),
+		clitest.HelpFlagSpelling("-v").Exists(),
+	)
+}

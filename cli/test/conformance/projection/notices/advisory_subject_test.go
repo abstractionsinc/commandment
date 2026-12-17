@@ -384,3 +384,48 @@ func TestAdvisoryMissingSubjectPreservesDestinationWithoutInventingState(t *test
 	}
 	check("Run", delivered[0].AdvisorySubjects)
 }
+
+func TestAdvisoryMessageArgumentsUseFinalizedSafeSubjects(t *testing.T) {
+	t.Parallel()
+	type config struct{ Verb, Other, Secret string }
+	definition := cli.Definition[config]{
+		Name: "tool",
+		Localization: cli.Localization{DefaultLocale: "en", Bundles: []cli.TranslationBundle{{
+			Locale: "fr", Translations: cli.Translations{"verb {verb}; other {other}; secret {secret}": "verbe {verb}; autre {other}; secret {secret}"},
+		}}},
+		Declare: func(cb *cli.CommandBuilder[config]) {
+			verb := cb.Values.String(&cb.Config.Verb)
+			cb.Flags.ValueFor(verb).Long("verb")
+			other := cb.Values.String(&cb.Config.Other)
+			cb.Flags.ValueFor(other).Long("other")
+			secret := cb.Values.String(&cb.Config.Secret)
+			cb.Flags.ValueFor(secret).Long("secret").Sensitive()
+			cb.Advisory.Always(cli.Advisory{Code: "unknown-verb", Severity: cli.NoticeSeverityWarning, Message: "verb {verb}; other {other}; secret {secret}"}).
+				Subject(verb).Subject(other).Subject(secret).
+				MessageArgument("verb", verb).MessageArgument("other", other).MessageArgument("secret", secret)
+		},
+		Run: func(context.Context, *config) error { return nil },
+	}
+	app := clitest.Compile(t, definition)
+	args := []string{"--verb", "{other}", "--secret", "classified"}
+	want := "verbe {other}; autre <unavailable>; secret <redacted>"
+	request := cli.InspectionRequest{Args: args, Locale: "fr"}
+	inspection, err := app.Inspect(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inspection.Notices) != 1 || inspection.Notices[0].Message != want {
+		t.Fatalf("inspection notices = %+v, want one with message %q", inspection.Notices, want)
+	}
+	var delivered []cli.Notice
+	err = app.Run(t.Context(), cli.RunRequest{Args: args, Locale: "fr", Notify: func(_ context.Context, notice cli.Notice) error {
+		delivered = append(delivered, notice)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 1 || delivered[0].Message != want {
+		t.Fatalf("delivered notices = %+v, want one with message %q", delivered, want)
+	}
+}

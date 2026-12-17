@@ -404,7 +404,7 @@ func (op *completionOperation) completeArgumentTarget(ctx context.Context, refer
 		}
 		return applied, nil
 
-	case completionDeclarationKindDelegation:
+	case completionDeclarationKindDelegation, completionDeclarationKindDelegatedResult:
 		if !authoritativeSingleTarget ||
 			(target.Kind != ArgumentTermRemainder && target.Kind != ArgumentTermPassThrough) {
 			presentation := op.invocation.FrameworkPresentation()
@@ -430,15 +430,31 @@ func (op *completionOperation) completeArgumentTarget(ctx context.Context, refer
 		args = append(args, currentText)
 		ownedSelection := cloneCommandSelection(selection)
 		delegationRequest := CompletionDelegationRequest{
-			Locale:       reference.Locale,
-			Dependencies: callbackDependencies,
-			Target:       publicTarget,
-			Selection:    ownedSelection,
-			Args:         append([]string(nil), args...),
+			Locale:           reference.Locale,
+			Dependencies:     callbackDependencies,
+			Target:           publicTarget,
+			Selection:        ownedSelection,
+			WorkingDirectory: op.invocation.input.workingDirectory,
+			Args:             append([]string(nil), args...),
 			Cursor: CompletionCursor{
 				Argument: len(args) - 1,
 				Byte:     op.input.cursor.Byte,
 			},
+		}
+		if completion.kind == completionDeclarationKindDelegatedResult {
+			contribution, err := callback.DelegatedResult(ctx, configuration, delegationRequest)
+			if err != nil {
+				presentation := op.invocation.FrameworkPresentation()
+				report := payload{Presentation: presentation, Diagnostics: []diagnostic{{
+					Code: string(DiagnosticCompletionFailure), Message: completionCallbackFailedMessage, FrameworkMessage: true,
+				}}}
+				return local, retainDiagnosticFailure(report, err)
+			}
+			applied, err := op.valueProposal(local, contribution, completion, ordinaryCount)
+			if err != nil {
+				return local, op.invalidContribution(err)
+			}
+			return applied, nil
 		}
 		delegation, err := callback.Delegation(ctx, configuration, delegationRequest)
 		if err != nil {

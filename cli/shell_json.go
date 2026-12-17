@@ -446,14 +446,21 @@ func shellRequestFromJSON(wire shellJSONRequest) (shellRequest, error) {
 }
 
 type shellJSONResponse struct {
-	Failed     bool                 `json:"failed"`
-	Replace    shellJSONReplace     `json:"replace"`
-	Spacing    string               `json:"spacing"`
-	Items      []shellJSONItem      `json:"items"`
-	Groups     []shellJSONGroup     `json:"groups,omitempty"`
-	Messages   []shellJSONMessage   `json:"messages,omitempty"`
-	Native     []string             `json:"native,omitempty"`
-	Delegation *shellJSONDelegation `json:"delegation,omitempty"`
+	Failed        bool                    `json:"failed"`
+	Replace       shellJSONReplace        `json:"replace"`
+	Spacing       string                  `json:"spacing"`
+	Items         []shellJSONItem         `json:"items"`
+	Groups        []shellJSONGroup        `json:"groups,omitempty"`
+	Messages      []shellJSONMessage      `json:"messages,omitempty"`
+	Native        []string                `json:"native,omitempty"`
+	NativeFilters []shellJSONNativeFilter `json:"native_filters,omitempty"`
+	Delegation    *shellJSONDelegation    `json:"delegation,omitempty"`
+}
+
+type shellJSONNativeFilter struct {
+	Index      int      `json:"index"`
+	Extensions []string `json:"extensions,omitempty"`
+	Directory  string   `json:"directory,omitempty"`
 }
 
 type shellJSONReplace struct {
@@ -567,12 +574,15 @@ func encodeJSON(writer io.Writer, response shellResponse) error {
 			Text: message.Text,
 		})
 	}
-	for _, native := range response.Native {
-		token, ok := nativeKindToken(native)
+	for index, native := range response.Native {
+		token, ok := nativeKindToken(native.Kind)
 		if !ok || token == shellTokenUnknown {
 			return errInvalidShellCompletionAdapter
 		}
 		wire.Native = append(wire.Native, token)
+		if len(native.Extensions) != 0 || native.Directory != "" {
+			wire.NativeFilters = append(wire.NativeFilters, shellJSONNativeFilter{Index: index, Extensions: native.Extensions, Directory: native.Directory})
+		}
 	}
 	if response.Delegation != nil {
 		var args []string

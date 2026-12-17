@@ -48,7 +48,7 @@ fn __completion_@@ID@@_request [shell-version cursor-argument cursor-byte @argum
         index = (+ $index 1)
     }
     printf 'matching\tclient\n'
-    printf 'capability\tdescriptions\n'
+    @@DESCRIPTION_CAPABILITY@@
     printf 'end\n'
 }
 

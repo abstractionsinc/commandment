@@ -388,6 +388,7 @@ type batchAdvisory struct {
 }
 
 type batchAdvisoryDirective struct {
+	name        string
 	advisory    batchAdvisoryRef
 	kind        advisoryDirectiveKind
 	destination destinationIdentity
@@ -2193,6 +2194,7 @@ func (d *providerBatchDraft) freezeDeclarations(input declarationPlan) (batchDec
 			destination := freezeProviderDestinationIdentity(d, value.destination)
 			declarations.advisoryDirectives[record.familyIndex] = batchAdvisoryDirective{
 				advisory:    advisoryRef,
+				name:        value.name,
 				kind:        value.kind,
 				destination: destination,
 				optional:    value.optional,

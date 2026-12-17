@@ -323,3 +323,52 @@ func TestShellCompletionAdapterNativeProjectionIsCapabilityGated(t *testing.T) {
 		}
 	})
 }
+
+func TestShellCompletionAdapterNativeFiltersRequireNegotiation(t *testing.T) {
+	t.Parallel()
+	executable := buildAdapter(t)
+	for _, tc := range []struct {
+		flag, kind, capability, filterJSON string
+		records                            [][]string
+	}{
+		{"filtered-files", "files", "file-extensions", `[{"index":0,"extensions":[".yaml",".yml"]}]`, [][]string{{"native-extension", "0", ".yaml"}, {"native-extension", "0", ".yml"}}},
+		{"rooted-directories", "directories", "directory-root", `[{"index":0,"directory":"config root"}]`, [][]string{{"native-directory", "0", "config root"}}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			t.Parallel()
+			jsonCore := `"shell":{"family":"probe","version":"1"},"input":{"topology":"exact","exact_argv_prefix":1,"words":[{"value":"--` + tc.flag + `","fidelity":"exact"},{"value":"","fidelity":"exact"}],"cursor":{"word":1,"byte":0,"space":"argument-bytes"}},"matching":"client"`
+			recordCore := "shell\tprobe\t1\ninput\texact\t1\t1\t0\targument-bytes\nword\t0\t--" + tc.flag + "\texact\nword\t1\t\texact\nmatching\tclient\nnative-capability\t" + tc.kind + "\n"
+			for _, supported := range []bool{false, true} {
+				caps := `"` + tc.kind + `"`
+				records := recordCore
+				if supported {
+					caps += `,"` + tc.capability + `"`
+					records += "native-capability\t" + tc.capability + "\n"
+				}
+				wire := runShellProjectionFixture(t, executable, "json\n{"+jsonCore+`,"native_capabilities":[`+caps+`]}`, "")
+				var response map[string]json.RawMessage
+				if err := json.Unmarshal(wire, &response); err != nil {
+					t.Fatal(err)
+				}
+				if supported {
+					if string(response["native"]) != `["`+tc.kind+`"]` || string(response["native_filters"]) != tc.filterJSON {
+						t.Fatalf("native JSON=%s", wire)
+					}
+				} else if response["native"] != nil || response["native_filters"] != nil {
+					t.Fatalf("unsupported filter became unrestricted: %s", wire)
+				}
+				actual := parseAdapterFuzzRecords(t, runShellProjectionFixture(t, executable, "records\n"+records+"end\n", ""))
+				expected := [][]string{{"result", "false"}, {"replace", "1", "0", "0"}, {"spacing", "default"}, {"end"}}
+				if supported {
+					expected = append(expected, []string{"native", "0", tc.kind})
+					expected = append(expected, tc.records...)
+				}
+				slices.SortFunc(actual, compareRecordLines)
+				slices.SortFunc(expected, compareRecordLines)
+				if !slices.EqualFunc(actual, expected, slices.Equal) {
+					t.Fatalf("native records=%v, want %v", actual, expected)
+				}
+			}
+		})
+	}
+}

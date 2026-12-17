@@ -56,7 +56,7 @@ type adapterResponse struct {
 	items      []adapterItem
 	groups     []cli.CompletionGroup
 	messages   []cli.CompletionMessage
-	native     []cli.CompletionNativeKind
+	native     []cli.CompletionNativeRequest
 	delegation *cli.CompletionDelegation
 }
 
@@ -267,8 +267,8 @@ func (r adapterRequest) response(completion cli.Completion, failed bool) adapter
 		response.messages = completion.Messages
 	}
 	for _, native := range completion.NativeRequests {
-		if allowsNative(r.capabilities.Native, native.Kind) {
-			response.native = append(response.native, native.Kind)
+		if allowsNative(r.capabilities.Native, native.Kind) && (len(native.Extensions) == 0 || r.capabilities.Native.FileExtensions) && (native.Directory == "" || r.capabilities.Native.DirectoryRoot) {
+			response.native = append(response.native, native)
 		}
 	}
 	if r.capabilities.Delegation {
@@ -342,6 +342,10 @@ func applyCapability(capabilities *cli.CompletionClientCapabilities, token strin
 
 func applyNativeCapability(capabilities *cli.CompletionNativeCapabilities, token string) {
 	switch token {
+	case "file-extensions":
+		capabilities.FileExtensions = true
+	case "directory-root":
+		capabilities.DirectoryRoot = true
 	case "paths":
 		capabilities.Paths = true
 	case "files":

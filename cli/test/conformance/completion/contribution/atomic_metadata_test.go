@@ -22,14 +22,14 @@ func TestAtomicContributionMetadata(t *testing.T) {
 				Groups:     []cli.CompletionGroup{{ID: "first", Label: "First", Priority: 1}},
 				Messages:   []cli.CompletionMessage{{Kind: cli.CompletionMessageInformation, Text: "first message"}},
 				Spacing:    cli.CompletionSpacingNoSpace,
-				Native:     &cli.CompletionNativeIntent{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways},
+				Native:     &cli.CompletionNativeIntent{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: []string{".yaml", ".yml"}},
 			}
 			middle := cli.CompletionContribution{
 				Candidates: []cli.CompletionCandidate{{Value: "pre-middle", GroupID: "middle", Priority: 100}},
 				Groups:     []cli.CompletionGroup{{ID: "middle", Label: "Middle", Priority: 2}},
 				Messages:   []cli.CompletionMessage{{Kind: cli.CompletionMessageInformation, Text: "middle message"}},
 				Spacing:    cli.CompletionSpacingNoSpace,
-				Native:     &cli.CompletionNativeIntent{Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways},
+				Native:     &cli.CompletionNativeIntent{Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways, Directory: "configs"},
 				Truncated:  true, RefreshOnInput: true,
 			}
 			last := cli.CompletionContribution{
@@ -69,8 +69,9 @@ func TestAtomicContributionMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invalid fixture: %v %+v", err, cli.Diagnostics(err))
 			}
-			request := cli.CompletionRequest{Args: []string{"pre"}, Cursor: cli.CompletionCursor{Argument: 0, Byte: 3}, Client: cli.CompletionClient{Ranking: cli.CompletionRankingModeSource, Match: cli.CompletionMatchOptions{Mode: cli.CompletionMatchModePrefix}, Capabilities: cli.CompletionClientCapabilities{Groups: true, Messages: true, RefreshOnInput: true, Native: cli.CompletionNativeCapabilities{Files: true, Directories: true, Executables: true}}}}
+			request := cli.CompletionRequest{Args: []string{"pre"}, Cursor: cli.CompletionCursor{Argument: 0, Byte: 3}, Client: cli.CompletionClient{Ranking: cli.CompletionRankingModeSource, Match: cli.CompletionMatchOptions{Mode: cli.CompletionMatchModePrefix}, Capabilities: cli.CompletionClientCapabilities{Groups: true, Messages: true, RefreshOnInput: true, Native: cli.CompletionNativeCapabilities{Files: true, Directories: true, Executables: true, FileExtensions: true, DirectoryRoot: true}}}}
 			got, err := app.Complete(t.Context(), request)
+			first.Native.Extensions[0] = ".json"
 			if !slices.Equal(calls, []string{"first", "middle", "last"}) {
 				t.Fatalf("calls=%v", calls)
 			}
@@ -86,14 +87,14 @@ func TestAtomicContributionMetadata(t *testing.T) {
 			wantIndexes := []int{0, 2}
 			wantGroups := []cli.CompletionGroup{first.Groups[0], last.Groups[0]}
 			wantMessages := []cli.CompletionMessage{first.Messages[0], last.Messages[0]}
-			wantNative := []cli.CompletionNativeRequest{{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, TargetIndex: 0}, {Kind: cli.CompletionNativeExecutables, Mode: cli.CompletionNativeAlways, TargetIndex: 2}}
+			wantNative := []cli.CompletionNativeRequest{{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: []string{".yaml", ".yml"}, TargetIndex: 0}, {Kind: cli.CompletionNativeExecutables, Mode: cli.CompletionNativeAlways, TargetIndex: 2}}
 			rejected := conflict != "none"
 			if !rejected {
 				wantValues = []string{"pre-first", "pre-middle", "pre-last"}
 				wantIndexes = []int{0, 1, 2}
 				wantGroups = []cli.CompletionGroup{first.Groups[0], middle.Groups[0], last.Groups[0]}
 				wantMessages = []cli.CompletionMessage{first.Messages[0], middle.Messages[0], last.Messages[0]}
-				wantNative = []cli.CompletionNativeRequest{{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, TargetIndex: 0}, {Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways, TargetIndex: 1}, {Kind: cli.CompletionNativeExecutables, Mode: cli.CompletionNativeAlways, TargetIndex: 2}}
+				wantNative = []cli.CompletionNativeRequest{{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: []string{".yaml", ".yml"}, TargetIndex: 0}, {Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways, Directory: "configs", TargetIndex: 1}, {Kind: cli.CompletionNativeExecutables, Mode: cli.CompletionNativeAlways, TargetIndex: 2}}
 			}
 			if len(got.Items) != len(wantValues) {
 				t.Fatalf("items=%+v", got.Items)
@@ -107,7 +108,13 @@ func TestAtomicContributionMetadata(t *testing.T) {
 					t.Errorf("item[%d]=%+v want %s target %d group %s spacing %v", i, item, wantValues[i], wantIndexes[i], wantGroups[i].ID, wantSpacing)
 				}
 			}
-			if !slices.Equal(got.Groups, wantGroups) || !slices.Equal(got.Messages, wantMessages) || !slices.Equal(got.NativeRequests, wantNative) {
+			nativeEqual := slices.EqualFunc(got.NativeRequests, wantNative, func(got, want cli.CompletionNativeRequest) bool {
+				return got.Kind == want.Kind && got.Mode == want.Mode &&
+					got.TargetIndex == want.TargetIndex && got.Required == want.Required &&
+					got.Conditional == want.Conditional && got.Directory == want.Directory &&
+					slices.Equal(got.Extensions, want.Extensions)
+			})
+			if !slices.Equal(got.Groups, wantGroups) || !slices.Equal(got.Messages, wantMessages) || !nativeEqual {
 				t.Errorf("groups=%+v messages=%+v native=%+v", got.Groups, got.Messages, got.NativeRequests)
 			}
 			if got.Replace != (cli.CompletionSpan{Argument: 0, Start: 0, End: 3}) || got.Spacing != cli.CompletionSpacingNoSpace || got.Partial != rejected || (err != nil) != rejected || got.Truncated == rejected || got.RefreshOnInput == rejected || got.DiagnosticsTruncated || got.Delegation != nil {

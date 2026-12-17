@@ -352,6 +352,14 @@ func (d delegatedArguments[C]) DelegateCompletionBy(delegate CompletionDelegator
 	return completion
 }
 
+// CompleteBy attaches a semantic result producer for an authoritative delegated tail.
+// It is mutually exclusive with DelegateCompletionBy on this declaration.
+func (d delegatedArguments[C]) CompleteBy(complete DelegatedCompleter[C], options ...SourceOption) argumentDelegationCompletion[C] {
+	authoring := delegatedResultCompletionAuthoring(complete, options)
+	setArgumentAuthoringCompletion(d.state, d.term, authoring)
+	return argumentDelegationCompletion[C]{state: d.state, term: d.term}
+}
+
 func validWrapperHelpSpellings(spellings []string) bool {
 	if len(spellings) == 0 {
 		return false

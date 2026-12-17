@@ -10,12 +10,13 @@ import (
 )
 
 const (
-	shellCompletionActivationStemLimit = 32
-	shellCompletionActivationValue     = "1"
-	shellTemplateIDMarker              = "@@ID@@"
-	shellTemplateAppMarker             = "@@APP@@"
-	shellTemplateActivationMarker      = "@@ACTIVATION@@"
-	shellTemplateActivationValueMarker = "@@ACTIVATION_VALUE@@"
+	shellCompletionActivationStemLimit       = 32
+	shellCompletionActivationValue           = "1"
+	shellTemplateIDMarker                    = "@@ID@@"
+	shellTemplateAppMarker                   = "@@APP@@"
+	shellTemplateActivationMarker            = "@@ACTIVATION@@"
+	shellTemplateActivationValueMarker       = "@@ACTIVATION_VALUE@@"
+	shellTemplateDescriptionCapabilityMarker = "@@DESCRIPTION_CAPABILITY@@"
 )
 
 var (
@@ -47,11 +48,12 @@ func (e *shellCompletionError) Is(target error) bool { return target == e.kind }
 
 func (e *shellCompletionError) Unwrap() error { return e.cause }
 
-func shellCompletionGeneration(applicationName, targetVersion string) ShellCompletionGeneration {
+func shellCompletionGeneration(applicationName string, options ShellCompletionOptions) ShellCompletionGeneration {
 	activationEnvironment := shellCompletionActivationName(applicationName)
 	generation := ShellCompletionGeneration{
 		ApplicationName:       applicationName,
-		TargetVersion:         targetVersion,
+		TargetVersion:         options.TargetVersion,
+		OmitDescriptions:      options.OmitDescriptions,
 		ActivationEnvironment: activationEnvironment,
 		ActivationValue:       shellCompletionActivationValue,
 	}
@@ -66,7 +68,7 @@ func (p shellCompletionProvider) generate(applicationName, targetVersion string)
 	if containsForbiddenDeclarationText(applicationName) {
 		return "", errInvalidShellCompletionProvider
 	}
-	generation := shellCompletionGeneration(applicationName, targetVersion)
+	generation := shellCompletionGeneration(applicationName, ShellCompletionOptions{TargetVersion: targetVersion})
 	script, err := p.generator(generation)
 	if err != nil {
 		result := &shellCompletionError{
@@ -79,7 +81,7 @@ func (p shellCompletionProvider) generate(applicationName, targetVersion string)
 	return script, nil
 }
 
-func (d shellCompletionDescriptor) generate(applicationName, targetVersion string) (string, error) {
+func (d shellCompletionDescriptor) generate(applicationName string, options ShellCompletionOptions) (string, error) {
 	if applicationName == "" {
 		return "", errInvalidShellCompletionApplicationName
 	}
@@ -89,14 +91,14 @@ func (d shellCompletionDescriptor) generate(applicationName, targetVersion strin
 	if !d.valid() {
 		return "", errInvalidShellCompletionProvider
 	}
-	if targetVersion != "" && d.family != "" && !d.versionSensitive {
+	if options.TargetVersion != "" && d.family != "" && !d.versionSensitive {
 		failure := &shellCompletionError{
 			kind:   errUnsupportedShellCompletionTarget,
 			detail: string(d.family),
 		}
 		return "", failure
 	}
-	generation := shellCompletionGeneration(applicationName, targetVersion)
+	generation := shellCompletionGeneration(applicationName, options)
 	return d.generator(generation)
 }
 
@@ -225,6 +227,13 @@ func shellCompletionIdentifier(applicationName string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+func (r shellCompletionScriptRequest) descriptionCapability(line string) string {
+	if r.OmitDescriptions {
+		return ""
+	}
+	return line
+}
+
 func renderShellCompletionScript(template string, replacements []string) string {
 	replacer := strings.NewReplacer(replacements...)
 	return replacer.Replace(template)
@@ -310,6 +319,7 @@ func generateFishCompletionScript(request shellCompletionScriptRequest) string {
 	application := fishSingleQuoted(request.ApplicationName)
 	activation := fishSingleQuoted(request.ActivationEnvironment)
 	replacements := []string{
+		shellTemplateDescriptionCapabilityMarker, request.descriptionCapability(`printf 'capability\tdescriptions\n'`),
 		shellTemplateIDMarker, identifier,
 		shellTemplateAppMarker, application,
 		shellTemplateActivationMarker, activation,
@@ -324,6 +334,7 @@ func generatePowerShellCompletionScript(request shellCompletionScriptRequest) st
 	activation := powerShellSingleQuoted(request.ActivationEnvironment)
 	value := powerShellSingleQuoted(request.ActivationValue)
 	replacements := []string{
+		shellTemplateDescriptionCapabilityMarker, request.descriptionCapability("$lines.Add(\"capability`tdescriptions\")"),
 		shellTemplateIDMarker, identifier,
 		shellTemplateAppMarker, application,
 		shellTemplateActivationMarker, activation,
@@ -338,6 +349,7 @@ func generateZshCompletionScript(request shellCompletionScriptRequest) string {
 	application := shellSingleQuoted(request.ApplicationName)
 	activation := shellSingleQuoted(request.ActivationEnvironment)
 	replacements := []string{
+		shellTemplateDescriptionCapabilityMarker, request.descriptionCapability(`request_buffer=$request_buffer$'capability\tdescriptions\n'`),
 		shellTemplateIDMarker, identifier,
 		shellTemplateAppMarker, application,
 		shellTemplateActivationMarker, activation,
@@ -407,12 +419,17 @@ func generateElvishCompletionScript(request shellCompletionScriptRequest) (strin
 		template = elvish012CompletionScript
 		shellVersion = "''"
 	}
+	descriptionCapability := `printf "capability\tdescriptions\n"`
+	if capability != elvishGenerationCurrent {
+		descriptionCapability = `printf 'capability\tdescriptions\n'`
+	}
 	application := elvishSingleQuoted(request.ApplicationName)
 	activation := elvishSingleQuoted(request.ActivationEnvironment)
 	probe := elvishPresenceProbe(request.ActivationEnvironment)
 	quotedProbe := elvishSingleQuoted(probe)
 	value := elvishSingleQuoted(request.ActivationValue)
 	replacements := []string{
+		shellTemplateDescriptionCapabilityMarker, request.descriptionCapability(descriptionCapability),
 		shellTemplateIDMarker, identifier,
 		shellTemplateAppMarker, application,
 		shellTemplateActivationMarker, activation,
@@ -508,6 +525,7 @@ func generateNushellCompletionScript(request shellCompletionScriptRequest) (stri
 	activation := nushellDoubleQuoted(request.ActivationEnvironment)
 	value := nushellDoubleQuoted(request.ActivationValue)
 	replacements := []string{
+		shellTemplateDescriptionCapabilityMarker, request.descriptionCapability(`$lines = ($lines | append "capability\tdescriptions")`),
 		shellTemplateIDMarker, identifier,
 		shellTemplateAppMarker, application,
 		"@@MODERN_TRANSPORT_INVOCATION@@", modernTransportInvocation,

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
 var errInvalidCompletionContribution = errors.New("cli: invalid completion contribution")
@@ -165,6 +167,7 @@ type completionProposal struct {
 	NativeRequests                     []CompletionNativeRequest
 	Delegation                         *CompletionDelegation
 	Partial, Truncated, RefreshOnInput bool
+	PreserveOrder                      bool
 }
 
 func (op *completionOperation) valueProposal(local completionProposal, contribution CompletionContribution, declaration completionDeclaration, priorOrdinary int) (completionProposal, error) {
@@ -182,14 +185,18 @@ func (op *completionOperation) valueProposal(local completionProposal, contribut
 		}
 	}
 	query := op.query()
-	return op.proposal(local, contribution, query, len(current), 0, priorOrdinary, native)
+	return op.proposal(local, contribution, query, len(current), 0, priorOrdinary, native, declaration.kind == completionDeclarationKindDelegatedResult)
 }
 
-func (op *completionOperation) proposal(local completionProposal, contribution CompletionContribution, query string, textLength, offset, priorOrdinary int, native *CompletionNativeIntent) (completionProposal, error) {
+func (op *completionOperation) proposal(local completionProposal, contribution CompletionContribution, query string, textLength, offset, priorOrdinary int, native *CompletionNativeIntent, authoritative bool) (completionProposal, error) {
 	input := op.input
 	// All callers create an empty producer proposal. No previously admitted
 	// items, groups, messages or requests are mutable here.
 	staged := local
+	if contribution.PreserveOrder && !authoritative {
+		return local, errInvalidCompletionContribution
+	}
+	staged.PreserveOrder = contribution.PreserveOrder
 	if contribution.Replace != nil {
 		if contribution.Replace.Start < 0 || contribution.Replace.End < contribution.Replace.Start || contribution.Replace.End > textLength {
 			return local, errInvalidCompletionContribution
@@ -216,13 +223,16 @@ func (op *completionOperation) proposal(local completionProposal, contribution C
 		if !native.Kind.valid() {
 			return local, errInvalidCompletionContribution
 		}
-		if !native.Mode.valid() {
+		if !native.Mode.valid() || !validNativeFilters(*native) {
 			return local, errInvalidCompletionContribution
 		}
-		if completionNativeSupported(input.client.Capabilities.Native, native.Kind) && nativeCompletionTierActive(native.Mode, priorOrdinary+len(ordinary), len(fallback)) {
+		if completionNativeSupported(input.client.Capabilities.Native, native.Kind) &&
+			nativeFiltersSupported(input.client.Capabilities.Native, native.Extensions, native.Directory) && nativeCompletionTierActive(native.Mode, priorOrdinary+len(ordinary), len(fallback)) {
 			staged.NativeRequests = []CompletionNativeRequest{{
-				Kind: native.Kind,
-				Mode: native.Mode,
+				Kind:       native.Kind,
+				Mode:       native.Mode,
+				Extensions: slices.Clone(native.Extensions),
+				Directory:  native.Directory,
 			}}
 		}
 	}
@@ -289,6 +299,7 @@ func admitContribution(result *Completion, local completionProposal, targetIndex
 	result.Groups = append(result.Groups, groups...)
 	result.Messages = append(result.Messages, local.Messages...)
 	result.Truncated = result.Truncated || local.Truncated
+	result.PreserveOrder = result.PreserveOrder || local.PreserveOrder
 	result.RefreshOnInput = result.RefreshOnInput || local.RefreshOnInput
 	return nil
 }
@@ -378,11 +389,11 @@ func finalizeCompletionItems(result *Completion, input completionInput) {
 	if result == nil {
 		return
 	}
-	if input.client.Ranking == CompletionRankingModeRelevance {
+	if !result.PreserveOrder && input.client.Ranking == CompletionRankingModeRelevance {
 		result.RankingAlgorithm = CompletionRankingAlgorithmRelevance
 	}
 	limit := input.limit
-	if input.client.Ranking == CompletionRankingModeSource ||
+	if result.PreserveOrder || input.client.Ranking == CompletionRankingModeSource ||
 		input.client.Ranking == CompletionRankingModeUnranked {
 		if limit > 0 && len(result.Items) > limit {
 			items := make([]CompletionItem, limit)
@@ -404,7 +415,7 @@ func (op *completionOperation) admitResponseFile(result Completion, contribution
 	local := completionProposal{
 		Replace: result.Replace,
 	}
-	local, err := op.proposal(local, contribution, path, len(path), 1, 0, contribution.Native)
+	local, err := op.proposal(local, contribution, path, len(path), 1, 0, contribution.Native, false)
 	if err != nil {
 		return result, err
 	}
@@ -546,4 +557,26 @@ func projectCompletionMessages(messages []CompletionMessage, expose bool) ([]Com
 		}
 	}
 	return result, true
+}
+
+func validNativeFilters(native CompletionNativeIntent) bool {
+	if len(native.Extensions) != 0 && native.Kind != CompletionNativeFiles {
+		return false
+	}
+	if native.Directory != "" && native.Kind != CompletionNativeDirectories {
+		return false
+	}
+	if !utf8.ValidString(native.Directory) || strings.ContainsRune(native.Directory, 0) {
+		return false
+	}
+	for _, extension := range native.Extensions {
+		if len(extension) < 2 || extension[0] != '.' || strings.ContainsAny(extension, "/\\\x00") || !utf8.ValidString(extension) {
+			return false
+		}
+	}
+	return true
+}
+
+func nativeFiltersSupported(capabilities CompletionNativeCapabilities, extensions []string, directory string) bool {
+	return (len(extensions) == 0 || capabilities.FileExtensions) && (directory == "" || capabilities.DirectoryRoot)
 }

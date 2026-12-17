@@ -1157,8 +1157,9 @@ type AdvisorySchema struct {
 	Activation   *ConditionExpression
 	Reachability Reachability
 
-	Subjects     []ValueID
-	Dependencies []ValueID
+	Subjects         []ValueID
+	MessageArguments []AdvisoryMessageArgument
+	Dependencies     []ValueID
 }
 
 // NoticeSuppressionSchema describes one static notice-suppression declaration. Match identifies the
@@ -1332,8 +1333,9 @@ type SignalPolicySchema struct {
 // Native is present only for native-shell delegation intent. The zero value means no declared
 // completion capability.
 type CompletionDeclarationCapabilities struct {
-	Dynamic   bool
-	Delegated bool
+	Dynamic          bool
+	Delegated        bool
+	DelegatedResults bool
 
 	SourceSensitive bool
 
@@ -2390,6 +2392,7 @@ func (p *projectionSource) projectAdvisory(record advisoryRecord) (AdvisorySchem
 		Kind:             kind,
 		Reachability:     reachability,
 		Subjects:         subjects,
+		MessageArguments: append([]AdvisoryMessageArgument(nil), definition.messageArguments...),
 		Dependencies:     dependencies,
 	}
 	if activation, present := definition.Activation(); present {
@@ -3088,6 +3091,9 @@ func projectCompletion(v completionDeclaration, present bool) (CompletionDeclara
 	case completionDeclarationKindDelegation:
 		r.Dynamic = true
 		r.Delegated = true
+	case completionDeclarationKindDelegatedResult:
+		r.Dynamic = true
+		r.DelegatedResults = true
 	case completionDeclarationKindNative:
 	default:
 		return r, errInvalidModelTopology

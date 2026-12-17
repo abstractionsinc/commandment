@@ -45,7 +45,7 @@ function __completion_@@ID@@_request --argument-names shell_version cursor_argum
         set index (math $index + 1)
     end
     printf 'matching\tclient\n'
-    printf 'capability\tdescriptions\n'
+    @@DESCRIPTION_CAPABILITY@@
     printf 'end\n'
 end
 

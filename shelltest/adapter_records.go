@@ -348,12 +348,22 @@ func (r adapterResponse) encodeRecords(writer *boundedWriter) error {
 	}
 	for index, native := range r.native {
 		id := strconv.Itoa(index)
-		kind, ok := nativeKindToken(native)
+		kind, ok := nativeKindToken(native.Kind)
 		if !ok {
 			return errInvalidAdapterProtocol
 		}
 		if err := writeRecord(writer, "native", id, kind); err != nil {
 			return err
+		}
+		for _, extension := range native.Extensions {
+			if err := writeRecord(writer, "native-extension", id, extension); err != nil {
+				return err
+			}
+		}
+		if native.Directory != "" {
+			if err := writeRecord(writer, "native-directory", id, native.Directory); err != nil {
+				return err
+			}
 		}
 	}
 	if r.delegation != nil {

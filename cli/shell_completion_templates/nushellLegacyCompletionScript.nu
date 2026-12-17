@@ -16,7 +16,7 @@ def __completion_@@ID@@_request [shell_version: string, arguments: @@LIST_TYPE@@
         $index = ($index + 1)
     }
     $lines = ($lines | append "matching\t@@MATCH_MODE@@")
-    $lines = ($lines | append "capability\tdescriptions")
+    @@DESCRIPTION_CAPABILITY@@
     $lines = ($lines | append "end")
     ($lines | str join (char newline)) + (char newline)
 }

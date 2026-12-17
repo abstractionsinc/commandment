@@ -263,7 +263,42 @@ func testBash(t *testing.T, matrix []completionMatrixRow) {
 		requireRuntimeVersion(t, result, "5.3.0")
 		requireScreenContains(t, result, "pick-valid")
 		requireScreenExcludes(t, result, "pick-invalid")
+		testBashNativeFilters(t, runtimePath)
 	})
+}
+
+func testBashNativeFilters(t *testing.T, executable string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name    string
+		intent  cli.CompletionNativeIntent
+		want    []string
+		exclude []string
+	}{
+		{name: "extensions", intent: cli.CompletionNativeIntent{Kind: cli.CompletionNativeFiles, Mode: cli.CompletionNativeAlways, Extensions: []string{".yaml", ".yml"}}, want: []string{"choice-a.yaml", "choice-b.yml", "choice-dir"}, exclude: []string{"choice-rejected.txt"}},
+		{name: "root", intent: cli.CompletionNativeIntent{Kind: cli.CompletionNativeDirectories, Mode: cli.CompletionNativeAlways, Directory: "configs"}, want: []string{"choice-first", "choice-second"}, exclude: []string{"choice-dir", "configs/choice-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := compileShellValueApplication(t, func(context.Context, *specimenConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {
+				return cli.CompletionContribution{Native: &tc.intent}, nil
+			})
+			target := bashListingTarget(t, executable)
+			prepare := target.Prepare
+			target.Prepare = func(setup shelltest.Setup) error {
+				setup.File("choice-a.yaml", "")
+				setup.File("choice-b.yml", "")
+				setup.File("choice-rejected.txt", "")
+				setup.File("choice-dir/keep", "")
+				setup.File("configs/choice-first/keep", "")
+				setup.File("configs/choice-second/keep", "")
+				return prepare(setup)
+			}
+			result := shelltest.Complete(t, app, target, shelltest.Input{BeforeCursor: "alienctl choice-"})
+			requireScreenContains(t, result, tc.want...)
+			requireScreenExcludes(t, result, tc.exclude...)
+		})
+	}
 }
 
 func completeBashSpecimens(context.Context, *specimenConfig, cli.ValueCompletionRequest) (cli.CompletionContribution, error) {

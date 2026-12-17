@@ -154,7 +154,7 @@ type shellResponse struct {
 	Items      []shellItem
 	Groups     []CompletionGroup
 	Messages   []CompletionMessage
-	Native     []CompletionNativeKind
+	Native     []CompletionNativeRequest
 	Delegation *CompletionDelegation
 }
 
@@ -202,8 +202,8 @@ func projectShellResponse(completion Completion, failed bool, capabilities Compl
 		response.Messages = append([]CompletionMessage(nil), completion.Messages...)
 	}
 	for _, native := range completion.NativeRequests {
-		if completionNativeSupported(capabilities.Native, native.Kind) {
-			response.Native = append(response.Native, native.Kind)
+		if completionNativeSupported(capabilities.Native, native.Kind) && nativeFiltersSupported(capabilities.Native, native.Extensions, native.Directory) {
+			response.Native = append(response.Native, native)
 		}
 	}
 	if capabilities.Delegation && completion.Delegation != nil {
@@ -296,6 +296,10 @@ func applyShellCapabilities(capabilities *CompletionClientCapabilities, presenta
 	}
 	for _, token := range native {
 		switch token {
+		case "file-extensions":
+			capabilities.Native.FileExtensions = true
+		case "directory-root":
+			capabilities.Native.DirectoryRoot = true
 		case shellTokenPaths:
 			capabilities.Native.Paths = true
 		case shellTokenFiles:

@@ -452,6 +452,7 @@ func prepareExecutionAccess(declarations []accessDefinition, resolver destinatio
 		case accessDeclarationInvalid,
 			accessDeclarationLocale,
 			accessDeclarationCommandSelection,
+			accessDeclarationCommandPath,
 			accessDeclarationWorkingDirectory,
 			accessDeclarationStdin,
 			accessDeclarationStdout,
@@ -490,6 +491,7 @@ type ExecutionAccess struct {
 
 	Locale           bool
 	CommandSelection bool
+	CommandPath      bool
 	WorkingDirectory bool
 
 	Stdin  bool
@@ -515,6 +517,7 @@ const (
 	accessDeclarationValueState
 	accessDeclarationLocale
 	accessDeclarationCommandSelection
+	accessDeclarationCommandPath
 	accessDeclarationWorkingDirectory
 	accessDeclarationStdin
 	accessDeclarationStdout
@@ -532,6 +535,7 @@ func (k accessDeclarationKind) isValue() bool {
 	case accessDeclarationInvalid,
 		accessDeclarationLocale,
 		accessDeclarationCommandSelection,
+		accessDeclarationCommandPath,
 		accessDeclarationWorkingDirectory,
 		accessDeclarationStdin,
 		accessDeclarationStdout,
@@ -546,6 +550,7 @@ func (k accessDeclarationKind) isFacility() bool {
 	switch k {
 	case accessDeclarationLocale,
 		accessDeclarationCommandSelection,
+		accessDeclarationCommandPath,
 		accessDeclarationWorkingDirectory,
 		accessDeclarationStdin,
 		accessDeclarationStdout,
@@ -639,6 +644,12 @@ func (a accessCapability[C]) Locale(target *Locale) {
 // selection.
 func (a accessCapability[C]) CommandSelection(target *CommandSelection) {
 	a.stageFacility(accessDeclarationCommandSelection, target)
+}
+
+// CommandPath populates target with a detached canonical command name path,
+// including the application name, before application execution.
+func (a accessCapability[C]) CommandPath(target *[]string) {
+	a.stageFacility(accessDeclarationCommandPath, target)
 }
 
 // WorkingDirectory populates target with the effective invocation-relative working directory.
@@ -798,6 +809,7 @@ type executionAccess struct {
 
 	locale           configurationBinding
 	commandSelection configurationBinding
+	commandPath      configurationBinding
 	workingDirectory configurationBinding
 	stdin            configurationBinding
 	stdout           configurationBinding
@@ -821,6 +833,8 @@ func (a executionAccess) bindFacility(kind accessDeclarationKind, binding config
 		slot = &a.locale
 	case accessDeclarationCommandSelection:
 		slot = &a.commandSelection
+	case accessDeclarationCommandPath:
+		slot = &a.commandPath
 	case accessDeclarationWorkingDirectory:
 		slot = &a.workingDirectory
 	case accessDeclarationStdin:
@@ -849,6 +863,7 @@ func (a executionAccess) project() ExecutionAccess {
 	result := ExecutionAccess{
 		Locale:           localeValid,
 		CommandSelection: commandSelectionValid,
+		CommandPath:      a.commandPath.Valid(),
 		WorkingDirectory: workingDirectoryValid,
 		Stdin:            stdinValid,
 		Stdout:           stdoutValid,
@@ -888,7 +903,7 @@ func (a executionAccess) bindings() iter.Seq[configurationBinding] {
 				}
 			}
 		}
-		for _, binding := range []configurationBinding{a.locale, a.commandSelection, a.workingDirectory, a.stdin, a.stdout, a.stderr} {
+		for _, binding := range []configurationBinding{a.locale, a.commandSelection, a.commandPath, a.workingDirectory, a.stdin, a.stdout, a.stderr} {
 			if binding.Valid() && !yield(binding) {
 				return
 			}
@@ -910,7 +925,7 @@ func (a executionAccess) Empty() bool {
 	if len(a.values) != 0 || len(a.optionalValues) != 0 || len(a.valueStates) != 0 {
 		return false
 	}
-	if a.locale.Valid() || a.commandSelection.Valid() || a.workingDirectory.Valid() {
+	if a.locale.Valid() || a.commandSelection.Valid() || a.commandPath.Valid() || a.workingDirectory.Valid() {
 		return false
 	}
 	if a.stdin.Valid() || a.stdout.Valid() || a.stderr.Valid() {
@@ -1046,6 +1061,10 @@ func realizeExecutionAccess(snapshot *runState, model *model, grammar grammarRes
 		if access.commandSelection.Valid() {
 			selectionCopy := cloneCommandSelection(selection)
 			writes = appendExecutionFacilityWrite(writes, configuration, access.commandSelection, selectionCopy)
+		}
+		if access.commandPath.Valid() {
+			path := append([]string{application.name}, model.pathNames(selection.Selected)...)
+			writes = appendExecutionFacilityWrite(writes, configuration, access.commandPath, path)
 		}
 		if access.workingDirectory.Valid() {
 			writes = appendExecutionFacilityWrite(writes, configuration, access.workingDirectory, workingDirectory)

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"slices"
+	"strings"
 )
 
 type noticeCapability[C any] struct {
@@ -794,6 +795,27 @@ func projectAdvisoryNotice(operation *invocation, locale Locale, values valueAna
 			}
 		}
 		result.AdvisorySubjects = append(result.AdvisorySubjects, subject)
+	}
+	if len(record.definition.messageArguments) != 0 {
+		pairs := make([]string, 0, 2*len(record.definition.messageArguments))
+		for _, argument := range record.definition.messageArguments {
+			text := "<unavailable>"
+			for _, subject := range result.AdvisorySubjects {
+				if subject.Destination != argument.Destination {
+					continue
+				}
+				representation, available := subject.State.Representation()
+				switch {
+				case subject.State.Sensitive() || representation.Redacted:
+					text = "<redacted>"
+				case available && subject.State.State() == ResolutionStateResolved && representation.Kind == ValueRepresentationText:
+					text = representation.Text
+				}
+				break
+			}
+			pairs = append(pairs, "{"+argument.Name+"}", text)
+		}
+		result.Message = strings.NewReplacer(pairs...).Replace(result.Message)
 	}
 
 	return result

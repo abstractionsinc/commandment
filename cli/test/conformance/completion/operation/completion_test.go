@@ -2051,3 +2051,48 @@ func TestCompletedFlagDeclarationContinuationsForwardSpellingAndOptionalDependen
 		root.Flag("--target").Exists(),
 	)
 }
+
+func TestShortShadowCompletionUsesEffectiveSpelling(t *testing.T) {
+	t.Parallel()
+
+	type rootConfig struct{ Verbosity int }
+	type childConfig struct{ Verbose bool }
+	status := cli.Command[childConfig]{
+		Name: "status",
+		Declare: func(cb *cli.CommandBuilder[childConfig]) {
+			cb.Flags.Bool(&cb.Config.Verbose).Placement(cli.FlagPlacementCommand).
+				Description("Display user details").Short('v').FixedValue(true).ShadowInherited()
+		},
+		Run: func(context.Context, *childConfig) error { return nil },
+	}
+	definition := cli.Definition[rootConfig]{
+		Name: "tool",
+		Declare: func(cb *cli.CommandBuilder[rootConfig]) {
+			cb.Flags.Int(&cb.Config.Verbosity).Placement(cli.FlagPlacementSubtree).Description("Logging verbosity").Short('v')
+			cb.Subcommands.Command(status)
+		},
+	}
+	app := clitest.Compile(t, definition)
+	client := cli.CompletionClient{Capabilities: cli.CompletionClientCapabilities{Descriptions: true}}
+	item := clitest.CompletionItem("-v")
+	root := cli.CompletionRequest{
+		Args:   []string{"-v"},
+		Cursor: cli.CompletionCursor{Argument: 0, Byte: 2},
+		Client: client,
+	}
+	clitest.Complete(t.Context(), app, root).Require(t,
+		clitest.DiagnosticsExactly(),
+		clitest.CompletionItemsExactly(item),
+		item.Description("Logging verbosity"),
+	)
+	local := cli.CompletionRequest{
+		Args:   []string{"status", "-v"},
+		Cursor: cli.CompletionCursor{Argument: 1, Byte: 2},
+		Client: client,
+	}
+	clitest.Complete(t.Context(), app, local).Require(t,
+		clitest.DiagnosticsExactly(),
+		clitest.CompletionItemsExactly(item),
+		item.Description("Display user details"),
+	)
+}

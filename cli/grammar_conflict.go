@@ -1741,6 +1741,14 @@ func uniqueClusterMembers(index ownershipIndex, region ownershipConditions, cand
 			if otherIndex == groupIndex {
 				continue
 			}
+			member := groups[groupIndex].representative
+			other := groups[otherIndex].representative
+			// Candidates in this group already share one normalized short spelling.
+			// A local shadow does not compete with inherited owners, but other
+			// local declarations still exclude it in their applicable regions.
+			if member.spelling.shadowInherited && member.owner.command == member.owner.scope && other.owner.command != member.owner.scope {
+				continue
+			}
 			eligible = index.subtractRegionList(eligible, groups[otherIndex].guards)
 			if len(eligible) == 0 {
 				break

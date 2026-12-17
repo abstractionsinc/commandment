@@ -372,14 +372,21 @@ func readJSONIndex(decoder *jsontext.Decoder) (int, error) {
 }
 
 type jsonResponse struct {
-	Failed     bool            `json:"failed"`
-	Replace    jsonReplace     `json:"replace"`
-	Spacing    string          `json:"spacing"`
-	Items      []jsonItem      `json:"items"`
-	Groups     []jsonGroup     `json:"groups,omitempty"`
-	Messages   []jsonMessage   `json:"messages,omitempty"`
-	Native     []string        `json:"native,omitempty"`
-	Delegation *jsonDelegation `json:"delegation,omitempty"`
+	Failed        bool               `json:"failed"`
+	Replace       jsonReplace        `json:"replace"`
+	Spacing       string             `json:"spacing"`
+	Items         []jsonItem         `json:"items"`
+	Groups        []jsonGroup        `json:"groups,omitempty"`
+	Messages      []jsonMessage      `json:"messages,omitempty"`
+	Native        []string           `json:"native,omitempty"`
+	NativeFilters []jsonNativeFilter `json:"native_filters,omitempty"`
+	Delegation    *jsonDelegation    `json:"delegation,omitempty"`
+}
+
+type jsonNativeFilter struct {
+	Index      int      `json:"index"`
+	Extensions []string `json:"extensions,omitempty"`
+	Directory  string   `json:"directory,omitempty"`
 }
 
 type (
@@ -502,11 +509,14 @@ func (r adapterResponse) encodeJSON(writer *boundedWriter) error {
 		wire.Native = make([]string, len(r.native))
 	}
 	for index, native := range r.native {
-		token, ok := nativeKindToken(native)
+		token, ok := nativeKindToken(native.Kind)
 		if !ok {
 			return errInvalidAdapterProtocol
 		}
 		wire.Native[index] = token
+		if len(native.Extensions) != 0 || native.Directory != "" {
+			wire.NativeFilters = append(wire.NativeFilters, jsonNativeFilter{Index: index, Extensions: native.Extensions, Directory: native.Directory})
+		}
 	}
 	if r.delegation != nil {
 		cursor := jsonCursor{

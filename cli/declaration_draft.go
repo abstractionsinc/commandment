@@ -687,6 +687,7 @@ type advisoryDirectiveDraft struct {
 	advisory advisoryDraftRef
 
 	kind        advisoryDirectiveKind
+	name        string
 	destination destinationIdentity
 	optional    bool
 	valid       bool

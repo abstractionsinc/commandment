@@ -51,15 +51,20 @@ func matchShortCluster(model grammarView, path []CommandID, dialect dialect, tok
 	return matchShortClusterFrontier(model, frontier, dialect, token, initial)
 }
 
-func matchShortClusterFlags(flags []flagGrammar, dialect dialect, token string, initial bool) shortClusterMatch {
+func matchShortClusterFlags(flags []flagGrammar, current CommandID, dialect dialect, token string, initial bool) shortClusterMatch {
+	shadowed := shadowedFlagNames(flags, current, dialect)
 	lookup := func(name string, accept func(flagLexicalCandidate)) {
-		lookupShortClusterFlags(flags, dialect, name, accept)
+		lookupShortClusterFlags(flags, current, dialect, shadowed, name, accept)
 	}
 	return recognizeShortCluster(dialect, token, initial, lookup)
 }
 
-func lookupShortClusterFlags(flags []flagGrammar, dialect dialect, name string, accept func(flagLexicalCandidate)) {
+func lookupShortClusterFlags(flags []flagGrammar, current CommandID, dialect dialect, shadowed map[string]struct{}, name string, accept func(flagLexicalCandidate)) {
+	_, hidden := shadowed[name]
 	for _, flag := range flags {
+		if hidden && flag.command != current {
+			continue
+		}
 		for _, spelling := range flag.spellings {
 			if spelling.kind != FlagSpellingShort {
 				continue
@@ -751,7 +756,7 @@ func indexFlagMatches(flags []flagGrammar, current CommandID, dialect dialect) f
 			if !inheritedShadowed && (spelling.mode == FlagValueModeNone || spelling.mode == FlagValueModeOptional || spelling.Allows(flagValueFormSeparate)) {
 				index.exactPlain[name] = append(index.exactPlain[name], candidateIndex)
 			}
-			if spelling.kind == FlagSpellingShort {
+			if spelling.kind == FlagSpellingShort && !inheritedShadowed {
 				index.shortExact[name] = append(index.shortExact[name], candidateIndex)
 			}
 			if !inheritedShadowed && (spelling.Allows(flagValueFormAssigned) || spelling.Allows(flagValueFormJoined)) {
@@ -1178,7 +1183,7 @@ func matchShortClusterFrontier(model grammarView, frontier selectedPathFlagFront
 	if frontier.snapshot != nil {
 		return matchShortClusterIndexed(model, frontier.snapshot.activeIndex, dialect, token, initial)
 	}
-	return matchShortClusterFlags(frontier.active, dialect, token, initial)
+	return matchShortClusterFlags(frontier.active, frontier.current, dialect, token, initial)
 }
 
 func activeActionFlags(model grammarView, path []CommandID) []semanticActionFlagGrammar {
