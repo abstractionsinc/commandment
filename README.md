@@ -11,12 +11,11 @@
   <a href="docs/README.md">Documentation</a> &middot;
   <a href="examples/README.md">Examples</a> &middot;
   <a href="https://pkg.go.dev/github.com/abstractionsinc/commandment">GoDoc</a> &middot;
-  <a href="CONTRIBUTING.md">Contribute</a> &middot;
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/abstractionsinc/commandment/tree/v1.0.0-rc.2"><img src="https://img.shields.io/badge/Release-v1.0.0--rc.2-24292f" alt="Commandment v1.0.0-rc.2"></a>
+  <a href="https://github.com/abstractionsinc/commandment/tree/v1.0.0-rc.3"><img src="https://img.shields.io/badge/Release-v1.0.0--rc.3-24292f" alt="Commandment v1.0.0-rc.3"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.4-00ADD8" alt="Go 1.27.4"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-24292f" alt="Apache-2.0 license"></a>
 </p>
@@ -28,7 +27,7 @@ Commandment compiles one Go declaration into an immutable application. The same 
 Commandment requires Go 1.27.4.
 
 ```sh
-go get github.com/abstractionsinc/commandment@v1.0.0-rc.2
+go get github.com/abstractionsinc/commandment@v1.0.0-rc.3
 ```
 
 Starting a new project? Follow [Getting Started](docs/01-getting-started.md).

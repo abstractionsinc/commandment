@@ -123,6 +123,8 @@ test-cli-shell-completion:
 	go test -count=1 -timeout=$(COMPLETION_TEST_TIMEOUT) ./cli/test/integration/completion -args -integration $(if $(CASE),-case=$(CASE))
 
 .PHONY: prepare-release publish-release verify-release
+prepare-release publish-release verify-release: GOTOOLCHAIN := local
+
 prepare-release:
 	@VERSION="$(VERSION)" RELEASE_REMOTE="$(RELEASE_REMOTE)" ./scripts/release.sh prepare
 

@@ -526,46 +526,53 @@ There is deliberately no `release` type or scope. Release-significance rules cla
 
 ## Publishing a release
 
-Maintain [CHANGELOG.md](CHANGELOG.md) as the source of release notes. Add one
-`## [vX.Y.Z] - YYYY-MM-DD` section with substantive change bullets for the
-chosen version before publication. Select its version using the release-significance
-rules above; do not infer it automatically from commit subjects. Before
-preparing, update the README installation command and release badge to the
-selected version. Commit those edits with the changelog entry on `main`.
+Select the version using the release-significance rules above. Update the
+README installation command and release badge, Getting Started guide and bug
+report version placeholder to match. Commit the changes on `main`. A changelog
+is not required. Historical release notes remain in the previous release tags.
 
-From a clean `main` checkout at the exact Git commit published as the official
-`upstream/main`, with Go 1.27.4, Git, the GitHub CLI (`gh`), and appropriate
-GitHub credentials:
+Use a compatible installed Go toolchain, Git, Make, the GitHub CLI (`gh`),
+and credentials for the official repository. Release commands use the installed
+Go toolchain by default. Go enforces the requirements in `go.mod` and `tools.mod`.
+To deliberately select another toolchain, set `GOTOOLCHAIN` on the Make command
+line. Release commands disable the parent Go workspace and reject nonempty
+`GOFLAGS` during preparation.
+
+From a clean `main` checkout, publish the intended source to the official remote
+and run the release commands in order. Stop if a command fails.
 
 ```sh
+git push --no-follow-tags upstream refs/heads/main:refs/heads/main
 make prepare-release VERSION=v1.0.0-rc.3
 make publish-release VERSION=v1.0.0-rc.3
 make verify-release VERSION=v1.0.0-rc.3
 ```
 
-Preparation validates the main module, tooling dependency integrity, lint,
-ordinary tests, race tests, versioning, source identity, changelog, and README
-release references. On success, it creates a local annotated tag at the
-verified commit, without pushing it. `tools.mod` is a pinned alternate modfile;
-normal `go mod tidy` cannot check it without rewriting intentional pins.
-Publication requires that local tag, verifies the exact source and notes,
-then pushes the tag and creates the GitHub Release. It does not rerun product
-tests or change `main`. A failed GitHub publication can be retried using the
-same immutable tag; conflicting tag identities or release notes stop the
-operation. A local tag identifies the prepared commit but does not independently
-prove the checks were run; the release operator must use the preparation step.
+Preparation checks the candidate and version, main-module tidiness and integrity,
+tooling dependency integrity, lint, vet, ordinary and race tests, Clitest
+snapshot consistency and the native shell completion matrix. It prepares managed
+shell runtimes before the test campaigns. Use a host that supports the required
+matrix. These checks qualify the host, not every supported operating system.
+`tools.mod` is a pinned alternate modfile; tidying it would rewrite intentional
+pins. Preparation creates a local annotated tag at the exact qualified commit
+only after all checks pass and the local and official main still match that
+commit.
 
-Verification checks the remote tag, GitHub Release metadata and notes, and
-whether Go can download the module through the public Go proxy with an empty
-module cache. Proxy indexing may lag after publishing; retry verification
-without altering the published tag.
+Publication pushes only the prepared tag and creates a GitHub Release with a
+version-specific title and short release description. Prereleases are marked as
+such and are not marked latest. No product tests run during publication. An
+annotated tag identifies the prepared commit but does not independently prove
+that qualification ran; the Maintainer must use the preparation step. Retry
+interrupted publication with the same tag. A conflicting tag or release
+classification stops the operation.
 
-The default Git remote is `upstream`. Set `RELEASE_REMOTE=origin` for a clone
+Verification checks the remote tag, GitHub Release classification and the
+public Go module download in an empty module cache. Proxy indexing may lag;
+retry verification without altering the tag. Release descriptions can be edited
+on GitHub without changing the module version or tag.
+
+The default remote is `upstream`. Set `RELEASE_REMOTE=origin` for a clone
 whose `origin` pushes directly to `abstractionsinc/commandment`. The script
-refuses any other publication destination. A future CI workflow can invoke the
-same noninteractive Make targets with equivalent GitHub credentials; the
-repository does not define a CI release workflow.
-
-Git tags identify immutable Go module versions; GitHub Releases carry their
-curated public notes. README release references are part of the tagged source,
-so update them before preparing the release.
+refuses other publication destinations. The repository does not define a CI
+release workflow. Personal fork synchronization and website publication are
+separate operations.

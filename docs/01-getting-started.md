@@ -11,16 +11,16 @@ would abduct cow with beam strength 4
 
 ## Prepare an empty module
 
-Commandment RC2 is `v1.0.0-rc.2` and requires Go 1.27.1. Start from an empty directory and install that exact release candidate.
+Commandment RC3 is `v1.0.0-rc.3` and requires Go 1.27.4. Start from an empty directory and install that exact release candidate.
 
 ```sh
 mkdir alienctl
 cd alienctl
 go mod init alienctl
-go get github.com/abstractionsinc/commandment@v1.0.0-rc.2
+go get github.com/abstractionsinc/commandment@v1.0.0-rc.3
 ```
 
-You do not need a Commandment source checkout to build an application with RC2.
+You do not need a Commandment source checkout to build an application with RC3.
 
 ## Get a command running
 
